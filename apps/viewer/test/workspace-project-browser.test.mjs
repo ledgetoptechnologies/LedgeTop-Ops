@@ -1423,6 +1423,8 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gcp.set_imported'").get().n,1);
   const points=JSON.parse(reused.body).points;assert.deepEqual(Object.fromEntries(points.map(p=>[p.externalId,p.role])),{CHECK:'checkpoint',CTRL:'control'});
   const control=points.find(p=>p.role==='control');
+  // The import receipt can precede marker rendering; wait for the exact set and control.
+  await waitFor(client,'(()=>{const point=document.querySelector(".gcp-point-select"),set=document.querySelector(".gcp-set-select");return Boolean(point&&set&&set.value==='+JSON.stringify(set.id)+'&&Array.from(point.options).some(option=>option.value==='+JSON.stringify(control.id)+'));})()','acknowledged import must settle into exact marker set and control');
   await client.evaluate(`(()=>{const select=document.querySelector('.gcp-point-select');select.value=${JSON.stringify(control.id)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(control.id)}`,'control selection did not settle');
   await click('[data-action="gcp-open-image"][data-id="synthetic-image"]');
