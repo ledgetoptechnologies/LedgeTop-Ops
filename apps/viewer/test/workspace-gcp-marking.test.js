@@ -35,6 +35,39 @@ function storedFixture() {
   return { context, state, requests, region, task };
 }
 
+test('Main review9: failed B selection cannot expose A points; task marks remain task scoped',async()=>{
+ const f=await readyStoredFixture();loadMarkerHandlers(f);
+ const ws=f.context.gcpWorkspace('task');Object.assign(ws,{setId:'A',pointId:'a',activeImage:{id:'old'},draftPixel:{pixelX:1,pixelY:2}});
+ const marks=[{id:'mark-a',pointId:'a',imageFileId:'A-image'}];
+ f.state.taskDetails.task.gcp={sets:[{id:'A',datasetId:'dataset'},{id:'B',datasetId:'dataset'}],points:[{id:'a',setId:'A',role:'control'}],correspondences:marks,candidates:[]};
+ f.context.api=async url=>{if(url.endsWith('/B'))throw Error('B read failed');return {correspondences:marks,images:[]};};
+ await f.context.changeGcpSet('task','B');
+ assert.equal(ws.setId,'B');assert.equal(f.state.taskDetails.task.gcp.loading,false);
+ assert.equal(f.state.taskDetails.task.gcp.error,'B read failed');
+ assert.equal(f.state.taskDetails.task.gcp.points.some(p=>p.setId==='A'),false,'A points must not be painted as B');
+ assert.equal(f.state.taskDetails.task.gcp.correspondences,marks,'independently valid task-wide marks remain available to Edit');
+ assert.equal(ws.activeImage,null);assert.equal(ws.draftPixel,null);
+});
+
+for(const outcome of ['success','failure','cached-failure'])for(const oldFirst of [false,true])for(const oldReject of [false,true])test(`Main review9: set identity B ${outcome}; A first ${oldFirst}; A rejects ${oldReject}`,async()=>{
+ const f=await readyStoredFixture(),a=deferred(),b=deferred();loadMarkerHandlers(f);
+ const ws=f.context.gcpWorkspace('task');Object.assign(ws,{setId:'A',pointId:'a'});
+ const marks=[{id:'task-mark',pointId:'a',imageFileId:'old-image'}];
+ f.state.taskDetails.task.gcp={sets:[{id:'A',datasetId:'dataset'},{id:'B',datasetId:'dataset'}],points:[{id:'a',setId:'A',role:'control'}],correspondences:marks,candidates:[]};
+ if(outcome==='cached-failure')ws.pointCache.B=[{id:'b',setId:'B',role:'checkpoint'}];
+ f.context.api=async url=>url.endsWith('/A')?a.promise:url.endsWith('/B')?b.promise:{correspondences:marks,images:[{id:'B-image'}]};
+ const old=f.context.refreshGcpWorkspace('task');await tick();const replacement=f.context.changeGcpSet('task','B');await tick();
+ assert.equal(f.state.taskDetails.task.gcp.points.some(p=>p.setId==='A'),false,'target invalidation is immediate');
+ const settleA=()=>oldReject?a.reject(Error('late A failure')):a.resolve({set:{id:'A'},points:[{id:'a',setId:'A',role:'control'}]});
+ const settleB=()=>outcome==='success'?b.resolve({set:{id:'B'},points:[{id:'b',setId:'B',role:'checkpoint'}]}):b.reject(Error('B failed'));
+ if(oldFirst){settleA();await old;assert.equal(f.state.taskDetails.task.gcp.loading,true,'A cannot settle B loading');settleB();await replacement;}
+ else{settleB();await replacement;settleA();await old;}
+ const gcp=f.state.taskDetails.task.gcp;assert.equal(ws.setId,'B');assert.equal(gcp.pointsSetId,'B');assert.equal(gcp.loading,false);
+ assert.equal(gcp.points.some(p=>p.setId==='A'),false);assert.equal(gcp.correspondences,marks,'task-wide Edit is not filtered by set');
+ assert.equal(gcp.points.length,outcome==='failure'?0:1);if(gcp.points.length)assert.equal(gcp.points[0].role,'checkpoint');
+ assert.equal(ws.pointId,outcome==='success'?'b':null);assert.equal(ws.activeImage,null);assert.equal(ws.draftPixel,null);
+});
+
 test('stored GCP cached entry discovers exact IDs once, independently of render and manual draft', async () => {
   const f = storedFixture();
   const workspace = f.context.gcpWorkspace('task'); workspace.draftPixel = { pixelX: 7, pixelY: 8 };
@@ -82,6 +115,59 @@ function review8Refresh(f){
  Object.assign(f.context,{projectDataGeneration:0,projectPaintPending:false,folderCache:new Map(),CSS:{escape:s=>s},document:{querySelector:()=>null},patchProjectTree:()=>false,patchTaskOutput:()=>{}});
  vm.runInContext(source.slice(source.indexOf('const taskDetailRefreshes='),source.indexOf('function releaseGcpImage(')),f.context);
 }
+test('Main review9: cold entry replacement must settle or restart its only reader',async()=>{
+ const f=await readyStoredFixture(),gate=deferred();loadMarkerHandlers(f);review8Refresh(f);
+ f.state.taskDetails.task={loading:true};let reads=0;
+ f.context.api=async url=>{
+  if(url==='/api/v1/tasks/task'){reads++;await gate.promise;return {task:f.task};}
+  if(url.endsWith('/gcp-sets')){await gate.promise;return {sets:[{id:'A',datasetId:'dataset'}]};}
+  if(url.endsWith('/A'))return {set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]};
+  return {storage:[],attempts:[],correspondences:[],images:[],sources:[]};
+ };
+ const pending=f.context.refreshTaskDetails('task');await tick();assert.equal(reads,1);
+ f.context.retireStoredGcpEntry();f.context.hydrateExpandedTask();await tick();
+ assert.notEqual(vm.runInContext('storedGcpEntry',f.context),f.entry);
+ gate.resolve();await pending;await tick();await tick();
+ assert.notEqual(f.state.taskDetails.task.loading,true,'entry replacement stranded cold hydration');
+ assert.equal(f.state.taskDetails.task.gcp.points[0]?.id,'a');assert.equal(reads,2,'one successor owns the cold destination');
+});
+for(const reject of [false,true])for(const successor of [false,true])test(`Main review9: shipped mode binding retires ${reject?'failure':'success'}; successor ${successor}`,async()=>{
+ const f=await readyStoredFixture(),old=deferred(),next=deferred();loadMarkerHandlers(f);
+ const ws=f.context.gcpWorkspace('task');Object.assign(ws,{setId:'A',pointId:'a',mode:'radius'});
+ f.state.taskDetails.task.gcp={sets:[{id:'A',datasetId:'dataset'}],points:[{id:'a'}],candidates:[]};let reads=0,renders=0;
+ f.context.render=()=>renders++;
+ f.context.api=async url=>url.endsWith('/A')?(++reads===1?old.promise:next.promise):{correspondences:[],images:[{id:'fresh'}]};
+ const pending=f.context.refreshGcpWorkspace('task');await tick();
+ const form={dataset:{taskId:'task'},elements:{mode:{value:'nearest'}},querySelector:()=>null};
+ f.context.bindGcpMarkers({querySelectorAll:s=>s==='.gcp-candidate-form'?[form]:[]});
+ form.elements.mode.onchange();assert.equal(renders,0,'mode uses regional controls, not global render');
+ form.elements.mode.value='radius';form.elements.mode.onchange();
+ assert.equal(reads,1,'mode change is not Refresh suggestions');
+ let replacement;if(successor)replacement=f.context.refreshGcpWorkspace('task');
+ if(reject)old.reject(Error('old failure'));else old.resolve({set:{id:'A'},points:[{id:'obsolete'}]});
+ assert.equal((await pending).status,'superseded');
+ assert.equal(f.state.taskDetails.task.gcp.loading,successor,'old cleanup never clears successor loading');
+ if(successor){next.resolve({set:{id:'A'},points:[{id:'a',role:'checkpoint'}]});await replacement;assert.equal(f.state.taskDetails.task.gcp.points[0].role,'checkpoint');}
+ assert.equal(f.state.taskDetails.task.gcp.loading,false);assert.notEqual(f.state.taskDetails.task.gcp.points[0]?.id,'obsolete');
+});
+for(const authority of ['id','subject','read-loss'])test(`Main review9: cold semantic authority ${authority} settles with owned data or denial`,async()=>{
+ const f=await readyStoredFixture(),old=deferred(),fresh=deferred();loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
+ f.state.taskDetails.task={loading:true};let reads=0;
+ f.context.api=async url=>{
+  const scope=f.context.storedGcpReceiptScope(),foreign=scope!==f.entry.scope;
+  if(url==='/api/v1/tasks/task'){reads++;await (foreign?fresh:old).promise;return {task:f.task};}
+  if(url.endsWith('/gcp-sets')){await (foreign?fresh:old).promise;return {sets:[{id:foreign?'NEW':'OLD',datasetId:'dataset'}]};}
+  if(url.endsWith('/NEW')||url.endsWith('/OLD'))return {set:{id:foreign?'NEW':'OLD',datasetId:'dataset'},points:[{id:foreign?'new-point':'old-point'}]};
+  return {sources:[],storage:[],attempts:[],correspondences:[],images:[]};
+ };
+ const pending=f.context.refreshTaskDetails('task');await tick();
+ const changed=authority==='read-loss'?{permissions:[]}:{[authority]:'new-authority'};
+ f.context.renewSameSession({session:{...f.state.adminSession,...changed}});await tick();
+ old.resolve();await pending;await tick();
+ assert.equal(f.state.taskDetails.task.gcp?.points?.some(p=>p.id==='old-point')||false,false,'old authority never publishes');
+ if(authority==='read-loss'){assert.equal(reads,1);assert.notEqual(f.state.taskDetails.task.loading,true);}
+ else{assert.equal(reads,2,'eligible replacement receives exactly one successor');fresh.resolve();await tick();await tick();assert.equal(f.state.taskDetails.task.gcp.points[0].id,'new-point');assert.equal(f.state.taskDetails.task.gcp.loading,false);}
+});
 function review8Renew(f){
  Object.assign(f.context,{queueMicrotask,folderAuthorizationGeneration:0,openProjectIds:()=>['project'],invalidateFolderAuthorization(){f.context.projectDataGeneration++;},rememberWorkspaceSession(){},invalidatePublicationAuthority(){}});
  vm.runInContext(source.slice(source.indexOf('function repaintFolderAuthorization('),source.indexOf('async function mutateFolder(')),f.context);
@@ -107,11 +193,12 @@ for(const pollFirst of [true,false])test(`Review8 markers survive quiet detail r
  assert.equal(f.state.taskDetails.task.gcp.points[1].role,'checkpoint');
 });
 for(const renewal of ['none','same','display','id','subject','grants','dataset','revision'])test(`Review8 cold hydration renewal ${renewal}`,async()=>{
- const f=await readyStoredFixture(),gate=deferred();loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
+ const f=await readyStoredFixture(),gate=deferred(),successor=deferred();loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
  f.state.taskDetails.task={loading:true};let reads=0;
  f.context.api=async url=>{
-  if(url==='/api/v1/tasks/task'){reads++;await gate.promise;return {task:f.task};}
-  if(url.endsWith('/gcp-sets')){await gate.promise;return {sets:[{id:'A',datasetId:'dataset'}]};}
+  const replacement=f.context.storedGcpReceiptScope()!==f.entry.scope;
+  if(url==='/api/v1/tasks/task'){reads++;await (replacement?successor:gate).promise;return {task:f.task};}
+  if(url.endsWith('/gcp-sets')){await (replacement?successor:gate).promise;return {sets:[{id:'A',datasetId:'dataset'}]};}
   if(url.endsWith('/A'))return {set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]};
   return {storage:[],attempts:[],correspondences:[],images:[]};
  };
@@ -125,7 +212,7 @@ for(const renewal of ['none','same','display','id','subject','grants','dataset',
   assert.notEqual(f.state.taskDetails.task.loading,true,'cold request must settle across compatible renewal');
   assert.equal(f.state.taskDetails.task.gcp.points[0].id,'a');assert.equal(reads,1);
   if(renewal==='display')assert.equal(f.state.adminSession.displayUnits,'metric');
- }else assert.equal(f.state.taskDetails.task.gcp?.points,undefined,'foreign or newer authority must reject cold data');
+ }else{assert.equal(f.state.taskDetails.task.gcp?.points,undefined,'foreign or newer authority must reject cold data');successor.resolve();await tick();await tick();}
 });
 test('Review8 admitted acknowledgement markers outlive a newer source review',async()=>{
  const f=await readyStoredFixture(),gate=deferred();reviewed(f);loadMarkerHandlers(f);let reads=0;
@@ -541,6 +628,28 @@ function review2Transport(f, overrides = {}) {
     clearWorkspaceAuthorization() { throw Error('unexpected authorization clearing'); }, ...overrides });
   vm.runInContext(source.slice(source.indexOf('async function workspaceFetch('), source.indexOf('async function mutate(')), f.context);
 }
+for(const code of ['gcp_source_changed','gcp_preview_confirmation_required'])for(const retired of [false,true])for(const lost of [false,true])test(`Main review9: transport refusal ${code}; retired ${retired}; prior loss ${lost}`,async()=>{
+ const f=await readyStoredFixture(),gate=deferred();reviewed(f);const calls=[];
+ review2Transport(f,{fetch:async(url,init)=>{
+  if(!url.endsWith('/import-source'))return {ok:true,status:200,json:async()=>({sources:[{fileId:'opaque/id',importable:true}],sets:[],nextCursor:null})};
+  calls.push({body:init.body,key:init.headers['Idempotency-Key']});
+  if(lost&&calls.length===1)throw new TypeError('lost first reply');
+  await gate.promise;return {ok:false,status:409,json:async()=>({code,message:'definitive source refusal'})};
+ }});
+ let pending=f.context.confirmStoredGcpSource(f.entry);await tick();
+ if(lost){await pending;pending=f.context.confirmStoredGcpSource(f.entry,true);await tick();}
+ const attempt=f.entry.attempt;let destination=f.entry;
+ if(retired){f.context.retireStoredGcpEntry();f.context.syncStoredGcpEntry();await tick();destination=vm.runInContext('storedGcpEntry',f.context);assert.notEqual(destination,f.entry);}
+ gate.resolve();await pending;
+ assert.equal(calls.length,lost?2:1);
+ if(lost){assert.deepEqual(calls[0],calls[1]);assert.equal(destination.attempt,attempt,'unknown first write must stay reserved');}
+ else{
+  assert.equal(destination.attempt,null,'definitive first send releases its exact reservation');
+  assert.equal(destination.review??null,null);await f.context.confirmStoredGcpSource(destination);assert.equal(calls.length,1,'fresh review and separate Confirm are required');
+  if(retired)assert.doesNotMatch(f.region.innerHTML,/definitive source refusal|stored-gcp-retry|Import acknowledged/);
+  assert.match(f.region.innerHTML,/stored-gcp-review/,'available controls return without receipt authority');
+ }
+});
 test('Main review2: cancelled zero-dispatch renewal refusal releases attempt', async () => {
   const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let dispatched = 0;
   review2Transport(f, { workspaceRenewal: { expiresAtMs: 0, waitForRenewal: () => gate.promise }, fetch: async () => { dispatched++; throw Error('unexpected fetch'); } });

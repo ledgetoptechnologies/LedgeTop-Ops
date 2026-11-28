@@ -460,6 +460,11 @@ function startFixtureServer() {
         if (url.pathname === '/api/v1/tasks/task-johnson' && runtime.taskDetailResponseGate) {
           await runtime.taskDetailResponseGate;
         }
+        if(url.pathname.endsWith('/gcp-sets')&&runtime.gcpSetListGate)await runtime.gcpSetListGate;
+        if(url.pathname.endsWith('/gcp-sources')&&url.searchParams.has('cursor')&&runtime.gcpSourcePageGate){
+          await runtime.gcpSourcePageGate;
+          if(runtime.gcpSourcePageFailure){response.writeHead(400,{'Content-Type':'application/json'});response.end(JSON.stringify({code:'invalid_cursor',message:'Synthetic invalid cursor'}));return;}
+        }
         if(runtime.gcpMarkerResponseGate&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){
           const gate=runtime.gcpMarkerResponseGate;runtime.gcpMarkerResponseGate=null;await gate;
         }
@@ -1147,7 +1152,7 @@ async function treeScreenshot(client,name){
 }
 // Two projects on the real processing API; task-johnson (published in the fixture outputs) in
 // Johnson Road Survey, task-quarry in Alpha Quarry unless the test puts it beside task-johnson.
-async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false},run){
+async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false,retainedUnits=false},run){
   const executable=browserPath();if(!executable)return t.skip('Chromium-family browser required');
   const release=await acquireBrowserHarnessLock({root});let server,runtime,origin,profile,browser,client,folderServer,folderDb,folderRoot;
   try{
@@ -1157,7 +1162,7 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:storedSources?[...TREE_PERMISSIONS,'viewer.gcp.read','viewer.gcp.write']:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
     processing.createProject({id:'project-johnson',displayName:'Johnson Road Survey'});processing.createProject({id:'project-quarry',displayName:'Alpha Quarry'});
     const johnson=processing.createDataset({id:'dataset-johnson',projectId:'project-johnson',displayName:'Source',rootKey:'datasets',relativePath:'synthetic',storageMode:'managed'});
-    processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot):[],'a'.repeat(64));
+    processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot,retainedUnits):[],'a'.repeat(64));
     processing.createTask({id:'task-johnson',projectId:'project-johnson',datasetId:johnson.id,displayName:'Johnson reconstruction'});
     const quarryProject=quarryInJohnson?'project-johnson':'project-quarry';
     const quarry=processing.createDataset({id:'dataset-quarry',projectId:quarryProject,displayName:'Quarry source',rootKey:'datasets',relativePath:'synthetic-quarry',storageMode:'managed'});processing.finalizeDataset(quarry.id,[],'b'.repeat(64));
@@ -1183,9 +1188,10 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     if(server){server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));}if(folderServer){folderServer.closeAllConnections?.();await new Promise(resolve=>folderServer.close(resolve));}folderDb?.close();if(folderRoot)rmSync(folderRoot,{recursive:true,force:true});try{await removeBrowserProfile(profile,t);}finally{release();}
   }
 }
-function storedSourceBrowserFiles(root){
+function storedSourceBrowserFiles(root,retainedUnits=false){
   const entries=Array.from({length:20},(_,i)=>({id:`unsupported-${i}`,relativePath:`${String(i).padStart(2,'0')}-unsupported.csv`,content:'not,a,survey\n'}));
   entries.push({id:'later-survey',relativePath:'zz-unitless.csv',content:'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name\nCTRL,GCP,1000,2000,820,nail,-89.5,44.5,700,Local synthetic grid\nCHECK,CP,1010,2010,822,nail,-89.50001,44.50001,702,Local synthetic grid\n'});
+  if(retainedUnits)entries.push({...entries.at(-1),id:'retained-unitless',relativePath:'00-unitless.csv'});
   entries.push({id:'synthetic-image',relativePath:'image.svg',content:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="#555"/></svg>',contentType:'image/svg+xml',metadata:{width:100,height:80,gps:{latitude:44.5,longitude:-89.5}}});
   return entries.map(({content,...entry})=>{const file=path.join(root,'datasets','synthetic',entry.relativePath);mkdirSync(path.dirname(file),{recursive:true});writeFileSync(file,content);return{...entry,byteSize:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex')};});
 }
@@ -1374,7 +1380,13 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     },release:()=>${kind==='renewal'?"{renewSameSession({session:{...state.adminSession}});queueMicrotask(()=>{settled=true;});}":reject ? "fail(Error('retired failure'))" : kind === 'image' ? "release('blob:retired')" : kind==='current-image'?"release('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22200%22 height=%22100%22%3E%3C/svg%3E')":"release({set:{id:'A',datasetId:'dataset'},points:[{id:'a',role:'checkpoint'}]})"}};
   })()`);
   await waitFor(client, `Boolean(document.querySelector('[data-action="stored-gcp-review"]'))`, 'source not ready');
+  if(kind==='current-image'){
+    const {root:doc}=await client.command('DOM.getDocument');const {nodeId}=await client.command('DOM.querySelector',{nodeId:doc.nodeId,selector:'.gcp-import-form input[type=file]'});
+    await client.command('DOM.setFileInputFiles',{nodeId,files:[path.join(root,'test/workspace-gcp-marking.test.js')]});
+    await client.evaluate(`window.__preActivationFile=document.querySelector('.gcp-import-form input');window.__preActivationFiles=window.__preActivationFile.files;`);
+  }
   await client.evaluate('window.__dom.start()');
+  if(kind==='current-image')assert.equal(await client.evaluate(`document.querySelector('.gcp-import-form input')===window.__preActivationFile&&window.__preActivationFile.files===window.__preActivationFiles&&window.__preActivationFiles.length===1`),true,'image activation preserves an already-selected native FileList');
   if(kind==='recovery'){
     await client.evaluate(`document.querySelector('[data-action="stored-gcp-read"]').focus()`);await pressKey(client,'Enter');
   }
@@ -1411,6 +1423,34 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
   }
 }));
 }
+
+for(const failure of [false,true])test(`GCP stored sources compiled pagination overlap preserves native units: failure ${failure}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-page-focus-${failure}`,storedSources:true,retainedUnits:true,width:390,height:844,mobile:true},async({client,runtime,origin})=>{
+ let release;runtime.gcpSourcePageGate=new Promise(resolve=>{release=resolve;});runtime.gcpSourcePageFailure=failure;
+ const activate=async selector=>{await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,'missing '+selector);await storedSourceNativeTouch(client,selector);};
+ try{
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,`Boolean(document.querySelector('[data-action="stored-gcp-review"][data-id="retained-unitless"]'))`,'retained unitless source absent');
+  const {root:doc}=await client.command('DOM.getDocument');const {nodeId}=await client.command('DOM.querySelector',{nodeId:doc.nodeId,selector:'.gcp-import-form input[type=file]'});
+  await client.command('DOM.setFileInputFiles',{nodeId,files:[path.join(root,'test/workspace-gcp-marking.test.js')]});
+  await client.evaluate(`window.__manualFile=document.querySelector('.gcp-import-form input[type=file]');window.__manualFiles=window.__manualFile.files;`);
+  await activate('[data-action="stored-gcp-more"]');
+  await waitFor(client,`document.querySelector('[data-stored-gcp-sources]').textContent.includes('Loading stored sources')`,'later page must be held');
+  await activate('[data-action="stored-gcp-review"][data-id="retained-unitless"]');
+  await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').focus();window.__unitControl=document.activeElement;window.__nativeUnit=null;document.addEventListener('input',e=>{window.__nativeUnit={trusted:e.isTrusted,value:e.target.value};},{once:true});`);
+  await pressKey(client,'End');assert.deepEqual(await client.evaluate('window.__nativeUnit'),{trusted:true,value:'ftUS'});
+  release();
+  await waitFor(client,failure?`Boolean(document.querySelector('[data-action="stored-gcp-restart"]'))`:`Boolean(document.querySelector('[data-action="stored-gcp-review"][data-id="later-survey"]'))&&!document.querySelector('[data-stored-gcp-sources]').textContent.includes('Loading stored sources')`,'page outcome must commit visibly');
+  assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select')===window.__unitControl&&document.activeElement===window.__unitControl&&window.__unitControl.value==='ftUS'`),true,'page settlement must preserve the focused native review node and value');
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-import-form input[type=file]')===window.__manualFile&&window.__manualFile.files===window.__manualFiles&&window.__manualFiles.length===1`),true,'pagination preserves manual FileList');
+  assert.equal(runtime.requests.filter(r=>r.path.endsWith('/import-source')).length,0);
+  await pressKey(client,'Home');assert.equal(await client.evaluate('window.__unitControl.value'),'','next native keyboard action still reaches the same control');
+  await pressKey(client,'End');await activate('[data-stored-gcp-units] button');
+  await waitFor(client,`Boolean(document.querySelector('[data-action="stored-gcp-confirm"]'))`,'separate reviewed confirmation is reachable');
+  assert.equal(runtime.requests.filter(r=>r.path.endsWith('/import-source')).length,0,'Review is read-only');
+  assert.equal(await client.evaluate('Math.max(document.documentElement.scrollWidth,document.body.scrollWidth)<=innerWidth'),true);
+  await activate('[data-action="stored-gcp-cancel"]');await waitFor(client,`!document.querySelector('[data-action="stored-gcp-confirm"]')`,'Cancel retires confirmation');
+ }finally{release();}
+}));
 
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
@@ -1549,6 +1589,45 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtySetImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='31'`),true);
 }));
 }
+
+async function createBrowserGcpSet(origin,label,role='control'){
+ const response=await fetch(`${origin}/api/v1/datasets/dataset-johnson/gcp-sets/import`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify({displayName:label,format:'generic-csv-v1',fileName:`${label}.csv`,content:`point_id,label,latitude,longitude,elevation_m,role\n${label},${label},44.5,-89.5,250,${role}\n`})});
+ assert.equal(response.status,201);return response.json();
+}
+for(const mobile of [false,true])test(`GCP stored sources compiled failed B never offers A points: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-failed-b-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{
+ const b=await createBrowserGcpSet(origin,'B-checkpoint','checkpoint'),a=await createBrowserGcpSet(origin,'A-control');
+ await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+ await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(a.points[0].id)}`,'initial A is committed');
+ runtime.gcpFailMarkerReadOnce=true;
+ await client.evaluate(`document.querySelector('.gcp-set-select').focus();window.__setInput=null;document.addEventListener('input',e=>{window.__setInput={trusted:e.isTrusted,value:e.target.value};},{once:true});`);await pressKey(client,'End');
+ assert.deepEqual(await client.evaluate('window.__setInput'),{trusted:true,value:b.set.id});
+ await waitFor(client,`document.querySelector('.gcp-marker-workspace [role="alert"]')?.textContent.includes('synthetic_marker_read_failed')`,'B failure visibly settled');
+ assert.equal(await client.evaluate(`document.querySelector('.gcp-set-select').value`),b.set.id);
+ assert.equal(await client.evaluate(`Array.from(document.querySelector('.gcp-point-select')?.options||[]).some(o=>o.value===${JSON.stringify(a.points[0].id)})`),false,'failed B must not expose A point/role targets');
+ assert.equal(await client.evaluate(`Boolean(document.querySelector('.gcp-role-select,.gcp-mark-form,.gcp-mark-image'))`),false);
+ await client.evaluate(`document.querySelector('.gcp-candidate-form button').focus()`);await pressKey(client,'Enter');
+ await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(b.points[0].id)}&&document.querySelector('.gcp-role-select')?.value==='checkpoint'&&!document.querySelector('[data-gcp-read-status]')`,'explicit read retry commits exact B role/action targets');
+ assert.equal(await client.evaluate(`document.querySelector('.gcp-role-select').dataset.pointId`),b.points[0].id);
+ assert.equal(runtime.requests.filter(r=>r.path.endsWith('/import-source')).length,0);
+}));
+
+for(const mobile of [false,true])test(`GCP stored sources compiled cold Back before list publication: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-cold-back-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{
+ const imported=await createBrowserGcpSet(origin,'Cold-control');let release;const gate=new Promise(resolve=>{release=resolve;});runtime.taskDetailResponseGate=gate;runtime.gcpSetListGate=gate;
+ const activate=async selector=>{await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,'missing '+selector);if(mobile)await storedSourceNativeTouch(client,selector);else{await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);await pressKey(client,'Enter');}};
+ try{
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,`document.querySelector('.task-workspace-page')?.textContent.includes('Loading authoritative task details')`,'cold loading is visible');
+  await until(()=>runtime.requests.some(r=>r.path==='/api/v1/tasks/task-johnson'),'cold detail is held');
+  await activate('[data-action="task-settings"]');await waitFor(client,`new URL(location.href).searchParams.get('panel')==='settings'`,'leave old GCP entry');
+  await client.evaluate('history.back()');await waitFor(client,`new URL(location.href).searchParams.get('panel')==='gcp'&&document.querySelector('.task-workspace-page')?.textContent.includes('Loading authoritative task details')`,'Back replaces the cold entry before set list publication');
+  release();
+  await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}&&document.querySelector('.gcp-point-select')?.value===${JSON.stringify(imported.points[0].id)}&&!document.querySelector('[data-gcp-read-status]')`,'successor cold hydration commits visible exact markers');
+  await waitFor(client,`document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')&&!document.querySelector('[data-stored-gcp-sources]').textContent.includes('Loading stored sources')`,'Back source discovery commits');
+  assert.equal(runtime.requests.filter(r=>r.path==='/api/v1/tasks/task-johnson').length,2,'one cold successor, no poll rescue');
+  assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,2,'one source request per entry');
+  assert.equal(await client.evaluate('Math.max(document.documentElement.scrollWidth,document.body.scrollWidth)<=innerWidth'),true);
+ }finally{release();runtime.taskDetailResponseGate=null;runtime.gcpSetListGate=null;}
+}));
 
 for(const pollFirst of [true,false])test(`GCP stored sources compiled quiet poll overlap: poll settles first ${pollFirst}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-poll-${pollFirst}`,storedSources:true},async({client,runtime,origin})=>{
   const response=await fetch(`${origin}/api/v1/datasets/dataset-johnson/gcp-sets/import`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify({displayName:'Poll ownership',format:'generic-csv-v1',fileName:'poll.csv',content:'point_id,label,latitude,longitude,elevation_m,role\nA,Point A,44.5,-89.5,250,control\nB,Point B,44.5,-89.5,251,checkpoint\n'})});
