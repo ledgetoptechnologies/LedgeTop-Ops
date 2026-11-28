@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
+const { gcpOutputFrame } = require('./gcpOdm');
 const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, MAX_SOURCE_BYTES } = require('./gcpImport');
 const { hashFile } = require('./storageManager');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
@@ -127,9 +128,13 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     try {
       const content = await readCsv(file), { format, parsed } = parseStored(content, req.body.declarations);
       const checkpointCount = parsed.points.filter((point) => point.role === 'checkpoint').length;
+      // Keep the established preview shape for legacy callers. The workspace
+      // opts into derived labels; neither provenance nor token inputs change.
+      const frame = req.get('X-Viewer-GCP-Frame') === '1' ? gcpOutputFrame({ sourceFormat: format, coordinateSystem: parsed.provenance.coordinateSystem }) : {};
       return res.json({ fileId: file.id, name: file.relative_path, format, sourceSha256: parsed.sourceSha256,
         pointCount: parsed.points.length, controlCount: parsed.points.length - checkpointCount, checkpointCount,
-        provenance: parsed.provenance, sample: parsed.points.slice(0, 5),
+        provenance: parsed.provenance, ...frame,
+        sample: parsed.points.slice(0, 5),
         confirmationToken: storedToken(req.params.datasetId, file, format, req.body.declarations, parsed) });
     } catch (caught) {
       const safe = sourceError(caught);
@@ -249,7 +254,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       const parsed = parseGcpInterchange(req.body);
       return res.json({ sourceSha256: parsed.sourceSha256, pointCount: parsed.points.length,
         columns: { id: 'Name', authoritative: ['Easting', 'Northing', 'Elevation'], crossCheck: ['Latitude', 'Longitude', 'Ellipsoidal height'] },
-        provenance: parsed.provenance, sample: parsed.points.slice(0, 5), warnings: parsed.points.length < 3 ? ['Fewer than 3 control points were supplied.'] : [],
+        provenance: parsed.provenance, ...gcpOutputFrame({ sourceFormat: parsed.provenance.adapter, coordinateSystem: parsed.provenance.coordinateSystem }),
+        sample: parsed.points.slice(0, 5), warnings: parsed.points.length < 3 ? ['Fewer than 3 control points were supplied.'] : [],
         confirmationToken: confirmationToken(parsed) });
     } catch (caught) { return fail(caught, res, error); }
   });

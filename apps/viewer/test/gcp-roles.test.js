@@ -88,7 +88,7 @@ test('submit sends controls only, with labels and NAVD88 heights, and freezes ch
 
   const list = c.processing.getAttemptGcpSnapshot(attempt.id);
   const lines = list.content.trimEnd().split('\n');
-  assert.equal(lines[0], 'EPSG:4326');
+  assert.equal(lines[0], 'EPSG:6318');
   assert.equal(lines.length, 3, 'checkpoint CHK1 must not reach the solve');
   assert.ok(!list.content.includes('CHK1'));
   // Height contract: z is the Emlid Elevation (NAVD88) in metres, never the ellipsoidal height.
@@ -103,6 +103,18 @@ test('submit sends controls only, with labels and NAVD88 heights, and freezes ch
   assert.equal(checkpoints.content.verticalDatum, CS);
   assert.deepEqual(checkpoints.content.points.map((point) => point.externalId), ['CHK1']);
   const chk = checkpoints.content.points[0];
+  assert.deepEqual([chk.coordinateSystem, chk.sourceFormat, chk.outputCrs, chk.frameStatus, chk.elevationSource, chk.linearUnit],
+    [CS, 'emlid-all-columns-v1', 'EPSG:6318', 'declared', 'Elevation', 'ftUS']);
+  const getMetadata = () => c.processing.getAttemptProvenance(attempt.id).submission.generatedGcp;
+  const metadata = getMetadata();
+  assert.deepEqual(metadata, { outputCrs: 'EPSG:6318', frameStatus: 'declared', sourceFrames: [{
+    sourceFormat: chk.sourceFormat, coordinateSystem: CS, verticalDatum: CS, linearUnit: 'ftUS', elevationSource: 'Elevation',
+    outputCrs: 'EPSG:6318', frameStatus: 'declared',
+  }] });
+  const {snapshotSha256, ...payload} = c.processing.getAttemptProvenance(attempt.id).submission;
+  const canonical = JSON.stringify(payload, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  assert.equal(snapshotSha256, crypto.createHash('sha256').update(canonical).digest('hex'));
   assert.ok(Math.abs(chk.elevationM - 822.5 * FT_US) < 1e-6);
   assert.ok(Math.abs(chk.ellipsoidalHeightM - 709.1 * FT_US) < 1e-6);
   assert.deepEqual(chk.marks, [{ image: 'DJI_0001.JPG', pixelX: 500, pixelY: 600 }]);
@@ -112,6 +124,11 @@ test('submit sends controls only, with labels and NAVD88 heights, and freezes ch
   const stored = c.processing.getAttempt(attempt.id).options;
   assert.equal(stored['use-exif'], false);
   assert.equal(stored['feature-quality'], 'high');
+  c.gcp.updatePoint(byName.CHK1.id, { elevationM: 123 });
+  c.database.prepare('UPDATE gcp_import_provenance SET coordinate_system=?,vertical_datum=? WHERE set_id=?').run('WGS84', 'changed', set.id);
+  assert.deepEqual(c.processing.getAttemptGcpSnapshot(attempt.id), list);
+  assert.deepEqual(c.processing.getAttemptGcpCheckpoints(attempt.id), checkpoints);
+  assert.deepEqual(getMetadata(), metadata);
 });
 
 test('an attempt with only checkpoint marks sends no gcp_list.txt but keeps the checkpoints', (t) => {
@@ -146,7 +163,7 @@ test('Include independently freezes enabled controls and checkpoints without rem
   const filtered = start(), [solve, report] = snapshot(filtered.id);
   assert.equal(solve.correspondenceCount,1);
   const [header,line]=solve.content.trimEnd().split('\n');
-  assert.equal(header,'EPSG:4326');
+  assert.equal(header,'EPSG:6318');
   const [x,y,z,px,py,image,label]=line.split(' ');
   assert.deepEqual([x,y,px,py,image,label],['-89.5','44.5','11','20','a.jpg','GCP1']);
   assert.ok(Math.abs(Number(z)-820*FT_US)<1e-6);
@@ -163,4 +180,23 @@ test('Include independently freezes enabled controls and checkpoints without rem
   assert.deepEqual(restoredReport.content.points,original[1].content.points);
   assert.deepEqual(snapshot(filtered.id),[solve,report]);
   assert.deepEqual(marks.map(mark=>c.gcp.getCorrespondence(mark.id)),marks);
+});
+
+test('mixed marked frames block attempt creation until the incompatible control is excluded', (t) => {
+  const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
+  const nad = importEmlid(c, dataset.id).points.find(point => point.role === 'control');
+  const content = 'point_id,label,latitude,longitude,elevation_m\nWGS,WGS,44.5,-89.5,250\n';
+  const parsed = parseGcpInterchange({ format: 'generic-csv-v1', content });
+  const [wgs] = c.gcp.importSet({ ...parsed, datasetId: dataset.id, sourceFormat:'generic-csv-v1', sourceContent: content }).points;
+  const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
+  for (const point of [nad, wgs]) c.gcp.createCorrespondence({ taskId: task.id, pointId: point.id, imageFileId: 'img0', pixelX: 5, pixelY: 6 });
+  const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
+  const start = () => c.processing.createAttempt({ taskId: task.id, providerId: provider.id });
+  assert.throws(start, { code: 'gcp_incompatible_frames' });
+  assert.equal(c.database.prepare('SELECT COUNT(*) n FROM processing_attempts').get().n, 0);
+  assert.equal(c.database.prepare('SELECT COUNT(*) n FROM processing_jobs').get().n, 0);
+  c.gcp.setPointInclusion({ datasetId: dataset.id, setId: wgs.setId, pointId: wgs.id, included: false });
+  const attempt = start();
+  assert.match(c.processing.getAttemptGcpSnapshot(attempt.id).content, /^EPSG:6318\n[^\n]+ GCP1\n$/);
+  assert.equal(c.gcp.listCorrespondences(task.id).length, 2);
 });

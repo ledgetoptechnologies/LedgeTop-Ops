@@ -69,3 +69,26 @@ test('a DSM that is not WGS84 UTM is refused', async (t) => {
   const file = dsmAround(t, 44.5, -89.5, new Array(36).fill(250), { ProjectedCSTypeGeoKey: 6610 });
   await assert.rejects(checkpointReport({ checkpoints: [point('CHK1', 44.5, -89.5, 250)], dsmPath: file }), { code: 'checkpoint_report_crs_unsupported' });
 });
+
+test('a frozen NAD83(2011) point is disclosed but never sampled with the WGS84 transform', async (t) => {
+  const file = dsmAround(t, 44.5, -89.5, new Array(36).fill(250));
+  const nad = { ...point('NAD', 44.5, -89.5, 250), outputCrs: 'EPSG:6318', frameStatus: 'declared',
+    coordinateSystem: 'NAD83(2011) / Synthetic Grid (ftUS) + NAVD88 height (ftUS)', verticalDatum: 'NAVD88', linearUnit: 'ftUS', elevationSource: 'Elevation' };
+  const wgs = { ...point('WGS', 44.5, -89.5, 249), outputCrs: 'EPSG:4326', frameStatus: 'declared' };
+  const fallback = { ...point('UNKNOWN', 44.5, -89.5, 250), outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' };
+  const report = await checkpointReport({ checkpoints: [nad, wgs, fallback], dsmPath: file });
+  assert.deepEqual(report.points.map(row => [row.externalId, row.status, row.dsmZM, row.dzM]), [
+    ['NAD', 'unsupported_frame', null, null], ['WGS', 'measured', 250, 1], ['UNKNOWN', 'unsupported_frame', null, null],
+  ]);
+  assert.deepEqual([report.points[0].coordinateSystem, report.points[0].verticalDatum, report.points[0].linearUnit, report.points[0].elevationSource],
+    [nad.coordinateSystem, nad.verticalDatum, nad.linearUnit, nad.elevationSource]);
+  assert.deepEqual([report.summary.checkpointCount, report.summary.measuredCount, report.summary.rmseZM], [3, 1, 1]);
+});
+
+test('an unsupported point stays visible when no checkpoint has a validated transform', async (t) => {
+  const file = dsmAround(t, 44.5, -89.5, new Array(36).fill(250), { ProjectedCSTypeGeoKey: 6610 });
+  const nad = { ...point('NAD', 44.5, -89.5, 250), outputCrs: 'EPSG:6318', frameStatus: 'declared' };
+  const report = await checkpointReport({ checkpoints: [nad], dsmPath: file });
+  assert.deepEqual([report.points[0].status, report.points[0].dsmZM, report.points[0].dzM], ['unsupported_frame', null, null]);
+  assert.deepEqual([report.summary.checkpointCount, report.summary.measuredCount, report.summary.rmseZM], [1, 0, null]);
+});

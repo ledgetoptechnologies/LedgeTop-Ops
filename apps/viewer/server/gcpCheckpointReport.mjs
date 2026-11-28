@@ -1,22 +1,25 @@
-// Checkpoint accuracy for one processing attempt: the processed DSM sampled at each
-// checkpoint's surveyed position, compared with its surveyed Elevation.
-//
-// Vertical only. The DSM height at the checkpoint's horizontal position minus the
-// surveyed Elevation (both NAVD88 metres for a NAVD88 project: gcp_list.txt feeds ODM
-// the same Elevation, and ODM passes heights through). Horizontal error would need the
-// orthophoto or the reconstructed cameras and is not measured here.
+// Compare the DSM Z with surveyed Elevation where the frozen horizontal frame
+// can be projected to the DSM. ODM/GDAL receives XYZ; the horizontal-only GCP
+// header requests no vertical/geoid conversion but does not establish the
+// output's vertical datum or that Z was untouched. These vertical differences
+// are not a measure of horizontal error or absolute survey accuracy.
 import { fromFile } from 'geotiff';
 import { createUtmProjection } from '../utm-conversion.mjs';
 
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 const VERTICAL_FACTORS = { 9001: 1, 9002: 0.3048, 9003: 1200 / 3937 };
 
-function utmZone(keys) {
-  const epsg = Number(keys.ProjectedCSTypeGeoKey);
+function utmZone(epsg) {
   if (epsg >= 32601 && epsg <= 32660) return { epsg, zone: epsg - 32600, hemisphere: 'N' };
   if (epsg >= 32701 && epsg <= 32760) return { epsg, zone: epsg - 32700, hemisphere: 'S' };
-  return fail('checkpoint_report_crs_unsupported');
+  return null;
 }
+
+// Old snapshots lack frame fields and retain the historical WGS84 sampling
+// convention. For new snapshots only declared WGS84 is compatible with this
+// WGS84 UTM projection; in particular it is not a NAD83(2011) transform.
+const canProject = (point) => point.outputCrs === undefined && point.frameStatus === undefined ||
+  point.outputCrs === 'EPSG:4326' && point.frameStatus === 'declared';
 
 function verticalFactor(keys) {
   const key = keys.VerticalUnitsGeoKey;
@@ -44,18 +47,30 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
   const tiff = await fromFile(dsmPath);
   try {
     const image = await tiff.getImage(), keys = image.getGeoKeys() || {};
-    const { epsg, zone, hemisphere } = utmZone(keys), factor = verticalFactor(keys);
-    const [originX, originY] = image.getOrigin(), [dx, dy] = image.getResolution();
-    if (![originX, originY, dx, dy].every(Number.isFinite) || dx <= 0 || dy >= 0) fail('checkpoint_report_raster_transform_unsupported');
-    const width = image.getWidth(), height = image.getHeight();
-    if (width < 2 || height < 2) fail('checkpoint_report_raster_too_small');
-    const noDataRaw = image.getGDALNoData?.(), noData = noDataRaw == null ? null : Number(noDataRaw);
-    const projection = createUtmProjection({ zoneLon0Deg: zone * 6 - 183, hemisphere });
+    const epsg = Number(keys.ProjectedCSTypeGeoKey), utm = utmZone(epsg);
+    const compatible = checkpoints.filter(canProject).length;
+    if (!utm && compatible === checkpoints.length) fail('checkpoint_report_crs_unsupported');
+    let raster = null;
+    if (utm && compatible) {
+      const [originX, originY] = image.getOrigin(), [dx, dy] = image.getResolution();
+      if (![originX, originY, dx, dy].every(Number.isFinite) || dx <= 0 || dy >= 0) fail('checkpoint_report_raster_transform_unsupported');
+      const width = image.getWidth(), height = image.getHeight();
+      if (width < 2 || height < 2) fail('checkpoint_report_raster_too_small');
+      const noDataRaw = image.getGDALNoData?.(), noData = noDataRaw == null ? null : Number(noDataRaw);
+      raster = { originX, originY, dx, dy, width, height, noData, factor: verticalFactor(keys),
+        projection: createUtmProjection({ zoneLon0Deg: utm.zone * 6 - 183, hemisphere: utm.hemisphere }) };
+    }
     const points = [];
     for (const checkpoint of checkpoints) {
+      const { externalId, label, elevationM, coordinateSystem, sourceFormat, outputCrs, frameStatus, verticalDatum, linearUnit, elevationSource } = checkpoint;
+      const base = { externalId, label, elevationM, markCount: checkpoint.marks?.length || 0,
+        coordinateSystem, sourceFormat, outputCrs, frameStatus, verticalDatum, linearUnit, elevationSource };
+      if (!canProject(checkpoint) || !raster) {
+        points.push({ ...base, status: 'unsupported_frame', dsmZM: null, dzM: null }); continue;
+      }
+      const { originX, originY, dx, dy, width, height, noData, projection, factor } = raster;
       const [easting, northing] = projection.latLonToUtm(checkpoint.latitude, checkpoint.longitude);
       const x = (easting - originX) / dx, y = (northing - originY) / dy;
-      const base = { externalId: checkpoint.externalId, label: checkpoint.label, elevationM: checkpoint.elevationM, markCount: checkpoint.marks?.length || 0 };
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > width || y > height) {
         points.push({ ...base, status: 'outside_dsm', dsmZM: null, dzM: null }); continue;
       }
@@ -68,7 +83,7 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
     const mean = measured.length ? measured.reduce((sum, value) => sum + value, 0) / measured.length : null;
     return {
       schemaVersion: 1,
-      dsm: { crs: `EPSG:${epsg}`, verticalFactor: factor },
+      dsm: { crs: Number.isFinite(epsg) ? `EPSG:${epsg}` : null, verticalFactor: raster?.factor ?? null },
       points,
       summary: {
         checkpointCount: points.length, measuredCount: measured.length, horizontal: 'not_measured',

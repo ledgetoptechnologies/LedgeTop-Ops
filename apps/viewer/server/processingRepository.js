@@ -5,7 +5,7 @@ const path = require('node:path');
 const { canonicalProjectSelection, projectSelectionPredicate } = require('./projectSelection');
 const { storageTrashRetentionMs } = require('./storageRetention');
 const { compareUtf8, safeRelativePath, sanitizeLogMessage } = require('./processingSecurity');
-const { odmGcpList } = require('./gcpOdm');
+const { buildOdmGcpInput, gcpOutputFrame } = require('./gcpOdm');
 const { NO_AUTH_MARKER } = require('./providerAuth');
 const { lodDerivativeSpecs, lodVerificationReceiptDetails } = require('./lodDerivativePolicy');
 const { LOD_DERIVATIVE_RECOVERY_REVISION, isHeavyDerivativeType, isLodDerivativeType } = require('./lodRecoveryPolicy');
@@ -714,7 +714,9 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
       const hasProvenance=Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gcp_import_provenance'").get());
       const marks=this.database.prepare(`SELECT points.id pointId,points.external_id externalId,points.label,${roleColumn} role,
         points.longitude,points.latitude,points.elevation_m elevationM,${hasProvenance?'points.ellipsoidal_height_m':'NULL'} ellipsoidalHeightM,
-        ${hasProvenance?'provenance.vertical_datum':'NULL'} verticalDatum,
+        ${hasProvenance?'provenance.adapter':'NULL'} sourceFormat,${hasProvenance?'provenance.coordinate_system':'NULL'} coordinateSystem,
+        ${hasProvenance?'provenance.vertical_datum':'NULL'} verticalDatum,${hasProvenance?'provenance.linear_unit':'NULL'} linearUnit,
+        ${hasProvenance?'provenance.elevation_source':'NULL'} elevationSource,
         marks.pixel_x pixelX,marks.pixel_y pixelY,files.relative_path relativePath
         FROM gcp_image_correspondences marks
         JOIN gcp_points points ON points.id=marks.gcp_point_id
@@ -723,7 +725,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         WHERE marks.task_id=? ${hasInclusion?'AND points.included=1':''} ORDER BY points.external_id,files.relative_path,marks.id`).all(task.id);
       // Controls go to ODM; checkpoints stay out of the solve and are frozen for the accuracy report.
       const controls=marks.filter(mark=>mark.role!=='checkpoint'),checkpointMarks=marks.filter(mark=>mark.role==='checkpoint');
-      const gcpList=odmGcpList(controls);
+      const {content:gcpList,...generatedGcp}=buildOdmGcpInput(controls)||{};
       // Without a generated list the worker would forward a manual list verbatim.
       // Refuse contradictory input here, while the Viewer selection is being frozen;
       // delayed submissions must not revisit live points or change earlier decisions.
@@ -732,7 +734,8 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         AND (points.included=0 OR points.role='checkpoint') LIMIT 1`).get(task.datasetId,datasetId))&&
         this.getDataset(datasetId,true).files.some(file=>file.processingRole==='provider_input'&&path.basename(file.relativePath).toLowerCase()==='gcp_list.txt'))
         throw Object.assign(new Error('A manual gcp_list.txt conflicts with the Viewer point selection. Include and mark a control or use source files without the manual list.'),{code:'gcp_manual_input_conflict'});
-      if(gcpList&&Buffer.byteLength(gcpList)>16*1024*1024)throw Object.assign(new Error('generated ODM GCP input is too large'),{code:'gcp_snapshot_too_large'});
+      if(gcpList&&(Buffer.byteLength(gcpList)>16*1024*1024||Buffer.byteLength(JSON.stringify(generatedGcp))>16*1024*1024))
+        throw Object.assign(new Error('generated ODM GCP input or metadata is too large'),{code:'gcp_snapshot_too_large'});
       // ODM georeferences from EXIF and ignores gcp_list.txt when use-exif is on (several presets set it).
       const options={...(input.options||{}),...(gcpList?{'use-exif':false}:{})};
       const id=crypto.randomUUID(),t=now(); this.database.prepare(`INSERT INTO processing_attempts(id,task_id,dataset_id,attempt_number,provider_id,provider_task_id,preset_id,options_json,capability_fingerprint,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?)`).run(id,task.id,dataset.id,n,input.providerId,input.providerTaskId||crypto.randomUUID(),input.presetId||null,JSON.stringify(options),input.capabilityFingerprint||null,input.createdBy||null,t,t);
@@ -742,17 +745,19 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         const points=new Map();
         for(const mark of checkpointMarks){
           if(!points.has(mark.pointId))points.set(mark.pointId,{pointId:mark.pointId,externalId:mark.externalId,label:mark.label,latitude:mark.latitude,longitude:mark.longitude,
-            elevationM:mark.elevationM,ellipsoidalHeightM:mark.ellipsoidalHeightM??null,verticalDatum:mark.verticalDatum||null,marks:[]});
+            ...gcpOutputFrame(mark),coordinateSystem:mark.coordinateSystem,sourceFormat:mark.sourceFormat,
+            elevationM:mark.elevationM,ellipsoidalHeightM:mark.ellipsoidalHeightM??null,verticalDatum:mark.verticalDatum||null,
+            linearUnit:mark.linearUnit,elevationSource:mark.elevationSource,marks:[]});
           points.get(mark.pointId).marks.push({image:path.basename(String(mark.relativePath)),pixelX:mark.pixelX,pixelY:mark.pixelY});
         }
         const datums=new Set([...points.values()].map(point=>point.verticalDatum).filter(Boolean));
-        const content=JSON.stringify({schemaVersion:1,attemptId:id,heights:'elevationM is the imported Elevation in metres (NAVD88 for NAVD88 projects)',
+        const content=JSON.stringify({schemaVersion:1,attemptId:id,heights:'elevationM is the selected source elevation in metres; the DSM vertical datum is not verified',
           verticalDatum:datums.size===1?[...datums][0]:null,points:[...points.values()]});
         if(Buffer.byteLength(content)>16*1024*1024)throw Object.assign(new Error('checkpoint snapshot is too large'),{code:'gcp_snapshot_too_large'});
         this.database.prepare(`INSERT INTO processing_attempt_gcp_checkpoints(attempt_id,sha256,content_json,checkpoint_count,created_at) VALUES (?,?,?,?,?)`)
           .run(id,crypto.createHash('sha256').update(content).digest('hex'),content,points.size,t);
       }
-      this.captureNewAttemptProvenance(id,provider,t);
+      this.captureNewAttemptProvenance(id,provider,t,{generatedGcp:gcpList?generatedGcp:null});
       this.database.prepare(`INSERT INTO processing_jobs(id,attempt_id,job_type,status,available_at,created_at,updated_at) VALUES (?,?,'submit','pending',?,?,?)`).run(crypto.randomUUID(),id,t,t,t);
       this.database.prepare("UPDATE processing_tasks SET active_attempt_id=?,status='queued',updated_at=? WHERE id=?").run(id,t,task.id);
       this.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)').run(crypto.randomUUID(),'admin',input.createdBy||null,input.auditAction||'processing_attempt.created','processing_attempt',id,JSON.stringify({taskId:task.id,...(input.auditDetails||{})}),t);
@@ -825,12 +830,20 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         processing_attempt_engine_timing.provider_task_id<>excluded.provider_task_id
     `).run(attempt.id, attempt.providerTaskId, elapsed, Number(terminal));
   }
-  captureNewAttemptProvenance(id,provider,createdAt,{capturedAt=createdAt}={}){
+  captureNewAttemptProvenance(id,provider,createdAt,{capturedAt=createdAt,generatedGcp=null}={}){
     // Only called inside new-attempt transactions. Historical rows stay unknown;
     // a later provider probe must never reconstruct an earlier producer.
     if(!this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_attempt_provenance'").get())return null;
     const attempt=this.getAttempt(id);if(!attempt||attempt.createdAt!==createdAt||attempt.providerId!==provider.id)return null;
     const snapshot=submissionProvenance(attempt,provider,capturedAt,{dataset:this.getDataset(attempt.datasetId,true),gcpSnapshot:this.getAttemptGcpSnapshot(id)});
+    if(generatedGcp){
+      const {snapshotSha256,...payload}=snapshot;
+      snapshot.generatedGcp=generatedGcp;
+      // Keep the same sorted-JSON digest contract as submissionProvenance.
+      const canonical=JSON.stringify({...payload,generatedGcp},(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
+        ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
+      snapshot.snapshotSha256=crypto.createHash('sha256').update(canonical).digest('hex');
+    }
     this.database.prepare('INSERT INTO processing_attempt_provenance(attempt_id,submission_json,created_at) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING').run(id,JSON.stringify(snapshot),createdAt);
     return this.getAttemptProvenance(id);
   }

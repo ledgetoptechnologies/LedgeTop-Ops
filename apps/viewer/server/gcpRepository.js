@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { gcpOutputFrame } = require('./gcpOdm');
 
 const now = () => new Date().toISOString();
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -36,6 +37,7 @@ class GcpRepository {
       sourceFormat: row.adapter || row.source_format, sourceFileId: row.source_file_id,
       sourceFilename: row.source_filename, sourceSha256: row.source_sha256,
       crs: row.crs, elevationUnits: row.elevation_units,
+      ...gcpOutputFrame({ sourceFormat: row.adapter, coordinateSystem: row.coordinate_system }),
       provenance: row.adapter ? { adapter: row.adapter, coordinateSystem: row.coordinate_system,
         verticalDatum: row.vertical_datum, linearUnit: row.linear_unit,
         elevationSource: row.elevation_source, geographicCrossCheck: row.geographic_cross_check } : null,

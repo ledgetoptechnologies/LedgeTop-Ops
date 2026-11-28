@@ -18,18 +18,18 @@ const { parseGcpInterchange } = require('../server/gcpImport');
 const CONTENT = 'point_id,label,latitude,longitude,elevation_m\nA,Target,44.5,-88.1,250\n';
 const FORMAT = 'generic-csv-v1';
 
-async function fixture(t) {
+async function fixture(t, { content = CONTENT, format = FORMAT } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gcp-dedupe-'));
   const filename = path.join(root, 'viewer.sqlite'), database = openDatabase(filename);
   const processing = new ProcessingRepository(database), repository = new ViewerRepository(database), gcp = new GcpRepository(database);
   const project = processing.createProject({ displayName: 'Synthetic' });
   const dataset = processing.createDataset({ projectId: project.id, displayName: 'Flight', storageMode: 'managed', rootKey: 'datasets', relativePath: 'flight' });
-  const parsed = parseGcpInterchange({ format: FORMAT, content: CONTENT });
+  const parsed = parseGcpInterchange({ format, content });
   fs.mkdirSync(path.join(root, 'datasets/flight'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'datasets/flight/points.csv'), CONTENT);
-  processing.finalizeDataset(dataset.id, [{ id: 'source', relativePath: 'points.csv', byteSize: Buffer.byteLength(CONTENT), sha256: parsed.sourceSha256, contentType: 'text/csv' }], 'a'.repeat(64));
-  const input = { datasetId: dataset.id, displayName: 'Control', sourceFormat: FORMAT, sourceFileId: 'source', sourceFilename: 'points.csv',
-    sourceContent: CONTENT, sourceSha256: parsed.sourceSha256, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points, createdBy: 'ops:1' };
+  fs.writeFileSync(path.join(root, 'datasets/flight/points.csv'), content);
+  processing.finalizeDataset(dataset.id, [{ id: 'source', relativePath: 'points.csv', byteSize: Buffer.byteLength(content), sha256: parsed.sourceSha256, contentType: 'text/csv' }], 'a'.repeat(64));
+  const input = { datasetId: dataset.id, displayName: 'Control', sourceFormat: format, sourceFileId: 'source', sourceFilename: 'points.csv',
+    sourceContent: content, sourceSha256: parsed.sourceSha256, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points, createdBy: 'ops:1' };
   const app = express(), router = express.Router(); app.use(express.json());
   const error = (res, status, code, message = code) => res.status(status).json({ code, error: message });
   mountGcpRoutes(router, { repository, processing,
@@ -43,7 +43,7 @@ async function fixture(t) {
   const post = (route, body, actor = 'ops:1') => fetch(`http://127.0.0.1:${server.address().port}/api/v1/datasets/${dataset.id}/gcp-sets/${route}`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID(), 'x-actor': actor }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
   const auto = () => post('import-source', { fileId: 'source' });
-  const manual = (explicit = true) => post('import', { displayName: 'Manual', format: FORMAT, fileName: 'points.csv', content: CONTENT, ...(explicit ? { sourceFileId: 'source' } : {}) });
+  const manual = (explicit = true, extra = {}) => post('import', { displayName: 'Manual', format, fileName: 'points.csv', content, ...(explicit ? { sourceFileId: 'source' } : {}), ...extra });
   const counts = () => Object.fromEntries(['gcp_sets', 'gcp_import_provenance', 'gcp_points', 'audit_events'].map((table) =>
     [table, database.prepare(`SELECT COUNT(*) n FROM ${table}${table === 'audit_events' ? " WHERE action='gcp.set_imported'" : ''}`).get().n]));
   return { root, filename, database, processing, repository, gcp, project, dataset, input, post, auto, manual, counts };
@@ -201,6 +201,38 @@ test('reuse preserves current edited points, labels, roles, marks, display name 
 
 const snapshot = (database) => JSON.stringify(['gcp_sets', 'gcp_import_provenance', 'gcp_points', 'gcp_image_correspondences', 'audit_events']
   .map((table) => database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+
+for (const first of ['manual', 'stored']) test(`NAD83 derived frame preserves ${first}-first stored bytes and edited point identity`, async (t) => {
+  const format = 'emlid-all-columns-v1', cs = 'NAD83(2011) / Synthetic Grid (ftUS) + NAVD88 height (ftUS)';
+  const content = `Name,Code,Easting,Northing,Elevation,Longitude,Latitude,Ellipsoidal height,CS name\nS,GCP,1000,2000,820,-89.5,44.5,700,${cs}\n`;
+  const c = await fixture(t, { content, format });
+  const preview = await (await c.post('import-preview', { format, content })).json();
+  const token = require('../server/gcpImport').confirmationToken(parseGcpInterchange({ format, content }));
+  assert.equal(preview.confirmationToken, token);
+  const manual = () => c.manual(false, { confirmationToken: token });
+  const initial = await (first === 'manual' ? manual() : c.auto());
+  assert.equal(initial.status, 201);
+  const { set, points: [point] } = await initial.json();
+  assert.equal(set.crs, 'EPSG:4326', 'legacy identity CRS stays unchanged');
+  assert.equal(set.outputCrs, 'EPSG:6318');
+  assert.equal(preview.outputCrs, 'EPSG:6318');
+  assert.equal(set.provenance.coordinateSystem, cs);
+  assert.equal(set.sourceSha256, crypto.createHash('sha256').update(content).digest('hex'));
+  c.gcp.updatePoint(point.id, { role: 'checkpoint', label: 'Edited' });
+  const edited = c.gcp.setPointInclusion({ datasetId: c.dataset.id, setId: set.id, pointId: point.id, included: false });
+  c.database.prepare("INSERT INTO dataset_files(id,dataset_id,relative_path,byte_size,sha256,content_type,mime_type,created_at) VALUES (?,?,?,?,?,?,?,'2026-01-01T00:00:00.000Z')")
+    .run('image', c.dataset.id, 'photo.jpg', 0, 'b'.repeat(64), 'image/jpeg', 'image/jpeg');
+  const task = c.processing.createTask({ projectId: c.project.id, datasetId: c.dataset.id, displayName: 'Model' });
+  const mark = c.gcp.createCorrespondence({ taskId: task.id, pointId: point.id, imageFileId: 'image', pixelX: 12, pixelY: 34 });
+  const before = snapshot(c.database);
+  const reused = await (first === 'manual' ? c.auto() : manual());
+  assert.equal(reused.status, 200);
+  assert.deepEqual((await reused.json()).points, [edited]);
+  assert.equal(c.gcp.getPoint(point.id).setId, set.id);
+  assert.deepEqual(c.gcp.getCorrespondence(mark.id), mark);
+  assert.equal(snapshot(c.database), before);
+  assert.equal(c.database.prepare('SELECT source_content FROM gcp_sets WHERE id=?').get(set.id).source_content, content);
+});
 
 for (const reuse of [false, true]) {
   for (const drift of ['file relative path', 'dataset relative path', 'dataset root key']) {

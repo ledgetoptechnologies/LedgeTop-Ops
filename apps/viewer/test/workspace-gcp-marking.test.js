@@ -1247,7 +1247,7 @@ function gcpUiFixture() {
     field: (label, name, attrs) => `<label>${label}<input name="${name}" ${attrs}></label>`,
     button: () => '', badge: () => '', toast() { context.toasts++; }, toasts: 0, refreshes: 0,
     async refreshGcpWorkspace() { context.refreshes++; } };
-  for (const name of ['gcpWorkspace', 'gcpPanel', 'refreshGcpCandidates', 'gcpCheckpointSection', 'gcpHeight', 'gcpPointOptionName', 'gcpPointName']) {
+  for (const name of ['gcpWorkspace', 'gcpPanel', 'gcpOutputFrameLabel', 'refreshGcpCandidates', 'gcpCheckpointSection', 'gcpHeight', 'gcpPointOptionName', 'gcpPointName']) {
     const declaration = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]+$`, 'm'))?.[0];
     assert.ok(declaration, name);
     vm.runInNewContext(declaration, context);

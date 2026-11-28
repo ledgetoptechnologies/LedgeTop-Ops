@@ -1157,7 +1157,7 @@ async function treeScreenshot(client,name){
 }
 // Two projects on the real processing API; task-johnson (published in the fixture outputs) in
 // Johnson Road Survey, task-quarry in Alpha Quarry unless the test puts it beside task-johnson.
-async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false,retainedUnits=false},run){
+async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false,retainedUnits=false,storedSourceCs},run){
   const executable=browserPath();if(!executable)return t.skip('Chromium-family browser required');
   const release=await acquireBrowserHarnessLock({root});let server,runtime,origin,profile,browser,client,folderServer,folderDb,folderRoot;
   try{
@@ -1167,7 +1167,7 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:storedSources?[...TREE_PERMISSIONS,'viewer.gcp.read','viewer.gcp.write']:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
     processing.createProject({id:'project-johnson',displayName:'Johnson Road Survey'});processing.createProject({id:'project-quarry',displayName:'Alpha Quarry'});
     const johnson=processing.createDataset({id:'dataset-johnson',projectId:'project-johnson',displayName:'Source',rootKey:'datasets',relativePath:'synthetic',storageMode:'managed'});
-    processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot,retainedUnits):[],'a'.repeat(64));
+    processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot,retainedUnits,storedSourceCs):[],'a'.repeat(64));
     processing.createTask({id:'task-johnson',projectId:'project-johnson',datasetId:johnson.id,displayName:'Johnson reconstruction'});
     const quarryProject=quarryInJohnson?'project-johnson':'project-quarry';
     const quarry=processing.createDataset({id:'dataset-quarry',projectId:quarryProject,displayName:'Quarry source',rootKey:'datasets',relativePath:'synthetic-quarry',storageMode:'managed'});processing.finalizeDataset(quarry.id,[],'b'.repeat(64));
@@ -1193,9 +1193,9 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     if(server){server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));}if(folderServer){folderServer.closeAllConnections?.();await new Promise(resolve=>folderServer.close(resolve));}folderDb?.close();if(folderRoot)rmSync(folderRoot,{recursive:true,force:true});try{await removeBrowserProfile(profile,t);}finally{release();}
   }
 }
-function storedSourceBrowserFiles(root,retainedUnits=false){
+function storedSourceBrowserFiles(root,retainedUnits=false,cs='Local synthetic grid'){
   const entries=Array.from({length:20},(_,i)=>({id:`unsupported-${i}`,relativePath:`${String(i).padStart(2,'0')}-unsupported.csv`,content:'not,a,survey\n'}));
-  entries.push({id:'later-survey',relativePath:'zz-unitless.csv',content:'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name\nCTRL,GCP,1000,2000,820,nail,-89.5,44.5,700,Local synthetic grid\nCHECK,CP,1010,2010,822,nail,-89.50001,44.50001,702,Local synthetic grid\n'});
+  entries.push({id:'later-survey',relativePath:'zz-unitless.csv',content:`Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name\nCTRL,GCP,1000,2000,820,nail,-89.5,44.5,700,${cs}\nCHECK,CP,1010,2010,822,nail,-89.50001,44.50001,702,${cs}\n`});
   if(retainedUnits)entries.push({...entries.at(-1),id:'retained-unitless',relativePath:'00-unitless.csv'});
   entries.push({id:'synthetic-image',relativePath:'image.svg',content:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="#555"/></svg>',contentType:'image/svg+xml',metadata:{width:100,height:80,gps:{latitude:44.5,longitude:-89.5}}});
   return entries.map(({content,...entry})=>{const file=path.join(root,'datasets','synthetic',entry.relativePath);mkdirSync(path.dirname(file),{recursive:true});writeFileSync(file,content);return{...entry,byteSize:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex')};});
@@ -1458,7 +1458,9 @@ for(const failure of [false,true])test(`GCP stored sources compiled pagination o
 }));
 
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
-test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
+const declaredFrame=['desktop','phone'].includes(viewport.name),storedSourceCs=declaredFrame?'NAD83(2011) / Local synthetic grid':'Local synthetic grid';
+const outputFrame=declaredFrame?'EPSG:6318':'EPSG:4326 (unverified fallback)';
+test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true,storedSourceCs},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
   const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
   let nonzeroConfirmationOffset=false;
@@ -1507,6 +1509,9 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(count(),0,'preview is read-only');assert.equal(writes().length,0,'no mutation before confirmation');
   assert.equal(await client.evaluate(`window.__manualFile===document.querySelector('.gcp-import-form input[type=file]')&&window.__manualName.value==='Unsubmitted manual fallback'`),true,'source region patch preserves manual controls');
   assert.match(await client.evaluate(`document.querySelector('.gcp-preview').textContent`),/2 total · 1 controls · 1 checkpoints/);
+  const previewLabels=await client.evaluate(`document.querySelector('.gcp-preview').innerText`);
+  assert.ok(previewLabels.split('\n').includes(`Source CS: ${storedSourceCs}`));
+  assert.ok(previewLabels.split('\n').includes(`Output frame: ${outputFrame}`));
   assert.equal(await client.evaluate(`(()=>{const b=document.querySelector('[data-action="stored-gcp-confirm"]');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth;})()`),true,'Confirm reachable without overflow');
   if(viewport.mobile&&viewport.width<768){
     // DevTools page scale establishes the driver's coordinate-space regression
@@ -1532,6 +1537,9 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   const writesBeforeReadRetry=writes().length,readsBeforeRetry=runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length;
   await click('[data-action="stored-gcp-read"]');
   await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(set.id)}`,'actual acknowledged set not selected');
+  const selectedLabels=await client.evaluate(`document.querySelector('.gcp-provenance').innerText`);
+  assert.ok(selectedLabels.split('\n').includes(`Source CS: ${storedSourceCs}`));
+  assert.ok(selectedLabels.split('\n').includes(`Output frame: ${outputFrame}`));
   assert.equal(writes().length,writesBeforeReadRetry,'marker recovery never replays import');
   assert.equal(runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length,readsBeforeRetry+1,'read action retries actual marker endpoint');
   await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
@@ -1655,13 +1663,14 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
   if(!mobile){
     let release;runtime.gcpIncludeReplyGate=new Promise(resolve=>{release=resolve});
     try{
+      await client.evaluate(`(()=>{window.__includeSettled=false;const checkbox=${element};const original=checkbox.onchange;checkbox.onchange=async function(event){try{return await original.call(this,event)}finally{window.__includeSettled=true}}})()`);
       await toggle();await until(()=>!runtime.gcpIncludeReplyGate&&saved()===0,'inclusion write before held response');
       await client.evaluate(`document.querySelector('.gcp-set-select').focus()`);await pressKey(client,'End');
       const other=`document.querySelector('.gcp-include-checkbox[data-point-id="${old.points[0].id}"]')`;
       await waitFor(client,`${other}?.checked===true`,'replacement set did not settle');
       await client.evaluate(`window.__replacementInclude=${other};${other}.focus()`);
       release();
-      await waitFor(client,`performance.getEntriesByType('resource').filter(e=>e.name.endsWith('/inclusion')).length>=2`,'retired acknowledgement did not settle');
+      await waitFor(client,`window.__includeSettled===true`,'retired acknowledgement did not settle');
       assert.equal(await client.evaluate(`window.__replacementInclude===${other}&&document.activeElement===${other}&&${other}.checked&&!document.querySelector('.gcp-include-list [role=alert]:not([hidden])')`),true);
     }finally{release();}
   }
