@@ -420,6 +420,70 @@ function loadMarkerHandlers(f) {
   vm.runInContext(source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), f.context);
   f.context.URL = { revokeObjectURL() {} };
 }
+async function savedEditFixture() {
+  const f = await readyStoredFixture(); loadMarkerHandlers(f);
+  vm.runInContext(source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage(')), f.context);
+  vm.runInContext(source.slice(source.indexOf('async function editGcpMark('), source.indexOf('async function changeGcpRole(')), f.context);
+  const ws = f.context.gcpWorkspace('task'), draftPixel = { pixelX: 7, pixelY: 8 };
+  const selection = { setId: 'A', pointId: 'a', activeImage: { id: 'old-image' }, imageUrl: 'blob:old', draftPixel, editingId: 'old-mark' };
+  Object.assign(ws, selection); ws.pointCache.A = [{ id: 'a' }];
+  const mark = { id: 'target-mark', pointId: 'b', imageFileId: 'new-image', pixelX: 23, pixelY: 24 };
+  const marks = [{ id: 'old-mark', pointId: 'a', imageFileId: 'old-image', pixelX: 5, pixelY: 6 }, mark];
+  f.state.taskDetails.task.gcp = { sets: [{ id: 'A' }, { id: 'B' }], points: ws.pointCache.A, correspondences: marks, candidates: [] };
+  const requests = [], revoked = [], imageReads = [];
+  const target = { set: { id: 'B' }, points: [{ id: 'b' }] };
+  const api = async (url, { method = 'GET' } = {}) => {
+    requests.push({ url, method });
+    return url.endsWith('/B') ? target : { correspondences: marks.map(item => ({ ...item })), images: [] };
+  };
+  Object.assign(f.context, { api, URL: { revokeObjectURL: url => revoked.push(url) },
+    privateGcpImage: async (dataset, image) => { imageReads.push([dataset, image]); return 'blob:new'; } });
+  return { ...f, ws, selection, marks, mark, target, api, requests, revoked, imageReads, edit: () => f.context.editGcpMark('task', mark.id) };
+}
+
+test('saved-mark Edit: declining preserves selection and draft without requests', async () => {
+  const f = await savedEditFixture(); let prompts = 0;
+  f.context.dialogs.confirm = async () => { prompts++; return false; };
+  await f.edit();
+  assert.equal(prompts, 1, 'Edit must use the same discard guard as point/set selection');
+  for (const [key, value] of Object.entries(f.selection)) assert.equal(f.ws[key], value, key);
+  assert.deepEqual([f.requests, f.imageReads, f.revoked], [[], [], []]);
+});
+
+test('saved-mark Edit: accepting selects the saved point and image in another set', async () => {
+  const f = await savedEditFixture(); let prompts = 0;
+  f.context.dialogs.confirm = async () => { prompts++; return true; };
+  await f.edit();
+  assert.equal(prompts, 1);
+  assert.equal(f.ws.setId, 'B'); assert.equal(f.ws.pointId, f.mark.pointId);
+  assert.equal(f.ws.editingId, f.mark.id); assert.equal(f.ws.activeImage?.id, f.mark.imageFileId);
+  assert.equal(f.ws.draftPixel?.pixelX, f.mark.pixelX); assert.equal(f.ws.draftPixel?.pixelY, f.mark.pixelY);
+  assert.equal(f.ws.imageUrl, 'blob:new'); assert.deepEqual(f.revoked, ['blob:old']);
+  assert.deepEqual(f.imageReads, [['dataset', f.mark.imageFileId]]);
+  assert.deepEqual(f.state.taskDetails.task.gcp.correspondences, f.marks, 'marks from both sets remain visible');
+  assert.ok(f.requests.every(({ method }) => method === 'GET'));
+});
+
+test('saved-mark Edit: stale dialog cannot adopt a replacement correspondence', async () => {
+  const f = await savedEditFixture(), dialog = deferred();
+  f.context.dialogs.confirm = () => dialog.promise;
+  const pending = f.edit();
+  f.state.taskDetails.task.gcp.correspondences = [f.marks[0], { ...f.mark, imageFileId: 'replacement-image' }];
+  dialog.resolve(true); await pending;
+  for (const [key, value] of Object.entries(f.selection)) assert.equal(f.ws[key], value, key);
+  assert.deepEqual([f.requests, f.imageReads, f.revoked], [[], [], []]);
+});
+
+test('saved-mark Edit: stale set lookup cannot adopt a newer draft', async () => {
+  const f = await savedEditFixture(), lookup = deferred(), started = deferred();
+  f.context.api = async (...args) => { started.resolve(); await lookup.promise; return f.api(...args); };
+  const pending = f.edit(); await started.promise;
+  const replacement = { pixelX: 31, pixelY: 32 }; f.ws.draftPixel = replacement;
+  lookup.resolve(); await pending;
+  for (const [key, value] of Object.entries({ ...f.selection, draftPixel: replacement })) assert.equal(f.ws[key], value, key);
+  assert.equal(f.ws.pointCache.B, undefined, 'retired lookup must not populate the live cache');
+  assert.deepEqual([f.imageReads, f.revoked], [[], []]);
+});
 async function acknowledgedReadFailure(f) {
   loadMarkerHandlers(f); reviewed(f);
   f.context.api = async (url, options) => {

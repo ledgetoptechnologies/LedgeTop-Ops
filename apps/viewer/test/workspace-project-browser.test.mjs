@@ -1587,6 +1587,25 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   await pressKey(client,'Escape');await waitFor(client,"!document.querySelector('dialog[open]')",'decline set dialog');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-set-select').value`),actualSet,'declined native set selection restored');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtySetImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='31'`),true);
+  const edit='[data-action="gcp-edit-mark"]',cancel='dialog.workspace-decision[open] .row-actions button[type="button"]';
+  const activateTrusted=async selector=>{
+    await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);
+    await client.evaluate(`window.__editClickTrusted=null;document.querySelector(${JSON.stringify(selector)}).addEventListener('click',event=>{window.__editClickTrusted=event.isTrusted;},{once:true})`);
+    await click(selector);
+    assert.equal(await client.evaluate('window.__editClickTrusted'),true,'Edit/Cancel must use trusted browser input');
+  };
+  const writesBeforeEdit=runtime.requests.filter(r=>r.method!=='GET'&&r.path.includes('gcp')).length;
+  const correspondenceRows=await client.evaluate(`Array.from(document.querySelectorAll('.gcp-mark-row'),row=>row.textContent)`);
+  assert.equal(correspondenceRows.length,2,'both saved marks remain available in the task');
+  const beforeEdit=await client.evaluate(`(()=>{window.__editForm=document.querySelector('.gcp-mark-form');return {point:document.querySelector('.gcp-point-select').value,src:window.__dirtySetImage.src};})()`);
+  await activateTrusted(edit);
+  await waitFor(client,`document.querySelector('dialog.workspace-decision[open] h2')?.textContent==='Unsaved image mark'`,'saved-mark Edit must prompt before discarding the draft');
+  assert.equal(await client.evaluate(`document.querySelector(${JSON.stringify(cancel)})?.textContent`),'Cancel');
+  await activateTrusted(cancel);
+  await waitFor(client,"!document.querySelector('dialog.workspace-decision[open]')",'native Edit Cancel closes the dialog');
+  assert.deepEqual(await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form'),image=document.querySelector('.gcp-mark-image');return {sameForm:form===window.__editForm,sameImage:image===window.__dirtySetImage,src:image.src,set:document.querySelector('.gcp-set-select').value,point:document.querySelector('.gcp-point-select').value,x:form.elements.pixelX.value,y:form.elements.pixelY.value,rows:Array.from(document.querySelectorAll('.gcp-mark-row'),row=>row.textContent)};})()`),
+    {sameForm:true,sameImage:true,src:beforeEdit.src,set:actualSet,point:beforeEdit.point,x:'31',y:'33',rows:correspondenceRows});
+  assert.equal(runtime.requests.filter(r=>r.method!=='GET'&&r.path.includes('gcp')).length,writesBeforeEdit,'declined Edit does not mutate GCP data');
 }));
 }
 
