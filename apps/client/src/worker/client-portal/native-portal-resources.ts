@@ -165,7 +165,7 @@ async function decode(c:Ctx,context:NativePortalReadContext,raw:string,kind:Nati
   return handle;
 }
 async function grantFor(c:Ctx,context:NativePortalReadContext,handle:NativePortalHandle):Promise<Grant> {
-  const grants=await readNativeAuthenticatedDeliveryGrants(c.env,c.get('clientPrincipal'),context,handle.bindingId,{grantId:handle.grantId});
+  const grants=await readNativeAuthenticatedDeliveryGrants(c.env,c.get('clientPrincipal'),context,handle.bindingId,{grantId:handle.grantId,files:true});
   const grant=grants.find(g=>g.grant_id===handle.grantId&&g.grant_version===handle.grantVersion&&g.binding_source_version===handle.bindingVersion
     && g.binding_fingerprint===handle.bindingProof);
   if(!grant)return unavailable();
@@ -180,10 +180,19 @@ function fileDto(context:NativePortalReadContext,row:FileRow,id:string):ClientPo
 const visibleSql = `instr(lower('/'||f.r2_key||'/'),'/_ltds/')=0 AND instr(lower('/'||f.r2_key||'/'),'/.previews/')=0
   AND instr(lower('/'||f.r2_key||'/'),'/dump/')=0 AND NOT EXISTS(SELECT 1 FROM delivery_tombstones t
     WHERE t.restored_at IS NULL AND (t.physical_key=f.r2_key OR (t.tombstone_kind='prefix' AND substr(f.r2_key,1,length(t.physical_key))=t.physical_key)))`;
-async function readFile(c:Ctx,context:NativePortalReadContext,handle:NativePortalHandle,grant:Grant):Promise<FileRow> {
-  const key=canonicalPrefix(grant.r2_prefix)+safeRelative(handle.path,false);
-  const row=await database(c.env).prepare(`SELECT f.r2_key,f.etag,f.size,f.uploaded_at,f.content_type,f.media_kind
+/** A file grant reaches exactly one key: the stored object_path, compared as raw bytes (no case, Unicode or prefix folding). */
+function grantedRelative(grant:Grant,path:string):string {
+  const relative=safeRelative(path,false);
+  if(grant.object_path!==null&&(relative!==grant.object_path||safeRelative(grant.object_path,false)!==grant.object_path))return unavailable();
+  return relative;
+}
+async function visibleFile(c:Ctx,key:string):Promise<FileRow|null> {
+  return database(c.env).prepare(`SELECT f.r2_key,f.etag,f.size,f.uploaded_at,f.content_type,f.media_kind
     FROM file_index f WHERE f.r2_key=? AND ${visibleSql}`).bind(key).first<FileRow>();
+}
+async function readFile(c:Ctx,context:NativePortalReadContext,handle:NativePortalHandle,grant:Grant):Promise<FileRow> {
+  const key=canonicalPrefix(grant.r2_prefix)+grantedRelative(grant,handle.path);
+  const row=await visibleFile(c,key);
   if(!row||row.etag!==handle.etag)return unavailable();
   return row;
 }
@@ -439,17 +448,27 @@ export function createNativePortalWorkspaceRouter():Hono<Bindings> {
     if(cursor&&(cursor.path!=='deliveries'||cursor.bindingId!==''))return invalid();
     const selected=await readNativeAuthenticatedDeliveryPage(c.env,c.get('clientPrincipal'),context,cursor?.after??'');
     const page=selected.grants,items=[];
-    for(const grant of page){canonicalPrefix(grant.r2_prefix);items.push({id:await encodeNativePortalHandle(c.env,proof(context,grant,'folder')),
-      displayName:clean(grant.owner_name),owner:{type:grant.owner_scope_type,publicId:grant.owner_public_id}});}
+    for(const grant of page){
+      const owner={type:grant.owner_scope_type,publicId:grant.owner_public_id};
+      if(grant.object_path===null){canonicalPrefix(grant.r2_prefix);items.push({id:await encodeNativePortalHandle(c.env,proof(context,grant,'folder')),
+        displayName:clean(grant.owner_name),owner,kind:'folder' as const});continue;}
+      // A moved or deleted file lists nothing; Ops shows the grant as broken.
+      // One malformed stored path must not hide the person's other deliveries.
+      let relative:string;try{relative=grantedRelative(grant,grant.object_path);}catch{continue;}
+      const row=await visibleFile(c,canonicalPrefix(grant.r2_prefix)+relative);
+      if(row)items.push({id:await encodeNativePortalHandle(c.env,{...proof(context,grant,'file',relative),etag:row.etag}),
+        displayName:clean(relative.split('/').at(-1)??'File'),owner,kind:'file' as const});
+    }
     const nextCursor=selected.after?await encodeNativePortalHandle(c.env,{...proof(context,undefined,'cursor','deliveries'),after:selected.after}):null;
     if(page.length){
-      const current=await readNativeAuthenticatedDeliveryGrants(c.env,c.get('clientPrincipal'),context,undefined,{bindingIds:page.map(g=>g.folder_binding_id)});
+      const current=await readNativeAuthenticatedDeliveryGrants(c.env,c.get('clientPrincipal'),context,undefined,{bindingIds:page.map(g=>g.folder_binding_id),files:true});
       if(page.some(g=>!current.some(now=>now.binding_fingerprint===g.binding_fingerprint)))return changed();
     }
     await recheck(c,context);return c.json({...envelope(context),items,page:{nextCursor}});
   });
   router.get('/:workspaceId/folders/:folderHandle',async c=>{
     const context=await contextFor(c),raw=c.req.param('folderHandle'),handle=await decode(c,context,raw,'folder'),grant=await grantFor(c,context,handle);
+    if(grant.object_path!==null)return unavailable();
     const path=safeRelative(handle.path,true),prefix=canonicalPrefix(grant.r2_prefix)+path,rawCursor=c.req.query('cursor');
     const cursor=rawCursor?await decode(c,context,rawCursor,'cursor'):null;
     if(cursor&&(cursor.bindingId!==handle.bindingId||cursor.bindingVersion!==handle.bindingVersion||cursor.bindingProof!==handle.bindingProof
