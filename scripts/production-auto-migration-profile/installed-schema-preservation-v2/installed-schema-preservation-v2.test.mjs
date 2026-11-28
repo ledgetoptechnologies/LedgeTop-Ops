@@ -27,17 +27,17 @@ const names = (changes = {}) => ({ operations: installedNames('operations'), cli
 const check = (input = {}) => validateInstalledSchemaPreservationV2({ evidence: evidence(), sourceCommit: SOURCE_COMMIT,
   sourceNames: names(), now: NOW, ...input });
 
-test('the v2 base pins the ordered ledgers and schema digests of the 2026-11-27 read', () => {
+test('the v2 base pins the ordered ledgers and schema digests of the 2026-11-28 read', () => {
   assert.equal(BASE_SHA256, hash(Buffer.from(fs.readFileSync(new URL('./base.json', import.meta.url), 'utf8').replace(/\r\n/gu, '\n'))));
-  assert.equal(BASE.observedAt, '2026-11-27T20:09:53.090Z');
+  assert.equal(BASE.observedAt, '2026-11-28T19:54:15.000Z');
   assert.deepEqual({ ...PINS.operations }, { databaseId: '6ebf7514-d306-4615-ae56-ad869c874dbd', ledgerCount: 238,
     highestInstalledName: '0248_client_onboarding_invite_mail_outbox.sql',
     orderedLedgerSha256: 'bddff2b1eb5ad46da2ae449e4b07ce899e1082668a5e78a5716112d5f5489b91',
     objectCount: 2616, objectsSha256: '701c5294031095d53daf0a90608a46ee82eeb25877c729b6c564906ef6ccf56f' });
-  assert.deepEqual({ ...PINS.client }, { databaseId: '7f40a7b7-c3ec-470e-a626-e798867f71f8', ledgerCount: 164,
-    highestInstalledName: '0243_viewer_direct_grant_model_report.sql',
-    orderedLedgerSha256: '5dbcf86ded8599cfb6e5199b8673c42e21dd84681a1464fceed0518f63f68d7e',
-    objectCount: 1210, objectsSha256: 'ebfa0d346537eb9452410ea0f02a3e4bb61a1dbcf3ac02cd5448ea0a933895ce' });
+  assert.deepEqual({ ...PINS.client }, { databaseId: '7f40a7b7-c3ec-470e-a626-e798867f71f8', ledgerCount: 165,
+    highestInstalledName: '0244_file_grant_scope.sql',
+    orderedLedgerSha256: 'ca4f42ba76e0271047d9e04fa382d4e083ce627eaeda12e92f18b961ef1192df',
+    objectCount: 1213, objectsSha256: '185a6522c7431a91007639784e3d7adf344f5a4e25b214747c89c855b2f6fe81' });
   for (const app of ['operations', 'client']) {
     const db = BASE.databases[app];
     assert.equal(hash(Buffer.from(JSON.stringify(db.orderedLedger))), PINS[app].orderedLedgerSha256);
