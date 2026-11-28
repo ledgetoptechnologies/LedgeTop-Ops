@@ -41,7 +41,7 @@ async function fixture(t) {
   const server = await new Promise((resolve) => { const server = app.listen(0, '127.0.0.1', () => resolve(server)); });
   t.after(async () => { await new Promise((resolve) => server.close(resolve)); database.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const post = (route, body, actor = 'ops:1') => fetch(`http://127.0.0.1:${server.address().port}/api/v1/datasets/${dataset.id}/gcp-sets/${route}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID(), 'x-actor': actor }, body: JSON.stringify(body) });
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID(), 'x-actor': actor }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
   const auto = () => post('import-source', { fileId: 'source' });
   const manual = (explicit = true) => post('import', { displayName: 'Manual', format: FORMAT, fileName: 'points.csv', content: CONTENT, ...(explicit ? { sourceFileId: 'source' } : {}) });
   const counts = () => Object.fromEntries(['gcp_sets', 'gcp_import_provenance', 'gcp_points', 'audit_events'].map((table) =>
@@ -49,58 +49,84 @@ async function fixture(t) {
   return { root, filename, database, processing, repository, gcp, project, dataset, input, post, auto, manual, counts };
 }
 
-function readBarrier(t, count, { requests = () => [], timeoutMs = 5000 } = {}) {
+function readBarrier(t, count, { requests = () => [], timeoutMs = 5000, timer = { set: setTimeout, clear: clearTimeout } } = {}) {
   const open = fs.promises.open.bind(fs.promises);
-  let arrived = 0, release, ready;
+  let arrived = 0, release, ready, first;
   const blocked = new Promise((resolve) => { release = resolve; });
   const reached = new Promise((resolve) => { ready = resolve; });
+  const firstRead = new Promise((resolve) => { first = resolve; });
   t.mock.method(fs.promises, 'open', async (...args) => {
     const handle = await open(...args);
     return {
       stat: (...args) => handle.stat(...args), close: () => handle.close(),
       async read(...args) {
-        if (args[3] === 0) { if (++arrived === count) ready(); await blocked; }
+        if (args[3] === 0) { if (++arrived === 1) first(); if (arrived === count) ready(); await blocked; }
         return handle.read(...args);
       },
     };
   });
   t.after(release);
+  function waitFor(readiness, clock, limit) {
+    let deadline;
+    return Promise.race([
+      readiness,
+      ...requests().map((request) => request.then(
+        (response) => { throw new Error(`request completed before read barrier: HTTP ${response.status} (${arrived}/${count} reads)`); },
+        (error) => { throw new Error(`request failed before read barrier: ${error.message}`); })),
+      new Promise((resolve, reject) => {
+        deadline = clock.set(() => reject(new Error(`read barrier timed out: ${arrived}/${count} reads after ${limit}ms`)), limit);
+      }),
+    ]).finally(() => clock.clear(deadline));
+  }
   return {
     release,
-    get reached() {
-      let timer;
-      return Promise.race([
-        reached,
-        ...requests().map((request) => request.then(
-          (response) => { throw new Error(`request completed before read barrier: HTTP ${response.status} (${arrived}/${count} reads)`); },
-          (error) => { throw new Error(`request failed before read barrier: ${error.message}`); })),
-        new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`read barrier timed out: ${arrived}/${count} reads after ${timeoutMs}ms`)), timeoutMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
-    },
+    get firstRead() { return waitFor(firstRead, { set: setTimeout, clear: clearTimeout }, 5000); },
+    get reached() { return waitFor(reached, timer, timeoutMs); },
   };
 }
+
+async function withReleasedReads(gate, requests, run) {
+  try { return await run(); }
+  finally { gate.release(); await Promise.allSettled(requests()); }
+}
+
+test('primary diagnostic survives a rejected request during released-read cleanup', async () => {
+  const primary = new Error('read barrier timed out: 1/2 reads'), secondary = new Error('request failed during cleanup');
+  let release, drained = false;
+  const request = new Promise((resolve, reject) => { release = () => reject(secondary); })
+    .finally(() => { drained = true; });
+  await assert.rejects(withReleasedReads({ release }, () => [request], async () => { throw primary; }),
+    (error) => error === primary);
+  assert.equal(drained, true);
+});
 
 for (const earlyResponse of [false, true]) {
   test(`read barrier reports ${earlyResponse ? 'premature HTTP 400' : 'local readiness timeout'} and releases blocked reads on failure`, async (t) => {
     const c = await fixture(t);
     let pending, early, watchdog;
-    const gate = readBarrier(t, 2, { requests: () => early ? [pending, early] : [pending], timeoutMs: 100 });
-    try {
+    let expire;
+    const timer = {
+      set(callback) { expire = callback; return callback; },
+      clear() { expire = undefined; },
+    };
+    const requests = () => early ? [pending, early] : [pending];
+    const gate = readBarrier(t, 2, { requests, timeoutMs: 100, timer });
+    await withReleasedReads(gate, requests, async () => {
       pending = c.auto();
+      await gate.firstRead;
       if (earlyResponse) early = c.post('import-source', { fileId: 'source', unexpected: true });
-      const outcome = await Promise.race([
-        gate.reached.then(() => 'unexpected readiness', (error) => error.message),
-        new Promise((resolve) => { watchdog = setTimeout(() => resolve('outer watchdog expired'), 1000); }),
-      ]);
-      assert.match(outcome, earlyResponse ? /request completed before read barrier.*400/ : /read barrier timed out.*1\/2/);
-    } finally {
-      clearTimeout(watchdog);
-      gate.release();
-      if (pending) assert.equal((await pending).status, 201);
-      if (early) assert.equal((await early).status, 400);
-    }
+      const readiness = gate.reached.then(() => 'unexpected readiness', (error) => error.message);
+      if (!earlyResponse) { assert.equal(typeof expire, 'function'); expire(); }
+      try {
+        const outcome = await Promise.race([
+          readiness,
+          new Promise((resolve) => { watchdog = setTimeout(() => resolve('outer watchdog expired'), 1000); }),
+        ]);
+        assert.match(outcome, earlyResponse ? /request completed before read barrier.*400.*1\/2/ : /read barrier timed out.*1\/2/);
+      } finally { clearTimeout(watchdog); }
+    });
+    assert.equal((await pending).status, 201);
+    if (early) assert.equal((await early).status, 400);
   });
 }
 
@@ -199,7 +225,7 @@ for (const reuse of [false, true]) {
         assert.equal(response.status, 400);
         assert.deepEqual(await response.json(), { code: 'invalid_source_file', error: 'GCP source file does not match this dataset and input' });
         assert.equal(snapshot(c.database), before);
-      } finally { gate.release(); await pending; }
+      } finally { gate.release(); await Promise.allSettled([pending]); }
     });
   }
 }
