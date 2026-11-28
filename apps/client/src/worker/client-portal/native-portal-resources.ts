@@ -453,7 +453,9 @@ export function createNativePortalWorkspaceRouter():Hono<Bindings> {
       if(grant.object_path===null){canonicalPrefix(grant.r2_prefix);items.push({id:await encodeNativePortalHandle(c.env,proof(context,grant,'folder')),
         displayName:clean(grant.owner_name),owner,kind:'folder' as const});continue;}
       // A moved or deleted file lists nothing; Ops shows the grant as broken.
-      const relative=grantedRelative(grant,grant.object_path),row=await visibleFile(c,canonicalPrefix(grant.r2_prefix)+relative);
+      // One malformed stored path must not hide the person's other deliveries.
+      let relative:string;try{relative=grantedRelative(grant,grant.object_path);}catch{continue;}
+      const row=await visibleFile(c,canonicalPrefix(grant.r2_prefix)+relative);
       if(row)items.push({id:await encodeNativePortalHandle(c.env,{...proof(context,grant,'file',relative),etag:row.etag}),
         displayName:clean(relative.split('/').at(-1)??'File'),owner,kind:'file' as const});
     }

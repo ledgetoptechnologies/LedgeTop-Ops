@@ -169,6 +169,7 @@ async function candidates(
       ...(native?[selection?.bindingIds?JSON.stringify(selection.bindingIds):null,selection?.bindingIds?JSON.stringify(selection.bindingIds):null,selection?.grantId??null,selection?.grantId??null,
         selection?.projectIds?JSON.stringify(selection.projectIds):null,selection?.projectIds?JSON.stringify(selection.projectIds):null]:[]),
       ...(!native&&selection?.projectIds?[JSON.stringify(selection.projectIds)]:[]),folderBindingId??null,folderBindingId??null,native?201:AUTHORIZED_BINDING_LIMIT+1).all<GrantCandidate>();
+  // shortcut: file grants count toward this cap, so over 200 live grants in one 25-binding page fails the list; B2 caps file grants per binding at creation.
   const combined=[...rows.results,...integration.results];
   return combined.length > (native?200:AUTHORIZED_BINDING_LIMIT) ? null : combined;
 }

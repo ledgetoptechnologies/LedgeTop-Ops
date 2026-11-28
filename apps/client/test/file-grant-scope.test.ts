@@ -68,7 +68,7 @@ describe("client-facing readers never see a file grant before it is enforced", (
     expect(source).not.toMatch(/\?\s*["'`]portal_v2_authenticated_delivery_grants["'`]/);
   });
   it("opts into file grants only where the exact path is enforced", () => {
-    const optIns = (path: string) => read(path).split("files:true").length - 1;
+    const optIns = (path: string) => (read(path).match(/readNativeAuthenticatedDeliveryGrants\([^;]*\bfiles\b/g) ?? []).length;
     expect(optIns("apps/client/src/worker/client-portal/authenticated-delivery-grants.ts")).toBe(1); // the native delivery list
     expect(optIns("apps/client/src/worker/client-portal/native-portal-resources.ts")).toBe(2); // grantFor and the list recheck
     for (const path of CLIENT_FACING.filter(p => !p.endsWith("client-portal/authenticated-delivery-grants.ts"))) expect(optIns(path), path).toBe(0);

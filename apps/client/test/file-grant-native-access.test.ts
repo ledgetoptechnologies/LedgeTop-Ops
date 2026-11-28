@@ -137,7 +137,16 @@ describe('single-file client grant on the native portal',()=>{
   expect(await db.prepare("SELECT object_path FROM portal_v2_authenticated_delivery_grants WHERE id='file-grant'").first('object_path')).toBe(GRANTED);
  },60_000);
 
- it('stops serving mid-stream once the grant is revoked or expires',async()=>{
+ it('skips a malformed stored path without hiding the other deliveries',async()=>{
+  await db.batch([
+   db.prepare("INSERT INTO portal_v2_authenticated_delivery_grants(id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,audience_type,audience_public_id,audience_source_version,reason_code,created_by_staff_id,object_path) VALUES('bad-grant','bad-logical',1,?,'file-binding','project-v1','principal','file-person','person-v1','test','test-staff','p/../p/b.pdf')").bind(workspace),
+   db.prepare("INSERT INTO portal_v2_authenticated_delivery_grant_recipients(grant_id,workspace_id,principal_public_id,identity_id,principal_source_version) VALUES('bad-grant',?,'file-person',?,'person-v1')").bind(workspace,identity),
+  ]);
+  try{expect((await deliveries()).map(item=>item.displayName)).toEqual(['ré.pdf']);}
+  finally{await db.prepare("UPDATE portal_v2_authenticated_delivery_grants SET status='revoked',revoked_at=datetime('now'),revoked_by_staff_id='test-staff',revoke_reason_code='test' WHERE id='bad-grant'").run();}
+ },60_000);
+
+ it('stops serving between requests once the grant is revoked or expires',async()=>{
   const {id}=await granted();
   expect((await fileRoute(id,'/download')).status).toBe(200);
   await db.prepare("UPDATE portal_v2_authenticated_delivery_grants SET status='revoked',revoked_at=datetime('now'),revoked_by_staff_id='test-staff',revoke_reason_code='test' WHERE id='file-grant'").run();
