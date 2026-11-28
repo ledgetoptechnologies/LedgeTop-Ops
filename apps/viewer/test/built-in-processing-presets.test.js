@@ -121,6 +121,9 @@ test('preset names never collide with built-ins or each other', async t => {
     assert.throws(() => processing.createPreset({ displayName: name, options: {} }), { code: 'preset_name_taken' });
   assert.throws(() => processing.updatePreset('high-res-3d', { displayName: 'Quick preview' }), { code: 'preset_name_taken' });
   assert.equal(processing.updatePreset('high-res-3d', { displayName: 'high-res 3d' }).displayName, 'high-res 3d', 'renaming in place is fine');
+  // Older databases may already hold duplicate names; those presets stay editable without a rename.
+  processing.database.prepare("UPDATE processing_presets SET display_name='Standard' WHERE id='large-3d'").run();
+  assert.equal(processing.updatePreset('large-3d', { enabled: false }).enabled, false);
 });
 
 test('legacy Quick Preview seed drops only fast-orthophoto and keeps disabled state and attempt snapshots', async t => {

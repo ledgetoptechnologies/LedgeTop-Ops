@@ -147,6 +147,9 @@ test('a 2D-only result ingests its maps with no mesh, EPT or tiles, and a 3D tas
   assert.equal(f.db.prepare('SELECT count(*) n FROM derivative_jobs').get().n,0,'no 3D derivatives are generated');
   const kinds=f.db.prepare('SELECT kind FROM model_assets a JOIN model_versions v ON v.id=a.version_id WHERE v.provider_version_id=? ORDER BY kind').all(attempt.id).map(row=>row.kind);
   assert.deepEqual(kinds,['dsm','dtm','ortho']);
+  const demOnly=fixture(t,{'skip-3dmodel':true,'skip-orthophoto':true});fetching(t,async()=>new Response(makeZip([{path:'odm_dem/dsm.tif',data:'dsm'}]),{headers:{'content-type':'application/zip'}}));
+  demOnly.due();await processOne(demOnly.deps,'maps-worker');assert.equal(demOnly.processing.getAttempt(demOnly.attempt.id).status,'ready_for_review','a DSM alone is a valid 2D result');
+  fetching(t,async()=>new Response(maps(),{headers:{'content-type':'application/zip'}}));
   const threeD=fixture(t);threeD.due();await processOne(threeD.deps,'maps-worker');
   assert.equal(threeD.processing.getAttempt(threeD.attempt.id).status,'failed');assert.equal(threeD.job().error_code,'missing_required_output');
 });
