@@ -30,6 +30,8 @@ interface GrantCandidate extends ProjectAccessReadRow {
   audience_type: "organization" | "department" | "client" | "project" | "principal";
   audience_public_id: string;
   audience_source_version: string;
+  /** Set only on single-file grants, read only when a caller opts in with `files`. */
+  object_path: string | null;
 }
 
 function primaryOperationsReceiptSql(receiptsReady:boolean,sourceTypeReady:boolean,workspaceAlias="workspace"):string {
@@ -56,8 +58,10 @@ async function candidates(
   workspaceId: string,
   folderBindingId?: string,
   native?: NativePortalReadContext,
-  selection?: {bindingIds?:string[];grantId?:string;projectIds?:string[]},
+  selection?: {bindingIds?:string[];grantId?:string;projectIds?:string[];files?:boolean},
 ): Promise<GrantCandidate[] | null> {
+  // Only the native delivery list and exact-file reads see file grants; every other reader keeps the folder-only view.
+  const grantTable=native&&selection?.files?'portal_v2_authenticated_delivery_grants':'portal_v2_folder_delivery_grants';
   const workspaceSource = native ? `workspace.project_alpha_source_id=? AND workspace.legacy_account_id IS NULL
     AND EXISTS(SELECT 1 FROM pa_portal_workspace_sources map WHERE map.workspace_id=workspace.id
       AND map.projection_source_id=workspace.project_alpha_source_id)` : primaryWorkspaceAccount('workspace');
@@ -78,7 +82,7 @@ async function candidates(
   const rows = await portalDb(env).prepare(`SELECT DISTINCT 'staff' source,binding.id folder_binding_id,binding.r2_prefix,
       grant_record.id grant_id,grant_record.grant_version,binding.source_version binding_source_version,
       binding.owner_scope_type,binding.owner_public_id,grant_record.audience_type,
-      grant_record.audience_public_id,grant_record.audience_source_version,${projectAccessReadColumns('grant_record',termsReady)}
+      grant_record.audience_public_id,grant_record.audience_source_version,grant_record.object_path,${projectAccessReadColumns('grant_record',termsReady)}
     FROM portal_v2_identities identity
     JOIN portal_v2_workspace_memberships membership
       ON membership.identity_id=identity.id AND membership.workspace_id=?
@@ -86,7 +90,7 @@ async function candidates(
       AND (membership.expires_at IS NULL OR datetime(membership.expires_at)>datetime('now'))
     LEFT JOIN portal_v2_authenticated_delivery_grant_recipients recipient
       ON recipient.workspace_id=membership.workspace_id AND recipient.identity_id=identity.id
-    JOIN portal_v2_folder_delivery_grants grant_record
+    JOIN ${grantTable} grant_record
       ON grant_record.workspace_id=membership.workspace_id
       AND (grant_record.audience_type<>'principal' OR grant_record.id=recipient.grant_id)
       AND grant_record.status='active' AND grant_record.revoked_at IS NULL
@@ -124,7 +128,7 @@ async function candidates(
   const integration = await portalDb(env).prepare(`SELECT DISTINCT 'project_alpha_delivery' source,binding.id folder_binding_id,binding.r2_prefix,
       grant_record.id grant_id,grant_record.grant_version,binding.source_version binding_source_version,
       binding.owner_scope_type,binding.owner_public_id,grant_record.audience_type,
-      grant_record.audience_public_id,grant_record.audience_source_version,NULL access_terms_id,NULL terms_project_id,NULL terms_kind,1 terms_live
+      grant_record.audience_public_id,grant_record.audience_source_version,NULL object_path,NULL access_terms_id,NULL terms_project_id,NULL terms_kind,1 terms_live
     FROM portal_v2_identities identity
     JOIN portal_v2_workspace_memberships membership ON membership.identity_id=identity.id AND membership.workspace_id=?
       AND membership.status='active' AND membership.revoked_at IS NULL
@@ -207,7 +211,7 @@ export async function nativeDeliveryResourcesReady(env:Env):Promise<boolean>{
  * reused; callers must fence the supplied context again before returning data. */
 export async function readNativeAuthenticatedDeliveryGrants(
   env: Env, principal: VerifiedClientPrincipal, context: NativePortalReadContext, bindingId?: string,
-  selection?:{bindingIds?:string[];grantId?:string;projectIds?:string[]},
+  selection?:{bindingIds?:string[];grantId?:string;projectIds?:string[];files?:boolean},
 ): Promise<Array<GrantCandidate & {owner_name:string;binding_fingerprint:string}>> {
   if (!await nativeDeliveryResourcesReady(env))throw new HTTPException(503,{message:'Native deliveries are not ready. Contact support.'});
   const rows = await candidates(env,principal,context.workspaceId,bindingId,context,selection);
@@ -227,6 +231,8 @@ export async function readNativeAuthenticatedDeliveryGrants(
         row.owner_scope_type,row.owner_public_id,row.source,row.grant_id,row.grant_version,
         row.audience_type,row.audience_public_id,row.audience_source_version,
         row.access_terms_id??null,
+        // Appended only for file grants, so folder-grant handles already issued stay valid.
+        ...(row.object_path===null?[]:[row.object_path]),
       ]))));
       result.push({...row,owner_name:owner.name,binding_fingerprint:[...fingerprint].map(n=>n.toString(16).padStart(2,'0')).join('')});
     }
@@ -242,9 +248,11 @@ export async function readNativeAuthenticatedDeliveryPage(env:Env,principal:Veri
     WHERE workspace_id=? AND id>? AND status='active' AND revoked_at IS NULL ORDER BY id LIMIT 26`)
     .bind(context.workspaceId,after).all<{id:string}>();
   const scanned=bindings.results.slice(0,25);
-  const grants=scanned.length?await readNativeAuthenticatedDeliveryGrants(env,principal,context,undefined,{bindingIds:scanned.map(b=>b.id)}):[];
-  const unique=[...new Map(grants.sort((a,b)=>a.grant_id.localeCompare(b.grant_id)).map(g=>[g.folder_binding_id,g])).values()]
-    .sort((a,b)=>a.folder_binding_id<b.folder_binding_id?-1:a.folder_binding_id>b.folder_binding_id?1:0);
+  const grants=scanned.length?await readNativeAuthenticatedDeliveryGrants(env,principal,context,undefined,{bindingIds:scanned.map(b=>b.id),files:true}):[];
+  // One item per folder binding, plus one per granted file in it.
+  const target=(g:{folder_binding_id:string;object_path:string|null})=>JSON.stringify([g.folder_binding_id,g.object_path]);
+  const unique=[...new Map(grants.sort((a,b)=>a.grant_id.localeCompare(b.grant_id)).map(g=>[target(g),g])).values()]
+    .sort((a,b)=>target(a)<target(b)?-1:target(a)>target(b)?1:0);
   return {grants:unique,after:bindings.results.length>25?scanned.at(-1)!.id:null};
 }
 

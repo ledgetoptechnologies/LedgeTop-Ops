@@ -54,11 +54,24 @@ const CLIENT_FACING = [
 // in the same Ops deploy that first lets staff create a file grant.
 describe("client-facing readers never see a file grant before it is enforced", () => {
   it.each(CLIENT_FACING)("%s reads grants only through the folder-only view", path => {
-    const source = read(path);
+    let source = read(path);
+    if (path.endsWith("client-portal/authenticated-delivery-grants.ts")) {
+      // Step B: the one exception is the native reader's explicit file opt-in, enforced by exact path in native-portal-resources.ts.
+      const optIn = "const grantTable=native&&selection?.files?'portal_v2_authenticated_delivery_grants':'portal_v2_folder_delivery_grants';";
+      expect(source.split(optIn)).toHaveLength(2);
+      source = source.replace(optIn, "");
+    }
     expect(source).toContain("portal_v2_folder_delivery_grants");
     // The base table may appear only as a schema-readiness name, never in a FROM/JOIN or as the table a query reads.
     expect(source).not.toMatch(/(FROM|JOIN)\s+portal_v2_authenticated_delivery_grants\b/);
     expect(source).not.toMatch(/["'`]portal_v2_authenticated_delivery_grants["'`]\s*:/);
     expect(source).not.toMatch(/\?\s*["'`]portal_v2_authenticated_delivery_grants["'`]/);
+  });
+  it("opts into file grants only where the exact path is enforced", () => {
+    const optIns = (path: string) => read(path).split("files:true").length - 1;
+    expect(optIns("apps/client/src/worker/client-portal/authenticated-delivery-grants.ts")).toBe(1); // the native delivery list
+    expect(optIns("apps/client/src/worker/client-portal/native-portal-resources.ts")).toBe(2); // grantFor and the list recheck
+    for (const path of CLIENT_FACING.filter(p => !p.endsWith("client-portal/authenticated-delivery-grants.ts"))) expect(optIns(path), path).toBe(0);
+    for (const path of ["apps/client/src/worker/client-portal/notification-history.ts"]) expect(optIns(path), path).toBe(0);
   });
 });

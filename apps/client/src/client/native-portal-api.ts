@@ -23,7 +23,7 @@ export interface NativePortalBootstrap extends NativePortalContext {
 }
 export interface NativeEnvelope { workspaceId: string; sourceId: string; contextVersion: string }
 export interface NativeHierarchy extends NativeEnvelope { entries: Array<PortalWorkspaceEntry & { parentType: string | null }>; page: { nextCursor: string | null } }
-export interface NativeDeliveryTarget { id: string; displayName: string; owner: { type: string; publicId: string } }
+export interface NativeDeliveryTarget { id: string; displayName: string; owner: { type: string; publicId: string }; kind?: "folder" | "file" }
 export interface NativeDeliveries extends NativeEnvelope { items: NativeDeliveryTarget[]; page: { nextCursor: string | null } }
 
 const text = (value: unknown, maximum = 4096): value is string => typeof value === "string" && value.length > 0 && value.length <= maximum;
@@ -75,7 +75,7 @@ export async function loadNativeHierarchy(context: NativePortalContext, signal: 
 export async function loadNativeDeliveries(context: NativePortalContext, cursor: string | null, signal: AbortSignal): Promise<NativeDeliveries> {
   const value = await requestJson<NativeDeliveries>(path(context, "deliveries", cursor), { signal });
   verifyEnvelope(value, context);
-  if (!Array.isArray(value.items) || !value.page || !nullableText(value.page.nextCursor) || (cursor !== null && value.page.nextCursor === cursor) || value.items.some(item => !item || !text(item.id) || !text(item.displayName, 4000) || !text(item.owner?.type, 64) || !text(item.owner.publicId, 256))) throw invalid();
+  if (!Array.isArray(value.items) || !value.page || !nullableText(value.page.nextCursor) || (cursor !== null && value.page.nextCursor === cursor) || value.items.some(item => !item || !text(item.id) || !text(item.displayName, 4000) || !text(item.owner?.type, 64) || !text(item.owner.publicId, 256) || (item.kind !== undefined && item.kind !== "folder" && item.kind !== "file"))) throw invalid();
   return value;
 }
 export async function loadNativeViewerModels(context:NativePortalContext,projectId:string,signal?:AbortSignal):Promise<import('./portal-api').PortalViewerModel[]>{

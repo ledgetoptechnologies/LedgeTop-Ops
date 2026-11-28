@@ -78,8 +78,8 @@ export function UnifiedDeliveries({ workspaces, openInAccount }: { workspaces: P
     </div>}
     {rows.length > 0 && <ul className="native-workspace-list">{rows.map(({ workspace, item }) => <li key={`${workspace.id}:${item.id}`}>
       <div><strong>{item.displayName}</strong></div>
-      <div><button type="button" className="button-orange" onClick={() => openInAccount(workspace.id, `/portal/deliveries?${new URLSearchParams({ folder: item.id })}`)}>
-        Open folder<span className="visually-hidden">: {item.displayName}</span></button></div>
+      <div><button type="button" className="button-orange" onClick={() => openInAccount(workspace.id, `/portal/deliveries?${new URLSearchParams(item.kind === "file" ? { file: item.id } : { folder: item.id })}`)}>
+        {item.kind === "file" ? "Open file" : "Open folder"}<span className="visually-hidden">: {item.displayName}</span></button></div>
     </li>)}</ul>}
     {legacy.map(({ workspace }, index) => <p key={workspace.id} className="unified-deliveries-legacy">
       <button type="button" className="button-ghost" onClick={() => openInAccount(workspace.id, "/portal/deliveries")}>
