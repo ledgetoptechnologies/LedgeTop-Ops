@@ -265,6 +265,8 @@ import { isPortalIdentityCollection, listPortalIdentityCollection, listPortalIde
 import {
   createAuthenticatedDeliveryGrant,
   previewAuthenticatedDeliveryGrant,
+  resolveFileGrantTarget,
+  type AuthenticatedDeliveryGrantInput,
   listAuthenticatedDeliveryGrants,
   restoreAuthenticatedDeliveryGrant,
   revokeAuthenticatedDeliveryGrant,
@@ -882,7 +884,9 @@ const identityEligibilityBlockRevokeSchema = z.object({
   reasonCode: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/),
 }).strict();
 const authenticatedGrantSchema = z.object({
-  folderBindingId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
+  // Exactly one: a linked folder, or a file (itemRef) whose nearest linked folder the server resolves.
+  folderBindingId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/).optional(),
+  itemRef: z.string().regex(/^[A-Za-z0-9_-]{2,1400}$/).optional(),
   audienceType: z.enum(["organization", "department", "client", "project", "principal"]),
   audiencePublicId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/),
   reasonCode: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/),
@@ -1572,10 +1576,16 @@ app.get("/api/delivery/authenticated-grants", async (c) => {
   const folderKey = await authorizeItem(c.env, c.get("principal"), folderRef);
   return c.json(await listAuthenticatedDeliveryGrants(c.env, c.get("principal"), folderKey));
 });
-app.post('/api/delivery/authenticated-grants/preview',async c=>c.json(await previewAuthenticatedDeliveryGrant(c.env,c.get('principal'),await body(c,authenticatedGrantSchema))));
+async function authenticatedGrantInput(c:Context<{Bindings:Env;Variables:Variables}>):Promise<AuthenticatedDeliveryGrantInput>{
+  const {itemRef,folderBindingId,...rest}=await body(c,authenticatedGrantSchema);
+  if(!itemRef===!folderBindingId)throw new HTTPException(400,{message:"Choose a folder or a file"});
+  if(folderBindingId)return {...rest,folderBindingId};
+  return {...rest,...await resolveFileGrantTarget(c.env,await authorizeItem(c.env,c.get("principal"),itemRef!))};
+}
+app.post('/api/delivery/authenticated-grants/preview',async c=>c.json(await previewAuthenticatedDeliveryGrant(c.env,c.get('principal'),await authenticatedGrantInput(c))));
 app.post("/api/delivery/authenticated-grants", async (c) => {
   const result = await createAuthenticatedDeliveryGrant(
-    c.env, c.get("principal"), await body(c, authenticatedGrantSchema), c.req.header("Idempotency-Key") || "",
+    c.env, c.get("principal"), await authenticatedGrantInput(c), c.req.header("Idempotency-Key") || "",
   );
   return c.json(result, result.replayed ? 200 : 201);
 });

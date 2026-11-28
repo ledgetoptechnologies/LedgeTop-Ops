@@ -62,8 +62,6 @@ describe('single-file client grant on the native portal',()=>{
   { const session=await request('/session'); expect(session.status,await session.clone().text()).toBe(200); }
   identity=(await db.prepare('SELECT identity_id FROM pa_portal_principals WHERE workspace_id=? AND public_id=?').bind(workspace,'file-person').first<string>('identity_id'))!;
   expect(identity).toBeTruthy();
-  // Creation opens in step B2 (Ops); until then the closed trigger is lifted only in this fixture.
-  await db.prepare('DROP TRIGGER portal_v2_authenticated_delivery_grants_file_scope_closed').run();
   await db.batch([
    db.prepare("INSERT INTO portal_v2_folder_bindings(id,workspace_id,owner_scope_type,owner_public_id,r2_prefix,source_type,source_version,status) VALUES('file-binding',?,'project','file-project',?,'project_alpha','project-v1','active')").bind(workspace,PREFIX),
    db.prepare("INSERT INTO portal_v2_authenticated_delivery_grants(id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,audience_type,audience_public_id,audience_source_version,reason_code,created_by_staff_id,object_path) VALUES('file-grant','file-logical',1,?,'file-binding','project-v1','principal','file-person','person-v1','test','test-staff',?)").bind(workspace,GRANTED),

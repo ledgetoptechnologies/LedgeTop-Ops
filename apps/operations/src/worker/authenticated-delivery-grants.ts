@@ -5,6 +5,7 @@ import { requireCurrentStaffLogin } from './auth';
 import { projectAccessCapacitySql } from '../../../client/src/worker/client-portal/project-access-capacity';
 import { requirePermission } from "./acl";
 import { normalizePrefix, resolveDivisionAssociation } from "./delivery";
+import { isMovedSourceMarker } from "@ltds/shared";
 import type { Env, StaffPrincipal } from "./types";
 import { isAlphaPublicId,validatedUniquePublicIdExpression } from './client-hub-source';
 import { projectAlphaReadVisibleSql } from './project-alpha-read-visibility';
@@ -88,11 +89,15 @@ export interface AuthenticatedDeliveryGrantView {
   updatedAt: string;
   accessTerms:ProjectAccessTermsInput|null;
   effectiveAccessExpiresAt:string|null;
+  /** A single file under the folder binding; null for a folder grant. */
+  objectPath:string|null;
 }
 
 export interface AuthenticatedDeliveryGrantInput {
   folderBindingId:string;audienceType:AuthenticatedGrantAudienceType;audiencePublicId:string;reasonCode:string;
   expiresAt?:string|null;accessTerms?:ProjectAccessTermsInput;expectedContextVersion?:string;
+  /** Server-resolved from an authorized item (resolveFileGrantTarget), never taken from the browser as is. */
+  objectPath?:string;
 }
 export interface AuthenticatedDeliveryGrantPreview {
   operation:Omit<AuthenticatedDeliveryGrantInput,'expectedContextVersion'>;contextVersion:string;
@@ -112,6 +117,46 @@ export interface AuthenticatedDeliveryGrantListItem extends AuthenticatedDeliver
   workspaceLabel: string;
   audienceLabel: string;
   dynamicAudience: boolean;
+}
+
+/** Live file grants per folder. The client delivery list reads one page of grants per 25 folders (cap 200). */
+export const FILE_GRANTS_PER_BINDING = 50;
+
+/** A file path relative to its folder binding, in the exact form the Client Worker compares byte for byte. */
+function validObjectPath(value: string): string {
+  const invalid = () => new HTTPException(400, { message: "File path is invalid" });
+  if (value.length < 1 || value.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(value)) throw invalid();
+  try { if (normalizePrefix(value) !== `${value}/`) throw invalid(); } catch { throw invalid(); }
+  return value;
+}
+
+async function requireLiveFile(env: Env, key: string): Promise<void> {
+  const object = key.endsWith("/") ? null : await env.DATA_BUCKET.head(key);
+  if (!object || isMovedSourceMarker(object)) throw new HTTPException(404, { message: "File not found" });
+}
+
+/** The nearest linked ancestor folder of an authorized file key. No automatic linking. */
+export async function resolveFileGrantTarget(env: Env, key: string): Promise<{ folderBindingId: string; objectPath: string }> {
+  requireEnabled(env);
+  const parts = key.split("/");
+  if (parts.length < 2 || !parts.at(-1)) throw new HTTPException(404, { message: "File not found" });
+  const ancestors = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+  const rows = await deliveryDb(env).prepare(`SELECT binding.id,binding.r2_prefix
+    FROM portal_v2_folder_bindings binding JOIN portal_v2_workspaces workspace ON workspace.id=binding.workspace_id
+    WHERE binding.status='active' AND binding.revoked_at IS NULL AND binding.r2_prefix IN (SELECT value FROM json_each(?))
+      AND workspace.project_alpha_source_id='project-alpha:primary' AND ${portalRootAccessAllowedSql(env, 'workspace')}
+    ORDER BY length(rtrim(binding.r2_prefix,'/')) DESC,binding.id LIMIT 2`)
+    .bind(JSON.stringify(ancestors.flatMap(prefix => [prefix, `${prefix}/`]))).all<{ id: string; r2_prefix: string }>();
+  const [nearest, next] = rows.results;
+  if (!nearest) {
+    await requireLiveFile(env, key);
+    throw new HTTPException(409, { message: "Link a parent folder to a client workspace before sharing this file" });
+  }
+  const prefix = normalizePrefix(nearest.r2_prefix);
+  if (next && normalizePrefix(next.r2_prefix) === prefix) throw new HTTPException(409, { message: "Folder binding association is ambiguous" });
+  const objectPath = validObjectPath(key.slice(prefix.length));
+  await requireLiveFile(env, key);
+  return { folderBindingId: nearest.id, objectPath };
 }
 
 function deliveryDb(env: Env): D1Database {
@@ -510,6 +555,10 @@ async function recipients(env: Env, context: BindingContext, type: Authenticated
 
 function grantOperation(input:AuthenticatedDeliveryGrantInput):Omit<AuthenticatedDeliveryGrantInput,'expectedContextVersion'> {
   const {expectedContextVersion:_expected,...operation}=input;
+  if(operation.objectPath!==undefined){
+    validObjectPath(operation.objectPath);
+    if(operation.accessTerms)throw new HTTPException(400,{message:'Project access terms apply to folder grants only'});
+  }
   if(operation.accessTerms){
     operation.accessTerms=parseProjectAccessTerms(operation.accessTerms);
     if(operation.expiresAt&&!Number.isFinite(Date.parse(operation.expiresAt)))throw new HTTPException(400,{message:'Grant expiry is invalid'});
@@ -562,8 +611,9 @@ async function explicitPrimaryReview(env:Env,principal:StaffPrincipal,context:Bi
 export async function previewAuthenticatedDeliveryGrant(env:Env,principal:StaffPrincipal,input:AuthenticatedDeliveryGrantInput):Promise<AuthenticatedDeliveryGrantPreview>{
   requireEnabled(env);
   if(!OPAQUE.test(input.audiencePublicId)||!REASON.test(input.reasonCode))throw new HTTPException(400,{message:'Authenticated grant request is invalid'});
-  const context=await bindingContext(env,input.folderBindingId);
-  return (await explicitPrimaryReview(env,principal,context,grantOperation(input))).preview;
+  const context=await bindingContext(env,input.folderBindingId),operation=grantOperation(input);
+  if(operation.objectPath!==undefined)await requireLiveFile(env,context.prefix+operation.objectPath);
+  return (await explicitPrimaryReview(env,principal,context,operation)).preview;
 }
 
 type AudienceLimits={entityTypes:Exclude<AuthenticatedGrantAudienceType,'principal'>[];perType:number;principals:number};
@@ -686,7 +736,7 @@ export async function listAuthenticatedDeliveryGrants(
       grant_record.audience_type,grant_record.audience_public_id,
       CASE WHEN grant_record.status='active' AND grant_record.expires_at IS NOT NULL
         AND datetime(grant_record.expires_at)<=datetime('now') THEN 'expired' ELSE grant_record.status END status,
-      grant_record.expires_at,grant_record.created_at,grant_record.updated_at,
+      grant_record.expires_at,grant_record.created_at,grant_record.updated_at,grant_record.object_path,
       workspace.display_name workspace_label,
       COALESCE(principal.display_name,entity.display_name,'Authorized client audience') audience_label,
       COUNT(recipient.identity_id) recipient_count,${grantTermsColumns(ready)}
@@ -708,7 +758,7 @@ export async function listAuthenticatedDeliveryGrants(
       id: string; logical_grant_id: string; grant_version: number; workspace_id: string;
       folder_binding_id: string; audience_type: AuthenticatedGrantAudienceType; audience_public_id: string;
       status: AuthenticatedDeliveryGrantView["status"]; expires_at: string | null; created_at: string;
-      updated_at: string; workspace_label: string; audience_label: string; recipient_count: number;
+      updated_at: string; workspace_label: string; audience_label: string; recipient_count: number; object_path: string | null;
     }>();
   if (rows.results.length > 100)
     throw new HTTPException(409, { message: "This folder has too many grant records to manage safely" });
@@ -720,7 +770,7 @@ export async function listAuthenticatedDeliveryGrants(
     expiresAt: row.expires_at, recipientCount: row.recipient_count, createdAt: row.created_at,
     updatedAt: row.updated_at, workspaceLabel: row.workspace_label, audienceLabel: row.audience_label,
     dynamicAudience: row.audience_type !== "principal",
-    ...grantTermsView(row),
+    ...grantTermsView(row),objectPath:row.object_path,
   })) };
 }
 
@@ -733,20 +783,20 @@ async function grantView(db: D1Database, id: string): Promise<AuthenticatedDeliv
         AND datetime(grant_record.expires_at)<=datetime('now') THEN 'expired'
         ELSE grant_record.status END status,
       grant_record.expires_at,
-      grant_record.created_at,grant_record.updated_at,COUNT(recipient.identity_id) recipient_count,${grantTermsColumns(ready)}
+      grant_record.created_at,grant_record.updated_at,grant_record.object_path,COUNT(recipient.identity_id) recipient_count,${grantTermsColumns(ready)}
     FROM portal_v2_authenticated_delivery_grants grant_record
     LEFT JOIN portal_v2_authenticated_delivery_grant_recipients recipient ON recipient.grant_id=grant_record.id
     WHERE grant_record.id=? GROUP BY grant_record.id`).bind(id).first<GrantTermsRow & {
       id: string; logical_grant_id: string; grant_version: number; workspace_id: string;
       folder_binding_id: string; audience_type: AuthenticatedGrantAudienceType; audience_public_id: string;
       status: AuthenticatedDeliveryGrantView["status"]; expires_at: string | null;
-      created_at: string; updated_at: string; recipient_count: number;
+      created_at: string; updated_at: string; recipient_count: number; object_path: string | null;
     }>();
   return row ? { id: row.id, grantId: row.logical_grant_id, version: row.grant_version,
     workspaceId: row.workspace_id, folderBindingId: row.folder_binding_id,
     audience: { type: row.audience_type, publicId: row.audience_public_id }, status:row.status==='active'&&row.terms_current!==1?'expired':row.status,
     expiresAt: row.expires_at, recipientCount: row.recipient_count, createdAt: row.created_at,
-    updatedAt: row.updated_at,...grantTermsView(row) } : null;
+    updatedAt: row.updated_at,...grantTermsView(row),objectPath:row.object_path } : null;
 }
 
 async function replay(env: Env, principal: StaffPrincipal, key: string, action: string, fingerprint: string): Promise<AuthenticatedDeliveryGrantView | null> {
@@ -762,8 +812,17 @@ async function replay(env: Env, principal: StaffPrincipal, key: string, action: 
 async function insertGrant(env: Env, principal: StaffPrincipal, context: BindingContext,
   input: { logicalGrantId: string; version: number; audienceType: AuthenticatedGrantAudienceType;
     audiencePublicId: string; reasonCode: string; expiresAt: string | null; action: "grant.create" | "grant.restore";
-    auditAction: "grant.created" | "grant.restored"; idempotencyKey: string; fingerprint: string;review?:ExplicitPrimaryReview;restoreFrom?:{id:string;version:number} },
+    auditAction: "grant.created" | "grant.restored"; idempotencyKey: string; fingerprint: string;review?:ExplicitPrimaryReview;restoreFrom?:{id:string;version:number};
+    objectPath?:string|null },
 ): Promise<AuthenticatedDeliveryGrantView> {
+  const objectPath=input.objectPath??null;
+  if(objectPath!==null){
+    await requireLiveFile(env,context.prefix+validObjectPath(objectPath));
+    const live=await deliveryDb(env).prepare(`SELECT count(*) n FROM portal_v2_authenticated_delivery_grants
+      WHERE folder_binding_id=? AND object_path IS NOT NULL AND status='active' AND revoked_at IS NULL
+        AND (expires_at IS NULL OR datetime(expires_at)>datetime('now'))`).bind(context.id).first<number>('n');
+    if((live??0)>=FILE_GRANTS_PER_BINDING)throw new HTTPException(409,{message:'This folder has too many shared files; share the folder instead'});
+  }
   const selected = input.review?.selected??await audience(env, context, input.audienceType, input.audiencePublicId);
   const selectedRecipients = input.review?.recipients??await recipients(env, context, input.audienceType, input.audiencePublicId);
   const id = crypto.randomUUID();
@@ -785,10 +844,10 @@ async function insertGrant(env: Env, principal: StaffPrincipal, context: Binding
       .bind(input.restoreFrom.id)]:[]),
     db.prepare(`INSERT INTO portal_v2_authenticated_delivery_grants
       (id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,
-       audience_type,audience_public_id,audience_source_version,reason_code,expires_at,created_by_staff_id${terms?',access_terms_id':''})
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?${terms?',?':''})`).bind(id, input.logicalGrantId, input.version, context.workspaceId,
+       audience_type,audience_public_id,audience_source_version,reason_code,expires_at,created_by_staff_id,object_path${terms?',access_terms_id':''})
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?${terms?',?':''})`).bind(id, input.logicalGrantId, input.version, context.workspaceId,
       context.id, context.sourceVersion, input.audienceType, input.audiencePublicId, selected.sourceVersion,
-      input.reasonCode, input.expiresAt, principal.id,...(terms?[terms.id]:[])),
+      input.reasonCode, input.expiresAt, principal.id, objectPath,...(terms?[terms.id]:[])),
     ...selectedRecipients.map(recipient => db.prepare(`INSERT INTO portal_v2_authenticated_delivery_grant_recipients
       (grant_id,workspace_id,principal_public_id,identity_id,principal_source_version) VALUES (?,?,?,?,?)`)
       .bind(id, context.workspaceId, recipient.principalPublicId, recipient.identityId, recipient.sourceVersion)),
@@ -801,7 +860,8 @@ async function insertGrant(env: Env, principal: StaffPrincipal, context: Binding
        VALUES (?,?,?,?,?,?,?,?)`).bind(auditId, input.logicalGrantId, id, input.version,
       context.workspaceId, input.auditAction, principal.id, JSON.stringify({ folderBindingId: context.id,
         audienceType: input.audienceType, audiencePublicId: input.audiencePublicId,
-         recipientCount: selectedRecipients.length, reasonCode: input.reasonCode,...(terms?{accessTerms:input.review!.terms,accessTermsId:terms.id}:{} ) })),
+         recipientCount: selectedRecipients.length, reasonCode: input.reasonCode,...(objectPath!==null?{objectPath}:{}),
+         ...(terms?{accessTerms:input.review!.terms,accessTermsId:terms.id}:{} ) })),
     ...(historyReady?[projectAccessGrantEvent(db,{grantId:id,eventKind:input.auditAction==='grant.restored'?'grant_restored':'grant_created',
       producerEventKey:`authenticated-grant-audit:${auditId}`,actor:{type:'staff',id:principal.id},requiredGrantAuditId:auditId})]:[]),
   ]);
@@ -852,7 +912,7 @@ export async function createAuthenticatedDeliveryGrant(env: Env, principal: Staf
     return { grant: await insertGrant(env, principal, context, { logicalGrantId, version: 1,
       audienceType: input.audienceType, audiencePublicId: input.audiencePublicId,
       reasonCode: input.reasonCode, expiresAt, action: "grant.create", auditAction: "grant.created",
-      idempotencyKey, fingerprint,review }), replayed: false };
+      idempotencyKey, fingerprint,review,objectPath:normalized.objectPath }), replayed: false };
   } catch (error) {
     if(review&&error instanceof HTTPException)throw error;
     if(review&&(await explicitPrimaryReview(env,principal,context,normalized)).preview.contextVersion!==input.expectedContextVersion)
@@ -950,20 +1010,21 @@ export async function restoreAuthenticatedDeliveryGrant(env: Env, principal: Sta
     throw new HTTPException(400, { message: "Grant restoration request is invalid" });
   const db = deliveryDb(env);
   const ready=await projectAccessTermsReady(db);
-  const latest = await db.prepare(`SELECT id,folder_binding_id,audience_type,audience_public_id,status,
+  const latest = await db.prepare(`SELECT id,folder_binding_id,audience_type,audience_public_id,status,object_path,
       ${ready?'access_terms_id':'NULL access_terms_id'},
       CASE WHEN status='active' AND expires_at IS NOT NULL AND datetime(expires_at)<=datetime('now') THEN 1 ELSE 0 END is_elapsed
     FROM portal_v2_authenticated_delivery_grants WHERE logical_grant_id=? AND grant_version=?
       ORDER BY grant_version DESC LIMIT 1`)
     .bind(logicalGrantId, expectedVersion).first<{ id: string; folder_binding_id: string;
       audience_type: AuthenticatedGrantAudienceType; audience_public_id: string;
-      status: "active" | "revoked" | "expired"; is_elapsed: number;access_terms_id:string|null }>();
+      status: "active" | "revoked" | "expired"; is_elapsed: number;access_terms_id:string|null;object_path:string|null }>();
   if (!latest) throw new HTTPException(409, { message: "Grant changed; refresh and try again" });
   const context = await bindingContext(env, latest.folder_binding_id);
   await requirePermission(env, principal, "delivery.share.create", { divisionId: context.divisionId }, true);
   if(latest.access_terms_id&&!options?.accessTerms)throw new HTTPException(409,{message:'Review new project access terms before restoring this grant'});
   const operation=grantOperation({folderBindingId:context.id,audienceType:latest.audience_type,audiencePublicId:latest.audience_public_id,
-    reasonCode,expiresAt:expiresAtValue,...(options?.accessTerms?{accessTerms:options.accessTerms}:{} )});
+    reasonCode,expiresAt:expiresAtValue,...(options?.accessTerms?{accessTerms:options.accessTerms}:{} ),
+    ...(latest.object_path!==null?{objectPath:latest.object_path}:{})});
   const expiresAt=operation.expiresAt??null;
   if(options?.accessTerms)await primaryOpsProof(env,principal,context);
   const fingerprint = await hash(JSON.stringify({ logicalGrantId, expectedVersion, reasonCode, expiresAt,...(operation.accessTerms?{accessTerms:operation.accessTerms}:{} ) }));
@@ -989,7 +1050,7 @@ export async function restoreAuthenticatedDeliveryGrant(env: Env, principal: Sta
     return { grant: await insertGrant(env, principal, context, { logicalGrantId,
       version: expectedVersion + 1, audienceType: latest.audience_type,
       audiencePublicId: latest.audience_public_id, reasonCode, expiresAt,
-      action: "grant.restore", auditAction: "grant.restored", idempotencyKey, fingerprint,review,
+      action: "grant.restore", auditAction: "grant.restored", idempotencyKey, fingerprint,review,objectPath:latest.object_path,
       ...(review?{restoreFrom:{id:latest.id,version:expectedVersion}}:{}) }), replayed: false };
   } catch (error) {
     if(review&&error instanceof HTTPException)throw error;
