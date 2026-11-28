@@ -76,6 +76,54 @@ test('stored GCP review requires explicit units and a distinct confirmation with
 });
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+test('Main review6: entry created during compact hydration must receive marker points',async()=>{
+ const f=storedFixture(),gate=deferred();loadMarkerHandlers(f);
+ f.state.taskPage=null;delete f.state.taskDetails.task;
+ Object.assign(f.context,{projectDataGeneration:0,folderCache:new Map(),CSS:{escape:s=>s},document:{querySelector:()=>null}});
+ vm.runInContext(source.slice(source.indexOf('const taskDetailRefreshes='),source.indexOf('function releaseGcpImage(')),f.context);
+ let reads=0;
+ f.context.api=async url=>{
+  if(url==='/api/v1/tasks/task')return {task:f.task};
+  if(url.includes('/gcp-sources'))return {sources:[],nextCursor:null};
+  if(url.endsWith('/gcp-sets'))return {sets:[{id:'A',datasetId:'dataset'}]};
+  if(url.endsWith('/A')){reads++;return gate.promise;}
+  return {attempts:[],correspondences:[],images:[]};
+ };
+ const pending=f.context.refreshTaskDetails('task');await tick();assert.equal(reads,1);
+ assert.equal(f.context.gcpWorkspace('task').setId,'A');
+ f.state.taskPage='gcp';f.context.hydrateExpandedTask();await tick();
+ gate.resolve({set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]});await pending;await tick();
+ assert.equal(f.state.taskDetails.task.gcp.points?.length||0,1,'entering cached GCP detail must not orphan its sole marker read');
+});
+test('Main review6: ordinary stored selection must not repaint over newer units review',async()=>{
+ for(const reject of [false,true]){
+ const f=await readyStoredFixture(),gate=deferred();loadMarkerHandlers(f);let reads=0,renders=0;
+ f.context.render=()=>{renders++;};
+ f.entry.rows=[{fileId:'imported',importedSetId:'A'},{fileId:'unitless',errorCode:'gcp_units_required'}];
+ f.entry.sets=[{id:'A',datasetId:'dataset'}];f.state.taskDetails.task.gcp.sets=[{id:'A',datasetId:'dataset'}];
+ f.context.api=async url=>{if(url.endsWith('/A')){reads++;return gate.promise;}return {correspondences:[],images:[]};};
+ const pending=f.context.selectStoredGcpSet(f.entry,'imported');await tick();assert.equal(reads,1);
+ await f.context.reviewStoredGcpSource(f.entry,'unitless');f.entry.linearUnit='ftUS';const before=renders;
+ if(reject)gate.reject(Error('selection failed'));else gate.resolve({set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]});await pending;
+ assert.equal(renders,before,'ordinary selection completion must preserve newer mounted source/manual controls');
+ if(!reject)assert.equal(f.state.taskDetails.task.gcp.points[0].id,'a','valid read survives a newer review');
+ }
+});
+test('Main review6: unchanged-grant same-session renewal must not reconstruct GCP controls',async()=>{
+ const f=await readyStoredFixture();let paints=0,renders=0,invalidations=0,html=f.region.innerHTML;
+ Object.defineProperty(f.region,'innerHTML',{get:()=>html,set:v=>{html=v;paints++;}});
+ Object.assign(f.context,{queueMicrotask,folderAuthorizationGeneration:0,openProjectIds:()=>['project'],invalidateFolderAuthorization(){invalidations++;},rememberWorkspaceSession(){},invalidatePublicationAuthority(){},render:()=>{renders++;}});
+ vm.runInContext(source.slice(source.indexOf('function repaintFolderAuthorization('),source.indexOf('async function mutateFolder(')),f.context);
+ const callback=source.match(/onSession:(value=>\{[^\n]+?\}),onExpired:/)[1];
+ vm.runInContext('globalThis.renewSameSession='+callback,f.context);
+ f.context.renewSameSession({session:{...f.state.adminSession,permissions:[...f.state.adminSession.permissions].reverse()}});await tick();
+ assert.deepEqual({paints,renders},{paints:0,renders:0},'unchanged authority renewal must preserve mounted controls and FileList');
+ assert.equal(invalidations,1,'folder request authority is still invalidated');
+ for(const change of [{permissions:['viewer.gcp.read']},{displayUnits:'metric'},{id:'replacement'},{subject:'replacement'}]){
+  const before=renders;f.context.renewSameSession({session:{...f.state.adminSession,...change}});await tick();
+  assert.ok(renders>before,'changed permissions, display or receipt scope must repaint');
+ }
+});
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 async function readyStoredFixture() { const f = storedFixture(); f.context.hydrateExpandedTask(); await tick(); f.entry = vm.runInContext('storedGcpEntry', f.context); return f; }
 function reviewed(f) { f.entry.sourceId = 'opaque/id'; f.entry.review = { scope: f.context.storedGcpReceiptScope(), body: { fileId: 'opaque/id' }, preview: { confirmationToken: 'token' } }; }

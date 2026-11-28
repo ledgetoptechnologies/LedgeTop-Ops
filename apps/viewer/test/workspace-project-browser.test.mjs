@@ -460,6 +460,9 @@ function startFixtureServer() {
         if (url.pathname === '/api/v1/tasks/task-johnson' && runtime.taskDetailResponseGate) {
           await runtime.taskDetailResponseGate;
         }
+        if(runtime.gcpMarkerResponseGate&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){
+          const gate=runtime.gcpMarkerResponseGate;runtime.gcpMarkerResponseGate=null;await gate;
+        }
         if (manualFixture && request.method !== 'GET') console.log(`Synthetic mutation: ${request.method} ${url.pathname}`);
         if(runtime.gcpBackend&&/\/(?:gcp-sources|gcp-sets|gcp-points|gcp-correspondences|gcp-images|gcp-checkpoints)(?:\/|$)/.test(url.pathname)){
           if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
@@ -1315,10 +1318,11 @@ test('GCP stored sources native DOM: retired receipt stays private in replacemen
   assert.equal(await client.evaluate('window.__receipt.writes'),1);
 }));
 
-for (const kind of ['initial', 'recovery', 'image']) for (const reject of [false, true]) {
+for (const kind of ['initial', 'recovery', 'image', 'selection', 'renewal']) for (const reject of (kind==='renewal'?[false]:[false, true])) {
 test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'success'} preserves fresh review and manual file`, {timeout:120000}, async t => withTreeBrowser(t, {name:`gcp-native-${kind}-${reject}`}, async ({client,origin}) => {
   t.diagnostic('Isolated Chromium real-DOM/native-input regression with shipped handlers, not a compiled-app test.');
   const source = readFileSync(path.join(root, 'workspace-projects.js'), 'utf8');
+  const renewal = source.slice(source.indexOf('function repaintFolderAuthorization('),source.indexOf('async function mutateFolder('))+'\nconst renewSameSession='+source.match(/onSession:(value=>\{[^\n]+?\}),onExpired:/)[1]+';';
   const shipped = [source.match(/^const esc=.+$/m)[0], source.match(/^const button=.+$/m)[0], source.match(/^function gcpWorkspace\(.+$/m)[0], source.slice(source.indexOf('// Stored GCP sources:'), source.indexOf('// End stored GCP sources')), source.match(/^function releaseGcpImage\(.+$/m)[0], source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage('))].join('\n');
   await client.command('Page.navigate', {url:`${origin}/worker-native-dom-harness`});
   await waitFor(client, `location.pathname==='/worker-native-dom-harness'&&document.readyState==='complete'`, 'DOM harness missing');
@@ -1327,6 +1331,7 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     const content=document.querySelector('main'),workspaceAuthorizationClearing=false,DEFAULT_GCP_SEARCH_MODE='radius',DEFAULT_GCP_RADIUS_M=15.24;
     const state={section:'dashboard',taskPage:'gcp',selectedProjectId:'project',expandedTaskId:'task',token:'synthetic',adminSession:{id:'session',subject:'synthetic',permissions:['viewer.gcp.read','viewer.gcp.write']},projects:[{id:'project',status:'active'}],tasks:[{id:'task',projectId:'project',datasetId:'dataset',status:'draft'}],datasets:[{id:'dataset',projectId:'project',status:'finalized'}],taskDetails:{task:{gcp:{sets:[{id:'A',datasetId:'dataset'}]}}},gcpWorkspaces:{}};
     const can=permission=>state.adminSession.permissions.includes(permission),dialogs={confirm:async()=>true},toast=()=>{};
+    let folderAuthorizationGeneration=0;const openProjectIds=()=>['project'],invalidateFolderAuthorization=()=>{},rememberWorkspaceSession=()=>{},invalidatePublicationAuthority=()=>{};
     let release,fail,heldRead=false,settled=false,writes=0;const held=new Promise((resolve,reject)=>{release=resolve;fail=reject;});
     window.__unhandled=[];window.addEventListener('unhandledrejection',event=>window.__unhandled.push(String(event.reason)));
     const revoked=[];URL.revokeObjectURL=url=>revoked.push(url);
@@ -1338,12 +1343,18 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     };
     ${shipped}
     // Real DOM reconstruction, not a no-op render stub. A broad settlement paint
+    ${renewal}
     // therefore destroys focus and the selected FileList, just as the app does.
     function render(){content.innerHTML='<section data-stored-gcp-sources></section><form class="gcp-import-form"><input type="file"></form><div class="gcp-image-column"><div class="empty-state">'+(gcpWorkspace('task').imageLoading?'Loading the private source image…':'Select a suggested image to mark.')+'</div></div>';paintStoredGcpSources();}
     render();syncStoredGcpEntry();
     const realRetry=retryStoredGcpRead;retryStoredGcpRead=(...args)=>realRetry(...args).finally(()=>{settled=true;});
     window.__dom={get settled(){return settled;},get writes(){return writes;},get revoked(){return revoked;},get loading(){return gcpWorkspace('task').imageLoading;},start:async()=>{
-      if(${JSON.stringify(kind)}==='initial'){
+      if(${JSON.stringify(kind)}==='selection'){
+        storedGcpEntry.rows.push({fileId:'imported',importedSetId:'A'});storedGcpEntry.sets=[{id:'A',datasetId:'dataset'}];heldRead=true;
+        void selectStoredGcpSet(storedGcpEntry,'imported').finally(()=>{settled=true;});
+      }else if(${JSON.stringify(kind)}==='renewal'){
+        // Renew only after native unit and file controls have been filled.
+      }else if(${JSON.stringify(kind)}==='initial'){
         storedGcpEntry.sourceId='unitless';storedGcpEntry.review={scope:storedGcpReceiptScope(),body:{fileId:'unitless'},preview:{confirmationToken:'token'}};
         heldRead=true;
         void confirmStoredGcpSource(storedGcpEntry).finally(()=>{settled=true;});
@@ -1355,7 +1366,7 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
         gcpWorkspace('task').pointId='a';openGcpImage('task','old').finally(()=>{settled=true;});
         state.adminSession={...state.adminSession,id:'replacement'};syncStoredGcpEntry();
       }
-    },release:()=>${reject ? "fail(Error('retired failure'))" : kind === 'image' ? "release('blob:retired')" : "release({set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]})"}};
+    },release:()=>${kind==='renewal'?"{renewSameSession({session:{...state.adminSession}});queueMicrotask(()=>{settled=true;});}":reject ? "fail(Error('retired failure'))" : kind === 'image' ? "release('blob:retired')" : "release({set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]})"}};
   })()`);
   await waitFor(client, `Boolean(document.querySelector('[data-action="stored-gcp-review"]'))`, 'source not ready');
   await client.evaluate('window.__dom.start()');
@@ -1372,6 +1383,7 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
   assert.deepEqual(await client.evaluate('window.__nativeUnit'),{trusted:true,value:'ftUS'});
   await client.evaluate('window.__dom.release()'); await waitFor(client, 'window.__dom.settled', 'retired request did not settle');
   assert.equal(await client.evaluate('document.activeElement===window.__unitControl'),true,'retired settlement preserves native focus');
+  assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select')===window.__unitControl`),true,'mounted native unit control survives');
   assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').value`),'ftUS');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-import-form input')===window.__manualFile&&window.__manualFile.files.length===1`),true,'selected manual file survives');
   assert.equal(await client.evaluate('window.__manualFile.files===window.__manualFiles'),true,'actual FileList identity survives');
@@ -1464,6 +1476,7 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length,readsBeforeRetry+1,'read action retries actual marker endpoint');
   await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
   await chooseUnits();
+  await client.evaluate(`window.__beforeFreshRead=document.querySelector('.gcp-marker-workspace')`);
   await click('[data-action="stored-gcp-confirm"]');
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Import acknowledged')",'fresh-key reuse not acknowledged');
   assert.equal(writes().length,3);assert.notEqual(writes()[2].idempotencyKey,writes()[1].idempotencyKey);
@@ -1471,6 +1484,7 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gcp.set_imported'").get().n,1);
   const points=JSON.parse(reused.body).points;assert.deepEqual(Object.fromEntries(points.map(p=>[p.externalId,p.role])),{CHECK:'checkpoint',CTRL:'control'});
   const control=points.find(p=>p.role==='control');
+  await waitFor(client,`Boolean(document.querySelector('.gcp-marker-workspace'))&&document.querySelector('.gcp-marker-workspace')!==window.__beforeFreshRead`,'latest target read must apply replacement marker DOM, not reuse old same-ID controls');
   // The import receipt can precede marker rendering; wait for the exact set and control.
   await waitFor(client,'(()=>{const point=document.querySelector(".gcp-point-select"),set=document.querySelector(".gcp-set-select");return Boolean(point&&set&&set.value==='+JSON.stringify(set.id)+'&&Array.from(point.options).some(option=>option.value==='+JSON.stringify(control.id)+'));})()','acknowledged import must settle into exact marker set and control');
   await client.evaluate(`(()=>{const select=document.querySelector('.gcp-point-select');select.value=${JSON.stringify(control.id)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
@@ -1518,6 +1532,37 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   await pressKey(client,'Escape');await waitFor(client,"!document.querySelector('dialog[open]')",'decline set dialog');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-set-select').value`),actualSet,'declined native set selection restored');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtySetImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='31'`),true);
+}));
+}
+
+for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true}]){
+test(`GCP stored sources ${viewport.name}: compiled entry replaces incomplete hydration marker owner`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-hydration-${viewport.name}`,storedSources:true},async({client,runtime,origin})=>{
+  const response=await fetch(`${origin}/api/v1/datasets/dataset-johnson/gcp-sets/import`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify({displayName:'Hydration control',format:'generic-csv-v1',fileName:'hydration.csv',content:'point_id,label,latitude,longitude,elevation_m,role\nHYDRATE,Hydration control,44.5,-89.5,250,control\n'})});
+  assert.equal(response.status,201);const imported=await response.json();
+  const target=`/api/v1/gcp-sets/${imported.set.id}`;
+  let release;runtime.gcpMarkerResponseGate=new Promise(resolve=>{release=resolve;});
+  try{
+    await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=settings`});
+    await until(()=>runtime.requests.some(r=>r.path===target),'non-GCP hydration must start its marker read');
+    assert.equal(runtime.gcpReplies.filter(r=>r.path===target).length,0,'old hydration marker response is still held');
+    const gcp='[data-action="task-gcp"]';
+    await waitFor(client,`Boolean(document.querySelector('${gcp}'))`,'GCP navigation missing');
+    if(viewport.mobile)await storedSourceNativeTouch(client,gcp);
+    else{await client.evaluate(`document.querySelector('${gcp}').focus()`);await pressKey(client,'Enter');}
+    await waitFor(client,`document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')`,'new GCP source entry must mount while old marker read is held');
+    // Chromium may serialize same-URL GETs while the first awaits headers.
+    // Match the original reproduction: enter first, then release the old read.
+    release();
+    await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}&&Array.from(document.querySelector('.gcp-point-select')?.options||[]).some(option=>option.value===${JSON.stringify(imported.points[0].id)})`,'new GCP entry must apply replacement markers after old read settles');
+    assert.equal(runtime.requests.filter(r=>r.path===target).length,2,'incomplete cached detail has one replacement read');
+    assert.equal(runtime.gcpReplies.filter(r=>r.path===target).length,2,'both old and replacement target reads completed before exact new-entry DOM acceptance');
+    assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,1,'entry owns one source discovery');
+    await client.evaluate(`document.querySelector('[data-action="task-settings"]').focus()`);await pressKey(client,'Enter');
+    await waitFor(client,`new URL(location.href).searchParams.get('panel')==='settings'`,'leave GCP');
+    await client.evaluate('history.back()');
+    await waitFor(client,`new URL(location.href).searchParams.get('panel')==='gcp'&&document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}&&Array.from(document.querySelector('.gcp-point-select')?.options||[]).some(option=>option.value===${JSON.stringify(imported.points[0].id)})`,'Back must restore cached complete exact markers');
+    await until(()=>runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length===2,'Back creates exactly one new source entry');
+  }catch(error){t.diagnostic(JSON.stringify({imported,requests:runtime.requests.filter(r=>/gcp/.test(r.path)),replies:runtime.gcpReplies,dom:await client.evaluate(`document.querySelector('.task-workspace-page')?.textContent`)}));throw error;}finally{release();}
 }));
 }
 
