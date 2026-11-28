@@ -240,6 +240,31 @@ for (const [name, sources, expected] of [
   }
 });
 
+for (const [cs, verticalDatum] of [
+  ['WGS84 + NGVD29 (m)'],
+  ['WGS84 + NGVD29 height (m)'],
+  ['WGS84', 'NGVD29'],
+]) test(`attempt refuses ${verticalDatum ?? cs} without writing solve or checkpoint state`, t => {
+  const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
+  const content = EMLID.replaceAll(CS, cs);
+  const set = importEmlid(c, dataset.id, content, { linearUnit: 'm', verticalDatum });
+  assert.deepEqual(set.provenance, {
+    adapter: 'emlid-all-columns-v1', coordinateSystem: cs, verticalDatum: verticalDatum ?? cs,
+    linearUnit: 'm', elevationSource: 'Elevation', geographicCrossCheck: 'Latitude/Longitude/Ellipsoidal height',
+  });
+  const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
+  const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
+  for (const role of ['control', 'checkpoint']) {
+    const point = set.points.find(row => row.role === role);
+    c.gcp.createCorrespondence({ taskId: task.id, pointId: point.id, imageFileId: 'img0', pixelX: 5, pixelY: 6 });
+  }
+  const taskBefore = c.processing.getTask(task.id);
+  assert.throws(() => c.processing.createAttempt({ taskId: task.id, providerId: provider.id }), { code: 'gcp_unsupported_frame' });
+  for (const suffix of ['attempts', 'jobs', 'attempt_gcp_snapshots', 'attempt_gcp_checkpoints'])
+    assert.equal(c.database.prepare(`SELECT COUNT(*) n FROM processing_${suffix}`).get().n, 0, suffix);
+  assert.deepEqual(c.processing.getTask(task.id), taskBefore);
+});
+
 for (const [role, otherPhoto] of [['control', 'another.jpg'], ['checkpoint', 'flight-b/a.jpg']]) {
   test(`foreign marked ${role} blocks override and retry (${otherPhoto}) before attempt effects`, t => {
     const c = fixture(t), {project, dataset} = datasetWithPhotos(c, ['flight-a/a.jpg']);

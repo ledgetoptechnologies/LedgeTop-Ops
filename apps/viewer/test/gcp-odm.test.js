@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { odmGcpList, gcpOutputFrame } = require('../server/gcpOdm');
+const { parseGcpInterchange } = require('../server/gcpImport');
 
 test('canonical WGS84 correspondences serialize in ODM documented coordinate and pixel order', () => {
   assert.equal(odmGcpList([{
@@ -66,4 +67,45 @@ test('a recognized geographic label with an unsupported compound height stays ho
   const compound = emlid('NAD83(2011) + NGVD29 height (m)');
   assert.throws(() => odmGcpList([compound]), { code: 'gcp_unsupported_frame' });
   assert.deepEqual(gcpOutputFrame(compound), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
+});
+
+function parsedEmlidRow(coordinateSystem, verticalDatum) {
+  const format = 'emlid-all-columns-v1';
+  const content = `Name,Easting,Northing,Elevation,Latitude,Longitude,Ellipsoidal height,CS name\nA,1000,2000,271.25,43.25,-88.75,300,${coordinateSystem}\n`;
+  const { points: [point], provenance } = parseGcpInterchange({ format, content, declarations: { linearUnit: 'm', verticalDatum } });
+  assert.deepEqual([provenance.coordinateSystem, provenance.verticalDatum, provenance.linearUnit, provenance.elevationSource],
+    [coordinateSystem, verticalDatum ?? coordinateSystem, 'm', 'Elevation']);
+  return { ...row, ...point, ...provenance, sourceFormat: format };
+}
+
+for (const [cs, verticalDatum] of [
+  ['WGS84 + NGVD29 (m)'],
+  ['WGS84 + NGVD29 height (m)'],
+  ['WGS84 + NGVD29 (m)', 'NAVD88'],
+  ['WGS84', 'NGVD29'],
+  ['WGS84 + NAVD88(GEOID12) (m)'],
+]) test(`solve refuses explicit height metadata: ${cs} / ${verticalDatum ?? 'copied CS'}`, () => {
+  const point = parsedEmlidRow(cs, verticalDatum);
+  assert.throws(() => odmGcpList([point]), { code: 'gcp_unsupported_frame' });
+});
+
+test('supported height identities stay distinct and preserve exact ODM bytes', () => {
+  const names = ['NAVD88', 'NAVD88(GEOID18)', 'EGM96', 'EGM2008'];
+  const points = names.map(name => parsedEmlidRow(`WGS84 + ${name} height (m)`));
+  for (const [index, point] of points.entries()) {
+    assert.equal(odmGcpList([point]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+    for (const other of points.slice(index + 1))
+      assert.throws(() => odmGcpList([{ ...point, setId: 'a' }, { ...other, setId: 'b' }]), { code: 'gcp_incompatible_frames' });
+  }
+  const county = parsedEmlidRow('NAD83(2011) / WISCRS Dane (m) + NAVD88(GEOID18) height (m)');
+  assert.equal(odmGcpList([county]), 'EPSG:6318\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+});
+
+test('horizontal preview and genuine single-source fallbacks remain unchanged', () => {
+  assert.deepEqual(gcpOutputFrame(parsedEmlidRow('WGS84 + NGVD29 height (m)')),
+    { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
+  for (const cs of ['WGS84 + NGVD29 (m)', 'Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
+    assert.deepEqual(gcpOutputFrame(parsedEmlidRow(cs)), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });
+  for (const cs of ['Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
+    assert.equal(odmGcpList([parsedEmlidRow(cs)]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
 });

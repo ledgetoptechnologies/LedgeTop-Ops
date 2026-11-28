@@ -18,6 +18,7 @@ const heightLabel = value => String(value ?? '').trim().toUpperCase()
   .replace(/\s*\((?:M|FTUS)\)$/, '').replace(/\s+HEIGHT$/, '').trim();
 const heightIdentity = label => /^(?:NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)$/.test(label) ? label : null;
 const compoundHeight = /^([^+]+?)\s*\+\s*([^+]+\s+height(?:\s+\([^()]+\))?)$/i;
+const heightFamily = /^(?:NGVD29|NAVD88|EGM96|EGM2008)(?:$|\s*\()/;
 const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
 
 function gcpOutputFrame({ sourceFormat, coordinateSystem }) {
@@ -67,7 +68,9 @@ function buildOdmGcpInput(rows) {
       const explicit = heightIdentity(suffix);
       // The generic parser and older repository imports used literal placeholders.
       const independent = ['DECLARED BY SOURCE', 'UNSPECIFIED'].includes(separate) ? '' : separate;
-      if (!frame.outputCrs || (compound && !explicit) ||
+      // A known height family in the CS suffix is explicit for solve admission
+      // even without the word "height". Leave horizontal preview unchanged.
+      if (!frame.outputCrs || ((compound || heightFamily.test(suffix)) && !explicit) ||
           (frame.frameStatus === 'declared' && independent && !heightIdentity(independent)) ||
           (explicit && independent && independent !== suffix))
         throw Object.assign(new Error('An included control declares an unsupported or contradictory frame.'), { code: 'gcp_unsupported_frame' });
