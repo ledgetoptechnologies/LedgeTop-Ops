@@ -246,6 +246,10 @@ test('route parsing and validation reject invalid panels, cross-project tasks an
 
 test('direct task page hydration renders loading before asynchronous details, once only',()=>{
   const f=fixture();delete f.state.taskDetails.task;
+  // Count requests admitted by the shipped reader, not attempted hook calls.
+  // Hold transport so repeated hydration exercises its real in-flight owner.
+  f.context.api=path=>{if(path==='/api/v1/tasks/task')f.events.push(['hydrate','task']);return new Promise(()=>{});};
+  vm.runInContext(sourceBetween('const taskDetailRefreshes=', '\nfunction releaseGcpImage('),f.context);
   f.context.taskAction('task-gcp','task');
   assert.match(f.content.innerHTML,/Loading authoritative task details/);assert.doesNotMatch(f.content.innerHTML,/gcp-import-form/);
   assert.equal(f.events.filter(event=>event[0]==='hydrate').length,1);

@@ -1565,7 +1565,8 @@ for(const pollFirst of [true,false])test(`GCP stored sources compiled quiet poll
     assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-id="A-only-image"]'))`),false,'pending B cannot expose A actions');
     await waitFor(client,'window.__polls.size>0','real task quiet poll timer exists');
     const taskReads=runtime.requests.filter(r=>r.path==='/api/v1/tasks/task-johnson').length;
-    await client.evaluate('Array.from(window.__polls.values()).at(-1)()');
+    // CDP awaits returned promises; dispatch without awaiting our held reply.
+    await client.evaluate('void Array.from(window.__polls.values()).at(-1)()');
     await until(()=>runtime.requests.filter(r=>r.path==='/api/v1/tasks/task-johnson').length===taskReads+1,'real quiet refresh starts');
     if(pollFirst){releasePoll();await until(()=>runtime.taskDetailReplies===replies+1,'quiet detail response settles');}
     releaseMarker();
