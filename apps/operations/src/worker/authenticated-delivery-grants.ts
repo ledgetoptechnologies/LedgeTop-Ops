@@ -752,6 +752,9 @@ export async function listAuthenticatedDeliveryGrants(
       AND entity.entity_type=grant_record.audience_type AND entity.public_id=grant_record.audience_public_id
     LEFT JOIN portal_v2_authenticated_delivery_grant_recipients recipient ON recipient.grant_id=grant_record.id
     WHERE grant_record.folder_binding_id=?
+      -- Only live file grants (at most FILE_GRANTS_PER_BINDING); ended ones would otherwise fill the 100-row limit.
+      AND (grant_record.object_path IS NULL OR (grant_record.status='active' AND grant_record.revoked_at IS NULL
+        AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))))
     GROUP BY grant_record.id
     ORDER BY grant_record.updated_at DESC,grant_record.id DESC LIMIT 101`)
     .bind(folderBindingId).all<GrantTermsRow & {

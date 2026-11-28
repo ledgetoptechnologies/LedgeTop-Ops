@@ -114,12 +114,15 @@ describe('Ops single-file client grants',()=>{
   await db.batch(Array.from({length:FILE_GRANTS_PER_BINDING-live},(_,i)=>db.prepare(`INSERT INTO portal_v2_authenticated_delivery_grants(id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,audience_type,audience_public_id,audience_source_version,reason_code,created_by_staff_id,object_path) ${template}`).bind(`cap-${i}`,`cap-${i}`,`cap/${i}.pdf`)));
   expect(await status(create('p/b.pdf','file-grant-over-cap'))).toBe(409);
   await db.batch(Array.from({length:FILE_GRANTS_PER_BINDING-live},(_,i)=>db.prepare("UPDATE portal_v2_authenticated_delivery_grants SET status='revoked',revoked_at=datetime('now'),revoked_by_staff_id='test',revoke_reason_code='test' WHERE id=?").bind(`cap-${i}`)));
+  expect((await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants.map(grant=>grant.objectPath).filter(Boolean)).toEqual(['p/a.pdf']);
  },120_000);
 
  it('revokes and restores the same file, and keeps folder grants separate',async()=>{
   const listed=(await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants.find(grant=>grant.objectPath==='p/a.pdf'&&grant.status==='active')!;
   await revokeAuthenticatedDeliveryGrant(opsEnv,staff,listed.grantId,listed.version,'test_cleanup','file-grant-revoke');
   expect(await deliveries()).toEqual([]);
+  // Ended file grants leave the folder's access list, so they can't fill its row limit.
+  expect((await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants.filter(grant=>grant.objectPath!==null)).toEqual([]);
   const restored=await restoreAuthenticatedDeliveryGrant(opsEnv,staff,listed.grantId,listed.version,'client_delivery_access',null,'file-grant-restore');
   expect(restored.grant.objectPath).toBe('p/a.pdf');
   expect((await deliveries()).map(item=>item.displayName)).toEqual(['a.pdf']);

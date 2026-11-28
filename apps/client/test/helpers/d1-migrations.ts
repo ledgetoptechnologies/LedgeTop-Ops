@@ -15,8 +15,17 @@ export function splitD1MigrationStatements(sql: string): string[] {
 export async function applyFileGrantScope(db: D1Database): Promise<void> {
   const column = await db.prepare("SELECT 1 FROM pragma_table_info('portal_v2_authenticated_delivery_grants') WHERE name='object_path'").first();
   const view = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='portal_v2_folder_delivery_grants'").first();
-  if (column && view) return;
-  if (column || view) throw new Error("fixture has a partial 0244 file grant scope");
-  const sql = readFileSync(new URL("../../migrations/0244_file_grant_scope.sql", import.meta.url), "utf8");
-  await db.batch(splitD1MigrationStatements(sql).map(statement => db.prepare(statement)));
+  if (column || view) {
+    if (!column || !view) throw new Error("fixture has a partial 0244 file grant scope");
+  } else {
+    const sql = readFileSync(new URL("../../migrations/0244_file_grant_scope.sql", import.meta.url), "utf8");
+    await db.batch(splitD1MigrationStatements(sql).map(statement => db.prepare(statement)));
+  }
+  // 0245 opens file grants (drops 0244's closed insert trigger), as production does after it.
+  const closed = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='portal_v2_authenticated_delivery_grants_file_scope_closed'").first();
+  if (!closed) return;
+  const opened = splitD1MigrationStatements(readFileSync(new URL("../../migrations/0245_open_file_grants.sql", import.meta.url), "utf8"));
+  // Pinned fixtures older than 0164 have no access_terms_id; there only the closed trigger goes.
+  const terms = await db.prepare("SELECT 1 FROM pragma_table_info('portal_v2_authenticated_delivery_grants') WHERE name='access_terms_id'").first();
+  await db.batch((terms ? opened : opened.filter(statement => /^\s*DROP TRIGGER/i.test(statement))).map(statement => db.prepare(statement)));
 }
