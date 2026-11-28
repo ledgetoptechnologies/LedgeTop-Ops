@@ -474,6 +474,7 @@ function startFixtureServer() {
           // only the user's explicit retry can replay the original request.
           if(runtime.gcpLoseReplyOnce&&url.pathname.endsWith('/import-source')){runtime.gcpLoseReplyOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"set":');return;}
           result={status:upstream.status,type:upstream.headers.get('content-type')||'application/json',body:bytes};
+          if(runtime.gcpCandidateForPoint&&url.pathname.endsWith('/gcp-images'))result=json({images:[{id:runtime.gcpCandidateForPoint(url.searchParams.get('pointId')),relativePath:'Synthetic target image'}]});
         }else if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
           if(runtime.taskMoveResponseGate&&/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))await runtime.taskMoveResponseGate;
           const upstream=await fetch(`${runtime.folderBackend}${url.pathname}`,{method:request.method,headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':request.headers['idempotency-key']||'folder-browser-fixture-key'},...(raw?{body:raw}:{})});
@@ -495,6 +496,7 @@ function startFixtureServer() {
         result = { status: 200, body: readFileSync(absolute), type };
       }
     }
+    if(url.pathname==='/api/v1/tasks/task-johnson')runtime.taskDetailReplies=(runtime.taskDetailReplies||0)+1;
     const range = request.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
     if (result.status === 200 && range) {
       const start = Number(range[1]), end = Math.min(Number(range[2]), result.body.length - 1);
@@ -1318,12 +1320,13 @@ test('GCP stored sources native DOM: retired receipt stays private in replacemen
   assert.equal(await client.evaluate('window.__receipt.writes'),1);
 }));
 
-for (const kind of ['initial', 'recovery', 'image', 'selection', 'renewal']) for (const reject of (kind==='renewal'?[false]:[false, true])) {
+for (const kind of ['initial', 'recovery', 'image', 'selection', 'renewal', 'current-image', 'admitted']) for (const reject of (['renewal','admitted'].includes(kind)?[false]:[false, true])) {
 test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'success'} preserves fresh review and manual file`, {timeout:120000}, async t => withTreeBrowser(t, {name:`gcp-native-${kind}-${reject}`}, async ({client,origin}) => {
   t.diagnostic('Isolated Chromium real-DOM/native-input regression with shipped handlers, not a compiled-app test.');
   const source = readFileSync(path.join(root, 'workspace-projects.js'), 'utf8');
   const renewal = source.slice(source.indexOf('function repaintFolderAuthorization('),source.indexOf('async function mutateFolder('))+'\nconst renewSameSession='+source.match(/onSession:(value=>\{[^\n]+?\}),onExpired:/)[1]+';';
   const shipped = [source.match(/^const esc=.+$/m)[0], source.match(/^const button=.+$/m)[0], source.match(/^function gcpWorkspace\(.+$/m)[0], source.slice(source.indexOf('// Stored GCP sources:'), source.indexOf('// End stored GCP sources')), source.match(/^function releaseGcpImage\(.+$/m)[0], source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage('))].join('\n');
+  const panelCode=['empty','field','badge'].map(name=>source.match(new RegExp('^const '+name+'=.+$','m'))[0]).join('\n')+'\n'+source.slice(source.indexOf('function gcpImageName('),source.indexOf('function outputPanel('))+'\n'+source.slice(source.indexOf('function configureGcpImage('),source.indexOf('async function editGcpMark('));
   await client.command('Page.navigate', {url:`${origin}/worker-native-dom-harness`});
   await waitFor(client, `location.pathname==='/worker-native-dom-harness'&&document.readyState==='complete'`, 'DOM harness missing');
   await client.evaluate(`(() => {
@@ -1336,16 +1339,18 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     window.__unhandled=[];window.addEventListener('unhandledrejection',event=>window.__unhandled.push(String(event.reason)));
     const revoked=[];URL.revokeObjectURL=url=>revoked.push(url);
     const privateGcpImage=()=>held;
+    const formatGcpDistance=String,gcpRadiusLabel=()=> 'Radius',gcpRadiusValue=value=>value,MAX_GCP_RADIUS_M=1000;
+    ${panelCode}
     const api=async(url,options={})=>{
       if(url.endsWith('/import-source')){(await options.beforeDispatch())();writes++;return {set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]};}
       if(url.endsWith('/A')){if(heldRead)return held;throw Error('initial read failure');}
-      return url.includes('/gcp-sources')?{sources:[{fileId:'unitless',name:'Unitless',errorCode:'gcp_units_required'}],nextCursor:null}:{sets:[{id:'A',datasetId:'dataset'}],correspondences:[],images:[]};
+      return url.includes('/gcp-sources')?{sources:[{fileId:'unitless',name:'Unitless',errorCode:'gcp_units_required'}],nextCursor:null}:{sets:[{id:'A',datasetId:'dataset'}],correspondences:[],images:${JSON.stringify(kind)}==='admitted'?[{id:'admitted-candidate'}]:[]};
     };
     ${shipped}
     // Real DOM reconstruction, not a no-op render stub. A broad settlement paint
     ${renewal}
     // therefore destroys focus and the selected FileList, just as the app does.
-    function render(){content.innerHTML='<section data-stored-gcp-sources></section><form class="gcp-import-form"><input type="file"></form><div class="gcp-image-column"><div class="empty-state">'+(gcpWorkspace('task').imageLoading?'Loading the private source image…':'Select a suggested image to mark.')+'</div></div>';paintStoredGcpSources();}
+    function render(){content.innerHTML='<section class="task-subsection"><section data-stored-gcp-sources></section><form class="gcp-import-form"><input type="file"></form>'+(${JSON.stringify(kind)}==='admitted'?'':'<div class="gcp-image-column"><div class="empty-state">'+(gcpWorkspace('task').imageLoading?'Loading the private source image…':'Select a suggested image to mark.')+'</div></div>')+'</section>';paintStoredGcpSources();}
     render();syncStoredGcpEntry();
     const realRetry=retryStoredGcpRead;retryStoredGcpRead=(...args)=>realRetry(...args).finally(()=>{settled=true;});
     window.__dom={get settled(){return settled;},get writes(){return writes;},get revoked(){return revoked;},get loading(){return gcpWorkspace('task').imageLoading;},start:async()=>{
@@ -1354,7 +1359,7 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
         void selectStoredGcpSet(storedGcpEntry,'imported').finally(()=>{settled=true;});
       }else if(${JSON.stringify(kind)}==='renewal'){
         // Renew only after native unit and file controls have been filled.
-      }else if(${JSON.stringify(kind)}==='initial'){
+      }else if(['initial','admitted'].includes(${JSON.stringify(kind)})){
         storedGcpEntry.sourceId='unitless';storedGcpEntry.review={scope:storedGcpReceiptScope(),body:{fileId:'unitless'},preview:{confirmationToken:'token'}};
         heldRead=true;
         void confirmStoredGcpSource(storedGcpEntry).finally(()=>{settled=true;});
@@ -1364,9 +1369,9 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
 
       }else{
         gcpWorkspace('task').pointId='a';openGcpImage('task','old').finally(()=>{settled=true;});
-        state.adminSession={...state.adminSession,id:'replacement'};syncStoredGcpEntry();
+        if(${JSON.stringify(kind)}!=='current-image'){state.adminSession={...state.adminSession,id:'replacement'};syncStoredGcpEntry();}
       }
-    },release:()=>${kind==='renewal'?"{renewSameSession({session:{...state.adminSession}});queueMicrotask(()=>{settled=true;});}":reject ? "fail(Error('retired failure'))" : kind === 'image' ? "release('blob:retired')" : "release({set:{id:'A',datasetId:'dataset'},points:[{id:'a'}]})"}};
+    },release:()=>${kind==='renewal'?"{renewSameSession({session:{...state.adminSession}});queueMicrotask(()=>{settled=true;});}":reject ? "fail(Error('retired failure'))" : kind === 'image' ? "release('blob:retired')" : kind==='current-image'?"release('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22200%22 height=%22100%22%3E%3C/svg%3E')":"release({set:{id:'A',datasetId:'dataset'},points:[{id:'a',role:'checkpoint'}]})"}};
   })()`);
   await waitFor(client, `Boolean(document.querySelector('[data-action="stored-gcp-review"]'))`, 'source not ready');
   await client.evaluate('window.__dom.start()');
@@ -1388,11 +1393,21 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
   assert.equal(await client.evaluate(`document.querySelector('.gcp-import-form input')===window.__manualFile&&window.__manualFile.files.length===1`),true,'selected manual file survives');
   assert.equal(await client.evaluate('window.__manualFile.files===window.__manualFiles'),true,'actual FileList identity survives');
   assert.deepEqual(await client.evaluate('window.__unhandled'),[],'retired read has no unhandled rejection');
-  assert.equal(await client.evaluate('window.__dom.writes'),(kind==='recovery'||kind==='initial')?1:0,'no import replay');
+  assert.equal(await client.evaluate('window.__dom.writes'),(kind==='recovery'||kind==='initial'||kind==='admitted')?1:0,'no import replay');
   if(kind==='image'){
     assert.equal(await client.evaluate('window.__dom.loading'),false);
     assert.deepEqual(await client.evaluate('window.__dom.revoked'),reject?[]:['blob:retired']);
     assert.doesNotMatch(await client.evaluate(`document.querySelector('.gcp-image-column').textContent`),/Loading/);
+  }
+  if(kind==='current-image'){
+    assert.equal(await client.evaluate('window.__dom.loading'),false,'current settlement stops loading');
+    if(reject){assert.equal(await client.evaluate(`Boolean(document.querySelector('.gcp-mark-form'))`),false);assert.match(await client.evaluate(`document.querySelector('.gcp-image-column').textContent`),/retired failure/);}
+    else{await waitFor(client,`document.querySelector('.gcp-mark-image')?.naturalWidth===200`,'current image really decodes');assert.equal(await client.evaluate(`Boolean(document.querySelector('.gcp-mark-form'))`),true,'current mark form is usable');}
+  }
+  if(kind==='admitted'){
+    assert.equal(await client.evaluate(`document.querySelector('.gcp-point-select')?.value`),'a');
+    assert.equal(await client.evaluate(`document.querySelector('.gcp-role-select')?.value`),'checkpoint');
+    assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-id="admitted-candidate"]'))`),true,'current admitted markers paint alongside native units and FileList');
   }
 }));
 }
@@ -1534,6 +1549,35 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtySetImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='31'`),true);
 }));
 }
+
+for(const pollFirst of [true,false])test(`GCP stored sources compiled quiet poll overlap: poll settles first ${pollFirst}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-poll-${pollFirst}`,storedSources:true},async({client,runtime,origin})=>{
+  const response=await fetch(`${origin}/api/v1/datasets/dataset-johnson/gcp-sets/import`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify({displayName:'Poll ownership',format:'generic-csv-v1',fileName:'poll.csv',content:'point_id,label,latitude,longitude,elevation_m,role\nA,Point A,44.5,-89.5,250,control\nB,Point B,44.5,-89.5,251,checkpoint\n'})});
+  assert.equal(response.status,201);const imported=await response.json(),[a,b]=imported.points;
+  runtime.gcpCandidateForPoint=id=>id===b.id?'B-only-image':'A-only-image';
+  await client.command('Page.addScriptToEvaluateOnNewDocument',{source:`window.__polls=new Map();const interval=window.setInterval.bind(window),clear=window.clearInterval.bind(window);window.setInterval=(callback,ms,...args)=>{const id=interval(callback,ms,...args);if(ms===5000)window.__polls.set(id,callback);return id;};window.clearInterval=id=>{window.__polls.delete(id);clear(id);};`});
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(a.id)}&&Boolean(document.querySelector('[data-id="A-only-image"]'))`,'initial exact A markers');
+  let releaseMarker,releasePoll;runtime.gcpMarkerResponseGate=new Promise(resolve=>{releaseMarker=resolve;});runtime.taskDetailResponseGate=new Promise(resolve=>{releasePoll=resolve;});
+  const replies=runtime.taskDetailReplies,reads=runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${imported.set.id}`).length;
+  try{
+    await client.evaluate(`document.querySelector('.gcp-point-select').value=${JSON.stringify(b.id)};document.querySelector('.gcp-point-select').dispatchEvent(new Event('change',{bubbles:true}));`);
+    await until(()=>runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${imported.set.id}`).length===reads+1,'B read is held');
+    assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-id="A-only-image"]'))`),false,'pending B cannot expose A actions');
+    await waitFor(client,'window.__polls.size>0','real task quiet poll timer exists');
+    const taskReads=runtime.requests.filter(r=>r.path==='/api/v1/tasks/task-johnson').length;
+    await client.evaluate('Array.from(window.__polls.values()).at(-1)()');
+    await until(()=>runtime.requests.filter(r=>r.path==='/api/v1/tasks/task-johnson').length===taskReads+1,'real quiet refresh starts');
+    if(pollFirst){releasePoll();await until(()=>runtime.taskDetailReplies===replies+1,'quiet detail response settles');}
+    releaseMarker();
+    await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(b.id)}&&Boolean(document.querySelector('[data-id="B-only-image"]'))`,'B response applies to live DOM');
+    if(!pollFirst){releasePoll();await until(()=>runtime.taskDetailReplies===replies+1,'older poll returns after marker commit');}
+    await client.evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.equal(await client.evaluate(`document.querySelector('.gcp-point-select').value`),b.id);
+    assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-id="B-only-image"]'))&&!document.querySelector('[data-id="A-only-image"]')`),true);
+    assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,1,'quiet polling never rediscovers sources');
+    await waitFor(client,`!document.querySelector('[data-stored-gcp-sources]').textContent.includes('Loading stored sources')`,'source work settles before teardown');
+  }finally{releaseMarker();releasePoll();runtime.taskDetailResponseGate=null;}
+}));
 
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true}]){
 test(`GCP stored sources ${viewport.name}: compiled entry replaces incomplete hydration marker owner`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-hydration-${viewport.name}`,storedSources:true},async({client,runtime,origin})=>{
