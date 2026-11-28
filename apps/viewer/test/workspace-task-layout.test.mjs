@@ -23,7 +23,7 @@ const context=vm.createContext({state,projectDataGeneration:0,draggedFolderTask:
   context.refreshProviderCapabilities=()=>{throw new Error('Task navigation must not refresh node capabilities');};
   context.attemptProviderName=attemptProviderName;context.REPROCESSABLE_STATUSES=REPROCESSABLE_STATUSES;
   vm.runInContext(`let lastProviderEntry=null;\n${source.slice(source.indexOf('function refreshOpenedProvider('),source.indexOf('function providerDetail('))}`,context);
-  vm.runInContext([...names,'gcpPointOptionName','taskOutputStage','logPanel'].map(declaration).concat(
+  vm.runInContext([...names,'gcpPointOptionName','gcpHeight','gcpCheckpointSection','taskOutputStage','logPanel'].map(declaration).concat(
     sourceBetween('function applyWorkspaceView(', '\nfunction validateWorkspaceView('),
     sourceBetween('function folderPath(', '\nconst content='),
     sourceBetween('const TREE_ICONS={', '\nfunction treeIcon('),
@@ -273,6 +273,30 @@ test('read-only GCP route keeps coordinates/images readable but removes every mu
   assert.doesNotMatch(f.content.innerHTML,/gcp-role-select/);
   vm.runInContext(declaration('markGcpImage'),f.context);
   assert.doesNotThrow(()=>f.context.markGcpImage({get currentTarget(){throw Error('read-only clicks must stop before coordinate mutation');}}));
+});
+
+test('read-only GCP route renders checkpoint accuracy from report data without mutation controls',()=>{
+  const f=fixture(['viewer.gcp.read']);
+  f.context.gcpWorkspace=()=>({setId:'set',pointId:'point',activeImage:{id:'image'},imageUrl:'blob:fixture',draftPixel:{pixelX:10,pixelY:20}});
+  f.state.taskDetails.task.gcp={
+    sets:[{id:'set',displayName:'Synthetic survey',pointCount:1}],
+    points:[{id:'point',role:'checkpoint',latitude:44,longitude:-89,elevationM:100}],
+    candidates:[{id:'image'}],
+    correspondences:[{id:'mark',pointId:'point',imageFileId:'image',pixelX:10,pixelY:20}],
+    checkpointReport:{reportStatus:'ready',checkpoints:[],report:{
+      summary:{rmseZM:0.03048,meanZM:0.03048,measuredCount:1,checkpointCount:1},
+      points:[{externalId:'CHK1',label:'Synthetic <checkpoint>',elevationM:100,dsmZM:100.03048,dzM:0.03048,status:'measured'}],
+    }},
+  };
+  assert.doesNotThrow(()=>f.context.taskAction('task-gcp','task'),'read-only navigation must render the shipped checkpoint report');
+  const html=f.content.innerHTML;
+  assert.equal(f.title.textContent,'Ground control points');
+  assert.match(html,/<section class="gcp-checkpoint-report"><h4>Checkpoint accuracy<\/h4>/);
+  assert.match(html,/<strong>RMSE 0\.10 ft<\/strong> · mean \+0\.10 ft · 1 of 1 measured · vertical only/);
+  assert.match(html,/<td>Synthetic &lt;checkpoint&gt;<\/td><td>328\.08 ft<\/td><td>328\.18 ft<\/td><td>\+0\.10 ft<\/td>/);
+  assert.match(html,/Read-only ground-control access/);
+  assert.match(html,/Saved correspondences/);
+  assert.doesNotMatch(html,/gcp-import-form|gcp-mark-form|gcp-role-select|data-action="gcp-(?:edit|delete)-mark"/);
 });
 
 test('GCP page fails closed when linked dataset is missing or belongs to another task',()=>{
