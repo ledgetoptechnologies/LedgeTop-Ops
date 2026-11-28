@@ -31,22 +31,20 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       WHERE files.dataset_id=? AND lower(files.relative_path) LIKE '%.csv'
       AND (? IS NULL OR (files.relative_path,files.id) > (?,?))
       ORDER BY files.relative_path,files.id LIMIT ?`).all(datasetId, after?.afterPath ?? null, after?.afterPath ?? null, after?.afterId ?? null, limit + 1);
-  const encodeCursor = (dataset, file) => Buffer.from(JSON.stringify({ v: 1, datasetId: dataset.id,
-    manifestSha256: dataset.manifest_sha256 ?? null, afterPath: file.relative_path, afterId: file.id })).toString('base64url');
+  const encodeCursor = (dataset, file) => Buffer.from(JSON.stringify({ v: 2, datasetId: dataset.id,
+    manifestSha256: dataset.manifest_sha256 ?? null, afterId: file.id })).toString('base64url');
   const decodeCursor = (token, dataset) => {
     try {
       if (typeof token !== 'string' || token.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(token)) return null;
       const value = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
       const identifier = (id) => typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.includes('\0');
-      if (!value || value.v !== 1 || !identifier(value.datasetId) || value.datasetId !== dataset.id ||
+      if (!value || value.v !== 2 || !identifier(value.datasetId) || value.datasetId !== dataset.id ||
           value.manifestSha256 !== (dataset.manifest_sha256 ?? null) ||
           !(value.manifestSha256 === null || (typeof value.manifestSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.manifestSha256))) ||
-          !identifier(value.afterId) || typeof value.afterPath !== 'string' || !value.afterPath || value.afterPath.length > 4096 ||
-          /[\0\\]/.test(value.afterPath) || /^(?:\/|[A-Za-z]:)/.test(value.afterPath) ||
-          value.afterPath.split('/').some((part) => !part || part === '.' || part === '..')) return null;
+          !identifier(value.afterId)) return null;
       // Reconstruct only the protocol fields in their canonical order. This also
       // rejects duplicate/extra keys, JSON spelling alternatives and base64 pad bits.
-      return encodeCursor(dataset, { relative_path: value.afterPath, id: value.afterId }) === token ? value : null;
+      return encodeCursor(dataset, { id: value.afterId }) === token ? value : null;
     } catch { return null; }
   };
   const sourceMessages = {
@@ -109,7 +107,14 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     const after = req.query.cursor === undefined ? null : decodeCursor(req.query.cursor, dataset);
     if (req.query.cursor !== undefined && !after) return error(res, 400, 'invalid_cursor');
     try {
-      const rows = csvFiles(dataset.id, limit, after), page = rows.slice(0, limit), sources = [];
+      let anchor = null;
+      if (after) {
+        const file = processing.database.prepare(`SELECT files.id,files.relative_path FROM dataset_files files
+          WHERE files.dataset_id=? AND files.id=? AND lower(files.relative_path) LIKE '%.csv'`).get(dataset.id, after.afterId);
+        if (!file) return error(res, 400, 'invalid_cursor');
+        anchor = { afterPath: file.relative_path, afterId: file.id };
+      }
+      const rows = csvFiles(dataset.id, limit, anchor), page = rows.slice(0, limit), sources = [];
       for (const file of page) {
         const source = { fileId: file.id, name: file.relative_path, format: null, pointCount: 0, checkpointCount: 0, coordinateSystem: null,
           linearUnit: null, importable: false, error: null, importedSetId: importedSetId(req.params.datasetId, file.id) };

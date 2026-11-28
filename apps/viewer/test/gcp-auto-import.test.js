@@ -37,7 +37,7 @@ async function fixture(t, files) {
     manifest.push({ id, relativePath: name, byteSize: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), contentType });
   }
   processing.finalizeDataset(dataset.id, manifest, 'a'.repeat(64));
-  const app = express(); app.use(express.json({ limit: '3mb' })); const router = express.Router();
+  const app = express(); app.set('query parser', 'extended'); app.use(express.json({ limit: '3mb' })); const router = express.Router();
   const respond = (res, status, code, message = code) => res.status(status).json({ code, error: message });
   const authorize = () => (req, res, next) => { if (req.get('authorization') !== 'Bearer admin') return respond(res, 401, 'unauthorized'); req.actorId = 'ops:1'; next(); };
   const mutate = (req, res, next) => req.get('idempotency-key') ? next() : respond(res, 400, 'idempotency_key_required');
@@ -127,6 +127,30 @@ test('source pages traverse 49, 50, 51 and 103 CSV rows, including unsupported r
   }
 });
 
+test('long quoted and Unicode paths traverse with path-independent bounded cursors', async (t) => {
+  const longPath = ('a' + '"'.repeat(180) + '/').repeat(19) + '測量-é.csv';
+  assert.ok(longPath.split('/').every((part) => Buffer.byteLength(part) < 255));
+  const c = await fixture(t, [['long', longPath, EMLID, 'text/csv'], ['last', 'z-last.csv', EMLID, 'text/csv']]);
+  assert.ok(Buffer.byteLength(path.join(c.root, 'datasets', c.relativePath, longPath)) < 4096);
+  const firstResponse = await c.page('?limit=1');
+  assert.equal(firstResponse.status, 200);
+  const first = await firstResponse.json();
+  assert.deepEqual(first.sources.map((s) => [s.fileId, s.name, s.importable, s.error]), [['long', longPath, true, null]]);
+  const nextResponse = await c.page(`?limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
+  assert.equal(nextResponse.status, 200, 'a server-emitted cursor must traverse the next manifest row');
+  const next = await nextResponse.json();
+  assert.deepEqual(next.sources.map((s) => [s.fileId, s.name, s.importable]), [['last', 'z-last.csv', true]]);
+  assert.equal(next.nextCursor, null);
+  const expected = { v: 2, datasetId: c.dataset.id, manifestSha256: 'a'.repeat(64), afterId: 'long' };
+  assert.equal(first.nextCursor, Buffer.from(JSON.stringify(expected)).toString('base64url'));
+  assert.ok(Buffer.byteLength(first.nextCursor) <= 8192);
+  fs.renameSync(path.join(c.root, 'datasets', c.relativePath, longPath), path.join(c.root, 'datasets', c.relativePath, 'a.csv'));
+  c.database.prepare('UPDATE dataset_files SET relative_path=? WHERE id=?').run('a.csv', 'long');
+  const short = await (await c.page('?limit=1')).json();
+  assert.deepEqual(short.sources.map((s) => [s.fileId, s.importable, s.error]), [['long', true, null]]);
+  assert.equal(short.nextCursor, first.nextCursor, 'token bytes must be independent of anchor path length');
+});
+
 test('source pagination rejects non-single or invalid decimal limits', async (t) => {
   const c = await fixture(t, [['id', 'a.csv', NOT_GCP, 'text/csv']]);
   for (const query of ['limit=0', 'limit=51', 'limit=-1', 'limit=1.5', 'limit=1e1', 'limit=', 'limit=abc', 'limit=1&limit=2', 'limit[]=1', 'limit[x]=1', 'limit=%201', 'limit=999999999999999999']) {
@@ -140,20 +164,31 @@ test('source pagination rejects non-single or invalid decimal limits', async (t)
 test('source cursors are canonical, bounded and bound to the dataset manifest', async (t) => {
   const c = await fixture(t, [['first', 'A/é.csv', NOT_GCP, 'text/csv'], ['last', 'z.csv', EMLID, 'text/csv']]);
   const { nextCursor } = await (await c.page('?limit=1')).json();
-  const value = { v: 1, datasetId: c.dataset.id, manifestSha256: 'a'.repeat(64), afterPath: 'A/é.csv', afterId: 'first' };
+  const value = { v: 2, datasetId: c.dataset.id, manifestSha256: 'a'.repeat(64), afterId: 'first' };
   const encode = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
   assert.equal(nextCursor, encode(value));
   const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Other', storageMode: 'managed', rootKey: 'datasets', relativePath: crypto.randomUUID() });
   assert.equal((await c.page(`?cursor=${nextCursor}`, other.id)).status, 400);
-  const invalid = ['', '!', 'a', 'a'.repeat(8193), `${nextCursor}=`, encode('not JSON'), encode('null'), encode('[]'), encode({ ...value, v: 2 }),
+  const invalid = ['', '!', 'a', 'a'.repeat(8193), `${nextCursor}=`, encode('not JSON'), encode('null'), encode('[]'), encode({ ...value, v: 1 }),
     encode({ ...value, extra: true }), encode({ ...value, datasetId: other.id }), encode({ ...value, manifestSha256: null }),
     encode({ ...value, manifestSha256: 'b'.repeat(64) }), encode({ ...value, afterId: '' }), encode({ ...value, afterId: 'x'.repeat(129) }),
     encode({ ...value, afterId: 'bad\0id' }), encode({ ...value, afterId: 1 }), encode({ ...value, afterPath: 'x'.repeat(4097) }),
     encode({ ...value, afterPath: '/a.csv' }), encode({ ...value, afterPath: '../a.csv' }), encode({ ...value, afterPath: 'a/../b.csv' }),
     encode({ ...value, afterPath: 'a//b.csv' }), encode({ ...value, afterPath: 'a\\b.csv' }), encode({ ...value, afterPath: 'a\0.csv' }),
     encode({ ...value, afterPath: '' }), encode({ ...value, afterPath: 1 }), encode({ ...value, afterPath: 'C:/a.csv' }),
-    encode(JSON.stringify(value).replace('"v":1', '"v":1,"v":1')), encode(` ${JSON.stringify(value)}`),
-    encode(JSON.stringify(value).replace('é', '\\u00e9')), encode({ afterId: value.afterId, ...value })];
+    encode(JSON.stringify(value).replace('"v":2', '"v":2,"v":2')), encode(` ${JSON.stringify(value)}`),
+    encode(JSON.stringify(value).replace('first', '\\u0066irst')), encode({ afterId: value.afterId, ...value }),
+    encode({ ...value, v: '2' }), encode({ ...value, afterId: null }), encode({ ...value, afterId: [] }),
+    encode({ ...value, datasetId: '' }), encode({ ...value, datasetId: 'x'.repeat(129) }), encode({ ...value, datasetId: 'bad\0id' }),
+    encode({ ...value, datasetId: 1 }), encode({ ...value, manifestSha256: 'A'.repeat(64) }),
+    encode({ ...value, manifestSha256: 'a'.repeat(63) }), encode({ ...value, manifestSha256: 1 }),
+    encode(JSON.stringify(value).replace('"v":2', '"v":2.0')), encode(JSON.stringify(value, null, 2))];
+  // A nonzero unused base64 pad bit decodes to the same bytes, but is not canonical.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  assert.notEqual(nextCursor.length % 4, 0);
+  const padBits = nextCursor.slice(0, -1) + alphabet[alphabet.indexOf(nextCursor.at(-1)) + 1];
+  assert.deepEqual(Buffer.from(padBits, 'base64url'), Buffer.from(nextCursor, 'base64url'));
+  invalid.push(padBits);
   for (const key of Object.keys(value)) { const missing = { ...value }; delete missing[key]; invalid.push(encode(missing)); }
   for (const cursor of invalid) {
     const response = await c.page(`?cursor=${encodeURIComponent(cursor)}`);
@@ -169,6 +204,53 @@ test('source cursors are canonical, bounded and bound to the dataset manifest', 
   const nullable = await (await c.page('?limit=1')).json();
   assert.equal(JSON.parse(Buffer.from(nullable.nextCursor, 'base64url')).manifestSha256, null);
   assert.equal((await c.page(`?cursor=${nullable.nextCursor}`)).status, 200);
+});
+
+test('continuations require an existing CSV anchor in the original dataset', async (t) => {
+  const c = await fixture(t, [['first', 'A/測量.CsV', NOT_GCP, 'text/csv'], ['last', 'z.csv', EMLID, 'text/csv'],
+    ['photo', 'photo.jpg', EMLID, 'image/jpeg']]);
+  const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Foreign', storageMode: 'managed', rootKey: 'datasets', relativePath: crypto.randomUUID() });
+  c.processing.finalizeDataset(other.id, [{ id: 'foreign', relativePath: 'points.csv', byteSize: Buffer.byteLength(EMLID), sha256: crypto.createHash('sha256').update(EMLID).digest('hex') }], 'a'.repeat(64));
+  const firstResponse = await c.page('?limit=1');
+  assert.equal(firstResponse.status, 200);
+  const first = await firstResponse.json();
+  assert.deepEqual(first.sources.map((s) => s.fileId), ['first']);
+  const value = JSON.parse(Buffer.from(first.nextCursor, 'base64url'));
+  const prepare = c.database.prepare.bind(c.database), queries = [];
+  t.mock.method(c.database, 'prepare', (sql) => {
+    const statement = prepare(sql);
+    if (!sql.includes('FROM dataset_files')) return statement;
+    return {
+      get(...args) { const row = statement.get(...args); queries.push({ sql, method: 'get', args, count: row ? 1 : 0 }); return row; },
+      all(...args) { const rows = statement.all(...args); queries.push({ sql, method: 'all', args, count: rows.length }); return rows; },
+    };
+  });
+  const open = fs.promises.open.bind(fs.promises), paths = [];
+  t.mock.method(fs.promises, 'open', async (filename, ...args) => { paths.push(filename); return open(filename, ...args); });
+  for (const afterId of ['missing', 'foreign', 'photo']) {
+    queries.length = 0;
+    const cursor = Buffer.from(JSON.stringify({ ...value, afterId })).toString('base64url');
+    const response = await c.page(`?cursor=${cursor}`);
+    assert.equal(response.status, 400, afterId);
+    assert.equal((await response.json()).code, 'invalid_cursor');
+    assert.equal(queries.length, 1);
+    assert.equal(queries[0].method, 'get');
+    assert.equal(queries[0].count, 0);
+    assert.match(queries[0].sql, /files\.dataset_id=\? AND files\.id=\? AND lower\(files\.relative_path\) LIKE '%\.csv'/);
+    assert.deepEqual(queries[0].args, [c.dataset.id, afterId]);
+  }
+  assert.deepEqual(paths, [], 'invalid anchors must not read files');
+  queries.length = 0;
+  const nextResponse = await c.page(`?limit=1&cursor=${first.nextCursor}`);
+  assert.equal(nextResponse.status, 200);
+  assert.deepEqual((await nextResponse.json()).sources.map((s) => s.fileId), ['last']);
+  assert.deepEqual(queries.map((q) => [q.method, q.count]), [['get', 1], ['all', 1]]);
+  assert.deepEqual(queries[1].args, [c.dataset.id, 'A/測量.CsV', 'A/測量.CsV', 'first', 2]);
+  assert.deepEqual(paths.map((p) => path.basename(p)), ['z.csv']);
+  prepare('DELETE FROM dataset_files WHERE id=?').run('first');
+  const removed = await c.page(`?cursor=${first.nextCursor}`);
+  assert.equal(removed.status, 400);
+  assert.equal((await removed.json()).code, 'invalid_cursor');
 });
 
 test('direct source import finds an uppercase CSV past page one without listing', async (t) => {
@@ -236,6 +318,7 @@ test('changed, oversized, missing, nonregular and symlink inputs fail safely', a
   const outside = path.join(c.root, 'outside.csv'); fs.writeFileSync(outside, EMLID);
   fs.symlinkSync(outside, filename('escape'));
   const sources = await c.sources();
+  assert.deepEqual(sources.map((source) => source.fileId).sort(), [...cases].sort());
   for (const source of sources) {
     assert.equal(source.importable, false, source.fileId);
     assert.equal(typeof source.errorCode, 'string');
@@ -276,7 +359,9 @@ test('descriptor reads stop at the cap if a regular file grows after stat and al
 test('invalid parser input stays unimportable with safe coordinates or units text', async (t) => {
   const invalid = EMLID.replace('1000,2000', '/private/host/input,2000');
   const c = await fixture(t, [['invalid', 'invalid.csv', invalid, 'text/csv'], ['units', 'units.csv', NO_UNITS, 'text/csv']]);
-  for (const source of await c.sources()) {
+  const sources = await c.sources();
+  assert.deepEqual(sources.map((source) => source.fileId).sort(), ['invalid', 'units']);
+  for (const source of sources) {
     assert.equal(source.importable, false);
     assert.equal(source.errorCode, 'invalid_gcp_input');
     assert.match(source.error, /coordinates|units/i);
@@ -289,20 +374,29 @@ test('invalid parser input stays unimportable with safe coordinates or units tex
 
 test('discovery queries only limit plus one rows and opens only the returned page', async (t) => {
   const c = await fixture(t, Array.from({ length: 104 }, (_, i) => [`id-${i}`, `${String(i).padStart(3, '0')}.csv`, NOT_GCP, 'text/csv']));
-  const prepare = c.database.prepare.bind(c.database), open = fs.promises.open.bind(fs.promises), queries = [], paths = [];
+  const prepare = c.database.prepare.bind(c.database), open = fs.promises.open.bind(fs.promises), queries = [], anchors = [], paths = [];
   t.mock.method(c.database, 'prepare', (sql) => {
     const statement = prepare(sql);
     if (!sql.includes("lower(files.relative_path) LIKE '%.csv'")) return statement;
-    return { all(...args) { const rows = statement.all(...args); queries.push({ sql, args, count: rows.length }); return rows; } };
+    return {
+      all(...args) { const rows = statement.all(...args); queries.push({ sql, args, count: rows.length }); return rows; },
+      get(...args) { const row = statement.get(...args); anchors.push({ sql, args, count: row ? 1 : 0 }); return row; },
+    };
   });
   t.mock.method(fs.promises, 'open', async (filename, ...args) => { paths.push(filename); return open(filename, ...args); });
   const first = await (await c.page('?limit=2')).json();
   assert.equal(first.sources.length, 2);
+  assert.deepEqual(anchors, [], 'initial pages must not look up an anchor');
   assert.deepEqual(paths.map((p) => path.basename(p)), ['000.csv', '001.csv']);
   const second = await (await c.page(`?limit=2&cursor=${first.nextCursor}`)).json();
   assert.deepEqual(second.sources.map((s) => s.fileId), ['id-2', 'id-3']);
   assert.deepEqual(queries.map((q) => q.count), [3, 3]);
   assert.ok(queries.every((q) => /LIMIT \?/.test(q.sql) && q.args.at(-1) === 3));
+  assert.equal(anchors.length, 1);
+  assert.equal(anchors[0].count, 1);
+  assert.deepEqual(anchors[0].args, [c.dataset.id, 'id-1']);
+  assert.match(anchors[0].sql, /files\.dataset_id=\? AND files\.id=\?/);
+  assert.deepEqual(queries[1].args, [c.dataset.id, '001.csv', '001.csv', 'id-1', 3]);
   assert.deepEqual(paths.map((p) => path.basename(p)), ['000.csv', '001.csv', '002.csv', '003.csv']);
 });
 
