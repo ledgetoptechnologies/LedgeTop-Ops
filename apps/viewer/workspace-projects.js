@@ -972,7 +972,7 @@ async function loadStoredGcpSources(entry,restart=false){
 function storedGcpSourcesMarkup(entry){
   if(!storedGcpCurrent(entry))return '<p class="form-note">Stored sources unavailable for this task or grant.</p>';
   const controls=(action,id,label)=>button(action,id,label,false);
-  return `<h4>Stored survey sources</h4><p class="form-note">Review a stored survey or upload a file manually below.</p>${entry.loading?'<p role="status">Loading stored sources…</p>':''}${entry.error?`<p role="alert">${esc(entry.error)}</p>${controls(entry.invalidCursor?'stored-gcp-restart':'stored-gcp-more','',entry.invalidCursor?'Restart source list':'Retry source page')}`:''}${!entry.loading&&!entry.error&&!entry.rows.length?'<p>No stored survey sources found.</p>':''}<div class="data-list">${entry.rows.map(row=>{
+  return `<h4>Stored survey sources</h4><p class="form-note">Review a stored survey or upload a file manually below.</p>${entry.loading?'<p role="status">Loading stored sources…</p>':''}${entry.error?`<p role="alert">${esc(entry.error)}</p>${controls('stored-gcp-more','','Retry source page')}${entry.invalidCursor?controls('stored-gcp-restart','','Restart source list'):''}`:''}${!entry.loading&&!entry.error&&!entry.rows.length?'<p>No stored survey sources found.</p>':''}<div class="data-list">${entry.rows.map(row=>{
     const imported=entry.sets.some(set=>set.id===row.importedSetId&&set.datasetId===entry.datasetId),units=row.errorCode==='gcp_units_required';
     const status=row.importedSetId?'Imported':units?'Units required':row.importable?'Available':row.error?'Unavailable':'Unsupported';
     return `<div class="manage-row"><div><strong>${esc(row.name)}</strong><small>${esc(status)} · ${esc(row.format||'Unknown format')}</small>${row.error?`<small>${esc(row.error)}</small>`:''}</div><div class="row-actions">${imported?controls('stored-gcp-select',row.fileId,'Select existing set'):''}${can('viewer.gcp.write')&&(row.importable||units)&&(!entry.attempt||entry.attempt.result)?controls('stored-gcp-review',row.fileId,'Review source'):''}</div></div>`;
@@ -980,7 +980,9 @@ function storedGcpSourcesMarkup(entry){
 }
 function storedGcpReviewMarkup(entry){
   const attempt=entry.attempt;
-  if(attempt)return `<div role="status"><p>${attempt.result?'Import acknowledged. The set and its point roles are retained.':attempt.pending?'Import request pending. Leaving this page does not roll back a dispatched import.':'Import outcome unresolved. Retry only the same request in its original session.'}</p>${attempt.error?`<p>${esc(attempt.error)}</p>`:''}${attempt.pending?button('stored-gcp-cancel','','Cancel'):''}${!attempt.pending&&!attempt.result&&storedGcpCurrent(entry,true)&&attempt.scope===storedGcpReceiptScope()?button('stored-gcp-retry','','Retry same import'):''}${attempt.result?`<button type="button" class="secondary-button" data-action="stored-gcp-read"${gcpWorkspace(entry.taskId).setId!==(attempt.readTarget||attempt.result.set.id)?' disabled title="Select the acknowledged set to refresh its marker data."':''}>Refresh set list</button>`:''}</div>`;
+  const target=attempt?.readTarget||attempt?.result?.set.id;
+  const targetAvailable=state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target);
+  if(attempt)return `<div role="status"><p>${attempt.result?'Import acknowledged. The set and its point roles are retained.':attempt.pending?'Import request pending. Leaving this page does not roll back a dispatched import.':'Import outcome unresolved. Retry only the same request in its original session.'}</p>${attempt.error?`<p>${esc(attempt.error)}</p>`:''}${attempt.pending?button('stored-gcp-cancel','','Cancel'):''}${!attempt.pending&&!attempt.result&&storedGcpCurrent(entry,true)&&attempt.scope===storedGcpReceiptScope()?button('stored-gcp-retry','','Retry same import'):''}${attempt.result?`<button type="button" class="secondary-button" data-action="stored-gcp-read"${!targetAvailable?' disabled title="The acknowledged set is unavailable in the current set list."':gcpWorkspace(entry.taskId).setId!==target?' disabled title="Select the acknowledged set to refresh its marker data."':''}>Refresh set list</button>`:''}</div>`;
   if(!entry.sourceId)return '';
   const cancel=button('stored-gcp-cancel','','Cancel');
   if(!storedGcpCurrent(entry,true))return `<p>Import permission is no longer available.</p>${cancel}`;
@@ -1042,7 +1044,7 @@ async function confirmStoredGcpSource(entry,retry=false){
     if(!result?.set?.id||result.set.datasetId!==entry.datasetId||!Array.isArray(result.points))throw Error('The import acknowledgement could not be read. Retry the same request.');
     attempt.result=result; // Archive acknowledgement without publishing or reacquiring a slot.
     storedGcpReceipts.set(attempt.key,attempt);
-    if(!storedGcpCurrent(storedGcpEntry)||storedGcpEntry.taskId!==entry.taskId||storedGcpEntry.datasetId!==entry.datasetId||storedGcpReceiptScope()!==attempt.scope)return;
+    if(!current()||attempt.entry!==entry)return;
     const detail=state.taskDetails[entry.taskId],workspace=gcpWorkspace(entry.taskId);
     if(detail){if(!detail.gcp?.sets?.some(set=>set.id===result.set.id))detail.gcp={...(detail.gcp||{}),sets:[...(detail.gcp?.sets||[]),result.set]};if(!workspace.pointCache[result.set.id])workspace.pointCache[result.set.id]=result.points;}
     if(!storedGcpEntry.sets.some(set=>set.id===result.set.id))storedGcpEntry.sets.push(result.set);
@@ -1102,10 +1104,13 @@ function bindStoredGcpSources(region){
 async function retryStoredGcpRead(entry){
   if(!storedGcpCurrent(entry))return;
   const attempt=entry.attempt,target=attempt?.readTarget||attempt?.result?.set.id;
-  if(!attempt?.result||gcpWorkspace(entry.taskId).setId!==target)return;
+  if(!attempt?.result||gcpWorkspace(entry.taskId).setId!==target||!state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target))return;
   attempt.readTarget=target;
-  await refreshGcpWorkspace(entry.taskId);
-  if(storedGcpCurrent(entry))paintStoredGcpSources(entry);
+  const generation=entry.cancelGeneration;
+  // This read owns only the captured receipt target and review lifetime. It
+  // never falls back to generic selection or repaints the whole workspace.
+  const current=()=>storedGcpCurrent(entry)&&entry.attempt===attempt&&entry.cancelGeneration===generation&&state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target);
+  return refreshGcpWorkspace(entry.taskId,false,{target,current});
 }
 function mountStoredGcpSources(){
   if(state.section!=='dashboard'||state.taskPage!=='gcp')return;
@@ -1357,11 +1362,12 @@ async function refreshTaskDetails(taskId,quiet=false){
 
 function releaseGcpImage(workspace){if(workspace?.imageUrl){URL.revokeObjectURL(workspace.imageUrl);workspace.imageUrl=null}if(workspace){workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.activeImage=null;workspace.imageLoading=false;workspace.draftPixel=null;workspace.editingId=null}}
 function releaseAllGcpImages(){Object.values(state.gcpWorkspaces).forEach(releaseGcpImage)}
-async function refreshGcpWorkspace(taskId,shouldRender=true){
+async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;
   const generation=workspace.readGeneration=(workspace.readGeneration||0)+1,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope();
-  const current=()=>workspace.readGeneration===generation&&state.taskDetails[taskId]===detail&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&state.tasks.some(item=>item.id===taskId&&item.datasetId===task.datasetId);
+  const current=()=>workspace.readGeneration===generation&&state.taskDetails[taskId]===detail&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&state.tasks.some(item=>item.id===taskId&&item.datasetId===task.datasetId)&&(!recovery||recovery.current());
   let sets=detail.gcp?.sets||[],selectedSet=null;
+  if(recovery&&(!current()||workspace.setId!==recovery.target||!sets.some(set=>set.id===recovery.target)))return {status:'superseded',setId:recovery.target};
   if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
   const setId=workspace.setId,oldPointId=workspace.pointId,draft=workspace.draftPixel,image=workspace.activeImage;let pointId=oldPointId,points=[];
   const attempt=entry?.attempt,targetCurrent=()=>current()&&workspace.setId===setId&&workspace.pointId===oldPointId&&workspace.draftPixel===draft&&workspace.activeImage===image;
@@ -1381,12 +1387,30 @@ async function refreshGcpWorkspace(taskId,shouldRender=true){
   sets=(detail.gcp?.sets||sets).map(set=>set.id===setId?{...set,...selectedSet}:set);
   detail.gcp={sets,points,correspondences,candidates,ranking,checkpointReport,error:null};
   if(entry?.attempt===attempt&&attempt?.result&&attempt.readTarget===setId){attempt.error=null;paintStoredGcpSources(entry);}
+  if(recovery&&state.expandedTaskId===taskId)paintRecoveredGcpMarkers(task,detail);
   if(shouldRender&&state.expandedTaskId===taskId)render();return {status:'applied',setId};
   }catch(error){
     if(!targetCurrent())return {status:'superseded',setId};
     if(entry?.attempt===attempt&&attempt?.result&&attempt.readTarget===setId){attempt.error=error.message;paintStoredGcpSources(entry);return {status:'failed',setId};}
     throw error;
   }
+}
+function paintRecoveredGcpMarkers(task,detail){
+  const panel=content.querySelector('[data-stored-gcp-sources]')?.closest?.('.task-subsection');if(!panel)return;
+  const template=document.createElement('template');
+  template.innerHTML=gcpPanel(task,state.datasets.find(dataset=>dataset.id===task.datasetId),detail.gcp);
+  const next=template.content.querySelector('.gcp-marker-workspace');if(!next)return;
+  const previous=panel.querySelector('.gcp-marker-workspace');
+  // The source region and manual upload form are deliberately outside this
+  // replacement. In particular a selected FileList cannot be reconstructed.
+  if(previous)previous.replaceWith(next);else{panel.querySelector(':scope > .empty-state')?.remove();panel.append(next);}
+  next.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));
+  next.querySelectorAll('.gcp-set-select').forEach(select=>select.onchange=()=>changeGcpSet(select.dataset.taskId,select.value));
+  next.querySelectorAll('.gcp-point-select').forEach(select=>select.onchange=()=>changeGcpPoint(select.dataset.taskId,select.value));
+  next.querySelectorAll('.gcp-role-select').forEach(select=>select.onchange=()=>changeGcpRole(select.dataset.taskId,select.dataset.pointId,select.value));
+  next.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>{gcpWorkspace(form.dataset.taskId).mode=form.elements.mode.value;render()};form.onsubmit=event=>refreshGcpCandidates(event)});
+  next.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});
+  next.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)});
 }
 async function permitGcpSelection(taskId){
   const workspace=gcpWorkspace(taskId),generation=workspace.selectionGeneration||0,draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId,entry=storedGcpEntry,scope=storedGcpReceiptScope(),datasetId=state.tasks.find(task=>task.id===taskId)?.datasetId;
@@ -1406,10 +1430,19 @@ async function openGcpImage(taskId,imageFileId,editingId=null){
   releaseGcpImage(workspace);workspace.activeImage={...image};workspace.imageLoading=true;workspace.editingId=mark?.id||null;workspace.draftPixel=mark?{pixelX:mark.pixelX,pixelY:mark.pixelY}:null;
   const active=workspace.activeImage,pointId=workspace.pointId,entry=storedGcpEntry,token=state.token;
   const current=()=>workspace.activeImage===active&&workspace.pointId===pointId&&storedGcpEntry===entry&&state.token===token&&state.expandedTaskId===taskId;
+  const settleRetired=()=>{
+    if(workspace.activeImage!==active)return;
+    workspace.imageLoading=false;
+    // Only the still-owned loading placeholder needs a visible update. Never
+    // reconstruct a newer source review, FileList or replacement image.
+    if(state.expandedTaskId!==taskId)return;
+    const status=content.querySelector('.gcp-image-column > .empty-state');
+    if(status?.textContent==='Loading the private source image…')status.textContent=workspace.pointId?'Select a suggested image to mark.':'Select a control point first.';
+  };
   render();try{
-    const url=await privateGcpImage(task.datasetId,imageFileId);if(!current()){URL.revokeObjectURL(url);if(workspace.activeImage===active){workspace.imageLoading=false;render();}return;}
+    const url=await privateGcpImage(task.datasetId,imageFileId);if(!current()){URL.revokeObjectURL(url);settleRetired();return;}
     workspace.imageUrl=url;workspace.imageLoading=false;render();queueMicrotask(()=>{if(current())content.querySelector('.gcp-mark-image')?.focus();});
-  }catch(error){if(!current()){if(workspace.activeImage===active){workspace.imageLoading=false;render();}return;}workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);render();}}
+  }catch(error){if(!current()){settleRetired();return;}workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);render();}}
 }
 function configureGcpImage(image){const workspace=gcpWorkspace(image.dataset.taskId);if(!workspace.activeImage)return;workspace.activeImage.width=image.naturalWidth;workspace.activeImage.height=image.naturalHeight;image.tabIndex=0;image.setAttribute('role','button');image.setAttribute('aria-label',`${image.alt}. Click to set the control point pixel.`);const form=content.querySelector(`.gcp-mark-form[data-task-id="${CSS.escape(image.dataset.taskId)}"]`);if(form){form.elements.pixelX.max=String(Math.max(0,image.naturalWidth-0.001));form.elements.pixelY.max=String(Math.max(0,image.naturalHeight-0.001))}positionGcpMarker(image.dataset.taskId)}
 function positionGcpMarker(taskId){const workspace=gcpWorkspace(taskId),marker=content.querySelector(`.gcp-mark-image[data-task-id="${CSS.escape(taskId)}"]`)?.parentElement.querySelector('.gcp-marker');if(!marker)return;const style=gcpMarkerStyle(workspace);marker.hidden=!style;if(style)marker.style.cssText=style}

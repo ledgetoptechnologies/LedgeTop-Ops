@@ -80,6 +80,107 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 async function readyStoredFixture() { const f = storedFixture(); f.context.hydrateExpandedTask(); await tick(); f.entry = vm.runInContext('storedGcpEntry', f.context); return f; }
 function reviewed(f) { f.entry.sourceId = 'opaque/id'; f.entry.review = { scope: f.context.storedGcpReceiptScope(), body: { fileId: 'opaque/id' }, preview: { confirmationToken: 'token' } }; }
 
+function loadMarkerHandlers(f) {
+  vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0], f.context);
+  vm.runInContext(source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), f.context);
+  f.context.URL = { revokeObjectURL() {} };
+}
+async function acknowledgedReadFailure(f) {
+  loadMarkerHandlers(f); reviewed(f);
+  f.context.api = async (url, options) => {
+    if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); return { set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a' }] }; }
+    if (url.endsWith('/A')) throw Error('initial A read failed');
+    return { correspondences: [], images: [] };
+  };
+  await f.context.confirmStoredGcpSource(f.entry);
+  assert.equal(f.entry.attempt.result.set.id, 'A');
+  assert.match(f.entry.attempt.error, /initial A read failed/);
+}
+test('Main review4: old acknowledgement is archived without publishing into replacement entry', async () => {
+  const f = await readyStoredFixture(), gate = deferred(); reviewed(f);
+  f.context.api = async (url, options) => {
+    if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); return gate.promise; }
+    return url.includes('/gcp-sources') ? { sources: [{ fileId: 'opaque/id', importable: true }], nextCursor: null } : { sets: [] };
+  };
+  const pending = f.context.confirmStoredGcpSource(f.entry); await tick(); const oldAttempt = f.entry.attempt;
+  f.context.retireStoredGcpEntry(); f.context.hydrateExpandedTask(); await tick();
+  const replacement = vm.runInContext('storedGcpEntry', f.context); assert.notEqual(replacement, f.entry);
+  const body = oldAttempt.body, key = oldAttempt.key;
+  gate.resolve({ set: { id: 'old-ack', datasetId: 'dataset' }, points: [{ id: 'old-point', role: 'checkpoint' }] }); await pending;
+  assert.equal(oldAttempt.result.set.id, 'old-ack'); assert.equal(oldAttempt.result.points[0].role, 'checkpoint');
+  assert.equal(oldAttempt.body, body); assert.equal(oldAttempt.key, key);
+  assert.equal(vm.runInContext('storedGcpReceipts.size', f.context), 1);
+  assert.equal(replacement.sets.some(set => set.id === 'old-ack'), false, 'old receipt must not verify a set for a replacement entry');
+  assert.equal(f.state.taskDetails.task.gcp.sets.some(set => set.id === 'old-ack'), false);
+  assert.equal(f.context.gcpWorkspace('task').pointCache['old-ack'], undefined);
+});
+test('Main review4: older marker recovery cannot repaint newer units review', async () => {
+  for (const reject of [false, true]) {
+    const f = await readyStoredFixture(), gate = deferred(); await acknowledgedReadFailure(f);
+    const attempt = f.entry.attempt;
+    f.context.api = async url => url.endsWith('/A') ? gate.promise : { correspondences: [], images: [] };
+    let renders = 0, paints = 0; f.context.render = () => { renders++; };
+    const originalPaint = f.context.paintStoredGcpSources; f.context.paintStoredGcpSources = (...args) => { paints++; return originalPaint(...args); };
+    const retry = f.context.retryStoredGcpRead(f.entry); await tick();
+    f.entry.rows[0].importable = false; f.entry.rows[0].errorCode = 'gcp_units_required';
+    await f.context.reviewStoredGcpSource(f.entry, 'opaque/id'); f.entry.linearUnit = 'ftUS'; f.context.paintStoredGcpSources();
+    const before = { renders, paints };
+    if (reject) gate.reject(Error('old recovery failure')); else gate.resolve({ set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a' }] });
+    await retry;
+    assert.equal(renders, before.renders, 'stale recovery must not globally render over a newer review');
+    assert.equal(paints, before.paints, 'stale recovery must not replace newer review controls');
+    assert.match(attempt.error, /initial A read failed/, 'superseded recovery cannot clear the old error');
+  }
+});
+test('Main review4: captured recovery target missing from list cannot fall back or discard draft', async () => {
+  const f = await readyStoredFixture(); await acknowledgedReadFailure(f);
+  const ws = f.context.gcpWorkspace('task'), image = { id: 'image' }, draft = { pixelX: 1, pixelY: 2 };
+  Object.assign(ws, { setId: 'A', pointId: 'a', activeImage: image, draftPixel: draft });
+  f.state.taskDetails.task.gcp.sets = [{ id: 'B', datasetId: 'dataset' }];
+  f.context.paintStoredGcpSources();
+  const reads = []; f.context.api = async url => { reads.push(url); return url.endsWith('/B') ? { set: { id: 'B' }, points: [{ id: 'b' }] } : { correspondences: [], images: [] }; };
+  await f.context.retryStoredGcpRead(f.entry);
+  assert.equal(ws.setId, 'A', 'read-only recovery cannot silently select B');
+  assert.equal(ws.activeImage, image); assert.equal(ws.draftPixel, draft);
+  assert.equal(reads.some(url => url.endsWith('/B')), false, 'cannot read a different target than the recovery action');
+  assert.match(f.region.innerHTML, /data-action="stored-gcp-read"[^>]*disabled[^>]*title="[^"]*unavailable/);
+});
+test('Main review4: invalid cursor exposes both same-page retry and explicit restart', async () => {
+  const f = await readyStoredFixture();
+  f.context.api = async url => { if (url.includes('/gcp-sources')) throw Object.assign(Error('invalid cursor'), { code: 'invalid_cursor' }); return { sets: [] }; };
+  await f.context.loadStoredGcpSources(f.entry);
+  assert.match(f.region.innerHTML, /data-action="stored-gcp-restart"/);
+  assert.match(f.region.innerHTML, /data-action="stored-gcp-more"/, 'retained failed page needs a real Retry action');
+  const actions = ['stored-gcp-more', 'stored-gcp-restart'].map(action => ({ dataset: { action } }));
+  f.context.bindStoredGcpSources({ querySelector: () => null, querySelectorAll: () => actions });
+  const requests = []; f.context.api = async url => { requests.push(url); return url.includes('/gcp-sources') ? { sources: [], nextCursor: 'opaque+/=' } : { sets: [] }; };
+  await actions[0].onclick();
+  assert.equal(new URL(requests[0], 'https://test').searchParams.get('cursor'), 'opaque+/='); assert.equal(f.entry.rows.length, 1);
+  requests.length = 0; await actions[1].onclick();
+  assert.equal(new URL(requests[0], 'https://test').searchParams.has('cursor'), false);
+});
+test('Main review4: retired image settlement does not globally render over fresh review', async () => {
+  const results = [];
+  for (const reject of [false, true]) {
+    const f = await readyStoredFixture(), gate = deferred();
+    vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0], f.context);
+    vm.runInContext(source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage(')), f.context);
+    const revoked = []; f.context.URL = { revokeObjectURL: url => revoked.push(url) }; f.context.queueMicrotask = () => {};
+    const ws = f.context.gcpWorkspace('task'); ws.pointId = 'p';
+    f.context.privateGcpImage = async () => gate.promise;
+    let renders = 0; f.context.render = () => { renders++; };
+    const pending = f.context.openGcpImage('task', 'old-image'); await tick();
+    f.state.adminSession = { ...f.state.adminSession, id: 'replacement' }; f.context.hydrateExpandedTask(); await tick();
+    const next = vm.runInContext('storedGcpEntry', f.context); next.rows[0].importable = false; next.rows[0].errorCode = 'gcp_units_required';
+    await f.context.reviewStoredGcpSource(next, 'opaque/id'); const before = renders;
+    if (reject) gate.reject(Error('old image failure')); else gate.resolve('blob:old');
+    await pending; assert.equal(ws.imageLoading, false);
+    if (!reject) assert.deepEqual(revoked, ['blob:old']);
+    results.push(renders - before);
+  }
+  assert.deepEqual(results, [0, 0], 'both stale success and stale failure must preserve newer controls');
+});
+
 test('Main review3: old acknowledged read cannot block a newer confirmation',async()=>{
   const f=await readyStoredFixture(),gate=deferred();reviewed(f);let writes=0;
   f.context.api=async(url,options)=>{if(url.endsWith('/import-source')){(await options.beforeDispatch())();writes++;return {set:{id:'ack-'+writes,datasetId:'dataset'},points:[]};}return {fileId:'opaque/id',confirmationToken:'fresh'};};
