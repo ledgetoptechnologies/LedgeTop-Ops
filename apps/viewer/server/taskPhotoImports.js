@@ -1,7 +1,7 @@
 'use strict';
 
-// Raw-photo copies intentionally never use adoption: the mounted originals belong
-// to the operator and must survive both successful imports and failed retries.
+// Server photo imports move the selected photos out of the import folder into the
+// dataset store, so the Viewer holds the only copy.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -137,10 +137,10 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       const body = req.body || {}, project = processing.getProject(body.projectId);
       if (!project || project.status !== 'active') fail('invalid_project');
       if (Object.keys(body).some(key => !['projectId', 'displayName', 'paths'].includes(key)) || typeof body.displayName !== 'string' || !body.displayName.trim() || body.displayName.length > 240) fail('invalid_raw_import');
-      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000);
+      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000, { checkSpace: false }); // a move needs no extra space
       const result = processing.transaction(() => {
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
-        const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, originalsPreserved: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
+        const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
         const payload = { rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
         processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt',?,?,?,?,'queued',?,?,?)").run(id, req.actorId, req.adminPrincipal?.id || null, datasetId, JSON.stringify(payload), timestamp, timestamp, timestamp);
         processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
@@ -152,34 +152,76 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
   });
 }
 
+// A moved photo keeps its inode, size and mtime (rename only changes ctime).
+function sameMovedFile(file, stat) { return ['byteSize', 'dev', 'ino', 'mtimeMs'].every(key => file[key] === identity(stat)[key]); }
+async function sha256File(target, signal) {
+  const hash = crypto.createHash('sha256');
+  await pipeline(fs.createReadStream(target), new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(); } }), { signal });
+  return hash.digest('hex');
+}
+function locateOptional(storage, relative) {
+  try { return locate(storage, relative); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+// Same filesystem: an atomic rename, no second copy. Otherwise copy, verify the copy, then remove the source.
+async function moveIntoDataset(storage, file, destination, signal) {
+  const source = locateOptional(storage, file.sourcePath);
+  if (!source) {
+    // A retry after this photo already moved: accept only the exact file that was moved.
+    if (!fs.existsSync(destination) || !sameMovedFile(file, fs.lstatSync(destination))) fail('import_source_changed');
+    return sha256File(destination, signal);
+  }
+  if (!sameIdentity(file, identity(fs.lstatSync(source)))) fail('import_source_changed');
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.rmSync(destination, { force: true }); // an earlier attempt's copy, never the source itself
+  try {
+    fs.renameSync(source, destination);
+    if (!sameMovedFile(file, fs.lstatSync(destination))) fail('import_source_changed');
+    return sha256File(destination, signal);
+  } catch (error) { if (error.code !== 'EXDEV') throw error; }
+  const temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
+  const handle = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    if (!sameIdentity(file, identity(await handle.stat()))) fail('import_source_changed');
+    const hash = crypto.createHash('sha256');
+    const digest = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
+    await pipeline(handle.createReadStream({ autoClose: false }), digest, fs.createWriteStream(temp, { flags: 'w' }), { signal });
+    const sha256 = hash.digest('hex');
+    if (!sameIdentity(file, identity(await handle.stat())) || fs.statSync(temp).size !== file.byteSize) fail('import_source_changed');
+    fs.renameSync(temp, destination);
+    if (await sha256File(destination, signal) !== sha256) fail('import_copy_mismatch');
+    if (locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.lstatSync(source)))) fail('import_source_changed');
+    fs.unlinkSync(source);
+    return sha256;
+  } finally { await handle.close(); fs.rmSync(temp, { force: true }); }
+}
+// Remove folders the import emptied, up to (never including) the import root.
+function removeEmptiedFolders(storage, files) {
+  const root = fs.realpathSync.native(storage.roots.dataset_import);
+  const folders = new Set(files.map(file => path.posix.dirname(file.sourcePath)).filter(folder => folder !== '.'));
+  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
+    for (let current = folder; current && current !== '.'; current = path.posix.dirname(current)) {
+      try { fs.rmdirSync(path.join(root, ...current.split('/'))); }
+      catch (error) { if (error.code === 'ENOENT') continue; if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') break; throw error; }
+    }
+  }
+}
+
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
   if (dataset?.status === 'finalized') return { dataset };
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
-  storage.requireSpace('datasets', payload.byteSize);
-  const files = [], copies = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
-  for (let index = 0; index < copies.length; index++) {
+  // Survey CSVs move with the photos, so the import folder keeps nothing that was imported.
+  const files = [], moves = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
+  for (let index = 0; index < moves.length; index++) {
     if (signal?.aborted) fail('operation_lease_lost');
-    const file = copies[index], source = locate(storage, file.sourcePath);
-    const destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`), temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
-    const handle = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    try {
-      if (locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(await handle.stat())) || !sameIdentity(file, identity(fs.statSync(source)))) fail('import_source_changed');
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      const hash = crypto.createHash('sha256');
-      const digest = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
-      await pipeline(handle.createReadStream({ autoClose: false }), digest, fs.createWriteStream(temp, { flags: 'w' }), { signal });
-      if (!sameIdentity(file, identity(await handle.stat())) || locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.statSync(source)))) fail('import_source_changed');
-      const copied = fs.statSync(temp);
-      if (copied.size !== file.byteSize) fail('import_source_changed');
-      await updateProgress(0.05 + 0.9 * index / copies.length);
-      fs.renameSync(temp, destination);
-      files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256: hash.digest('hex'), processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
-    } finally { await handle.close(); if (fs.existsSync(temp)) fs.unlinkSync(temp); }
-    await updateProgress(0.05 + 0.9 * (index + 1) / copies.length);
+    const file = moves[index], destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`);
+    const sha256 = await moveIntoDataset(storage, file, destination, signal);
+    files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
+    await updateProgress(0.05 + 0.9 * (index + 1) / moves.length);
   }
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
   fsyncDirectory(storage.roots.datasets, { code: 'import_durability_failed' });
+  removeEmptiedFolders(storage, moves);
   await updateProgress(0.99);
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
   return { dataset: processing.finalizeDataset(dataset.id, files, manifestHash) };

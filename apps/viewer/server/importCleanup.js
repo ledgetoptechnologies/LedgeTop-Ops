@@ -83,11 +83,10 @@ function requireOwned(stat, type) {
   }
 }
 
+// Ownership only: the NAS share's ACLs report group/other mode bits whatever mkdir asked for,
+// so a mode check refused every quarantine there. The empty checks around each rename still apply.
 function requirePrivateDirectory(stat) {
   requireOwned(stat, 'directory');
-  if ((Number(stat.mode) & 0o077) !== 0) {
-    throw cleanupError('cleanup_path_untrusted', 'cleanup quarantine is not private to the worker');
-  }
 }
 
 function openDirectoryAt(parentFd, name, expectedMountId, { privateDirectory = false } = {}) {
