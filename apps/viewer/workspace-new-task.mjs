@@ -2,7 +2,7 @@ import {TASK_PHOTO_ACCEPT,inspectTaskPhotos,prepareTaskPhotos,uploadTaskPhotos} 
 import {providerSubmissionState,selectSubmissionProvider} from './server/providerSelection.mjs';
 import {mountPhotoMap} from './workspace-task-photo-map.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
-import {presetSaveRequest} from './workspace-preset-request.mjs';
+import {presetOptionGroups,presetSaveRequest} from './workspace-preset-request.mjs';
 import './workspace-task-workflow.css';
 
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -78,7 +78,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   const compatiblePreset=(preset,provider)=>Boolean(provider&&preset.enabled&&(!preset.providerType||preset.providerType===provider.type)&&(!preset.capabilityFingerprint||preset.capabilityFingerprint===provider.capabilityFingerprint));
   function providerNote(preserveOverrides=true){const item=currentProviders.find(item=>item.id===node.value),preset=form.elements.presetId,previous=preset.value||pendingPreset,selected=presets.find(p=>p.id===previous),eligible=presets.filter(p=>compatiblePreset(p,item));
     form.querySelector('[data-provider-note]').textContent=(item?providerSubmissionState(item).label:'No available node selected. Configure or refresh nodes under Providers & nodes.')+(previous&&!eligible.some(p=>p.id===previous)?' Selected preset is incompatible with current capabilities. Your selection and edits are retained; review or choose another preset.':'');
-    preset.innerHTML='<option value="">Node defaults</option>'+eligible.map(p=>`<option value="${escape(p.id)}">${escape(p.displayName)}</option>`).join('')+(previous&&!eligible.some(p=>p.id===previous)?`<option value="${escape(previous)}" disabled>${escape(selected?.displayName||'Previous preset')} — incompatible, review required</option>`:'');
+    preset.innerHTML='<option value="">Node defaults</option>'+presetOptionGroups(eligible,escape)+(previous&&!eligible.some(p=>p.id===previous)?`<option value="${escape(previous)}" disabled>${escape(selected?.displayName||'Previous preset')} — incompatible, review required</option>`:'');
     preset.value=previous||'';pendingPreset='';syncTaskOptions({preserveOverrides});
   }
   const capabilityRefreshes=new Map();

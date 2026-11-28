@@ -22,40 +22,36 @@ const CONTROLLED_CONVERTER_COMMAND_SHA256_SET=new Set(ACCEPTED_CONTROLLED_CONVER
 // Poll jitter on the node's elapsed time stays well inside this; a real move of the start does not.
 const ENGINE_START_TOLERANCE_MS = 30_000;
 
+// NodeODX-style presets shipped with the Viewer: read-only, listed under "Built-in (NodeODX)".
+const { viewerOutputOptions } = require('./providerSelection.mjs');
 const BUILT_IN_PRESETS = [
   ['standard', 'Standard', { 'feature-quality': 'high', 'pc-quality': 'medium' }],
   ['high-quality', 'High Quality', { 'feature-quality': 'ultra', 'pc-quality': 'high' }],
-  // Fast orthophoto forces ODM to skip 3D model generation, which conflicts
-  // with Viewer ingestion's required EPT and textured mesh closure.
   ['quick-preview', 'Quick Preview', { 'pc-quality': 'low' }],
-  // Viewer outputs remain mandatory at submission time, so this preset must
-  // not contradict them by setting skip-3dmodel.
   ['orthophoto', 'Orthophoto Focused', { 'orthophoto-resolution': 2 }],
   ['model-3d', '3D Model Focused', { 'mesh-octree-depth': 12, 'pc-quality': 'high' }],
-  // Explicit task overrides only: omitted settings keep the selected node's
-  // defaults. Do not merge these with Standard or another quality preset.
-  ['large-3d', 'Large 3D', {
-    'auto-boundary': true, crop: 1, 'feature-quality': 'medium', 'matcher-neighbors': 12,
-    'use-hybrid-bundle-adjustment': true, 'use-exif': true, 'pc-sample': 0.05,
-    'mesh-size': 400000, 'texturing-keep-unseen-faces': true,
-    'orthophoto-resolution': 2, 'orthophoto-cutline': true, 'use-3dmesh': true,
-    'max-concurrency': 16, split: 400, 'split-overlap': 150,
-  }],
-  ['high-res-2d-with-3d', 'High-Res 2D WITH 3D', {
-    'auto-boundary': true, crop: 1, 'use-hybrid-bundle-adjustment': true, 'use-exif': true,
-    'pc-filter': 2, 'pc-classify': true, dsm: true, dtm: true, 'dem-resolution': 1,
-    'orthophoto-resolution': 1, 'orthophoto-cutline': true, 'rerun-from': 'dataset',
-  }],
-  ['high-res-3d', 'High-Res 3D', {
-    'auto-boundary': true, crop: 1, 'feature-quality': 'ultra', 'min-num-features': 40000,
-    'matcher-neighbors': 16, 'use-exif': true, 'pc-filter': 2, 'pc-classify': true,
-    'mesh-octree-depth': 12, 'mesh-size': 600000, 'texturing-keep-unseen-faces': true,
-    dsm: true, dtm: true, 'dem-resolution': 1, 'orthophoto-resolution': 1,
-    // depthmap-resolution is unsupported by current ODM. This preset
-    // leaves it (and pc-quality) unset so the engine selects its own default.
-    'orthophoto-cutline': true, 'use-3dmesh': true,
-  }],
   ['custom', 'Custom', {}],
+];
+// Beau's own presets, seeded once as ordinary editable presets ("Your presets"). 2D options come from his
+// High-Res 2D export; 3D options from his High-Res 3D export. A 2D-only preset skips the mesh and 3D tiles.
+const HIGH_RES_2D = {
+  'auto-boundary': true, crop: 1, 'use-hybrid-bundle-adjustment': true, 'use-exif': true,
+  'pc-filter': 2, 'pc-classify': true, dsm: true, dtm: true, 'dem-resolution': 1,
+  'orthophoto-resolution': 1, 'orthophoto-cutline': true,
+};
+const HIGH_RES_3D = {
+  'auto-boundary': true, crop: 1, 'feature-quality': 'ultra', 'min-num-features': 40000,
+  'matcher-neighbors': 16, 'use-exif': true, 'pc-filter': 2, 'pc-classify': true,
+  'mesh-octree-depth': 12, 'mesh-size': 600000, 'texturing-keep-unseen-faces': true,
+  dsm: true, dtm: true, 'dem-resolution': 1, 'orthophoto-resolution': 1,
+  'orthophoto-cutline': true, 'use-3dmesh': true, '3d-tiles': true,
+};
+const USER_PRESETS = [
+  ['high-res-2d-with-3d', 'High-res 2D + 3D', { ...HIGH_RES_2D, 'use-3dmesh': true, '3d-tiles': true }],
+  ['high-res-2d-only', 'High-res 2D only', { ...HIGH_RES_2D, 'skip-3dmodel': true, '3d-tiles': false }],
+  ['high-res-3d', 'High-res 3D', HIGH_RES_3D],
+  // Split/merge processes ~400-photo submodels with 150 m overlap, so peak RAM follows the submodel, not the job.
+  ['large-3d', 'High-res large 3D', { ...HIGH_RES_3D, split: 400, 'split-overlap': 150 }],
 ];
 
 function now() { return new Date().toISOString(); }
@@ -235,22 +231,24 @@ class ProcessingRepository {
   auditedMutation({actorId=null,action,entityType,entityId=null,details={}},mutate){return this.transaction(()=>{const result=mutate();if(!result)return result;this.insertAudit({actorId,action,entityType,entityId:entityId||(result.id??null),details});return result;});}
 
   seedPresets() {
+    const freshDatabase = !this.database.prepare('SELECT 1 FROM processing_presets LIMIT 1').get();
     const insert = this.database.prepare(`INSERT OR IGNORE INTO processing_presets
       (id,display_name,options_json,built_in,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`);
     const timestamp = now();
     for (const [id, name, options] of BUILT_IN_PRESETS)
       insert.run(id, name, JSON.stringify(options), 1, 1, timestamp, timestamp);
-    // Upgrade only the exact old application-owned seed. Retain disabled
-    // state, custom presets, altered rows, and immutable attempt snapshots.
-    const [, name, options] = BUILT_IN_PRESETS.find(([id]) => id === 'high-res-3d');
-    const previous = this.database.prepare(`SELECT options_json FROM processing_presets
-      WHERE id='high-res-3d' AND built_in=1 AND display_name=?
-      AND provider_type IS NULL AND capability_fingerprint IS NULL`).get(name);
-    if (previous && stable(json(previous.options_json, null)) === stable({ ...options, 'depthmap-resolution': 1280 })) {
-      this.database.prepare(`UPDATE processing_presets SET options_json=?,updated_at=?
-        WHERE id='high-res-3d' AND built_in=1 AND display_name=?
-        AND provider_type IS NULL AND capability_fingerprint IS NULL AND options_json=?`)
-        .run(JSON.stringify(options), timestamp, name, previous.options_json);
+    // First start seeds Beau's presets; on older databases his presets were read-only built-ins, so they become
+    // his (same ids, so tasks keep their preset) and 2D-only is added. After that, his edits and deletions stick.
+    const legacy = this.database.prepare(`SELECT COUNT(*) n FROM processing_presets WHERE built_in=1 AND id IN ('high-res-2d-with-3d','high-res-3d','large-3d')`).get().n;
+    if (freshDatabase || legacy) {
+      // Update in place: attempts reference these ids, and deleting would null their preset.
+      const convert = this.database.prepare(`UPDATE processing_presets SET built_in=0,display_name=?,options_json=?,updated_at=? WHERE id=? AND built_in=1`);
+      const add = this.database.prepare(`INSERT OR IGNORE INTO processing_presets
+        (id,display_name,options_json,built_in,enabled,created_at,updated_at) VALUES (?,?,?,0,1,?,?)`);
+      for (const [id, name, options] of USER_PRESETS) {
+        const displayName = this.unusedPresetName(name, id);
+        if (!convert.run(displayName, JSON.stringify(options), timestamp, id).changes) add.run(id, displayName, JSON.stringify(options), timestamp, timestamp);
+      }
     }
     const [, quickPreviewName, quickPreviewOptions] = BUILT_IN_PRESETS.find(([id]) => id === 'quick-preview');
     const legacyQuickPreview = { 'fast-orthophoto': true, 'pc-quality': 'low' };
@@ -552,10 +550,13 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   claimProviderHealth(owner,{intervalMs=5*60_000,leaseMs=60_000,at=Date.now()}={}){return this.transaction(()=>{const t=new Date(at).toISOString(),due=new Date(at-Math.max(30_000,intervalMs)).toISOString(),row=this.database.prepare("SELECT * FROM processing_providers WHERE enabled=1 AND removed_at IS NULL AND (runtime_health_at IS NULL OR runtime_health_at<=?) AND (runtime_health_lease_expires_at IS NULL OR runtime_health_lease_expires_at<=?) ORDER BY COALESCE(runtime_health_at,'') LIMIT 1").get(due,t);if(!row)return null;const until=new Date(at+Math.max(30_000,leaseMs)).toISOString(),changed=this.database.prepare("UPDATE processing_providers SET runtime_health_owner=?,runtime_health_lease_expires_at=? WHERE id=? AND (runtime_health_lease_expires_at IS NULL OR runtime_health_lease_expires_at<=?)").run(owner,until,row.id,t);return changed.changes===1?{provider:this.getProvider(row.id),credentialRevision:Number(row.credential_revision||0),endpoint:row.endpoint}:null;});}
   completeProviderHealth(id,owner,{status,errorMessage=null,expectedCredentialRevision,expectedEndpoint}){const t=now(),safe=errorMessage?bounded(sanitizeLogMessage(errorMessage),1000):null;const changed=this.database.prepare('UPDATE processing_providers SET runtime_health=?,runtime_health_at=?,runtime_health_error=?,runtime_health_owner=NULL,runtime_health_lease_expires_at=NULL WHERE id=? AND runtime_health_owner=? AND credential_revision=? AND endpoint=?').run(status,t,safe,id,owner,expectedCredentialRevision,expectedEndpoint);return changed.changes===1?this.getProvider(id):null;}
   preset(row){return row&&{id:row.id,displayName:row.display_name,description:row.description||null,options:json(row.options_json),providerType:row.provider_type,capabilityFingerprint:row.capability_fingerprint,builtIn:Boolean(row.built_in),enabled:Boolean(row.enabled),createdAt:row.created_at,updatedAt:row.updated_at};}
-  listPresets() { return this.database.prepare('SELECT * FROM processing_presets ORDER BY built_in DESC,display_name').all().map((r)=>this.preset(r)); }
+  // Preset names are unique (case-insensitive) across built-in and your presets; a seed takes "<name> 2" etc.
+  unusedPresetName(name, id = null) { for (let n = 1; ; n++) { const candidate = n === 1 ? name : `${name} ${n}`; if (!this.presetNameTaken(candidate, id)) return candidate; } }
+  presetNameTaken(name, id = null) { return Boolean(this.database.prepare('SELECT 1 FROM processing_presets WHERE display_name=? COLLATE NOCASE AND id IS NOT ?').get(name, id)); }
+  listPresets() { return this.database.prepare('SELECT * FROM processing_presets ORDER BY built_in,display_name').all().map((r)=>this.preset(r)); }
   getPreset(id){return this.preset(this.database.prepare('SELECT * FROM processing_presets WHERE id=?').get(id));}
-  createPreset(input,audit=null){return this.transaction(()=>{const id=input.id||crypto.randomUUID(),t=now(),name=bounded(input.displayName),description=bounded(input.description,2000)||null;if(!name)throw Object.assign(new Error('display name is required'),{code:'display_name_required'});this.database.prepare(`INSERT INTO processing_presets(id,display_name,description,options_json,provider_type,capability_fingerprint,built_in,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,0,?,?,?)`).run(id,name,description,JSON.stringify(input.options||{}),input.providerType||null,input.capabilityFingerprint||null,input.enabled===false?0:1,t,t);if(audit)this.insertAudit({...audit,entityId:id});return this.getPreset(id);});}
-  updatePreset(id,input,audit=null){return this.transaction(()=>{const current=this.getPreset(id);if(!current)return null;if(current.builtIn)throw Object.assign(new Error('built-in presets are immutable'),{code:'built_in_preset'});const name=bounded(input.displayName??current.displayName),description=input.description===undefined?current.description:(bounded(input.description,2000)||null),t=now();if(!name)throw Object.assign(new Error('display name is required'),{code:'display_name_required'});this.database.prepare('UPDATE processing_presets SET display_name=?,description=?,options_json=?,provider_type=?,capability_fingerprint=?,enabled=?,updated_at=? WHERE id=? AND built_in=0').run(name,description,JSON.stringify(input.options??current.options),input.providerType??current.providerType,input.capabilityFingerprint??current.capabilityFingerprint,(input.enabled??current.enabled)?1:0,t,id);if(audit)this.insertAudit({...audit,entityId:id});return this.getPreset(id);});}
+  createPreset(input,audit=null){return this.transaction(()=>{const id=input.id||crypto.randomUUID(),t=now(),name=bounded(input.displayName),description=bounded(input.description,2000)||null;if(!name)throw Object.assign(new Error('display name is required'),{code:'display_name_required'});if(this.presetNameTaken(name))throw Object.assign(new Error('another preset uses this name'),{code:'preset_name_taken'});this.database.prepare(`INSERT INTO processing_presets(id,display_name,description,options_json,provider_type,capability_fingerprint,built_in,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,0,?,?,?)`).run(id,name,description,JSON.stringify(input.options||{}),input.providerType||null,input.capabilityFingerprint||null,input.enabled===false?0:1,t,t);if(audit)this.insertAudit({...audit,entityId:id});return this.getPreset(id);});}
+  updatePreset(id,input,audit=null){return this.transaction(()=>{const current=this.getPreset(id);if(!current)return null;if(current.builtIn)throw Object.assign(new Error('built-in presets are immutable'),{code:'built_in_preset'});const name=bounded(input.displayName??current.displayName),description=input.description===undefined?current.description:(bounded(input.description,2000)||null),t=now();if(!name)throw Object.assign(new Error('display name is required'),{code:'display_name_required'});if(name.toLowerCase()!==current.displayName.toLowerCase()&&this.presetNameTaken(name,id))throw Object.assign(new Error('another preset uses this name'),{code:'preset_name_taken'});this.database.prepare('UPDATE processing_presets SET display_name=?,description=?,options_json=?,provider_type=?,capability_fingerprint=?,enabled=?,updated_at=? WHERE id=? AND built_in=0').run(name,description,JSON.stringify(input.options??current.options),input.providerType??current.providerType,input.capabilityFingerprint??current.capabilityFingerprint,(input.enabled??current.enabled)?1:0,t,id);if(audit)this.insertAudit({...audit,entityId:id});return this.getPreset(id);});}
   deletePreset(id,audit=null){return this.transaction(()=>{const current=this.getPreset(id);if(!current)return false;if(current.builtIn)throw Object.assign(new Error('built-in presets are immutable'),{code:'built_in_preset'});const deleted=this.database.prepare('DELETE FROM processing_presets WHERE id=? AND built_in=0').run(id).changes===1;if(deleted&&audit)this.insertAudit({...audit,entityId:id});return deleted;});}
 
   projectFolders(projectId) { return this.database.prepare('SELECT id,project_id,parent_id,display_name FROM project_folders WHERE project_id=? ORDER BY display_name COLLATE NOCASE,id').all(projectId).map(row=>({id:row.id,projectId:row.project_id,parentId:row.parent_id,displayName:row.display_name})); }
@@ -1444,7 +1445,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     this.completeAdminIdempotency(sessionId,receipt.key,202,response);
     return response;
   });}
-  retryAttempt(id,actor) { const previous=this.getAttempt(id),provider=previous?.providerId&&this.getProvider(previous.providerId); if(!previous||!['failed','cancelled'].includes(previous.status)||!provider?.enabled) return null; return this.createAttempt({taskId:previous.taskId,datasetId:previous.datasetId,providerId:previous.providerId,presetId:previous.presetId,options:previous.options,capabilityFingerprint:previous.capabilityFingerprint,createdBy:actor,auditAction:'processing_attempt.retried',auditDetails:{previousAttemptId:id}}); }
+  retryAttempt(id,actor) { const previous=this.getAttempt(id),provider=previous?.providerId&&this.getProvider(previous.providerId); if(!previous||!['failed','cancelled'].includes(previous.status)||!provider?.enabled) return null; return this.createAttempt({taskId:previous.taskId,datasetId:previous.datasetId,providerId:previous.providerId,presetId:previous.presetId,options:viewerOutputOptions(previous.options),capabilityFingerprint:previous.capabilityFingerprint,createdBy:actor,auditAction:'processing_attempt.retried',auditDetails:{previousAttemptId:id}}); }
   appendLog(attemptId,level,message) { return this.appendLogs(attemptId,level,[message])>0; }
   // Reads the attempt's stored log size once per batch. Summing it once per line made a large
   // ODM output batch hold the shared write lock for seconds, failing Viewer API writes meanwhile.
@@ -1780,4 +1781,4 @@ function activePublishedProjectTaskRow(database,projectId,taskId,{strictPublishe
         AND o.project_id=p.id AND o.status='published'
       WHERE p.id=? AND p.status='active' AND t.id=?${strictPublished?" AND t.status<>'archived' AND t.purged_at IS NULL AND EXISTS(SELECT 1 FROM model_versions mv WHERE mv.id=m.active_version_id AND mv.model_id=m.id AND mv.status='ready')":''}${scope.sql}`).get(projectId,taskId,...scope.args);}
 
-module.exports = { BUILT_IN_PRESETS, ProcessingRepository, activePublishedProjectTaskRow, readProviderCredential };
+module.exports = { BUILT_IN_PRESETS, USER_PRESETS, ProcessingRepository, activePublishedProjectTaskRow, readProviderCredential };

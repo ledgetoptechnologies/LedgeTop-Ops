@@ -80,8 +80,8 @@ must read the true flag from that file. Thereafter an
 administrator creates nodes, stores or rotates tokens, probes, and enables them
 in Ops without editing the environment or restarting containers. Provider
 credentials are encrypted at rest and are never returned. Enable a provider
-only after its capability probe confirms the required `pc-ept`, `3d-tiles`,
-and `gltf` options. NodeODM 2.2.3 and ClusterODM 1.5.5 are tested baselines,
+only after its capability probe confirms the `pc-ept`, `3d-tiles` and
+`gltf` options that 3D tasks need. NodeODM 2.2.3 and ClusterODM 1.5.5 are tested baselines,
 not hard version lockouts; unknown compatible versions produce a warning.
 
 `scripts/update-truenas.sh . auto` derives the processing readiness mode from
@@ -207,35 +207,53 @@ Admins manage custom processing presets through the API/UI. A preset binds to
 the probed provider type and static capability fingerprint and is revalidated
 at task submission. Structured option domains receive local type/range checks;
 NodeODM descriptive string domains are retained as help text and the provider
-remains the final compatibility authority. Required browser outputs cannot be
-disabled, including by the orthophoto-focused preset. Scheduled provider health
+remains the final compatibility authority. Scheduled provider health
 refresh records fresh runtime status and sanitized errors with endpoint and
 credential-revision fencing, but does not disable a provider after one transient
 failure and never changes public readiness or published viewing.
 
-The built-in **Large 3D**, **High-Res 2D WITH 3D**, and **High-Res 3D** presets
-contain only the explicitly supplied processing overrides. Numeric values from
-WebODM exports are stored as numbers and checkbox flags as booleans. All omitted
-options use the selected processing node's defaults; selecting these presets
-does not inherit Standard, High Quality, or the previously selected preset.
-Task-specific edits still override the selected preset. The three required
-Viewer outputs (`pc-ept`, `gltf`, and `3d-tiles`) remain enabled at submission.
-Existing saved presets and attempts are unchanged when the new built-ins seed.
+Every preset list shows **Your presets** first and **Built-in (NodeODX)**
+second (collapsed on the node page). Built-ins are read-only; yours are editable.
+Preset names are unique, case-insensitive, across both groups.
 
-Every override must be supported by the selected node's current `/options`
-capabilities. **High-Res 3D** omits the unsupported
-`depthmap-resolution` override and leaves `pc-quality` unset. ODM uses its own
-defaults; this is not an equivalent fixed 1280-pixel setting. [ODM 3.5.6 marks the old flag deprecated](https://github.com/OpenDroneMap/ODM/blob/v3.5.6/opendm/config.py#L801-L808)
-and [computes depthmap resolution from image dimensions and point-cloud quality](https://github.com/OpenDroneMap/ODM/blob/v3.5.6/opendm/utils.py#L18-L43).
-Startup updates an existing High-Res 3D built-in only if its complete options
-match the known old seed, including numeric `depthmap-resolution=1280`. Its
-enabled state is retained. Custom/modified presets and historical attempts
-remain unchanged. Explicit unsupported task options still fail validation;
-other flags are never automatically discarded.
-**High-Res 2D WITH 3D** retains [`rerun-from=dataset`](https://docs.opendronemap.org/arguments/),
-which restarts ODM processing from its dataset stage. This does not request
-`rerun-all`, delete the Viewer's retained source photos, or reuse a previous
-Viewer task UUID: each new attempt still receives its own provider task UUID.
+A new database seeds four presets of your own, built from Beau's WebODM exports.
+Omitted options use the node's defaults.
+
+| Preset | Options |
+|---|---|
+| High-res 2D + 3D | 2D set below, plus `use-3dmesh` and `3d-tiles` |
+| High-res 2D only | 2D set, plus `skip-3dmodel=true` and `3d-tiles=false` |
+| High-res 3D | `feature-quality=ultra`, `min-num-features=40000`, `matcher-neighbors=16`, `mesh-octree-depth=12`, `mesh-size=600000`, `texturing-keep-unseen-faces`, `use-3dmesh`, `3d-tiles`, plus the 2D map options |
+| High-res large 3D | High-res 3D plus `split=400`, `split-overlap=150` (split/merge, so peak RAM follows a ~400-photo submodel) |
+
+The 2D set is `auto-boundary`, `crop=1`, `use-hybrid-bundle-adjustment`,
+`use-exif`, `pc-filter=2`, `pc-classify`, `dsm`, `dtm`, `dem-resolution=1`,
+`orthophoto-resolution=1` and `orthophoto-cutline`. **High-res 3D** leaves
+`depthmap-resolution` (unsupported by current ODM) and `pc-quality` to the node.
+
+Databases from before this change held three of these as read-only built-ins
+(**Large 3D**, **High-Res 2D WITH 3D**, **High-Res 3D**). Startup turns them
+into your presets in place, keeping their ids, so tasks still name their
+preset, and adds **High-res 2D only**. Attempts keep their option snapshots.
+This runs only while one of those built-ins still exists, so later edits and
+deletions stick. A seeded name already in use gets a number (`High-res 2D only 2`).
+
+### 3D outputs
+
+A task makes a 3D model unless its options set `skip-3dmodel` or
+`fast-orthophoto`. A 3D task always gets `pc-ept`, `gltf` and `3d-tiles`
+(they cannot be turned off). A 2D-only task gets `gltf` and `3d-tiles` set to
+false, whatever the preset or task says, and the task editor shows them off and
+locked with the reason. `pc-ept` stays on for every task, because NodeODM's
+postprocess builds the EPT point cloud from the result whatever ODM's options
+say. Ingest of a 2D-only task needs an orthophoto, DSM or DTM instead of a
+textured mesh, keeps the EPT when present, and queues no mesh tiles or LOD audit.
+Retrying an older failed ortho-only attempt runs it this way.
+
+The Viewer builds its streaming 3D tiles itself with Obj2Tiles, from the
+textured mesh, after ingest (`MESH_DERIVATIVES_ENABLED`). The node's own
+`3d_tiles` output is stored with the extracted result and used only to audit
+those tiles. A 2D-only task has neither; it stores its maps and the EPT point cloud.
 
 Large immutable assets store 4 MiB chunk hashes at ingest/import. A Range
 response verifies only intersecting chunks with bounded memory, while a full
