@@ -15,7 +15,7 @@ const { GcpRepository } = require('../server/gcpRepository');
 const { parseGcpInterchange } = require('../server/gcpImport');
 
 const FT_US = 1200 / 3937;
-const CS = 'NAD83(2011) / Synthetic Zone (ftUS) + NAVD88 height (ftUS)';
+const CS = 'NAD83(2011) / WISCRS Dodge and Jefferson (ftUS) + NAVD88 height (ftUS)';
 // Emlid Flow "CSV" export columns (subset that matters plus extras Emlid writes).
 const EMLID = [
   'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,Origin,Easting RMS,Northing RMS,Elevation RMS,CS name',
@@ -40,10 +40,10 @@ function datasetWithPhotos(c, names) {
   return { project, dataset: draft, files };
 }
 
-function importEmlid(c, datasetId) {
-  const parsed = parseGcpInterchange({ format: 'emlid-all-columns-v1', content: EMLID });
+function importEmlid(c, datasetId, content = EMLID, declarations) {
+  const parsed = parseGcpInterchange({ format: 'emlid-all-columns-v1', content, declarations });
   return c.gcp.importSet({ datasetId, displayName: 'Emlid', sourceFormat: 'emlid-all-columns-v1', sourceSha256: parsed.sourceSha256,
-    sourceContent: EMLID, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points });
+    sourceContent: content, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points });
 }
 
 test('schema 93 adds a control/checkpoint role that defaults to control', (t) => {
@@ -199,4 +199,40 @@ test('mixed marked frames block attempt creation until the incompatible control 
   const attempt = start();
   assert.match(c.processing.getAttemptGcpSnapshot(attempt.id).content, /^EPSG:6318\n[^\n]+ GCP1\n$/);
   assert.equal(c.gcp.listCorrespondences(task.id).length, 2);
+});
+
+const qualified = (grid, unit, height) => `NAD83(2011) / ${grid} (${unit}) + ${height} height (${unit})`;
+const model = 'NAVD88(GEOID18)', dodge = 'WISCRS Dodge and Jefferson', dane = 'WISCRS Dane';
+for (const [name, sources, expected] of [
+  ['contradictory geography', [[qualified('GDA2020', 'ftUS', model)]], 'gcp_unsupported_frame'],
+  ['contradictory separate height', [[qualified(dodge, 'ftUS', model), 'NAVD88']], 'gcp_unsupported_frame'],
+  ['mixed vertical datums', [[CS], [qualified(dane, 'm', 'EGM96')]], 'gcp_incompatible_frames'],
+  ['mixed vertical qualifiers', [[CS], [qualified(dane, 'm', model)]], 'gcp_incompatible_frames'],
+  ['two unidentified sets', [['Local grid'], ['Local grid']], 'gcp_incompatible_frames'],
+  ['separate WISCRS grids and original units', [[qualified(dodge, 'ftUS', model)], [qualified(dane, 'm', model), model]], 'EPSG:6318'],
+  ['one unidentified set', [['Local grid']], 'EPSG:4326'],
+  ['excluded contradictory geography', [[qualified(dodge, 'ftUS', model)], [qualified('GDA2020', 'm', model), undefined, false]], 'EPSG:6318'],
+]) test(`attempt admission: ${name}`, t => {
+  const c = fixture(t), {project, dataset} = datasetWithPhotos(c, ['a.jpg', 'b.jpg']);
+  const task = c.processing.createTask({projectId:project.id, datasetId:dataset.id, displayName:'Model'});
+  const provider = c.processing.upsertProvider({type:'nodeodm', displayName:'ODM', endpoint:'http://127.0.0.1:3000', enabled:true});
+  sources.forEach(([cs, verticalDatum, included = true], index) => {
+    const content = `Name,Easting,Northing,Elevation,Latitude,Longitude,Ellipsoidal height,CS name\nS${index},870661.1088786493,647909.6551044215,890,43.25,-88.75,910,${cs}\n`;
+    const [point] = importEmlid(c, dataset.id, content, {linearUnit:cs.includes('(m)')?'m':'ftUS', verticalDatum}).points;
+    if (!included) c.gcp.setPointInclusion({datasetId:dataset.id,setId:point.setId,pointId:point.id,included});
+    for (const imageFileId of index ? ['img1'] : ['img0', 'img1'])
+      c.gcp.createCorrespondence({taskId:task.id,pointId:point.id,imageFileId,pixelX:10,pixelY:20});
+  });
+  const start = () => c.processing.createAttempt({taskId:task.id,providerId:provider.id});
+  if (expected.startsWith('gcp_')) {
+    assert.throws(start, {code:expected});
+    for (const suffix of ['attempts','jobs','attempt_gcp_snapshots','attempt_gcp_checkpoints'])
+      assert.equal(c.database.prepare(`SELECT COUNT(*) n FROM processing_${suffix}`).get().n, 0);
+    assert.deepEqual(c.processing.getTask(task.id), task);
+  } else {
+    const lines = c.processing.getAttemptGcpSnapshot(start().id).content.trimEnd().split('\n');
+    assert.equal(lines.shift(), expected);
+    assert.deepEqual(lines, ['-88.75 43.25 271.27254255 10 20 a.jpg S0', '-88.75 43.25 271.27254255 10 20 b.jpg S0',
+      ...(sources.length > 1 && sources[1][2] !== false ? ['-88.75 43.25 890 10 20 b.jpg S1'] : [])]);
+  }
 });

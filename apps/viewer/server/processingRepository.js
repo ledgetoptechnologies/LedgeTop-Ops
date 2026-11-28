@@ -712,7 +712,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
       const roleColumn=pointColumns.some(column=>column.name==='role')?'points.role':"'control'";
       const hasInclusion=pointColumns.some(column=>column.name==='included');
       const hasProvenance=Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gcp_import_provenance'").get());
-      const marks=this.database.prepare(`SELECT points.id pointId,points.external_id externalId,points.label,${roleColumn} role,
+      const marks=this.database.prepare(`SELECT points.set_id setId,points.id pointId,points.external_id externalId,points.label,${roleColumn} role,
         points.longitude,points.latitude,points.elevation_m elevationM,${hasProvenance?'points.ellipsoidal_height_m':'NULL'} ellipsoidalHeightM,
         ${hasProvenance?'provenance.adapter':'NULL'} sourceFormat,${hasProvenance?'provenance.coordinate_system':'NULL'} coordinateSystem,
         ${hasProvenance?'provenance.vertical_datum':'NULL'} verticalDatum,${hasProvenance?'provenance.linear_unit':'NULL'} linearUnit,

@@ -173,6 +173,11 @@ function apiResponse(url, runtime, method = 'GET', body = {}) {
       },
     });
   }
+  if(pathname==='/api/v1/admin-sessions/redeem'&&method==='POST'&&runtime.gcpRenewal&&body.grant==='synthetic_browser_renewal_grant_01'){
+    const envelope=JSON.parse(apiResponse(new URL('/api/v1/admin-sessions/current',url),runtime).body);
+    envelope.session.expiresAt=new Date(Date.now()+7200000+1000*++runtime.gcpRenewal).toISOString();
+    return json({...envelope,accessToken:token});
+  }
   if (pathname === '/api/v1/projects') return json({ projects: fixtures.projects.filter(item=>!runtime.archivedProjects.has(item.id)), nextCursor: null });
   const projectFolders = pathname.match(/^\/api\/v1\/projects\/([^/]+)\/folders$/);
   if (projectFolders && method === 'GET') return json({folders:[]});
@@ -475,6 +480,9 @@ function startFixtureServer() {
           const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})});
           const bytes=Buffer.from(await upstream.arrayBuffer());
           runtime.gcpReplies.push({path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()});
+          if(request.method==='PATCH'&&url.pathname.includes('/gcp-correspondences/')&&runtime.gcpMarkReplyGate){
+            const gate=runtime.gcpMarkReplyGate;runtime.gcpMarkReplyGate=null;await gate;
+          }
           // Chrome can transparently retry a socket closed before headers. Lose the
           // receipt body instead, so fetch sees an ambiguous acknowledgement and
           // only the user's explicit retry can replay the original request.
@@ -1458,7 +1466,7 @@ for(const failure of [false,true])test(`GCP stored sources compiled pagination o
 }));
 
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
-const declaredFrame=['desktop','phone'].includes(viewport.name),storedSourceCs=declaredFrame?'NAD83(2011) / Local synthetic grid':'Local synthetic grid';
+const declaredFrame=['desktop','phone'].includes(viewport.name),storedSourceCs=declaredFrame?'NAD83(2011) / WISCRS Dodge and Jefferson (ftUS) + NAVD88 height':'Local synthetic grid';
 const outputFrame=declaredFrame?'EPSG:6318':'EPSG:4326 (unverified fallback)';
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true,storedSourceCs},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
@@ -1619,6 +1627,33 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.deepEqual(await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form'),image=document.querySelector('.gcp-mark-image');return {sameForm:form===window.__editForm,sameImage:image===window.__dirtySetImage,src:image.src,set:document.querySelector('.gcp-set-select').value,point:document.querySelector('.gcp-point-select').value,x:form.elements.pixelX.value,y:form.elements.pixelY.value,rows:Array.from(document.querySelectorAll('.gcp-mark-row'),row=>row.textContent)};})()`),
     {sameForm:true,sameImage:true,src:beforeEdit.src,set:actualSet,point:beforeEdit.point,x:'31',y:'33',rows:correspondenceRows});
   assert.equal(runtime.requests.filter(r=>r.method!=='GET'&&r.path.includes('gcp')).length,writesBeforeEdit,'declined Edit does not mutate GCP data');
+  if(declaredFrame){
+    const repo=new (require('../server/gcpRepository').GcpRepository)(database);
+    const [a,b]=[control,checkpoint].map(point=>repo.listCorrespondences('task-johnson').find(mark=>mark.pointId===point.id));
+    const choose=async mark=>{
+      await activateTrusted(`${edit}[data-id="${mark.id}"]`);
+      await waitFor(client,`Boolean(document.querySelector('dialog.workspace-decision[open]'))`,'discard dialog');
+      await activateTrusted('dialog.workspace-decision[open] button[type="submit"]');
+      await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(mark.pointId)}&&document.querySelector('.gcp-mark-form')?.elements.pixelX.value==='${mark.pixelX}'`,'Edit selects exact saved mark');
+    };
+    const save=async (x,y)=>{
+      await client.evaluate(`(()=>{const f=document.querySelector('.gcp-mark-form');f.elements.pixelX.value=${x};f.elements.pixelY.value=${y};f.dispatchEvent(new Event('input',{bubbles:true}));const submit=f.onsubmit;f.onsubmit=async e=>{try{await submit(e)}finally{window.__markSettled=true}};window.__markSettled=false;})()`);
+      await activateTrusted('.gcp-mark-form button');
+    };
+    await choose(a);
+    let release;runtime.gcpMarkReplyGate=new Promise(resolve=>{release=resolve});
+    try{
+      await save(51,61);
+      await until(()=>!runtime.gcpMarkReplyGate&&repo.getCorrespondence(a.id).pixelX===51,'A committed before its actual response');
+      await choose(b);release();
+      await waitFor(client,'window.__markSettled','held mark handler completed');
+      assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-form').elements.pixelX.value`),String(b.pixelX));
+      assert.equal(await client.evaluate(`Array.from(document.querySelectorAll('.gcp-mark-row')).some(row=>row.textContent.includes('x 51, y 61'))`),true);
+      await save(31,41);await waitFor(client,'window.__markSettled','B mark handler completed');
+      assert.deepEqual(runtime.requests.filter(r=>r.method==='PATCH'&&r.path.includes('/gcp-correspondences/')).slice(-2).map(r=>[r.path,r.body]),[[`/api/v1/gcp-correspondences/${a.id}`,{pixelX:51,pixelY:61}],[`/api/v1/gcp-correspondences/${b.id}`,{pixelX:31,pixelY:41}]]);
+      assert.deepEqual([a,b].map(({id})=>{const {pixelX,pixelY}=repo.getCorrespondence(id);return [pixelX,pixelY]}),[[51,61],[31,41]]);
+    }finally{release();}
+  }
 }));
 }
 
@@ -1640,6 +1675,20 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
     await pressKey(client,'Space');
     assert.equal(await client.evaluate('window.__nativeInclude'),true);
   };
+  runtime.gcpRenewal=1;
+  await client.command('Page.addScriptToEvaluateOnNewDocument',{source:`
+    (()=>{const now=Date.now.bind(Date), origin='https://ops.example.test';
+    const controller={closed:false,postMessage(message,target){
+      if(target!==origin)return;
+      if(message.type==='ltds-viewer:workspace-session-expiring')queueMicrotask(()=>window.dispatchEvent(Object.assign(new Event('message'),{source:controller,origin,data:{version:1,type:'ltds-viewer:renew-workspace-session',requestId:message.requestId,grant:'synthetic_browser_renewal_grant_01'}})));
+      if(message.type==='ltds-viewer:workspace-session-renewed')window.__renewed=message.expiresAt;
+    }};
+    Object.defineProperty(window,'opener',{value:controller});
+    window.__renewInclude=()=>{const before=JSON.parse(sessionStorage.getItem('ltds-viewer-workspace-session'));Date.now=()=>Date.parse(before.expiresAt)-60000;document.dispatchEvent(new Event('resume'));Date.now=now;return before.expiresAt;};})();`});
+  const renew=async()=>{
+    const previous=await client.evaluate('window.__renewInclude()');
+    await waitFor(client,`window.__renewed && window.__renewed!==${JSON.stringify(previous)}`,'compiled session renewal redeemed and applied');
+  };
   await client.command('Page.navigate',{url});
   await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(point.id)}`,'point did not load');
   assert.deepEqual(await client.evaluate(`(()=>{const c=${element};return c&&[c.type,c.checked,c.disabled,c.labels[0].textContent.trim()];})()`),['checkbox',true,false,'Include Synthetic point']);
@@ -1652,8 +1701,15 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
   const beforeReject=reads();runtime.gcpRejectIncludeOnce=true;
   await toggle();await settled(false);assert.equal(saved(),0);assert.equal(reads(),beforeReject+1);
   assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*still excluded/i);
-  const beforeLost=reads();runtime.gcpLoseIncludeOnce=true;
-  await toggle();await settled(true);assert.equal(saved(),1);assert.equal(reads(),beforeLost+1);
+  await client.evaluate(`window.__renewedCheckbox=${element}`);await renew();
+  assert.equal(await client.evaluate(`window.__renewedCheckbox===${element}&&document.activeElement===${element}&&window.__includeFile.files[0].name==='unsent.csv'`),true);
+  const beforeLost=reads(),beforeWrite=writes().length;
+  let finishLost;runtime.gcpLoseIncludeOnce=true;runtime.gcpIncludeReplyGate=new Promise(resolve=>{finishLost=resolve});
+  try{
+    await toggle();await until(()=>!runtime.gcpIncludeReplyGate&&saved()===1,'lost-reply write committed');
+    await renew();assert.equal(await client.evaluate(`${element}?.getAttribute('aria-busy')`),'true');
+    finishLost();await settled(true);assert.equal(saved(),1);assert.equal(reads(),beforeLost+1);assert.equal(writes().length,beforeWrite+1);
+  }finally{finishLost();}
   assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*currently included/i);
   await toggle();await settled(false);
   await client.command('Page.reload');await settled(false);

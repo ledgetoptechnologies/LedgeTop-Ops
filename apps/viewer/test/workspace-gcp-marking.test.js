@@ -441,6 +441,86 @@ async function savedEditFixture() {
   return { ...f, ws, selection, marks, mark, target, api, requests, revoked, imageReads, edit: () => f.context.editGcpMark('task', mark.id) };
 }
 
+for (const mode of ['edit B', 'retype', 'return A', 'retire', 'wrong target', 'current', 'older read']) test(`save ownership: ${mode}`, async () => {
+  const f = await savedEditFixture(), reply = deferred(), stale = deferred(), writes = [];
+  vm.runInContext(source.slice(source.indexOf('async function saveGcpMark('), source.indexOf('async function editGcpMark(')), f.context);
+  vm.runInContext(source.match(/^function setGcpDraft\(.+$/m)[0], f.context);
+  Object.assign(f.context, {navigationWork:{trackGcpSave:fn=>fn()}, positionGcpMarker(){}});
+  const save = (image, x, y) => f.context.saveGcpMark({preventDefault(){},currentTarget:{dataset:{taskId:'task'},elements:{imageFileId:{value:image},pixelX:{value:x},pixelY:{value:y}}}});
+  const live = () => f.state.taskDetails.task.gcp.correspondences;
+  const savedA = {...f.marks[0],pixelX:71,pixelY:81}, savedB = {...f.mark,pixelX:31,pixelY:41};
+  let readHeld = false;
+  f.context.api = async (url,options={}) => {
+    if (options.method === 'PATCH') {
+      options.beforeDispatch?.()();writes.push([url, options.body.pixelX, options.body.pixelY]);
+      return {correspondence:writes.length===1?await reply.promise:savedB};
+    }
+    if (url.endsWith('/A')) return {set:{id:'A'},points:f.ws.pointCache.A};
+    if (mode==='older read' && url.endsWith('/gcp-correspondences') && !readHeld) {readHeld=true;return stale.promise;}
+    return f.api(url,options);
+  };
+  if (mode==='wrong target') f.ws.editingId=f.mark.id;
+  const pending=save('old-image',71,81);await tick();
+  if (mode==='wrong target') {reply.resolve(savedA);await pending;assert.deepEqual(writes,[]);return;}
+  assert.equal(writes.length,1);
+  let oldRead;
+  if (mode==='edit B'||mode==='return A') await f.edit();
+  if (mode==='return A') await f.context.editGcpMark('task','old-mark');
+  if (mode==='older read') {oldRead=f.context.refreshGcpWorkspace('task');await tick();assert.equal(readHeld,true);}
+  if (['retype','return A'].includes(mode)) f.context.setGcpDraft('task',91,92);
+  if (mode==='retire') {f.context.retireStoredGcpEntry();f.context.syncStoredGcpEntry();await tick();}
+  const draft=f.ws.draftPixel;
+  reply.resolve(savedA);await pending;
+  if (oldRead) {stale.resolve({correspondences:f.marks});await oldRead;}
+  assert.equal(live().find(mark=>mark.id==='old-mark').pixelX,mode==='retire'?5:71);
+  if (['current','older read'].includes(mode)) assert.equal(f.ws.draftPixel.pixelX,71);
+  else assert.equal(f.ws.draftPixel,draft);
+  if (mode==='edit B') {
+    assert.equal(f.ws.editingId,'target-mark');await save('new-image',31,41);
+    assert.deepEqual(writes[1],['/api/v1/gcp-correspondences/target-mark',31,41]);
+  }
+  if (oldRead) {
+    await f.context.refreshGcpWorkspace('task');
+    assert.equal(live().find(mark=>mark.id==='old-mark').pixelX,5,'later authoritative read wins');
+  }
+});
+
+for (const mode of ['idle renewal','held renewal','lost renewal','grant replacement','not dispatched']) test(`Include owner: ${mode}`,async()=>{
+  const f=await readyStoredFixture(),gate=deferred();loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
+  vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
+  const ws=f.context.gcpWorkspace('task'),point={id:'a',setId:'A',included:true},set={id:'A',datasetId:'dataset'};
+  Object.assign(ws,{setId:'A',pointId:'a'});
+  f.state.taskDetails.task.gcp={sets:[set],pointsSetId:'A',points:[point]};
+  let checkbox,attributes,alert,writes=0,reads=0;
+  const mount=()=>{
+    attributes={};alert={hidden:true};checkbox={dataset:{pointId:'a'},isConnected:true,setAttribute:(k,v)=>{attributes[k]=v},closest:()=>({querySelector:()=>alert})};
+    f.context.mountGcpInclusion({querySelector:s=>s==='.gcp-include-list'?null:{insertAdjacentHTML(){}},querySelectorAll:()=>[checkbox]});
+  };
+  f.context.CSS={escape:s=>s};f.context.content.querySelector=s=>s==='[data-stored-gcp-sources]'?f.region:s.includes('.gcp-include-list')?checkbox:null;
+  f.context.api=async (url,o={})=>{
+    if(o.method==='PATCH'){
+      if(mode==='not dispatched')throw Error('cancelled before dispatch');
+      o.beforeDispatch?.()();writes++;await gate.promise;
+      if(mode==='lost renewal')throw Error('lost receipt');
+      return {point:{...point,included:false}};
+    }
+    if(url.endsWith('/A')){reads++;return {set,points:[{...point,included:false}]};}
+    return {sources:[],sets:[set]};
+  };
+  const renew=(permissions=f.state.adminSession.permissions)=>f.context.renewSameSession({session:{...f.state.adminSession,permissions,expiresAt:'2099-01-01'}});
+  mount();assert.equal(checkbox.checked,true);
+  if(mode==='idle renewal')renew();
+  checkbox.checked=false;const pending=checkbox.onchange();await tick();
+  if(mode==='grant replacement'){
+    const grants=f.state.adminSession.permissions;renew([...grants,'viewer.projects.read']);renew(grants);await tick();mount();
+  }else if(mode!=='idle renewal')renew();
+  gate.resolve();await pending;
+  assert.equal(writes,mode==='not dispatched'?0:1);
+  assert.equal(reads,mode==='lost renewal'?1:0);
+  assert.equal(checkbox.checked,['grant replacement','not dispatched'].includes(mode));
+  assert.equal(attributes['aria-busy'],'false');
+});
+
 test('saved-mark Edit: declining preserves selection and draft without requests', async () => {
   const f = await savedEditFixture(); let prompts = 0;
   f.context.dialogs.confirm = async () => { prompts++; return false; };

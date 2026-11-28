@@ -14,22 +14,23 @@ function labelToken(value) {
   return String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/\s+/g, '_').slice(0, 160);
 }
 
+const heightLabel = value => String(value ?? '').trim().toUpperCase()
+  .replace(/\s*\((?:M|FTUS)\)$/, '').replace(/\s+HEIGHT$/, '').trim();
+const heightIdentity = label => /^(?:NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)$/.test(label) ? label : null;
+
 function gcpOutputFrame({ sourceFormat, coordinateSystem }) {
   const name = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
   if (/^(?:EPSG:4326|WGS ?84)$/i.test(name)) return { outputCrs: 'EPSG:4326', frameStatus: 'declared' };
   if (sourceFormat === 'emlid-all-columns-v1') {
-    if (/^EPSG:6318$/i.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
-    // Recognize a leading datum declaration, not an occurrence buried in a
-    // free-form name. The optional grid and height qualifiers cannot name a
-    // second horizontal datum or a competing CRS.
-    const qualifier = String.raw`[a-z0-9](?:[a-z0-9 ._-]|\([a-z0-9 ._-]+\))*`;
-    const match = new RegExp(String.raw`^(NAD83(?:\s*\([a-z0-9]+\))?)(?:\s*/\s*(${qualifier}))?(?:\s*\+\s*(${qualifier}))?$`, 'i').exec(name);
-    if (match && !/\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*)\b/i.test(`${match[2] || ''} ${match[3] || ''}`)) {
-      const datum = match[1].toUpperCase().replace(/\s+/g, '');
-      if (datum === 'NAD83(2011)') return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
-      if (/^NAD83(?:\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?$/.test(datum))
-        return { outputCrs: null, frameStatus: 'unsupported' };
-    }
+    const unsupported = { outputCrs: null, frameStatus: 'unsupported' };
+    if (/^(?:EPSG:6318|NAD83\s*\(2011\))$/i.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
+    if (/^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) return unsupported;
+    const nad = /^NAD83\s*\(2011\)\s*[/+]\s*(.+)$/i.exec(name);
+    const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
+    if ((nad && competing.test(nad[1])) || /^WGS[ _-]*84\s*[/+]\s*NAD83\b/i.test(name)) return unsupported;
+    // Admit the supported county-grid syntax, not arbitrary qualifiers on a datum name.
+    const grid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)\s*\+\s*(.+ height(?: \((?:m|ftUS)\))?)$/i.exec(name);
+    if (grid && heightIdentity(heightLabel(grid[1]))) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
   }
   return { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' };
 }
@@ -40,21 +41,30 @@ function gcpOutputFrame({ sourceFormat, coordinateSystem }) {
 function buildOdmGcpInput(rows) {
   if (!Array.isArray(rows) || !rows.length) return null;
   const sourceFrames = new Map();
+  const sets = new Set();
+  const heights = new Set();
+  const incompatible = () => Object.assign(new Error('Included controls use incompatible or unverified frames.'), { code: 'gcp_incompatible_frames' });
   let outputCrs, frameStatus = 'declared';
   const lines = [];
   for (const row of rows) {
+    if (row.included === false) continue;
+    sets.add(row.setId);
     const source = { sourceFormat: row.sourceFormat ?? null, coordinateSystem: row.coordinateSystem ?? null,
       verticalDatum: row.verticalDatum ?? null, linearUnit: row.linearUnit ?? null, elevationSource: row.elevationSource ?? null };
     const key = JSON.stringify(source);
     let frame = sourceFrames.get(key);
     if (!frame) {
       frame = { ...source, ...gcpOutputFrame(source) };
+      // Emlid copies the entire CS name to verticalDatum when no separate height is supplied.
+      const suffix = heightLabel(String(source.coordinateSystem ?? '').split('+')[1]);
+      const separate = source.verticalDatum === source.coordinateSystem ? '' : heightLabel(source.verticalDatum);
+      const explicit = heightIdentity(suffix);
+      if (!frame.outputCrs || (explicit && separate && separate !== suffix))
+        throw Object.assign(new Error('An included control declares an unsupported or contradictory frame.'), { code: 'gcp_unsupported_frame' });
+      heights.add(heightIdentity(separate) || explicit);
       sourceFrames.set(key, frame);
     }
-    if (!frame.outputCrs)
-      throw Object.assign(new Error('An included control declares an unsupported horizontal frame.'), { code: 'gcp_unsupported_frame' });
-    if (outputCrs && outputCrs !== frame.outputCrs)
-      throw Object.assign(new Error('Included controls use incompatible horizontal frames.'), { code: 'gcp_incompatible_frames' });
+    if (outputCrs && outputCrs !== frame.outputCrs) throw incompatible();
     outputCrs = frame.outputCrs;
     if (frame.frameStatus === 'unverified_fallback') frameStatus = frame.frameStatus;
     const imageName = path.basename(String(row.relativePath || ''));
@@ -68,6 +78,8 @@ function buildOdmGcpInput(rows) {
       ...(labelToken(row.label) ? [labelToken(row.label)] : []),
     ].join(' '));
   }
+  if ([...heights].filter(Boolean).length > 1 || (sets.size > 1 && (frameStatus !== 'declared' || heights.has(null)))) throw incompatible();
+  if (!lines.length) return null;
   return { content: `${outputCrs}\n${lines.join('\n')}\n`, outputCrs, frameStatus, sourceFrames: [...sourceFrames.values()] };
 }
 

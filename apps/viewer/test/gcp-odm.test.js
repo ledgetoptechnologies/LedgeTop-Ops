@@ -24,16 +24,19 @@ const row = { longitude: -88.75, latitude: 43.25, elevationM: 271.25,
 const emlid = (coordinateSystem) => ({ ...row, coordinateSystem, sourceFormat: 'emlid-all-columns-v1' });
 
 test('the NAD83(2011) declaration selects EPSG:6318 without changing XYZ', () => {
-  assert.equal(odmGcpList([emlid('NAD83(2011) / Synthetic Zone (ftUS) + NAVD88(GEOID18) height (ftUS)')]),
+  assert.equal(odmGcpList([emlid('NAD83(2011) / WISCRS Dodge and Jefferson (ftUS) + NAVD88(GEOID18) height (ftUS)')]),
     'EPSG:6318\n-88.75 43.25 271.25 10 20 a.jpg\n');
   assert.match(odmGcpList([emlid('NAD83 (2011)')]), /^EPSG:6318\n/);
 });
 
 test('legacy, WGS84 and misleading declarations retain the 4326 wire fallback, not 6318', () => {
   for (const name of [null, 'WGS 84', 'Local grid', 'XNAD83(2011)', 'NAD83(2011ish)',
-    'NAD83(2011)-like', 'NAD83(2011) /', 'NAD83(2011) / WGS84', 'WGS84 / NAD83(2011)',
-    'NAD83(2011) / WGS_84', 'NAD83(2011) / Grid (ftUS', 'NAD83(2011) / Grid + WGS-84'])
+    'NAD83(2011)-like', 'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS'])
     assert.match(odmGcpList([emlid(name)]), /^EPSG:4326\n/, String(name));
+  // Known contradictory declarations, unlike malformed or unknown metadata, are refused.
+  for (const name of ['NAD83(2011) / WGS84', 'WGS84 / NAD83(2011)',
+    'NAD83(2011) / WGS_84', 'NAD83(2011) / Grid + WGS-84'])
+    assert.throws(() => odmGcpList([emlid(name)]), {code:'gcp_unsupported_frame'}, name);
   assert.match(odmGcpList([{...row, sourceFormat:'generic-csv-v1', coordinateSystem:'NAD83(2011)'}]), /^EPSG:4326\n/);
 });
 

@@ -203,7 +203,7 @@ const snapshot = (database) => JSON.stringify(['gcp_sets', 'gcp_import_provenanc
   .map((table) => database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
 
 for (const first of ['manual', 'stored']) test(`NAD83 derived frame preserves ${first}-first stored bytes and edited point identity`, async (t) => {
-  const format = 'emlid-all-columns-v1', cs = 'NAD83(2011) / Synthetic Grid (ftUS) + NAVD88 height (ftUS)';
+  const format = 'emlid-all-columns-v1', cs = 'NAD83(2011) / WISCRS Dodge and Jefferson (ftUS) + NAVD88 height (ftUS)';
   const content = `Name,Code,Easting,Northing,Elevation,Longitude,Latitude,Ellipsoidal height,CS name\nS,GCP,1000,2000,820,-89.5,44.5,700,${cs}\n`;
   const c = await fixture(t, { content, format });
   const preview = await (await c.post('import-preview', { format, content })).json();
