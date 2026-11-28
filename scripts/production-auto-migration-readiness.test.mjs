@@ -133,7 +133,7 @@ test('reads both actual source inventories against fixed ordered D1 ledgers', as
   assert.equal(result.databases[0].databaseId, DB_OPS);
   assert.equal(result.databases[0].migrationCount, 238);
   assert.equal(result.databases[1].databaseId, DB_CLIENT);
-  assert.equal(result.databases[1].migrationCount, 163);
+  assert.equal(result.databases[1].migrationCount, 164);
   assert.ok(result.databases.every((row) => /^[a-f0-9]{64}$/.test(row.sourceInventorySha256)
     && /^[a-f0-9]{64}$/.test(row.ledgerNamesSha256)));
   assert.equal(fixture.calls.length, 2);
