@@ -10,23 +10,33 @@ const test=require('node:test');
 const {openDatabase}=require('../server/database');
 const {ProcessingRepository}=require('../server/processingRepository');
 const {mountGcpRoutes}=require('../server/gcpApi');
-const {PERMISSIONS}=require('../server/processingApi');
+const {PERMISSIONS,createProcessingApi}=require('../server/processingApi');
+const {ViewerRepository}=require('../server/repository');
+const {hashToken}=require('../server/auth');
 
-async function fixture(t){
+async function fixture(t,{realRouter=false}={}){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'ltds-gcp-api-')),database=openDatabase(path.join(root,'viewer.sqlite'));
   const processing=new ProcessingRepository(database),project=processing.createProject({displayName:'Survey'}),relativePath=crypto.randomUUID();
   const dataset=processing.createDataset({projectId:project.id,displayName:'Flight',storageMode:'managed',rootKey:'datasets',relativePath});
   const imagePath=path.join(root,'datasets',relativePath,'photo.jpg'),imageBytes=Buffer.from('private-image');fs.mkdirSync(path.dirname(imagePath),{recursive:true});fs.writeFileSync(imagePath,imageBytes);
   const imageSha=crypto.createHash('sha256').update(imageBytes).digest('hex');processing.finalizeDataset(dataset.id,[{id:'image-one',relativePath:'photo.jpg',byteSize:imageBytes.length,sha256:imageSha,contentType:'image/jpeg'}],imageSha);
-  const required=[];const app=express();app.use(express.json({limit:'3mb'}));const router=express.Router();
+  const required=[];const app=express();app.use(express.json({limit:'3mb',verify:(req,_res,buffer)=>{req.rawBody=buffer;}}));const router=express.Router();
   const respond=(res,status,code,message=code)=>res.status(status).json({code,error:message});
   const authorize=(permission)=>(req,res,next)=>{required.push(permission);if(req.get('authorization')!=='Bearer admin')return respond(res,401,'unauthorized');req.actorId='ops:1';next();};
   const mutate=(req,res,next)=>req.get('idempotency-key')?next():respond(res,400,'idempotency_key_required');
-  mountGcpRoutes(router,{repository:{audit(){}},processing,storage:{resolve(_rootKey,relative){return path.join(root,'datasets',...relative.split('/'));}},authorize,mutate,error:respond});app.use(router);
+  let token;
+  const storage={resolve(_rootKey,relative){return path.join(root,'datasets',...relative.split('/'));}};
+  if(realRouter){
+    token=crypto.randomBytes(32).toString('base64url');
+    processing.createAdminSession({tokenHash:hashToken(token),subject:'ops:synthetic',permissions:['viewer.gcp.read','viewer.gcp.write','viewer.processing.write'],expiresAt:'2099-01-01T00:00:00.000Z'});
+    app.use(createProcessingApi({repository:new ViewerRepository(database),processing,storage}));
+  }else{
+    mountGcpRoutes(router,{repository:{audit(){}},processing,storage,authorize,mutate,error:respond});app.use(router);
+  }
   const server=await new Promise((resolve)=>{const value=app.listen(0,'127.0.0.1',()=>resolve(value));});
   const base=`http://127.0.0.1:${server.address().port}`;
   t.after(async()=>{await new Promise((resolve)=>server.close(resolve));database.close();fs.rmSync(root,{recursive:true,force:true});});
-  return {base,dataset,required,imagePath,database};
+  return {base,dataset,required,imagePath,database,token,processing};
 }
 
 test('GCP administrative routes enforce dedicated permissions, idempotency middleware, and private DTOs',async(t)=>{
@@ -76,6 +86,74 @@ test('point Include PATCH requires a boolean, write permission, request key and 
   assert.equal((await read()).included,false);
   assert.equal((await patch(route,{included:true})).status,200);
   assert.deepEqual([(await read()).included,(await read()).role],[true,'checkpoint']);
+});
+
+async function realInclude(t){
+  const {base,dataset,database,token,processing}=await fixture(t,{realRouter:true});
+  const auth={authorization:`Bearer ${token}`,'content-type':'application/json'};
+  const sets=`${base}/api/v1/datasets/${dataset.id}/gcp-sets`;
+  const send=(url,method,key,body)=>fetch(url,{method,headers:{...auth,'idempotency-key':key},body:JSON.stringify(body)});
+  const imported=await send(`${sets}/import`,'POST','audit-test-import',{displayName:'Synthetic',format:'generic-csv-v1',fileName:'synthetic.csv',content:'point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n'});
+  assert.equal(imported.status,201);
+  const {set,points:[point]}=await imported.json();
+  const route=`${sets}/${set.id}/points/${point.id}/inclusion`;
+  const patch=(included,key)=>send(route,'PATCH',key,{included});
+  const stored=()=>database.prepare('SELECT * FROM gcp_points WHERE id=?').get(point.id);
+  const audit=()=>database.prepare("SELECT * FROM audit_events WHERE entity_id=? AND action='gcp.point_inclusion_updated' ORDER BY rowid").all(point.id);
+  const read=async()=>{
+    const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});
+    assert.equal(response.status,200);return (await response.json()).points[0].included;
+  };
+  return {database,processing,dataset,point,patch,read,stored,audit,send,base};
+}
+
+test('real Include audit abort rolls back the point and replays the same cached error without effects',async t=>{
+  const {database,patch,read,stored,audit}=await realInclude(t);
+  assert.equal((await patch(false,'audit-positive-off')).status,200);
+  assert.equal((await patch(true,'audit-positive-on')).status,200);
+  const before=stored(),events=audit();assert.equal(before.included,1);assert.equal(events.length,2);
+  database.exec(`CREATE TEMP TRIGGER abort_include_audit BEFORE INSERT ON main.audit_events WHEN NEW.action='gcp.point_inclusion_updated' BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;`);
+  const failed=await patch(false,'audit-refusal-key');assert.equal(failed.status,400);
+  const payload=await failed.json();assert.equal(payload.code,'ERR_SQLITE_ERROR');
+  assert.deepEqual(stored(),before);assert.deepEqual(audit(),events);
+  database.exec('DROP TRIGGER temp.abort_include_audit');
+  const replay=await patch(false,'audit-refusal-key');assert.equal(replay.status,400);
+  assert.equal(replay.headers.get('Idempotency-Replayed'),'true');assert.deepEqual(await replay.json(),payload);
+  assert.deepEqual(stored(),before);assert.deepEqual(audit(),events);
+  assert.equal(await read(),true);
+});
+
+test('Include recovery receipt prevents late delivery of the original operation from overwriting a newer choice',async t=>{
+  const {patch,read,stored,audit}=await realInclude(t);
+  const key='held-original-key';
+  let deliver;
+  const original=new Promise(resolve=>{deliver=resolve;}).then(()=>patch(false,key));
+  assert.equal(await read(),true);assert.equal(audit().length,0);
+  const recovery=await patch(false,key);assert.equal(recovery.status,200);
+  const receipt=await recovery.json();assert.equal(receipt.point.included,false);
+  assert.equal(stored().included,0);assert.equal(audit().length,1);
+  const newer=await patch(true,'newer-choice-key');assert.equal(newer.status,200);
+  assert.equal((await newer.json()).point.included,true);assert.equal(stored().included,1);
+  deliver();
+  const late=await original;assert.equal(late.status,200);assert.equal(late.headers.get('Idempotency-Replayed'),'true');
+  assert.deepEqual(await late.json(),receipt);
+  assert.equal(await read(),true);
+  assert.deepEqual(audit().map(event=>JSON.parse(event.details_json).included),[false,true]);
+});
+
+test('HTTP retry refuses a previous dataset that no longer matches the enabled GCP marks',async t=>{
+  const {base,dataset,database,processing,point,send}=await realInclude(t);
+  const other=processing.createDataset({projectId:dataset.projectId,displayName:'Other',storageMode:'managed',rootKey:'datasets',relativePath:crypto.randomUUID()});
+  processing.finalizeDataset(other.id,[{id:'other-photo',relativePath:'photo.jpg',byteSize:1,sha256:'b'.repeat(64),contentType:'image/jpeg'}],'b'.repeat(64));
+  const task=processing.createTask({projectId:dataset.projectId,datasetId:dataset.id,displayName:'Synthetic'});
+  const provider=processing.upsertProvider({type:'nodeodm',displayName:'Synthetic',endpoint:'http://127.0.0.1:3000',enabled:true});
+  const previous=processing.createAttempt({taskId:task.id,datasetId:other.id,providerId:provider.id});
+  assert.equal(processing.cancelAttempt(previous.id).status,'cancelled');
+  const marked=await send(`${base}/api/v1/tasks/${task.id}/gcp-correspondences`,'POST','retry-mark-key',{pointId:point.id,imageFileId:'image-one',pixelX:0,pixelY:0});
+  assert.equal(marked.status,201);
+  const counts=()=>['attempts','jobs','attempt_gcp_snapshots','attempt_gcp_checkpoints'].map(s=>database.prepare(`SELECT COUNT(*) n FROM processing_${s}`).get().n);
+  const before=counts(),retry=await send(`${base}/api/v1/attempts/${previous.id}/retry`,'POST','retry-refusal-key',{});
+  assert.equal(retry.status,409);assert.equal((await retry.json()).code,'gcp_dataset_mismatch');assert.deepEqual(counts(),before);
 });
 
 test('unexpected repository details are not reflected in GCP responses',async(t)=>{

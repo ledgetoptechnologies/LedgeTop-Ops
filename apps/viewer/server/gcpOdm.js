@@ -17,20 +17,24 @@ function labelToken(value) {
 const heightLabel = value => String(value ?? '').trim().toUpperCase()
   .replace(/\s*\((?:M|FTUS)\)$/, '').replace(/\s+HEIGHT$/, '').trim();
 const heightIdentity = label => /^(?:NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)$/.test(label) ? label : null;
+const compoundHeight = /^([^+]+?)\s*\+\s*([^+]+\s+height(?:\s+\([^()]+\))?)$/i;
+const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
 
 function gcpOutputFrame({ sourceFormat, coordinateSystem }) {
-  const name = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
+  const label = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
+  const compound = compoundHeight.exec(label);
+  const name = compound ? compound[1].trim() : label;
+  const unsupported = { outputCrs: null, frameStatus: 'unsupported' };
   if (/^(?:EPSG:4326|WGS ?84)$/i.test(name)) return { outputCrs: 'EPSG:4326', frameStatus: 'declared' };
+  if (/^WGS[ _-]*84\s*[/+]\s*EPSG:6318\b/i.test(name)) return unsupported;
   if (sourceFormat === 'emlid-all-columns-v1') {
-    const unsupported = { outputCrs: null, frameStatus: 'unsupported' };
     if (/^(?:EPSG:6318|NAD83\s*\(2011\))$/i.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
     if (/^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) return unsupported;
     const nad = /^NAD83\s*\(2011\)\s*[/+]\s*(.+)$/i.exec(name);
     const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
     if ((nad && competing.test(nad[1])) || /^WGS[ _-]*84\s*[/+]\s*NAD83\b/i.test(name)) return unsupported;
     // Admit the supported county-grid syntax, not arbitrary qualifiers on a datum name.
-    const grid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)\s*\+\s*(.+ height(?: \((?:m|ftUS)\))?)$/i.exec(name);
-    if (grid && heightIdentity(heightLabel(grid[1]))) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
+    if (compound && countyGrid.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
   }
   return { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' };
 }
@@ -56,12 +60,18 @@ function buildOdmGcpInput(rows) {
     if (!frame) {
       frame = { ...source, ...gcpOutputFrame(source) };
       // Emlid copies the entire CS name to verticalDatum when no separate height is supplied.
-      const suffix = heightLabel(String(source.coordinateSystem ?? '').split('+')[1]);
-      const separate = source.verticalDatum === source.coordinateSystem ? '' : heightLabel(source.verticalDatum);
+      const name = String(source.coordinateSystem ?? '').trim();
+      const compound = compoundHeight.exec(name);
+      const suffix = heightLabel(compound ? compound[2] : name.split('+')[1]);
+      const separate = String(source.verticalDatum ?? '').trim() === name ? '' : heightLabel(source.verticalDatum);
       const explicit = heightIdentity(suffix);
-      if (!frame.outputCrs || (explicit && separate && separate !== suffix))
+      // The generic parser and older repository imports used literal placeholders.
+      const independent = ['DECLARED BY SOURCE', 'UNSPECIFIED'].includes(separate) ? '' : separate;
+      if (!frame.outputCrs || (compound && !explicit) ||
+          (frame.frameStatus === 'declared' && independent && !heightIdentity(independent)) ||
+          (explicit && independent && independent !== suffix))
         throw Object.assign(new Error('An included control declares an unsupported or contradictory frame.'), { code: 'gcp_unsupported_frame' });
-      heights.add(heightIdentity(separate) || explicit);
+      heights.add(heightIdentity(independent) || explicit);
       sourceFrames.set(key, frame);
     }
     if (outputCrs && outputCrs !== frame.outputCrs) throw incompatible();

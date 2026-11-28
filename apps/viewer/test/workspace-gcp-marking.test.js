@@ -501,7 +501,7 @@ for (const mode of ['idle renewal','held renewal','lost renewal','grant replacem
     if(o.method==='PATCH'){
       if(mode==='not dispatched')throw Error('cancelled before dispatch');
       o.beforeDispatch?.()();writes++;await gate.promise;
-      if(mode==='lost renewal')throw Error('lost receipt');
+      if(mode==='lost renewal'&&writes===1)throw Error('lost receipt');
       return {point:{...point,included:false}};
     }
     if(url.endsWith('/A')){reads++;return {set,points:[{...point,included:false}]};}
@@ -515,11 +515,76 @@ for (const mode of ['idle renewal','held renewal','lost renewal','grant replacem
     const grants=f.state.adminSession.permissions;renew([...grants,'viewer.projects.read']);renew(grants);await tick();mount();
   }else if(mode!=='idle renewal')renew();
   gate.resolve();await pending;
-  assert.equal(writes,mode==='not dispatched'?0:1);
+  assert.equal(writes,mode==='not dispatched'?0:mode==='lost renewal'?2:1);
   assert.equal(reads,mode==='lost renewal'?1:0);
   assert.equal(checkbox.checked,['grant replacement','not dispatched'].includes(mode));
   assert.equal(attributes['aria-busy'],'false');
 });
+
+for (const schedule of ['held delivery', 'old reconciliation', 'failed reconciliation', 'same-task reentry']) {
+  test(`Include reservation survives ${schedule} without issuing a conflicting key`, async()=>{
+    const f=await readyStoredFixture(),original=deferred(),replay=deferred(),writes=[];
+    loadMarkerHandlers(f);
+    vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
+    const ws=f.context.gcpWorkspace('task'),sets=['A','B'].map(id=>({id,datasetId:'dataset'}));
+    const point=id=>({id:id.toLowerCase(),setId:id,included:true});
+    Object.assign(ws,{setId:'A',pointId:'a'});
+    f.state.taskDetails.task.gcp={sets,pointsSetId:'A',points:[point('A')]};
+    let mounted,readFailed=false;
+    f.context.CSS={escape:x=>x};
+    f.context.content.querySelector=x=>x==='[data-stored-gcp-sources]'?f.region:x.includes(`data-set-id="${ws.setId}"`)?mounted?.checkbox:null;
+    f.context.api=async (url,o={})=>{
+      if(o.method==='PATCH'){
+        o.beforeDispatch?.()();writes.push({key:o.headers?.['Idempotency-Key'],body:JSON.stringify(o.body)});
+        if(writes.length===1){
+          if(schedule==='held delivery'||schedule==='same-task reentry')return original.promise;
+          throw Error('response lost before delivery');
+        }
+        if(writes.length===2)return replay.promise;
+        return {point:{...point('A'),included:o.body.included}};
+      }
+      const set=sets.find(s=>url.endsWith(`/gcp-sets/${s.id}`));
+      if(set){
+        if(schedule==='failed reconciliation'&&!readFailed){readFailed=true;throw Error('read failed');}
+        return {set,points:[point(set.id)]};
+      }
+      return {sets,images:[],correspondences:[],sources:[]};
+    };
+    function mount(){
+      if(mounted)mounted.checkbox.isConnected=false;
+      const attrs={},alert={hidden:true},checkbox={dataset:{pointId:ws.setId.toLowerCase()},isConnected:true,
+        setAttribute:(key,value)=>{attrs[key]=value;},closest:()=>({querySelector:()=>alert})};
+      mounted={attrs,alert,checkbox};
+      f.context.mountGcpInclusion({querySelector:s=>s==='.gcp-include-list'?null:{insertAdjacentHTML(){}},querySelectorAll:()=>[checkbox]});
+      return mounted;
+    }
+    const toggle=(row,value)=>{row.checkbox.checked=value;return row.checkbox.onchange();};
+    const initial=mount(),first=toggle(initial,false);await tick();
+    let current=initial;
+    if(schedule==='same-task reentry'){
+      f.context.retireStoredGcpEntry();f.context.syncStoredGcpEntry();await tick();current=mount();
+    }else if(schedule!=='old reconciliation'){
+      await f.context.changeGcpSet('task','B');const other=mount();assert.equal(other.attrs['aria-disabled'],'false');
+      await f.context.changeGcpSet('task','A');current=mount();
+    }
+    assert.equal(current.checkbox.checked,true,'old current value remains visible');
+    assert.equal(current.attrs['aria-disabled'],'true','old or failed reads and view retirement do not settle the write');
+    const before=writes.length;await toggle(current,false);assert.equal(writes.length,before,'no conflicting dispatch');
+    assert.ok(writes[0].key);
+    if(schedule==='old reconciliation'||schedule==='failed reconciliation'){
+      assert.deepEqual(writes,[writes[0],writes[0]],'one exact-key/body recovery only');
+      if(schedule==='failed reconciliation'){
+        replay.reject(Error('recovery outcome lost'));await first;
+        assert.equal(current.attrs['aria-disabled'],'true');assert.equal(current.checkbox.indeterminate,true);
+        assert.match(current.alert.textContent,/unconfirmed/i);await toggle(current,false);assert.equal(writes.length,2);
+        return;
+      }
+    }
+    const success={point:{...point('A'),included:false}};
+    original.resolve(success);replay.resolve(success);await first;
+    assert.equal(current.attrs['aria-disabled'],'false');assert.equal(current.checkbox.checked,false);
+  });
+}
 
 test('saved-mark Edit: declining preserves selection and draft without requests', async () => {
   const f = await savedEditFixture(); let prompts = 0;

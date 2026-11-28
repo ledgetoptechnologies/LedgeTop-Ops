@@ -205,6 +205,9 @@ const qualified = (grid, unit, height) => `NAD83(2011) / ${grid} (${unit}) + ${h
 const model = 'NAVD88(GEOID18)', dodge = 'WISCRS Dodge and Jefferson', dane = 'WISCRS Dane';
 for (const [name, sources, expected] of [
   ['contradictory geography', [[qualified('GDA2020', 'ftUS', model)]], 'gcp_unsupported_frame'],
+  ['WGS84 contradicts EPSG:6318', [['WGS84 / EPSG:6318']], 'gcp_unsupported_frame'],
+  ['unsupported separate height', [['EPSG:6318', 'NGVD29']], 'gcp_unsupported_frame'],
+  ['unsupported compound height', [[qualified(dane, 'm', 'NGVD29')]], 'gcp_unsupported_frame'],
   ['contradictory separate height', [[qualified(dodge, 'ftUS', model), 'NAVD88']], 'gcp_unsupported_frame'],
   ['mixed vertical datums', [[CS], [qualified(dane, 'm', 'EGM96')]], 'gcp_incompatible_frames'],
   ['mixed vertical qualifiers', [[CS], [qualified(dane, 'm', model)]], 'gcp_incompatible_frames'],
@@ -236,3 +239,32 @@ for (const [name, sources, expected] of [
       ...(sources.length > 1 && sources[1][2] !== false ? ['-88.75 43.25 890 10 20 b.jpg S1'] : [])]);
   }
 });
+
+for (const [role, otherPhoto] of [['control', 'another.jpg'], ['checkpoint', 'flight-b/a.jpg']]) {
+  test(`foreign marked ${role} blocks override and retry (${otherPhoto}) before attempt effects`, t => {
+    const c = fixture(t), {project, dataset} = datasetWithPhotos(c, ['flight-a/a.jpg']);
+    const other = c.processing.createDataset({projectId:project.id,displayName:'Other flight',storageMode:'managed',rootKey:'datasets',relativePath:crypto.randomUUID()});
+    c.processing.finalizeDataset(other.id,[{id:'other-image',relativePath:otherPhoto,byteSize:10,sha256:'b'.repeat(64),contentType:'image/jpeg'}],'b'.repeat(64));
+    const task = c.processing.createTask({projectId:project.id,datasetId:dataset.id,displayName:'Model'});
+    const provider = c.processing.upsertProvider({type:'nodeodm',displayName:'ODM',endpoint:'http://127.0.0.1:3000',enabled:true});
+    const override = () => c.processing.createAttempt({taskId:task.id,datasetId:other.id,providerId:provider.id});
+    const previous = override();
+    assert.equal(previous.datasetId,other.id,'unmarked same-project overrides remain legal');
+    assert.equal(c.processing.cancelAttempt(previous.id).status,'cancelled');
+    const point = importEmlid(c,dataset.id).points.find(p=>p.role===role);
+    c.gcp.createCorrespondence({taskId:task.id,pointId:point.id,imageFileId:'img0',pixelX:5,pixelY:6});
+    const effects = () => ['attempts','jobs','attempt_gcp_snapshots','attempt_gcp_checkpoints'].map(s=>c.database.prepare(`SELECT * FROM processing_${s} ORDER BY rowid`).all());
+    const baseline = effects(), taskBefore = c.processing.getTask(task.id);
+    for (const start of [override, ()=>c.processing.retryAttempt(previous.id,'ops:synthetic')]) {
+      assert.throws(start, {code:'gcp_dataset_mismatch'});
+      assert.deepEqual(effects(),baseline);
+      assert.deepEqual(c.processing.getTask(task.id),taskBefore);
+    }
+    c.gcp.setPointInclusion({datasetId:dataset.id,setId:point.setId,pointId:point.id,included:false});
+    const next = c.processing.retryAttempt(previous.id,'ops:synthetic');
+    assert.equal(next.datasetId,other.id);
+    assert.equal(c.processing.getAttemptGcpSnapshot(next.id),null);
+    assert.equal(c.processing.getAttemptGcpCheckpoints(next.id),null);
+    assert.equal(c.gcp.listCorrespondences(task.id).length,1,'exclusion does not delete marks');
+  });
+}

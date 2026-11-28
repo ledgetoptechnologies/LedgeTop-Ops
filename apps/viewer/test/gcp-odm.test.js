@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { odmGcpList } = require('../server/gcpOdm');
+const { odmGcpList, gcpOutputFrame } = require('../server/gcpOdm');
 
 test('canonical WGS84 correspondences serialize in ODM documented coordinate and pixel order', () => {
   assert.equal(odmGcpList([{
@@ -45,4 +45,25 @@ test('incompatible controls and other declared NAD83 realizations cannot be seri
   assert.throws(() => odmGcpList([emlid('NAD83(2011)'), emlid('Local grid')]), {code:'gcp_incompatible_frames'});
   for (const name of ['NAD83', 'NAD83(HARN) / Synthetic Zone (m)', 'NAD83(NSRS2007)', 'NAD83(CSRS)'])
     assert.throws(() => odmGcpList([emlid(name)]), {code:'gcp_unsupported_frame'});
+});
+
+test('solve refuses explicit unsupported declarations independently of horizontal preview', () => {
+  const compound = emlid('NAD83(2011) / WISCRS Dane (m) + NGVD29 height (m)');
+  for (const point of [emlid('WGS84 / EPSG:6318'),
+    { ...emlid('EPSG:6318'), verticalDatum: 'NGVD29' }, compound])
+    assert.throws(() => odmGcpList([point]), { code: 'gcp_unsupported_frame' }, point.coordinateSystem);
+  assert.deepEqual(gcpOutputFrame(compound), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
+  for (const verticalDatum of ['declared by source', 'unspecified'])
+    assert.match(odmGcpList([{ ...emlid('EPSG:6318'), verticalDatum }]), /^EPSG:6318\n/);
+  assert.match(odmGcpList([{ ...emlid('Local grid'), verticalDatum: 'Local grid' }]), /^EPSG:4326\n/);
+});
+
+test('the serializer does not treat a known horizontal contradiction as absent adapter metadata', () => {
+  assert.throws(() => odmGcpList([{ ...row, coordinateSystem: 'WGS84 / EPSG:6318' }]), { code: 'gcp_unsupported_frame' });
+});
+
+test('a recognized geographic label with an unsupported compound height stays horizontal-only in preview', () => {
+  const compound = emlid('NAD83(2011) + NGVD29 height (m)');
+  assert.throws(() => odmGcpList([compound]), { code: 'gcp_unsupported_frame' });
+  assert.deepEqual(gcpOutputFrame(compound), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
 });

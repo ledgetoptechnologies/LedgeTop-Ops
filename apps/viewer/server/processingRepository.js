@@ -717,12 +717,16 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         ${hasProvenance?'provenance.adapter':'NULL'} sourceFormat,${hasProvenance?'provenance.coordinate_system':'NULL'} coordinateSystem,
         ${hasProvenance?'provenance.vertical_datum':'NULL'} verticalDatum,${hasProvenance?'provenance.linear_unit':'NULL'} linearUnit,
         ${hasProvenance?'provenance.elevation_source':'NULL'} elevationSource,
-        marks.pixel_x pixelX,marks.pixel_y pixelY,files.relative_path relativePath
+        marks.pixel_x pixelX,marks.pixel_y pixelY,files.relative_path relativePath,
+        files.dataset_id imageDatasetId,sets.dataset_id setDatasetId
         FROM gcp_image_correspondences marks
         JOIN gcp_points points ON points.id=marks.gcp_point_id
+        JOIN gcp_sets sets ON sets.id=points.set_id
         ${hasProvenance?'LEFT JOIN gcp_import_provenance provenance ON provenance.set_id=points.set_id':''}
         JOIN dataset_files files ON files.id=marks.dataset_file_id
         WHERE marks.task_id=? ${hasInclusion?'AND points.included=1':''} ORDER BY points.external_id,files.relative_path,marks.id`).all(task.id);
+      if(marks.some(mark=>mark.imageDatasetId!==dataset.id||mark.setDatasetId!==dataset.id))
+        throw Object.assign(new Error('Included GCP marks belong to a different dataset than this attempt.'),{code:'gcp_dataset_mismatch'});
       // Controls go to ODM; checkpoints stay out of the solve and are frozen for the accuracy report.
       const controls=marks.filter(mark=>mark.role!=='checkpoint'),checkpointMarks=marks.filter(mark=>mark.role==='checkpoint');
       const {content:gcpList,...generatedGcp}=buildOdmGcpInput(controls)||{};
