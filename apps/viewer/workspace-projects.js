@@ -443,7 +443,7 @@ async function api(path,{method='GET',body,headers={},signal,recoveryGuard,befor
   if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}
   if(response.status===403)throw responseError('Your current Viewer grant does not permit this action',403);
   if(!response.ok)throw Object.assign(responseError(payload?.message||payload?.error||`Request failed (${response.status})`,response.status),
-    payload?.code?{code:payload.code,grantId:payload.grantId}:{});
+    {serverResponse:true,...(payload?.code?{code:payload.code,grantId:payload.grantId}:{})});
   if(publicShareCreate&&response.status!==201)throw new Error('The link request outcome could not be read. Retry to check it.');
   return receiptReplayed?{...payload,receiptReplayed:true}:payload;
 }
@@ -985,7 +985,7 @@ function storedGcpReviewMarkup(entry){
   const p=review.preview;
   return `<section class="gcp-preview" aria-label="Review stored survey"><h4>Review stored survey</h4><p>${esc(p.name)} · ${esc(p.format)}</p><p>${esc(p.pointCount)} total · ${esc(p.controlCount)} controls · ${esc(p.checkpointCount)} checkpoints</p><p>Legacy CS/datum: unverified source metadata. This does not verify NAVD88 or geoid separation.</p><p>${esc(JSON.stringify(p.provenance||{}))}</p><div class="data-list">${(p.sample||[]).slice(0,5).map(point=>`<p>${esc(point.label||point.externalId)} · ${esc(point.latitude)}, ${esc(point.longitude)} · ${esc(point.elevationM)} m · ${esc(point.role)}</p>`).join('')}</div><div class="row-actions">${cancel}${button('stored-gcp-confirm','','Confirm stored import',true)}</div></section>`;
 }
-function cancelStoredGcpReview(entry){entry.previewController?.abort();entry.previewController=null;entry.review=null;entry.sourceId=null;entry.previewLoading=false;entry.reviewError=null;paintStoredGcpSources(entry);}
+function cancelStoredGcpReview(entry){entry.cancelGeneration=(entry.cancelGeneration||0)+1;entry.previewController?.abort();entry.previewController=null;entry.review=null;entry.sourceId=null;entry.previewLoading=false;entry.reviewError=null;paintStoredGcpSources(entry);}
 async function reviewStoredGcpSource(entry,fileId){
   if(!storedGcpCurrent(entry,true)||(entry.attempt&&!entry.attempt.result))return;
   const row=entry.rows.find(row=>row.fileId===fileId);if(!row||(!row.importable&&row.errorCode!=='gcp_units_required'))return;
@@ -999,12 +999,12 @@ async function previewStoredGcpSource(entry,linearUnit){
   if(entry.unitsRequired&&!['m','ftUS'].includes(linearUnit))return;
   entry.previewController?.abort();const controller=new AbortController();entry.previewController=controller;
   entry.review=null;entry.previewLoading=true;entry.reviewError=null;
-  const fileId=entry.sourceId,body={fileId,...(entry.unitsRequired?{declarations:{linearUnit}}:{})};
-  const current=()=>storedGcpCurrent(entry,true)&&entry.previewController===controller&&!controller.signal.aborted&&entry.sourceId===fileId;
+  const fileId=entry.sourceId,scope=storedGcpReceiptScope(),body={fileId,...(entry.unitsRequired?{declarations:{linearUnit}}:{})};
+  const current=()=>storedGcpCurrent(entry,true)&&storedGcpReceiptScope()===scope&&entry.previewController===controller&&!controller.signal.aborted&&entry.sourceId===fileId;
   paintStoredGcpSources(entry);
   try{
     const preview=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source-preview`,{method:'POST',body,signal:controller.signal,beforeDispatch:()=>()=>{if(!current())throw Error('Stored source review cancelled.');}});
-    if(current()&&preview.fileId===fileId&&preview.confirmationToken)entry.review={preview,body};
+    if(current()&&preview.fileId===fileId&&preview.confirmationToken)entry.review={preview,body,scope};
   }catch(error){if(current()){entry.reviewError=error.message;if(error.code==='gcp_units_required')entry.unitsRequired=true;}}
   finally{if(current()){entry.previewLoading=false;paintStoredGcpSources(entry);}}
 }
@@ -1014,18 +1014,19 @@ async function confirmStoredGcpSource(entry,retry=false){
   let attempt=entry.attempt;
   if(attempt){if(!retry||attempt.pending||attempt.result)return;}
   else{
-    const review=entry.review;if(!review||entry.sourceId!==review.body.fileId)return;
+    const review=entry.review;if(!review||entry.sourceId!==review.body.fileId||review.scope!==storedGcpReceiptScope()){cancelStoredGcpReview(entry);return;}
     const workspace=gcpWorkspace(entry.taskId);
-    attempt={body:JSON.stringify({...review.body,confirmationToken:review.preview.confirmationToken}),key:crypto.randomUUID(),scope:storedGcpReceiptScope(),
+    attempt={body:JSON.stringify({...review.body,confirmationToken:review.preview.confirmationToken}),key:crypto.randomUUID(),scope:review.scope,
       review,selectedSet:workspace.setId,selectedPoint:workspace.pointId,draft:workspace.draftPixel,image:workspace.activeImage,pending:false,dispatched:false};
     entry.attempt=attempt;storedGcpAttempts.set(JSON.stringify([entry.taskId,entry.datasetId]),attempt);
   }
   const current=()=>storedGcpCurrent(entry,true)&&entry.attempt===attempt&&storedGcpReceiptScope()===attempt.scope;
   if(!current()){attempt.error='Authenticated session changed. The unresolved request cannot be replayed by this session.';paintStoredGcpSources(entry);return;}
+  const cancelGeneration=entry.cancelGeneration;
   attempt.pending=true;attempt.error=null;paintStoredGcpSources(entry);
   try{
     const result=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source`,{method:'POST',body:JSON.parse(attempt.body),headers:{'Idempotency-Key':attempt.key},beforeDispatch:()=>()=>{
-      if(!current()||(!attempt.dispatched&&(entry.review!==attempt.review||entry.sourceId!==attempt.review.body.fileId)))throw Object.assign(Error('Import cancelled before dispatch or authenticated session changed.'),{code:'stored_gcp_cancelled'});
+      if(!current()||entry.cancelGeneration!==cancelGeneration||(!retry&&(entry.review!==attempt.review||entry.sourceId!==attempt.review.body.fileId)))throw Object.assign(Error('Import cancelled before dispatch or authenticated session changed.'),{code:'stored_gcp_cancelled'});
       attempt.dispatched=true;
     }});
     if(!result?.set?.id||result.set.datasetId!==entry.datasetId||!Array.isArray(result.points))throw Error('The import acknowledgement could not be read. Retry the same request.');
@@ -1040,8 +1041,8 @@ async function confirmStoredGcpSource(entry,retry=false){
     }
   }catch(error){
     attempt.error=error.message;
-    const definitive=Number.isInteger(error.status)&&error.status>=400&&error.status<500&&!['idempotency_in_progress'].includes(error.code)&&error.status!==408&&error.status!==429;
-    if(definitive&&error.code!=='stored_gcp_cancelled'){
+    const definitive=error.serverResponse===true&&current()&&Number.isInteger(error.status)&&error.status>=400&&error.status<500&&!['idempotency_in_progress'].includes(error.code)&&error.status!==408&&error.status!==429;
+    if((error.code==='stored_gcp_cancelled'&&!attempt.dispatched)||definitive){
       storedGcpAttempts.delete(JSON.stringify([entry.taskId,entry.datasetId]));entry.attempt=null;entry.review=null;entry.reviewError=error.message;
       // A stale preview is never retried as a write. The user must review and confirm again.
     }
@@ -1072,8 +1073,14 @@ function bindStoredGcpSources(region){
     if(element.dataset.action==='stored-gcp-confirm')return confirmStoredGcpSource(entry);
     if(element.dataset.action==='stored-gcp-retry')return confirmStoredGcpSource(entry,true);
     if(element.dataset.action==='stored-gcp-select')return selectStoredGcpSet(entry,element.dataset.id);
-    if(element.dataset.action==='stored-gcp-read')return loadStoredGcpSources(entry);
+    if(element.dataset.action==='stored-gcp-read')return retryStoredGcpRead(entry);
   });
+}
+async function retryStoredGcpRead(entry){
+  if(!storedGcpCurrent(entry))return;
+  try{await refreshGcpWorkspace(entry.taskId);if(storedGcpCurrent(entry)&&entry.attempt?.result)entry.attempt.error=null;}
+  catch(error){if(storedGcpCurrent(entry)&&entry.attempt)entry.attempt.error=error.message;}
+  if(storedGcpCurrent(entry))paintStoredGcpSources(entry);
 }
 function mountStoredGcpSources(){
   if(state.section!=='dashboard'||state.taskPage!=='gcp')return;
@@ -1329,33 +1336,34 @@ async function refreshGcpWorkspace(taskId,shouldRender=true){
   const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;
   const generation=workspace.readGeneration=(workspace.readGeneration||0)+1,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope();
   const current=()=>workspace.readGeneration===generation&&state.taskDetails[taskId]===detail&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&state.tasks.some(item=>item.id===taskId&&item.datasetId===task.datasetId);
-  let sets=detail.gcp?.sets||[];
+  let sets=detail.gcp?.sets||[],selectedSet=null;
   if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
-  const setId=workspace.setId,oldPointId=workspace.pointId;let pointId=oldPointId,points=[];
+  const setId=workspace.setId,oldPointId=workspace.pointId,draft=workspace.draftPixel,image=workspace.activeImage;let pointId=oldPointId,points=[];
   if(workspace.setId){
     const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);if(!current()||workspace.setId!==setId||workspace.pointId!==oldPointId)return;
-    points=setPayload.points||[];sets=sets.map(set=>set.id===setId?{...set,...setPayload.set}:set);
+    points=setPayload.points||[];selectedSet=setPayload.set;
     if(!points.some(point=>point.id===pointId))pointId=points[0]?.id||null;
   }
   const correspondences=(await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`)).correspondences||[];if(!current())return;
   let candidates=[],ranking=null;
   if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!current())return;candidates=response.images||[];ranking=response.ranking||null;}
   let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
-  if(!current()||workspace.setId!==setId||workspace.pointId!==oldPointId)return;
+  if(!current()||workspace.setId!==setId||workspace.pointId!==oldPointId||workspace.draftPixel!==draft||workspace.activeImage!==image)return;
   if(setId)workspace.pointCache[setId]=points;
   if(workspace.pointId!==pointId){workspace.pointId=pointId;releaseGcpImage(workspace);}
+  sets=(detail.gcp?.sets||sets).map(set=>set.id===setId?{...set,...selectedSet}:set);
   detail.gcp={sets,points,correspondences,candidates,ranking,checkpointReport,error:null};if(shouldRender&&state.expandedTaskId===taskId)render();
 }
 async function permitGcpSelection(taskId){
-  const workspace=gcpWorkspace(taskId),draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId;
+  const workspace=gcpWorkspace(taskId),draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId,entry=storedGcpEntry,scope=storedGcpReceiptScope(),datasetId=state.tasks.find(task=>task.id===taskId)?.datasetId;
   const saved=state.taskDetails[taskId]?.gcp?.correspondences?.find(mark=>mark.pointId===pointId&&mark.imageFileId===workspace.activeImage?.id);
   if(draft&&workspace.activeImage&&(!saved||saved.pixelX!==draft.pixelX||saved.pixelY!==draft.pixelY)){
     if(!await dialogs.confirm('Discard the unsaved image mark and change selection?',{title:'Unsaved image mark',submitLabel:'Change selection'}))return false;
   }
-  return workspace.draftPixel===draft&&workspace.setId===setId&&workspace.pointId===pointId;
+  return storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&storedGcpContext()?.task.id===taskId&&storedGcpContext()?.dataset.id===datasetId&&workspace.draftPixel===draft&&workspace.setId===setId&&workspace.pointId===pointId;
 }
-async function changeGcpSet(taskId,setId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId))return;workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
-async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId))return;workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
+async function changeGcpSet(taskId,setId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)){content.querySelectorAll('.gcp-set-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.setId||'';});return;}workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){if(storedGcpEntry?.taskId===taskId&&storedGcpEntry.attempt?.result){storedGcpEntry.attempt.error=error.message;paintStoredGcpSources();}toast(error.message,true)}}
+async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)){content.querySelectorAll('.gcp-point-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.pointId||'';});return;}workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
 async function refreshGcpCandidates(event){event.preventDefault();const form=event.currentTarget,workspace=gcpWorkspace(form.dataset.taskId);try{const mode=form.elements.mode.value,radiusM=mode==='radius'?gcpRadiusMeters(form.elements.radius.value,form.dataset.radiusUnits):workspace.radiusM;workspace.mode=mode;workspace.radiusM=radiusM;await refreshGcpWorkspace(form.dataset.taskId)}catch(error){toast(error.message,true)}}
 async function privateGcpImage(datasetId,fileId){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store'});if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}const type=response.headers.get('content-type')||'';if(!type.toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return URL.createObjectURL(await response.blob())}
 async function openGcpImage(taskId,imageFileId,editingId=null){

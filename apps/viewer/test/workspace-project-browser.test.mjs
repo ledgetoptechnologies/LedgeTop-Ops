@@ -462,6 +462,7 @@ function startFixtureServer() {
         }
         if (manualFixture && request.method !== 'GET') console.log(`Synthetic mutation: ${request.method} ${url.pathname}`);
         if(runtime.gcpBackend&&/\/(?:gcp-sources|gcp-sets|gcp-points|gcp-correspondences|gcp-images|gcp-checkpoints)(?:\/|$)/.test(url.pathname)){
+          if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
           const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{})},...(raw?{body:raw}:{})});
           const bytes=Buffer.from(await upstream.arrayBuffer());
           runtime.gcpReplies.push({path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()});
@@ -1188,7 +1189,20 @@ for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
   const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
-  const click=async selector=>{await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'});document.querySelector(${JSON.stringify(selector)}).click()`);};
+  const click=async selector=>{
+    await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);
+    const point=await centreOf(client,selector);
+    assert.equal(await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)}),r=element.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&!element.disabled;})()`),true,'native action visible and enabled');
+    if(viewport.mobile){await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
+    else{await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);assert.equal(await client.evaluate(`document.activeElement===document.querySelector(${JSON.stringify(selector)})`),true);await pressKey(client,'Enter');}
+  };
+  const chooseUnits=async()=>{
+    await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').focus()`);
+    assert.equal(await client.evaluate(`document.activeElement?.name`),'linearUnit');
+    await pressKey(client,'End');
+    assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').value`),'ftUS');
+    await click('[data-stored-gcp-units] button');
+  };
   await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')",'source discovery did not settle');
   assert.equal(count(),0);
@@ -1206,7 +1220,7 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
   await click('[data-action="stored-gcp-cancel"]');
   await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
-  await client.evaluate(`(()=>{const form=document.querySelector('[data-stored-gcp-units]');form.elements.linearUnit.value='ftUS';form.elements.linearUnit.dispatchEvent(new Event('change',{bubbles:true}));form.requestSubmit();})()`);
+  await chooseUnits();
   await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-confirm\"]'))",'separate review missing');
   assert.equal(count(),0,'preview is read-only');assert.equal(writes().length,0,'no mutation before confirmation');
   assert.equal(await client.evaluate(`window.__manualFile===document.querySelector('.gcp-import-form input[type=file]')&&window.__manualName.value==='Unsubmitted manual fallback'`),true,'source region patch preserves manual controls');
@@ -1216,14 +1230,20 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   try{await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-retry\"]'))",'lost reply must offer same-request retry');}
   catch(error){t.diagnostic(JSON.stringify({sources:await client.evaluate(`document.querySelector('[data-stored-gcp-sources]')?.textContent`),writes:writes(),replies:runtime.gcpReplies.filter(r=>r.path.includes('import-source'))}));throw error;}
   assert.equal(count(),1);assert.equal(runtime.gcpReplies.find(r=>r.path.endsWith('/import-source')).status,201);
+  runtime.gcpFailMarkerReadOnce=true;
   await click('[data-action="stored-gcp-retry"]');
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Import acknowledged')",'same-key replay not acknowledged');
   assert.equal(writes().length,2);assert.equal(writes()[0].rawBody,writes()[1].rawBody);assert.equal(writes()[0].idempotencyKey,writes()[1].idempotencyKey);
   const replay=runtime.gcpReplies.filter(r=>r.path.endsWith('/import-source'))[1];assert.equal(replay.status,201);assert.equal(replay.replayed,'true');
   const set=JSON.parse(replay.body).set;
+  await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('synthetic_marker_read_failed')",'real marker read failure missing');
+  const writesBeforeReadRetry=writes().length,readsBeforeRetry=runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length;
+  await click('[data-action="stored-gcp-read"]');
   await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(set.id)}`,'actual acknowledged set not selected');
+  assert.equal(writes().length,writesBeforeReadRetry,'marker recovery never replays import');
+  assert.equal(runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length,readsBeforeRetry+1,'read action retries actual marker endpoint');
   await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
-  await client.evaluate(`(()=>{const form=document.querySelector('[data-stored-gcp-units]');form.elements.linearUnit.value='ftUS';form.requestSubmit();})()`);
+  await chooseUnits();
   await click('[data-action="stored-gcp-confirm"]');
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Import acknowledged')",'fresh-key reuse not acknowledged');
   assert.equal(writes().length,3);assert.notEqual(writes()[2].idempotencyKey,writes()[1].idempotencyKey);
@@ -1235,7 +1255,14 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(control.id)}`,'control selection did not settle');
   await click('[data-action="gcp-open-image"][data-id="synthetic-image"]');
   await waitFor(client,"Boolean(document.querySelector('.gcp-mark-form'))",'real private image did not open');
-  await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='12';form.elements.pixelY.value='14';form.requestSubmit();})()`);
+  await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='12';form.elements.pixelY.value='14';form.dispatchEvent(new Event('input',{bubbles:true}));window.__dirtyImage=document.querySelector('.gcp-mark-image');document.querySelector('.gcp-point-select').focus();})()`);
+  await pressKey(client,'Home');
+  await waitFor(client,"Boolean(document.querySelector('dialog[open]'))",'dirty point selection must ask');
+  await pressKey(client,'Escape');
+  await waitFor(client,"!document.querySelector('dialog[open]')",'decline point dialog');
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-point-select').value`),control.id,'declined native point selection restored');
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtyImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='12'`),true,'decline retains image/draft');
+  await client.evaluate(`document.querySelector('.gcp-mark-form').requestSubmit()`);
   await waitFor(client,"document.querySelector('.gcp-mark-row')?.textContent.includes('x 12, y 14')",'control marking failed');
   const checkpoint=points.find(p=>p.role==='checkpoint');
   await client.evaluate(`(()=>{const select=document.querySelector('.gcp-point-select');select.value=${JSON.stringify(checkpoint.id)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
@@ -1259,8 +1286,42 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(count(),1,'manual preview must not import');
   await client.evaluate(`document.querySelector('dialog[open] .gcp-confirm').click()`);
   await until(()=>count()===2,'manual fallback did not create its set');
+  await waitFor(client,"document.querySelector('.gcp-set-select')?.options.length===2",'second set missing');
+  await click('[data-action="gcp-open-image"][data-id="synthetic-image"]');
+  await waitFor(client,"Boolean(document.querySelector('.gcp-mark-form'))",'dirty set image missing');
+  const actualSet=await client.evaluate(`document.querySelector('.gcp-set-select').value`);
+  const chooseOther=await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='31';form.elements.pixelY.value='33';form.dispatchEvent(new Event('input',{bubbles:true}));window.__dirtySetImage=document.querySelector('.gcp-mark-image');const select=document.querySelector('.gcp-set-select');select.focus();return select.selectedIndex===0?'End':'Home';})()`);
+  await pressKey(client,chooseOther);
+  await waitFor(client,"Boolean(document.querySelector('dialog[open]'))",'dirty set selection must ask');
+  await pressKey(client,'Escape');await waitFor(client,"!document.querySelector('dialog[open]')",'decline set dialog');
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-set-select').value`),actualSet,'declined native set selection restored');
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-mark-image')===window.__dirtySetImage&&document.querySelector('.gcp-mark-form').elements.pixelX.value==='31'`),true);
 }));
 }
+
+test('GCP stored sources read-only staff: compiled discovery and verified selection never offer writes',{timeout:120000},async t=>withTreeBrowser(t,{name:'gcp-readonly',width:390,height:844,mobile:true,storedSources:true},async({client,runtime,origin,processing,database})=>{
+  const request=async(pathname,body)=>{
+    const response=await fetch(`${origin}${pathname}`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify(body)});
+    assert.equal(response.ok,true);return response.json();
+  };
+  const prefix='/api/v1/datasets/dataset-johnson/gcp-sets/';
+  const preview=await request(`${prefix}import-source-preview`,{fileId:'later-survey',declarations:{linearUnit:'m'}});
+  const imported=await request(`${prefix}import-source`,{fileId:'later-survey',declarations:{linearUnit:'m'},confirmationToken:preview.confirmationToken});
+  runtime.permissions=['viewer.projects.read','viewer.datasets.read','viewer.processing.read','viewer.gcp.read'];
+  const session=processing.getAdminSessionByHash(require('../server/auth').hashToken(token));
+  processing.renewAdminSession(session.id,{permissions:runtime.permissions,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
+  const before=runtime.requests.length;
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')",'readonly source discovery');
+  const tap=async selector=>{const point=await centreOf(client,selector);await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});};
+  await tap('[data-action="stored-gcp-more"]');
+  await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-select\"][data-id=\"later-survey\"]'))",'verified readonly imported source');
+  assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-action="stored-gcp-review"],[data-action="stored-gcp-confirm"],.gcp-import-form,.gcp-role-select'))`),false);
+  await tap('[data-action="stored-gcp-select"][data-id="later-survey"]');
+  await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}`,'readonly verified selection');
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n,1);
+  assert.equal(runtime.requests.slice(before).filter(r=>r.method!=='GET'&&/gcp/.test(r.path)).length,0,'read-only user performs no preview/import/mark mutation');
+}));
 
 const nestedFolders=processing=>{
   const top=processing.createProjectFolder('project-johnson',{displayName:'Client folder'},'staff');
