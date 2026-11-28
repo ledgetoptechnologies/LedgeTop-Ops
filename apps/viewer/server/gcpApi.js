@@ -15,7 +15,7 @@ function onlyKeys(value, allowed) {
 
 function fail(error, res, respond) {
   const code = error?.code || 'invalid_gcp_request';
-  const conflict = new Set(['dataset_not_available', 'correspondence_exists', 'gcp_dataset_mismatch']);
+  const conflict = new Set(['dataset_not_available', 'correspondence_exists', 'gcp_dataset_mismatch', 'gcp_source_conflict']);
   const safeValidationCodes=new Set(['invalid_gcp_input','gcp_input_too_large','unsupported_gcp_format','invalid_source_file',
     'invalid_gcp_point','invalid_pixel_coordinates','invalid_gcp_image','gcp_pixel_out_of_bounds','correspondence_exists','gcp_dataset_mismatch']);
   const message=safeValidationCodes.has(code)?String(error?.message||code).replace(/[\r\n\t]+/g,' ').slice(0,400):code;
@@ -23,6 +23,8 @@ function fail(error, res, respond) {
 }
 
 function mountGcpRoutes(router, { repository, processing, storage, authorize, mutate, error }) {
+  if (repository.database && repository.database !== processing.database)
+    throw new Error('GCP import audit must share the processing database');
   const gcp = new GcpRepository(processing.database);
 
   // CSV files uploaded with a dataset that may hold survey points (an Emlid export, for example).
@@ -142,8 +144,6 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       WHERE files.dataset_id=? AND files.id=? AND lower(files.relative_path) LIKE '%.csv'`).get(req.params.datasetId, req.body.fileId);
     if (!file) return error(res, 404, 'gcp_source_not_found');
     try {
-      const existing = importedSetId(req.params.datasetId, file.id);
-      if (existing) { const set = gcp.getSet(existing, true); return res.status(200).json({ set, points: set.points }); }
       let content;
       try { content = await readCsv(file); }
       catch (caught) { if (caught?.code === 'gcp_source_changed') return error(res, 409, 'gcp_source_changed', 'The file changed after upload.'); throw caught; }
@@ -151,15 +151,15 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       if (!format) return error(res, 400, 'unsupported_gcp_format', 'This CSV is not an Emlid export or a GCP CSV.');
       const parsed = parseGcpInterchange({ format, content });
       const displayName = typeof req.body.displayName === 'string' && req.body.displayName.trim() ? req.body.displayName.trim().slice(0, 160) : path.posix.basename(file.relative_path);
-      const set = gcp.importSet({ datasetId: req.params.datasetId, displayName, sourceFormat: format, sourceFileId: file.id, sourceFilename: path.posix.basename(file.relative_path),
+      const { set, reused } = gcp.importSetResult({ datasetId: req.params.datasetId, displayName, sourceFormat: format, sourceFileId: file.id, sourceFilename: path.posix.basename(file.relative_path),
         sourceSha256: parsed.sourceSha256, sourceContent: content, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance,
-        points: parsed.points, createdBy: req.actorId });
-      repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
-        details: { datasetId: set.datasetId, sourceFormat: format, pointCount: set.pointCount, sourceFileId: file.id } });
-      return res.status(201).json({ set, points: set.points });
+        points: parsed.points, createdBy: req.actorId }, { allowArchivedSourceReuse: true,
+        auditImport: (set) => repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
+          details: { datasetId: set.datasetId, sourceFormat: format, pointCount: set.pointCount, sourceFileId: file.id } }) });
+      return res.status(reused ? 200 : 201).json({ set, points: set.points });
     } catch (caught) {
       if (caught?.code && String(caught.code).startsWith('ERR_')) return next(caught);
-      if (caught?.code === 'dataset_not_available') return fail(caught, res, error);
+      if (['dataset_not_available', 'gcp_source_conflict', 'invalid_source_file'].includes(caught?.code)) return fail(caught, res, error);
       const safe = sourceError(caught);
       return error(res, 400, safe.code, safe.message);
     }
@@ -185,7 +185,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         return error(res, 409, 'gcp_preview_confirmation_required');
       const sourceFileId = req.body.sourceFileId ||
         gcp.findSourceFile(req.params.datasetId, req.body.fileName, parsed.sourceSha256);
-      const set = gcp.importSet({
+      const { set, reused } = gcp.importSetResult({
         datasetId: req.params.datasetId,
         displayName: req.body.displayName.trim(),
         sourceFormat: req.body.format,
@@ -198,10 +198,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         provenance: parsed.provenance,
         points: parsed.points,
         createdBy: req.actorId,
-      });
-      repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
-        details: { datasetId: set.datasetId, sourceFormat: set.sourceFormat, pointCount: set.pointCount } });
-      return res.status(201).json({ set, points: set.points });
+      }, { auditImport: (set) => repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
+        details: { datasetId: set.datasetId, sourceFormat: set.sourceFormat, pointCount: set.pointCount } }) });
+      return res.status(reused ? 200 : 201).json({ set, points: set.points });
     } catch (caught) { return fail(caught, res, error); }
   });
 
