@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
 const { parseGcpInterchange, confirmationToken, detectGcpFormat, MAX_SOURCE_BYTES } = require('./gcpImport');
 const { hashFile } = require('./storageManager');
@@ -25,24 +26,91 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   const gcp = new GcpRepository(processing.database);
 
   // CSV files uploaded with a dataset that may hold survey points (an Emlid export, for example).
-  const csvFiles = (datasetId) => processing.database.prepare(`SELECT files.id,files.relative_path,files.byte_size,files.sha256,
+  const csvFiles = (datasetId, limit, after) => processing.database.prepare(`SELECT files.id,files.relative_path,files.byte_size,files.sha256,
       datasets.root_key,datasets.relative_path dataset_relative_path FROM dataset_files files JOIN datasets ON datasets.id=files.dataset_id
-      WHERE files.dataset_id=? AND lower(files.relative_path) LIKE '%.csv' ORDER BY files.relative_path,files.id LIMIT 50`).all(datasetId);
+      WHERE files.dataset_id=? AND lower(files.relative_path) LIKE '%.csv'
+      AND (? IS NULL OR (files.relative_path,files.id) > (?,?))
+      ORDER BY files.relative_path,files.id LIMIT ?`).all(datasetId, after?.afterPath ?? null, after?.afterPath ?? null, after?.afterId ?? null, limit + 1);
+  const encodeCursor = (dataset, file) => Buffer.from(JSON.stringify({ v: 1, datasetId: dataset.id,
+    manifestSha256: dataset.manifest_sha256 ?? null, afterPath: file.relative_path, afterId: file.id })).toString('base64url');
+  const decodeCursor = (token, dataset) => {
+    try {
+      if (typeof token !== 'string' || token.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(token)) return null;
+      const value = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+      const identifier = (id) => typeof id === 'string' && id.length > 0 && id.length <= 128 && !id.includes('\0');
+      if (!value || value.v !== 1 || !identifier(value.datasetId) || value.datasetId !== dataset.id ||
+          value.manifestSha256 !== (dataset.manifest_sha256 ?? null) ||
+          !(value.manifestSha256 === null || (typeof value.manifestSha256 === 'string' && /^[a-f0-9]{64}$/.test(value.manifestSha256))) ||
+          !identifier(value.afterId) || typeof value.afterPath !== 'string' || !value.afterPath || value.afterPath.length > 4096 ||
+          /[\0\\]/.test(value.afterPath) || /^(?:\/|[A-Za-z]:)/.test(value.afterPath) ||
+          value.afterPath.split('/').some((part) => !part || part === '.' || part === '..')) return null;
+      // Reconstruct only the protocol fields in their canonical order. This also
+      // rejects duplicate/extra keys, JSON spelling alternatives and base64 pad bits.
+      return encodeCursor(dataset, { relative_path: value.afterPath, id: value.afterId }) === token ? value : null;
+    } catch { return null; }
+  };
+  const sourceMessages = {
+    gcp_input_too_large: 'GCP input is too large.',
+    gcp_source_changed: 'The file changed after upload.',
+    gcp_source_unavailable: 'The stored source is unavailable.',
+    invalid_gcp_input: 'GCP coordinates or units are invalid or ambiguous.',
+    unsupported_gcp_format: 'This CSV is not an Emlid export or a GCP CSV.',
+  };
+  const sourceError = (caught) => {
+    const code = Object.hasOwn(sourceMessages, caught?.code) ? caught.code : 'gcp_source_unavailable';
+    return Object.assign(new Error(sourceMessages[code]), { code });
+  };
   const readCsv = async (file) => {
-    if (Number(file.byte_size) > MAX_SOURCE_BYTES) throw Object.assign(new Error('GCP input is too large'), { code: 'gcp_input_too_large' });
-    const absolute = storage.resolve(file.root_key, path.posix.join(file.dataset_relative_path, file.relative_path), { mustExist: true });
-    const bytes = await fs.promises.readFile(absolute);
-    if (bytes.length !== Number(file.byte_size) || require('node:crypto').createHash('sha256').update(bytes).digest('hex') !== file.sha256)
-      throw Object.assign(new Error('the file changed after upload'), { code: 'gcp_source_changed' });
-    return bytes.toString('utf8');
+    let handle;
+    try {
+      if (!Number.isSafeInteger(file.byte_size) || file.byte_size < 0) throw sourceError({ code: 'gcp_source_changed' });
+      if (file.byte_size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      const relative = path.posix.join(file.dataset_relative_path, file.relative_path);
+      // Preserve both resolver boundary checks, but open the lexical final
+      // component, not the realpath returned by mustExist, so NOFOLLOW works.
+      const absolute = storage.resolve(file.root_key, relative);
+      storage.resolve(file.root_key, relative, { mustExist: true });
+      handle = await fs.promises.open(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      const stat = await handle.stat();
+      if (!stat.isFile() || !Number.isSafeInteger(stat.size)) throw sourceError({ code: 'gcp_source_unavailable' });
+      if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      if (stat.size !== file.byte_size) throw sourceError({ code: 'gcp_source_changed' });
+      // Fixed allocation and a hard read budget, independent of manifest size.
+      const buffer = Buffer.alloc(MAX_SOURCE_BYTES + 1);
+      let count = 0;
+      while (count < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, count, buffer.length - count, count);
+        if (!bytesRead) break;
+        count += bytesRead;
+      }
+      if (count > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      const bytes = buffer.subarray(0, count);
+      if (count !== file.byte_size || (await handle.stat()).size !== file.byte_size ||
+          crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256)
+        throw sourceError({ code: 'gcp_source_changed' });
+      return bytes.toString('utf8');
+    } catch (caught) { throw sourceError(caught); }
+    finally {
+      if (handle) {
+        try { await handle.close(); }
+        catch (caught) { throw sourceError(caught); }
+      }
+    }
   };
   const importedSetId = (datasetId, fileId) => processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_file_id=? ORDER BY created_at LIMIT 1').get(datasetId, fileId)?.id || null;
 
   router.get('/api/v1/datasets/:datasetId/gcp-sources', authorize('viewer.gcp.read'), async (req, res, next) => {
-    if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
+    const dataset = gcp.dataset(req.params.datasetId);
+    if (!dataset) return error(res, 404, 'dataset_not_found');
+    const rawLimit = req.query.limit;
+    if (rawLimit !== undefined && (typeof rawLimit !== 'string' || !/^\d{1,2}$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 50))
+      return error(res, 400, 'invalid_limit');
+    const limit = rawLimit === undefined ? 50 : Number(rawLimit);
+    const after = req.query.cursor === undefined ? null : decodeCursor(req.query.cursor, dataset);
+    if (req.query.cursor !== undefined && !after) return error(res, 400, 'invalid_cursor');
     try {
-      const sources = [];
-      for (const file of csvFiles(req.params.datasetId)) {
+      const rows = csvFiles(dataset.id, limit, after), page = rows.slice(0, limit), sources = [];
+      for (const file of page) {
         const source = { fileId: file.id, name: file.relative_path, format: null, pointCount: 0, checkpointCount: 0, coordinateSystem: null,
           linearUnit: null, importable: false, error: null, importedSetId: importedSetId(req.params.datasetId, file.id) };
         try {
@@ -53,10 +121,10 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
             Object.assign(source, { pointCount: parsed.points.length, checkpointCount: parsed.points.filter((point) => point.role === 'checkpoint').length,
               coordinateSystem: parsed.provenance.coordinateSystem, linearUnit: parsed.provenance.linearUnit, importable: true });
           }
-        } catch (caught) { source.error = String(caught?.message || caught?.code || 'unreadable').replace(/[\r\n\t]+/g, ' ').slice(0, 200); }
+        } catch (caught) { const safe = sourceError(caught); source.error = safe.message; source.errorCode = safe.code; }
         sources.push(source);
       }
-      return res.json({ sources });
+      return res.json({ sources, nextCursor: rows.length > limit ? encodeCursor(dataset, page.at(-1)) : null });
     } catch (caught) { return next(caught); }
   });
 
@@ -64,7 +132,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   router.post('/api/v1/datasets/:datasetId/gcp-sets/import-source', authorize('viewer.gcp.write'), mutate, async (req, res, next) => {
     if (!onlyKeys(req.body, ['fileId', 'displayName']) || typeof req.body.fileId !== 'string' || req.body.fileId.length > 128)
       return error(res, 400, 'invalid_gcp_import');
-    const file = csvFiles(req.params.datasetId).find((row) => row.id === req.body.fileId);
+    const file = processing.database.prepare(`SELECT files.id,files.relative_path,files.byte_size,files.sha256,
+      datasets.root_key,datasets.relative_path dataset_relative_path FROM dataset_files files JOIN datasets ON datasets.id=files.dataset_id
+      WHERE files.dataset_id=? AND files.id=? AND lower(files.relative_path) LIKE '%.csv'`).get(req.params.datasetId, req.body.fileId);
     if (!file) return error(res, 404, 'gcp_source_not_found');
     try {
       const existing = importedSetId(req.params.datasetId, file.id);
@@ -84,7 +154,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       return res.status(201).json({ set, points: set.points });
     } catch (caught) {
       if (caught?.code && String(caught.code).startsWith('ERR_')) return next(caught);
-      return fail(caught, res, error);
+      if (caught?.code === 'dataset_not_available') return fail(caught, res, error);
+      const safe = sourceError(caught);
+      return error(res, 400, safe.code, safe.message);
     }
   });
 

@@ -13,6 +13,8 @@ const test = require('node:test');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
 const { mountGcpRoutes } = require('../server/gcpApi');
+const { StorageManager } = require('../server/storageManager');
+const { MAX_SOURCE_BYTES } = require('../server/gcpImport');
 
 const CS = 'NAD83(2011) / Synthetic Zone (ftUS) + NAVD88 height (ftUS)';
 const EMLID = [
@@ -40,7 +42,7 @@ async function fixture(t, files) {
   const authorize = () => (req, res, next) => { if (req.get('authorization') !== 'Bearer admin') return respond(res, 401, 'unauthorized'); req.actorId = 'ops:1'; next(); };
   const mutate = (req, res, next) => req.get('idempotency-key') ? next() : respond(res, 400, 'idempotency_key_required');
   mountGcpRoutes(router, { repository: { audit() {} }, processing,
-    storage: { resolve(_rootKey, relative) { return path.join(root, 'datasets', ...relative.split('/')); } }, authorize, mutate, error: respond });
+    storage: { resolve: StorageManager.prototype.resolve, roots: { datasets: path.join(root, 'datasets') } }, authorize, mutate, error: respond });
   app.use(router);
   const server = await new Promise((resolve) => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
   t.after(async () => { await new Promise((resolve) => server.close(resolve)); database.close(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -48,7 +50,8 @@ async function fixture(t, files) {
   const post = (fileId, key = crypto.randomUUID()) => fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import-source`,
     { method: 'POST', headers: { ...auth, 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify({ fileId }) });
   const sources = async () => (await (await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sources`, { headers: auth })).json()).sources;
-  return { base, dataset, root, relativePath, auth, post, sources };
+  const page = (query = '', datasetId = dataset.id) => fetch(`${base}/api/v1/datasets/${datasetId}/gcp-sources${query}`, { headers: auth });
+  return { base, dataset, root, relativePath, auth, post, sources, page, database, processing, project };
 }
 
 test('the Emlid file uploaded with the photos is found, described and ready to import', async (t) => {
@@ -95,4 +98,229 @@ test('a file changed after upload, one without units, or an unknown file is refu
   assert.equal(changed.status, 409);
   assert.equal((await changed.json()).code, 'gcp_source_changed');
   assert.equal((await c.post('missing')).status, 404);
+});
+
+test('source pages traverse 49, 50, 51 and 103 CSV rows, including unsupported rows', async (t) => {
+  for (const count of [49, 50, 51, 103]) {
+    const files = Array.from({ length: count }, (_, i) => [`id-${i}`, `${String(i).padStart(3, '0')}.csv`, i === count - 1 ? EMLID : NOT_GCP, 'text/csv']);
+    const c = await fixture(t, files), seen = [];
+    let cursor = null, pages = 0;
+    do {
+      const response = await c.page(cursor ? `?cursor=${cursor}` : '');
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.ok(Object.hasOwn(page, 'nextCursor'), 'exhaustion must be explicit');
+      assert.equal(page.sources.length, Math.min(50, count - seen.length));
+      seen.push(...page.sources.map((source) => source.fileId));
+      for (const source of page.sources.slice(0, -1)) assert.equal(source.error, null);
+      cursor = page.nextCursor;
+      if (!cursor) {
+        assert.equal(cursor, null);
+        assert.equal(page.sources.at(-1).importable, true);
+      }
+      assert.ok(++pages < 5);
+    } while (cursor);
+    assert.deepEqual(seen, files.map(([id]) => id));
+    const short = await (await c.page('?limit=1')).json();
+    assert.equal(short.sources.length, 1);
+    assert.equal(typeof short.nextCursor, 'string');
+  }
+});
+
+test('source pagination rejects non-single or invalid decimal limits', async (t) => {
+  const c = await fixture(t, [['id', 'a.csv', NOT_GCP, 'text/csv']]);
+  for (const query of ['limit=0', 'limit=51', 'limit=-1', 'limit=1.5', 'limit=1e1', 'limit=', 'limit=abc', 'limit=1&limit=2', 'limit[]=1', 'limit[x]=1', 'limit=%201', 'limit=999999999999999999']) {
+    const response = await c.page(`?${query}`);
+    assert.equal(response.status, 400, query);
+    assert.equal((await response.json()).code, 'invalid_limit');
+  }
+  for (const limit of ['1', '49', '50']) assert.equal((await c.page(`?limit=${limit}`)).status, 200);
+});
+
+test('source cursors are canonical, bounded and bound to the dataset manifest', async (t) => {
+  const c = await fixture(t, [['first', 'A/é.csv', NOT_GCP, 'text/csv'], ['last', 'z.csv', EMLID, 'text/csv']]);
+  const { nextCursor } = await (await c.page('?limit=1')).json();
+  const value = { v: 1, datasetId: c.dataset.id, manifestSha256: 'a'.repeat(64), afterPath: 'A/é.csv', afterId: 'first' };
+  const encode = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+  assert.equal(nextCursor, encode(value));
+  const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Other', storageMode: 'managed', rootKey: 'datasets', relativePath: crypto.randomUUID() });
+  assert.equal((await c.page(`?cursor=${nextCursor}`, other.id)).status, 400);
+  const invalid = ['', '!', 'a', 'a'.repeat(8193), `${nextCursor}=`, encode('not JSON'), encode('null'), encode('[]'), encode({ ...value, v: 2 }),
+    encode({ ...value, extra: true }), encode({ ...value, datasetId: other.id }), encode({ ...value, manifestSha256: null }),
+    encode({ ...value, manifestSha256: 'b'.repeat(64) }), encode({ ...value, afterId: '' }), encode({ ...value, afterId: 'x'.repeat(129) }),
+    encode({ ...value, afterId: 'bad\0id' }), encode({ ...value, afterId: 1 }), encode({ ...value, afterPath: 'x'.repeat(4097) }),
+    encode({ ...value, afterPath: '/a.csv' }), encode({ ...value, afterPath: '../a.csv' }), encode({ ...value, afterPath: 'a/../b.csv' }),
+    encode({ ...value, afterPath: 'a//b.csv' }), encode({ ...value, afterPath: 'a\\b.csv' }), encode({ ...value, afterPath: 'a\0.csv' }),
+    encode({ ...value, afterPath: '' }), encode({ ...value, afterPath: 1 }), encode({ ...value, afterPath: 'C:/a.csv' }),
+    encode(JSON.stringify(value).replace('"v":1', '"v":1,"v":1')), encode(` ${JSON.stringify(value)}`),
+    encode(JSON.stringify(value).replace('é', '\\u00e9')), encode({ afterId: value.afterId, ...value })];
+  for (const key of Object.keys(value)) { const missing = { ...value }; delete missing[key]; invalid.push(encode(missing)); }
+  for (const cursor of invalid) {
+    const response = await c.page(`?cursor=${encodeURIComponent(cursor)}`);
+    assert.equal(response.status, 400, `invalid cursor ${cursor.slice(0, 50)}`);
+    assert.equal((await response.json()).code, 'invalid_cursor');
+  }
+  assert.equal((await c.page(`?cursor=${nextCursor}&cursor=${nextCursor}`)).status, 400);
+  assert.equal((await c.page(`?cursor[]=${nextCursor}`)).status, 400);
+  assert.deepEqual((await (await c.page(`?cursor=${nextCursor}`)).json()).sources.map((s) => s.fileId), ['last']);
+  c.database.prepare('UPDATE datasets SET manifest_sha256=? WHERE id=?').run('b'.repeat(64), c.dataset.id);
+  assert.equal((await c.page(`?cursor=${nextCursor}`)).status, 400);
+  c.database.prepare('UPDATE datasets SET manifest_sha256=NULL WHERE id=?').run(c.dataset.id);
+  const nullable = await (await c.page('?limit=1')).json();
+  assert.equal(JSON.parse(Buffer.from(nullable.nextCursor, 'base64url')).manifestSha256, null);
+  assert.equal((await c.page(`?cursor=${nullable.nextCursor}`)).status, 200);
+});
+
+test('direct source import finds an uppercase CSV past page one without listing', async (t) => {
+  const c = await fixture(t, [...Array.from({ length: 101 }, (_, i) => [`id-${i}`, `${String(i).padStart(3, '0')}.csv`, NOT_GCP, 'text/csv']),
+    ['target', 'z/Survey.CsV', EMLID, 'text/csv'], ['fresh', 'z/fresh.csv', EMLID, 'text/csv'], ['photo', 'z/points.jpg', EMLID, 'image/jpeg']]);
+  const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Foreign', storageMode: 'managed', rootKey: 'datasets', relativePath: crypto.randomUUID() });
+  c.processing.finalizeDataset(other.id, [{ id: 'foreign', relativePath: 'points.csv', byteSize: Buffer.byteLength(EMLID), sha256: crypto.createHash('sha256').update(EMLID).digest('hex') }], 'b'.repeat(64));
+  assert.equal((await c.post('foreign')).status, 404);
+  assert.equal((await c.post('photo')).status, 404);
+  assert.equal((await c.post('missing')).status, 404);
+  const first = await c.post('target');
+  assert.equal(first.status, 201);
+  const created = await first.json();
+  assert.equal(created.set.sourceFileId, 'target');
+  assert.equal((await c.post('target')).status, 200);
+  c.database.prepare("UPDATE datasets SET status='archived' WHERE id=?").run(c.dataset.id);
+  // Early existing-set reuse deliberately remains unchanged in this slice.
+  assert.equal((await c.post('target')).status, 200);
+  assert.equal((await c.post('fresh')).status, 409);
+});
+
+test('stored CSV reads are bounded descriptor reads and close on success and read errors', async (t) => {
+  const c = await fixture(t, [['source', 'points.csv', EMLID, 'text/csv']]);
+  const originalOpen = fs.promises.open.bind(fs.promises), opened = [], reads = [];
+  let injectError = false;
+  t.mock.method(fs.promises, 'readFile', async () => { throw new Error('unbounded read forbidden'); });
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await originalOpen(...args), record = { closed: false, bytes: 0 }; opened.push(record);
+    return {
+      stat: (...values) => handle.stat(...values),
+      async read(buffer, offset, length, position) {
+        reads.push({ capacity: buffer.length, length });
+        if (injectError) throw new Error(`private read failure at ${c.root}`);
+        const result = await handle.read(buffer, offset, Math.min(length, 17), position); record.bytes += result.bytesRead; return result;
+      },
+      async close() { record.closed = true; return handle.close(); },
+    };
+  });
+  assert.equal((await c.sources())[0].importable, true);
+  assert.equal((await c.post('source')).status, 201);
+  assert.equal(opened.length, 2);
+  assert.ok(opened.every((record) => record.closed && record.bytes <= MAX_SOURCE_BYTES + 1));
+  assert.ok(reads.length > 0 && reads.every((read) => read.capacity <= MAX_SOURCE_BYTES + 1 && read.length <= MAX_SOURCE_BYTES + 1));
+  injectError = true;
+  const failed = (await c.sources())[0];
+  assert.equal(failed.importable, false);
+  assert.equal(failed.errorCode, 'gcp_source_unavailable');
+  assert.doesNotMatch(failed.error, /private|\/home|ltds|read failure/);
+  assert.ok(opened.every((record) => record.closed));
+});
+
+test('changed, oversized, missing, nonregular and symlink inputs fail safely', async (t) => {
+  const cases = ['digest', 'truncated', 'oversized', 'declared', 'invalid-size', 'missing', 'directory', 'symlink', 'escape'];
+  const c = await fixture(t, cases.map((id) => [id, `${id}.csv`, EMLID, 'text/csv']));
+  const filename = (id) => path.join(c.root, 'datasets', c.relativePath, `${id}.csv`);
+  fs.writeFileSync(filename('digest'), EMLID.replace('820', '830'));
+  fs.writeFileSync(filename('truncated'), 'short');
+  fs.writeFileSync(filename('oversized'), Buffer.alloc(MAX_SOURCE_BYTES + 1));
+  c.database.prepare('UPDATE dataset_files SET byte_size=? WHERE id=?').run(MAX_SOURCE_BYTES + 1, 'declared');
+  c.database.prepare('UPDATE dataset_files SET byte_size=? WHERE id=?').run(0.5, 'invalid-size');
+  for (const id of ['missing', 'directory', 'symlink', 'escape']) fs.unlinkSync(filename(id));
+  fs.mkdirSync(filename('directory'));
+  const validTarget = path.join(c.root, 'datasets', c.relativePath, 'target.csv'); fs.writeFileSync(validTarget, EMLID);
+  fs.symlinkSync(validTarget, filename('symlink'));
+  const outside = path.join(c.root, 'outside.csv'); fs.writeFileSync(outside, EMLID);
+  fs.symlinkSync(outside, filename('escape'));
+  const sources = await c.sources();
+  for (const source of sources) {
+    assert.equal(source.importable, false, source.fileId);
+    assert.equal(typeof source.errorCode, 'string');
+    assert.ok(source.error.length <= 200);
+    assert.doesNotMatch(source.error, /ENOENT|EISDIR|ELOOP|\/home|ltds|outside\.csv|symlink escapes/);
+    const response = await c.post(source.fileId);
+    assert.ok([400, 409].includes(response.status), source.fileId);
+    assert.doesNotMatch((await response.json()).error, /ENOENT|EISDIR|ELOOP|\/home|ltds|outside\.csv/);
+  }
+  assert.equal(sources.find((s) => s.fileId === 'digest').errorCode, 'gcp_source_changed');
+  assert.equal(sources.find((s) => s.fileId === 'oversized').errorCode, 'gcp_input_too_large');
+  assert.equal(sources.find((s) => s.fileId === 'symlink').errorCode, 'gcp_source_unavailable');
+});
+
+test('descriptor reads stop at the cap if a regular file grows after stat and always close', async (t) => {
+  const c = await fixture(t, [['source', 'points.csv', EMLID, 'text/csv']]);
+  const originalOpen = fs.promises.open.bind(fs.promises), records = [];
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await originalOpen(...args), record = { bytes: 0, closed: false }; records.push(record);
+    return {
+      async stat() {
+        const stat = await handle.stat();
+        fs.writeFileSync(args[0], Buffer.alloc(MAX_SOURCE_BYTES + 100));
+        return stat;
+      },
+      async read(...values) { const result = await handle.read(...values); record.bytes += result.bytesRead; return result; },
+      async close() { record.closed = true; return handle.close(); },
+    };
+  });
+  const source = (await c.sources())[0];
+  assert.equal(source.importable, false);
+  assert.equal(source.errorCode, 'gcp_input_too_large');
+  assert.equal(records.length, 1);
+  assert.ok(records.every((r) => r.closed && r.bytes <= MAX_SOURCE_BYTES + 1));
+  assert.equal(records[0].bytes, MAX_SOURCE_BYTES + 1);
+});
+
+test('invalid parser input stays unimportable with safe coordinates or units text', async (t) => {
+  const invalid = EMLID.replace('1000,2000', '/private/host/input,2000');
+  const c = await fixture(t, [['invalid', 'invalid.csv', invalid, 'text/csv'], ['units', 'units.csv', NO_UNITS, 'text/csv']]);
+  for (const source of await c.sources()) {
+    assert.equal(source.importable, false);
+    assert.equal(source.errorCode, 'invalid_gcp_input');
+    assert.match(source.error, /coordinates|units/i);
+    assert.doesNotMatch(source.error, /private|host|input,/);
+    const response = await c.post(source.fileId);
+    assert.equal(response.status, 400);
+    assert.doesNotMatch((await response.json()).error, /private|host|input,/);
+  }
+});
+
+test('discovery queries only limit plus one rows and opens only the returned page', async (t) => {
+  const c = await fixture(t, Array.from({ length: 104 }, (_, i) => [`id-${i}`, `${String(i).padStart(3, '0')}.csv`, NOT_GCP, 'text/csv']));
+  const prepare = c.database.prepare.bind(c.database), open = fs.promises.open.bind(fs.promises), queries = [], paths = [];
+  t.mock.method(c.database, 'prepare', (sql) => {
+    const statement = prepare(sql);
+    if (!sql.includes("lower(files.relative_path) LIKE '%.csv'")) return statement;
+    return { all(...args) { const rows = statement.all(...args); queries.push({ sql, args, count: rows.length }); return rows; } };
+  });
+  t.mock.method(fs.promises, 'open', async (filename, ...args) => { paths.push(filename); return open(filename, ...args); });
+  const first = await (await c.page('?limit=2')).json();
+  assert.equal(first.sources.length, 2);
+  assert.deepEqual(paths.map((p) => path.basename(p)), ['000.csv', '001.csv']);
+  const second = await (await c.page(`?limit=2&cursor=${first.nextCursor}`)).json();
+  assert.deepEqual(second.sources.map((s) => s.fileId), ['id-2', 'id-3']);
+  assert.deepEqual(queries.map((q) => q.count), [3, 3]);
+  assert.ok(queries.every((q) => /LIMIT \?/.test(q.sql) && q.args.at(-1) === 3));
+  assert.deepEqual(paths.map((p) => path.basename(p)), ['000.csv', '001.csv', '002.csv', '003.csv']);
+});
+
+test('descriptor close errors cannot expose filesystem details on source import', async (t) => {
+  const c = await fixture(t, [['source', 'points.csv', EMLID, 'text/csv']]);
+  const open = fs.promises.open.bind(fs.promises);
+  let closed = 0;
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const handle = await open(...args);
+    return {
+      stat: (...values) => handle.stat(...values), read: (...values) => handle.read(...values),
+      async close() { await handle.close(); closed++; throw Object.assign(new Error(`private descriptor failure at ${c.root}`), { code: 'ERR_INVALID_STATE' }); },
+    };
+  });
+  const response = await c.post('source');
+  assert.equal(response.status, 400);
+  const body = await response.json();
+  assert.equal(body.code, 'gcp_source_unavailable');
+  assert.doesNotMatch(body.error, /private|descriptor|\/home|ltds/);
+  assert.equal(closed, 1);
 });
