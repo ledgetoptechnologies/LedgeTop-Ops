@@ -1546,8 +1546,21 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   const set=JSON.parse(replay.body).set;
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('synthetic_marker_read_failed')",'real marker read failure missing');
   const writesBeforeReadRetry=writes().length,readsBeforeRetry=runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length;
-  await click('[data-action="stored-gcp-read"]');
-  await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(set.id)}`,'actual acknowledged set not selected');
+  const exactSetSelected=`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(set.id)}`;
+  const replacementMarkers=`Boolean(document.querySelector('.gcp-marker-workspace'))&&document.querySelector('.gcp-marker-workspace')!==window.__beforeMarkerRetry`;
+  await client.evaluate(`window.__beforeMarkerRetry=document.querySelector('.gcp-marker-workspace')`);
+  let releaseMarkerRetry;
+  runtime.gcpMarkerResponseGate=new Promise(resolve=>{releaseMarkerRetry=resolve;});
+  try{
+    await click('[data-action="stored-gcp-read"]');
+    await until(()=>runtime.gcpMarkerResponseGate===null&&runtime.requests.filter(r=>r.path===`/api/v1/gcp-sets/${set.id}`).length===readsBeforeRetry+1,'replacement marker read did not reach the gate');
+    await waitFor(client,exactSetSelected,'actual acknowledged set not selected');
+    // Both the old set ID and a new marker container can be visible before the held response.
+    assert.equal(await client.evaluate(`${exactSetSelected}&&${replacementMarkers}&&Boolean(document.querySelector('[data-gcp-read-status][role="status"]'))`),true,'matching set and new marker DOM still show a pending read');
+  }finally{releaseMarkerRetry();runtime.gcpMarkerResponseGate=null;}
+  const acknowledgedPointIds=JSON.parse(replay.body).points.map(point=>point.id);
+  await waitFor(client,`${exactSetSelected}&&${replacementMarkers}&&!document.querySelector('[data-gcp-read-status]')&&!document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('synthetic_marker_read_failed')&&${JSON.stringify(acknowledgedPointIds)}.every(id=>Array.from(document.querySelector('.gcp-point-select')?.options||[]).some(option=>option.value===id))`,'replacement marker read must render the acknowledged set and points without pending/error status');
+  t.diagnostic('Marker Retry gate confirmed matching set ID and replacement container while pending, then settled the acknowledged points.');
   const selectedLabels=await client.evaluate(`document.querySelector('.gcp-provenance').innerText`);
   assert.ok(selectedLabels.split('\n').includes(`Source CS: ${storedSourceCs}`));
   assert.ok(selectedLabels.split('\n').includes(`Output frame: ${outputFrame}`));
