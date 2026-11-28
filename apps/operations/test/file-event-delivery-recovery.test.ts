@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
+import { applyFileGrantScope, splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
 import { reservePrimaryPortalSigningKeys } from "../../client/src/worker/project-alpha-portal-authority";
 import { primaryProjectionCheckpointStatement, primaryProjectionSourceStatements, primaryStaffReceiptStatement } from "./helpers/primary-delivery-fixture";
 
@@ -71,6 +71,7 @@ describe("file-event delivery recovery consumer — migrated real D1", { timeout
       "0209_authenticated_delivery_change_recipient_events.sql",
     ]) await db.batch(splitD1MigrationStatements(readFileSync(new URL(`../../client/migrations/${name}`, import.meta.url), "utf8"))
       .map(sql => db.prepare(sql)));
+    await applyFileGrantScope(db);
     const opsMigration = readFileSync(new URL("../migrations/0011_r2_crud_jobs.sql", import.meta.url), "utf8");
     const suppression = splitD1MigrationStatements(opsMigration).find(sql => sql.includes("CREATE TABLE IF NOT EXISTS r2_event_suppressions"));
     if (!suppression) throw new Error("r2 suppression schema missing");

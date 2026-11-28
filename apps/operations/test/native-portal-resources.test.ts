@@ -2,7 +2,7 @@ import { readFileSync,readdirSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { afterAll,beforeAll,describe,expect,it,vi } from 'vitest';
 import { createLocalJWKSet,exportJWK,generateKeyPair,SignJWT,type JWTVerifyGetKey } from 'jose';
-import { splitD1MigrationStatements } from '../../client/test/helpers/d1-migrations';
+import { applyFileGrantScope,splitD1MigrationStatements } from '../../client/test/helpers/d1-migrations';
 import { provisionPortalSourceAuthority,setPortalSourceAuthorityState,type PortalAuthorityConnectorIdentity } from '../../client/src/worker/project-alpha-portal-authority';
 import { ingestOpsSyncPortalProjection } from '../../client/src/worker/ops-sync-portal-entrypoint';
 import { createClientPortalRouter } from '../../client/src/worker/client-portal/routes';
@@ -111,6 +111,7 @@ describe('source-owned native portal resources with real signed projection and l
     // its additive contact-contract table, even when the payload is schema v3.
     for(const name of ['0190_portal_contact_assignments_v4.sql','0191_portal_projection_wire_contract_claim.sql'])
       await db.batch(splitD1MigrationStatements(readFileSync(new URL(`../../client/migrations/${name}`,import.meta.url),'utf8')).map(sql=>db.prepare(sql)));
+    await applyFileGrantScope(db);
     opsDb=await runtime.getD1Database('OPS_DB') as D1Database;
     for(const name of readdirSync(new URL('../migrations/',import.meta.url)).filter(n=>n.endsWith('.sql')&&n<'0041_').sort())
       await opsDb.batch(splitD1MigrationStatements(readFileSync(new URL(`../migrations/${name}`,import.meta.url),'utf8')).map(sql=>opsDb.prepare(sql)));

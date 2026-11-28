@@ -4044,6 +4044,16 @@
    "permissionTables": [
     "viewer_direct_client_grants"
    ]
+  },
+  {
+   "name": "0244_file_grant_scope.sql",
+   "automatic": false,
+   "additive": false,
+   "permission": true,
+   "permissionTables": [
+    "portal_v2_authenticated_delivery_grants",
+    "portal_v2_folder_delivery_grants"
+   ]
   }
  ]
 }

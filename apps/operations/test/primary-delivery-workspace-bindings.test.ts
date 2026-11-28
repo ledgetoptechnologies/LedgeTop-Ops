@@ -1,7 +1,7 @@
 import { readFileSync,readdirSync } from "node:fs";
 import { Miniflare } from "miniflare";
 import { afterAll,beforeAll,describe,expect,it,vi } from "vitest";
-import { splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
+import { applyFileGrantScope,splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
 import {
   compareAndSwapProjectFolderAssociation,createPrimaryWorkspaceBinding,primaryWorkspaceBindingsReady,revokePrimaryWorkspaceBinding,
   searchPrimaryWorkspaceBindingTargets,suspendPrimaryWorkspaceBindingsForFolderReassignment,
@@ -83,6 +83,7 @@ describe("primary signed workspace folder binding",{timeout:60_000,concurrent:fa
     await migrate(ops,new URL("../migrations/",import.meta.url),"0050");
     await migrate(delivery,new URL("../../client/migrations/",import.meta.url),"0189");
     await delivery.batch(splitD1MigrationStatements(readFileSync(new URL('../../client/migrations/0233_explicit_primary_workspace_folder_ownership.sql',import.meta.url),'utf8')).map(sql=>delivery.prepare(sql)));
+    await applyFileGrantScope(delivery);
     env={OPS_DB:ops,DELIVERY_DB:delivery,CLIENT_PORTAL_HIERARCHY_V2_ENABLED:"true",CLIENT_PORTAL_HIERARCHY_RELATIONS_ENABLED:"true",
       AUTHENTICATED_DELIVERY_GRANTS_ENABLED:"true",PROJECT_ACCESS_AUTHORITY_MUTATIONS_ENABLED:"true",AUTHENTICATED_DELIVERY_CREATION_ENABLED:"true"} as Env;
     await ops.batch([
