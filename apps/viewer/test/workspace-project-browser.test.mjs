@@ -1197,6 +1197,52 @@ async function storedSourceNativeTouch(client,selector){
   assert.deepEqual(await client.evaluate('window.__gcpNativePointer'),{target:true,trusted:true},'native touch must land on the requested action');
   return geometry;
 }
+test('GCP stored sources native DOM: cancelled old settlement preserves newer unit choice and focus', {timeout:120000}, async t => withTreeBrowser(t, {name:'gcp-native-dom'}, async ({client,origin}) => {
+  t.diagnostic('Isolated Chromium real-DOM harness using shipped stored-source handlers, not compiled-app acceptance. The full compiled matrix is retained separately.');
+  const source = readFileSync(path.join(root, 'workspace-projects.js'), 'utf8');
+  const shipped = [source.match(/^const esc=.+$/m)[0], source.match(/^const button=.+$/m)[0], source.match(/^function gcpWorkspace\(.+$/m)[0], source.slice(source.indexOf('// Stored GCP sources:'), source.indexOf('// End stored GCP sources'))].join('\n');
+  await client.command('Page.navigate', {url:`${origin}/worker-native-dom-harness`});
+  await waitFor(client, `location.pathname==='/worker-native-dom-harness'&&document.readyState==='complete'`, 'local DOM harness document did not load');
+  await client.evaluate(`(() => {
+    document.body.innerHTML='<main><section data-stored-gcp-sources></section></main>';
+    const content=document.querySelector('main'),workspaceAuthorizationClearing=false,DEFAULT_GCP_SEARCH_MODE='radius',DEFAULT_GCP_RADIUS_M=15.24;
+    const state={section:'dashboard',taskPage:'gcp',selectedProjectId:'project',expandedTaskId:'task',token:'synthetic',adminSession:{id:'session',subject:'synthetic',permissions:['viewer.gcp.read','viewer.gcp.write']},projects:[{id:'project',status:'active'}],tasks:[{id:'task',projectId:'project',datasetId:'dataset',status:'draft'}],datasets:[{id:'dataset',projectId:'project',status:'finalized'}],taskDetails:{task:{gcp:{sets:[]}}},gcpWorkspaces:{}};
+    const can=permission=>state.adminSession.permissions.includes(permission);
+    let resolveOld,writes=0,settled=false;
+    const held=new Promise(resolve=>{resolveOld=resolve;});
+    const api=async(url,options={})=>{
+      if(url.endsWith('/import-source')){await held;(await options.beforeDispatch())();writes++;return {};}
+      if(url.endsWith('/import-source-preview'))return {fileId:options.body.fileId,confirmationToken:'fixture-token',sample:[]};
+      return url.includes('/gcp-sources')?{sources:[{fileId:'self',name:'Self describing',importable:true},{fileId:'unitless',name:'Unitless',errorCode:'gcp_units_required'}],nextCursor:null}:{sets:[]};
+    };
+    ${shipped}
+    syncStoredGcpEntry();
+    window.__dom={release:()=>resolveOld(),get writes(){return writes;},get settled(){return settled;}};
+    // Observe completion without replacing any shipped handler or DOM painting behavior.
+    const realConfirm=confirmStoredGcpSource;
+    confirmStoredGcpSource=(...args)=>realConfirm(...args).finally(()=>{settled=true;});
+  })()`);
+  const activate = async selector => {
+    await waitFor(client, `Boolean(document.querySelector(${JSON.stringify(selector)}))`, `missing native DOM action ${selector}`);
+    await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+    await pressKey(client, 'Enter');
+  };
+  await activate('[data-action="stored-gcp-review"][data-id="self"]');
+  await activate('[data-action="stored-gcp-confirm"]');
+  await waitFor(client, "document.querySelector('[data-stored-gcp-sources]').textContent.includes('pending')", 'confirmation must wait before dispatch');
+  await activate('[data-action="stored-gcp-cancel"]');
+  await activate('[data-action="stored-gcp-review"][data-id="unitless"]');
+  await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').focus();window.__unitInput=null;document.addEventListener('input',event=>{window.__unitInput={trusted:event.isTrusted,value:event.target.value};},{once:true});window.__unitControl=document.activeElement;`);
+  await pressKey(client, 'End');
+  assert.deepEqual(await client.evaluate('window.__unitInput'), {trusted:true,value:'ftUS'});
+  assert.equal(await client.evaluate("document.querySelector('[data-stored-gcp-units] select').value"), 'ftUS');
+  await client.evaluate('window.__dom.release()');
+  await waitFor(client, 'window.__dom.settled', 'old request did not settle');
+  assert.equal(await client.evaluate('window.__dom.writes'), 0);
+  assert.equal(await client.evaluate("document.querySelector('[data-stored-gcp-units] select').value"), 'ftUS', 'old settlement must not erase native unit choice');
+  assert.equal(await client.evaluate('document.activeElement===window.__unitControl'), true, 'old settlement must not replace the focused control');
+}));
+
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));

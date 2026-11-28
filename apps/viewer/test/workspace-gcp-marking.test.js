@@ -80,6 +80,112 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 async function readyStoredFixture() { const f = storedFixture(); f.context.hydrateExpandedTask(); await tick(); f.entry = vm.runInContext('storedGcpEntry', f.context); return f; }
 function reviewed(f) { f.entry.sourceId = 'opaque/id'; f.entry.review = { scope: f.context.storedGcpReceiptScope(), body: { fileId: 'opaque/id' }, preview: { confirmationToken: 'token' } }; }
 
+test('Main review3: old acknowledged read cannot block a newer confirmation',async()=>{
+  const f=await readyStoredFixture(),gate=deferred();reviewed(f);let writes=0;
+  f.context.api=async(url,options)=>{if(url.endsWith('/import-source')){(await options.beforeDispatch())();writes++;return {set:{id:'ack-'+writes,datasetId:'dataset'},points:[]};}return {fileId:'opaque/id',confirmationToken:'fresh'};};
+  f.context.changeGcpSet=async()=>gate.promise;
+  const old=f.context.confirmStoredGcpSource(f.entry);await tick();assert.ok(f.entry.attempt.result);
+  const receipt=f.entry.attempt;
+  await f.context.reviewStoredGcpSource(f.entry,'opaque/id');assert.equal(f.entry.review.preview.confirmationToken,'fresh');
+  gate.resolve();await old;await f.context.confirmStoredGcpSource(f.entry);
+  assert.equal(writes,2,'fresh reviewed confirmation must remain usable after old marker read settles');
+  assert.equal(receipt.result.set.id,'ack-1','supersession does not discard the old acknowledgement');
+});
+test('Main review3: cancelled acknowledgement has no enabled no-op recovery',async()=>{
+  const f=await readyStoredFixture(),gate=deferred();reviewed(f);let reads=0;
+  const ws=f.context.gcpWorkspace('task');ws.setId='selected-old';
+  f.context.api=async(url,options)=>{if(url.endsWith('/import-source')){(await options.beforeDispatch())();return gate.promise;}reads++;return {sets:[]};};
+  f.context.refreshGcpWorkspace=async()=>{reads++;};
+  const old=f.context.confirmStoredGcpSource(f.entry);await tick();f.context.cancelStoredGcpReview(f.entry);
+  gate.resolve({set:{id:'ack-new',datasetId:'dataset'},points:[]});await old;
+  const markup=f.region.innerHTML,button=markup.match(/<button[^>]*data-action="stored-gcp-read"[^>]*>/)?.[0];assert.ok(button,'receipt recovery must be represented');
+  await f.context.retryStoredGcpRead(f.entry);
+  assert.ok(/\bdisabled\b/.test(button)||reads>0,'enabled recovery must perform a read');assert.equal(ws.setId,'selected-old');
+});
+test('Main review3: session retirement settles an owned pending private image',async()=>{
+  const f=await readyStoredFixture(),gate=deferred();
+  vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0],f.context);
+  vm.runInContext(source.slice(source.indexOf('async function openGcpImage('),source.indexOf('function configureGcpImage(')),f.context);
+  const revoked=[];f.context.URL={revokeObjectURL:url=>revoked.push(url)};f.context.queueMicrotask=()=>{};
+  const ws=f.context.gcpWorkspace('task');ws.pointId='point';
+  f.context.privateGcpImage=async()=>gate.promise;
+  const old=f.context.openGcpImage('task','image');await tick();assert.equal(ws.imageLoading,true);
+  f.state.adminSession={...f.state.adminSession,id:'replacement'};f.context.hydrateExpandedTask();await tick();
+  gate.resolve('blob:old');await old;assert.deepEqual(revoked,['blob:old']);
+  assert.equal(ws.imageLoading,false,'retired owned request must not leave an eternal spinner');
+});
+test('Main review3: declined stored selection cannot overwrite newer metadata',async()=>{
+  const f=await readyStoredFixture();
+  vm.runInContext(source.slice(source.indexOf('async function permitGcpSelection('),source.indexOf('async function refreshGcpCandidates(')),f.context);
+  const ws=f.context.gcpWorkspace('task');Object.assign(ws,{setId:'old',pointId:'point',activeImage:{id:'image'},draftPixel:{pixelX:1,pixelY:2}});
+  const current={id:'next',datasetId:'dataset',name:'new metadata'},stale={id:'next',datasetId:'dataset',name:'stale metadata'};
+  f.state.taskDetails.task.gcp.sets=[{id:'old'},current];f.entry.rows=[{fileId:'file',importedSetId:'next'}];f.entry.sets=[stale];
+  f.context.dialogs.confirm=async()=>false;f.context.refreshGcpWorkspace=async()=>{throw Error('declined selection must not read');};
+  await f.context.selectStoredGcpSet(f.entry,'file');assert.equal(ws.setId,'old');
+  assert.equal(f.state.taskDetails.task.gcp.sets.find(x=>x.id==='next'),current,'declined selection must retain newer metadata object');
+});
+test('Main review3: unit-required preview renders its failure',async()=>{
+  const f=await readyStoredFixture();Object.assign(f.entry.rows[0],{importable:false,errorCode:'gcp_units_required'});
+  await f.context.reviewStoredGcpSource(f.entry,'opaque/id');
+  f.context.api=async()=>{throw Error('deliberate preview failure');};
+  await f.context.previewStoredGcpSource(f.entry,'ftUS');assert.equal(f.entry.reviewError,'deliberate preview failure');
+  assert.match(f.region.innerHTML,/deliberate preview failure/,'unit form must not hide preview failure');
+});
+
+test('stored GCP retired image failure settles only its own active request', async () => {
+  for (const replaceImage of [false, true]) {
+    const f = await readyStoredFixture(), old = deferred(), fresh = deferred();
+    vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0], f.context);
+    vm.runInContext(source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage(')), f.context);
+    f.context.URL = { revokeObjectURL() {} }; f.context.queueMicrotask = () => {};
+    const ws = f.context.gcpWorkspace('task'); ws.pointId = 'point';
+    f.context.privateGcpImage = async (_dataset, image) => image === 'old' ? old.promise : fresh.promise;
+    const pending = f.context.openGcpImage('task', 'old'); await tick();
+    f.state.adminSession = { ...f.state.adminSession, id: 'replacement' }; f.context.hydrateExpandedTask(); await tick();
+    const replacement = replaceImage ? f.context.openGcpImage('task', 'fresh') : null;
+    old.reject(Error('retired failure')); await pending;
+    assert.equal(ws.imageLoading, replaceImage);
+    if (replaceImage) { assert.equal(ws.activeImage.id, 'fresh'); fresh.resolve('blob:fresh'); await replacement; assert.equal(ws.imageUrl, 'blob:fresh'); }
+  }
+});
+
+test('stored GCP verified selection preserves newer metadata and adds absent sets only after authorization', async () => {
+  for (const mode of ['existing', 'absent', 'declined', 'revoked']) {
+    const f = await readyStoredFixture(), gate = deferred();
+    vm.runInContext(source.slice(source.indexOf('async function permitGcpSelection('), source.indexOf('async function refreshGcpCandidates(')), f.context);
+    const ws = f.context.gcpWorkspace('task'); Object.assign(ws, { setId: 'old', pointId: 'p', activeImage: { id: 'i' }, draftPixel: { pixelX: 1, pixelY: 2 } });
+    const current = { id: 'next', datasetId: 'dataset', name: 'new metadata' }, stale = { ...current, name: 'stale metadata' };
+    const list = [{ id: 'old' }, ...(mode === 'existing' ? [current] : [])];
+    f.state.taskDetails.task.gcp.sets = list; f.entry.rows = [{ fileId: 'file', importedSetId: 'next' }]; f.entry.sets = [stale];
+    f.context.dialogs.confirm = async () => gate.promise; let reads = 0;
+    f.context.refreshGcpWorkspace = async () => { reads++; };
+    const pending = f.context.selectStoredGcpSet(f.entry, 'file'); await tick();
+    assert.equal(f.state.taskDetails.task.gcp.sets, list, 'no mutation before the dialog resolves');
+    if (mode === 'revoked') f.state.adminSession.permissions = [];
+    gate.resolve(mode !== 'declined'); await pending;
+    const allowed = ['existing', 'absent'].includes(mode);
+    assert.equal(ws.setId, allowed ? 'next' : 'old'); assert.equal(reads, allowed ? 1 : 0);
+    if (mode === 'existing') assert.equal(f.state.taskDetails.task.gcp.sets.find(set => set.id === 'next'), current);
+    if (mode === 'absent') assert.equal(f.state.taskDetails.task.gcp.sets.find(set => set.id === 'next'), stale);
+    if (!allowed) { assert.equal(f.state.taskDetails.task.gcp.sets, list); assert.equal(ws.draftPixel.pixelX, 1); }
+  }
+});
+
+test('stored GCP declared-unit errors escape text and retain the explicit declaration for fresh review', async () => {
+  const f = await readyStoredFixture(); Object.assign(f.entry.rows[0], { importable: false, errorCode: 'gcp_units_required' });
+  await f.context.reviewStoredGcpSource(f.entry, 'opaque/id');
+  f.context.api = async () => { throw Error('<preview failed>'); };
+  await f.context.previewStoredGcpSource(f.entry, 'ftUS');
+  assert.match(f.region.innerHTML, /&lt;preview failed&gt;/); assert.doesNotMatch(f.region.innerHTML, /<preview failed>/);
+  assert.match(f.region.innerHTML, /value="ftUS" selected/);
+  f.context.api = async () => ({ fileId: 'opaque/id', confirmationToken: 'declared' });
+  await f.context.previewStoredGcpSource(f.entry, 'ftUS');
+  f.context.api = async (_url, options) => { (await options.beforeDispatch())(); throw Object.assign(Error('<stale token>'), { serverResponse: true, status: 409, code: 'gcp_source_changed' }); };
+  await f.context.confirmStoredGcpSource(f.entry);
+  assert.match(f.region.innerHTML, /&lt;stale token&gt;/); assert.match(f.region.innerHTML, /value="ftUS" selected/);
+  assert.equal(f.entry.attempt, null); assert.doesNotMatch(f.region.innerHTML, /stored-gcp-confirm/);
+});
+
 function review2Transport(f, overrides = {}) {
   Object.assign(f.context, { workspaceRecovery: { wait: async () => {}, isPaused: () => false }, workspaceRenewal: null,
     responseError: (message, status) => Object.assign(Error(message), { status }),
