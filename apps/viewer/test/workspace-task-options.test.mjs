@@ -152,6 +152,7 @@ test('turning 3D off turns 3D tiles off and disables it with a reason; turning 3
   const node={id:'n',capabilityFingerprint:'f',capabilities:{options:outputs}},tiles=model=>model.entries().find(entry=>entry.spec.name==='3d-tiles');
   const model=createTaskOptionsModel({provider:node,presetOptions:{'skip-3dmodel':true,'3d-tiles':true}});
   assert.equal(tiles(model).inherited,false);assert.match(tiles(model).restriction,/no 3D model/i);
+  assert.equal(model.entries().find(entry=>entry.spec.name==='pc-ept').inherited,true,'EPT stays on for 2D-only');
   assert.deepEqual(model.getOptions(),{},'tiles are not sent as a task change; the server sets them');
   model.setOverride('skip-3dmodel',false);assert.equal(tiles(model).inherited,true);assert.match(tiles(model).restriction,/enabled automatically/);
   model.setOverride('fast-orthophoto','true');assert.equal(tiles(model).inherited,false);

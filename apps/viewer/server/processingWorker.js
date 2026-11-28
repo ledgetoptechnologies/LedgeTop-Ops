@@ -183,7 +183,7 @@ async function processIngest(job,{processing,repository,storage,config,providerC
   // Ordinary historical jobs retain their existing unreceipted-directory
   // behavior; an audited recovery can never enter that compatibility path.
   const found=discoverOutputs(destination);if(!found.some((asset)=>['glb','obj','pointCloud','ortho','dsm','dtm','ept'].includes(asset.kind)))throw Object.assign(new Error('provider archive has no supported outputs'),{code:'missing_required_output'});
-  // A 2D-only task needs its maps; a 3D task needs EPT and a textured mesh.
+  // A 2D-only task needs its maps (EPT is kept when NodeODM sends it); a 3D task needs EPT and a textured mesh.
   const twoD=skips3dModel(attempt.options);
   if(twoD&&!found.some((asset)=>['ortho','dsm','dtm'].includes(asset.kind)))throw Object.assign(new Error('provider did not generate an orthophoto or elevation model'),{code:'missing_required_output'});
   if(!twoD&&!found.some((asset)=>asset.kind==='ept'))throw Object.assign(new Error('provider did not generate required EPT output'),{code:'missing_required_output'});

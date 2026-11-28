@@ -242,16 +242,18 @@ deletions stick. A seeded name already in use gets a number (`High-res 2D only 2
 
 A task makes a 3D model unless its options set `skip-3dmodel` or
 `fast-orthophoto`. A 3D task always gets `pc-ept`, `gltf` and `3d-tiles`
-(they cannot be turned off). A 2D-only task gets none of them: the server sets
-all three to false, whatever the preset or task says, and the task editor shows
-them off and locked with the reason. Ingest then needs an orthophoto, DSM or DTM
-instead of EPT and a textured mesh, and queues no mesh tiles or LOD audit.
+(they cannot be turned off). A 2D-only task gets `gltf` and `3d-tiles` set to
+false, whatever the preset or task says, and the task editor shows them off and
+locked with the reason. `pc-ept` stays on for every task, because NodeODM's
+postprocess builds the EPT point cloud from the result whatever ODM's options
+say. Ingest of a 2D-only task needs an orthophoto, DSM or DTM instead of a
+textured mesh, keeps the EPT when present, and queues no mesh tiles or LOD audit.
 Retrying an older failed ortho-only attempt runs it this way.
 
 The Viewer builds its streaming 3D tiles itself with Obj2Tiles, from the
 textured mesh, after ingest (`MESH_DERIVATIVES_ENABLED`). The node's own
 `3d_tiles` output is stored with the extracted result and used only to audit
-those tiles. A 2D-only task has neither.
+those tiles. A 2D-only task has neither; it stores its maps and the EPT point cloud.
 
 Large immutable assets store 4 MiB chunk hashes at ingest/import. A Range
 response verifies only intersecting chunks with bounded memory, while a full

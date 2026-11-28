@@ -1,5 +1,5 @@
 // The server remains the authority for capability, preset and submission checks.
-import { VIEWER_3D_OUTPUTS, skips3dModel } from './server/providerSelection.mjs';
+import { VIEWER_3D_OUTPUTS, viewerOutputValue } from './server/providerSelection.mjs';
 const REQUIRED = new Set(VIEWER_3D_OUTPUTS), SKIP_3D = new Set(['skip-3dmodel', 'fast-orthophoto']);
 const FILE_OPTIONS = new Set(['align', 'cameras', 'boundary', 'geo', 'gcp', 'image-groups', 'input', 'output', 'project-path']);
 const scalar = value => ['string', 'number', 'boolean'].includes(typeof value) && (typeof value !== 'number' || Number.isFinite(value));
@@ -90,10 +90,10 @@ export function createTaskOptionsModel({ provider = null, presetOptions = {} } =
     overrides = new Map();
     for (const [name, value] of Object.entries(values || {})) if (!REQUIRED.has(name) && overrides.size < 200) overrides.set(name, value);
   }
-  // 3D outputs follow the task: on for a 3D task, off and locked when the preset or a change skips the 3D model.
-  function threeD() { const effective = { ...inherited }; for (const name of SKIP_3D) if (overrides.has(name)) effective[name] = overrides.get(name) === true || overrides.get(name) === 'true'; return !skips3dModel(effective); }
-  return { update, setOverride, seed, validate, getOptions, entries: () => { const on = threeD(); return [
-    ...specs.map(spec => ({ spec, restriction: REQUIRED.has(spec.name) && !on ? 'Off: this task makes no 3D model.' : taskOptionRestriction(spec), inherited: REQUIRED.has(spec.name) ? on : Object.hasOwn(inherited, spec.name) ? inherited[spec.name] : spec.value, inheritedFrom: REQUIRED.has(spec.name) ? on ? 'Viewer requirement' : '2D-only task' : Object.hasOwn(inherited, spec.name) ? 'Preset' : 'Node default', overridden: overrides.has(spec.name), value: overrides.has(spec.name) ? overrides.get(spec.name) : undefined })),
+  // glTF and 3D tiles follow the task: on for a 3D task, off and locked when the preset or a change skips the 3D model.
+  function effectiveSkips() { const effective = { ...inherited }; for (const name of SKIP_3D) if (overrides.has(name)) effective[name] = overrides.get(name) === true || overrides.get(name) === 'true'; return effective; }
+  return { update, setOverride, seed, validate, getOptions, entries: () => { const effective = effectiveSkips(), on = name => viewerOutputValue(name, effective); return [
+    ...specs.map(spec => ({ spec, restriction: REQUIRED.has(spec.name) && !on(spec.name) ? 'Off: this task makes no 3D model.' : taskOptionRestriction(spec), inherited: REQUIRED.has(spec.name) ? on(spec.name) : Object.hasOwn(inherited, spec.name) ? inherited[spec.name] : spec.value, inheritedFrom: REQUIRED.has(spec.name) ? on(spec.name) ? 'Viewer requirement' : '2D-only task' : Object.hasOwn(inherited, spec.name) ? 'Preset' : 'Node default', overridden: overrides.has(spec.name), value: overrides.has(spec.name) ? overrides.get(spec.name) : undefined })),
     ...[...overrides].filter(([name])=>!specs.some(spec=>spec.name===name)).map(([name,value])=>({spec:{name,type:'string'},restriction:'This node no longer supports this option. Your draft is retained until you explicitly remove it.',missing:true,overridden:true,value,inheritedFrom:'Previous draft'}))
   ]; } };
 }

@@ -139,14 +139,15 @@ test('the result transfer timer is retryable while an explicit caller abort is n
   try{const response=await bodyProvider.downloadAll('existing-task');await assert.rejects(response.arrayBuffer(),{code:'provider_result_transfer_unavailable'});}finally{clearTimeout(keepAlive);}
 });
 
-test('a 2D-only result ingests its maps with no mesh, EPT or tiles, and a 3D task still needs them',linux,async t=>{
-  const maps=()=>makeZip([{path:'odm_orthophoto/odm_orthophoto.tif',data:'ortho'},{path:'odm_dem/dsm.tif',data:'dsm'},{path:'odm_dem/dtm.tif',data:'dtm'}]);
-  const f=fixture(t,{'skip-3dmodel':true,'pc-ept':false,gltf:false,'3d-tiles':false});fetching(t,async()=>new Response(maps(),{headers:{'content-type':'application/zip'}}));
+test('a 2D-only result ingests its maps and EPT with no mesh or tiles, and a 3D task still needs them',linux,async t=>{
+  // NodeODM's postprocess returns an EPT for every task, even with pc-ept off.
+  const maps=()=>makeZip([{path:'odm_orthophoto/odm_orthophoto.tif',data:'ortho'},{path:'odm_dem/dsm.tif',data:'dsm'},{path:'odm_dem/dtm.tif',data:'dtm'},{path:'entwine_pointcloud/ept.json',data:'{}'}]);
+  const f=fixture(t,{'skip-3dmodel':true,'pc-ept':true,gltf:false,'3d-tiles':false});fetching(t,async()=>new Response(maps(),{headers:{'content-type':'application/zip'}}));
   f.due();await processOne(f.deps,'maps-worker');assert.equal(f.job().status,'complete');
   const attempt=f.processing.getAttempt(f.attempt.id);assert.equal(attempt.status,'ready_for_review');
   assert.equal(f.db.prepare('SELECT count(*) n FROM derivative_jobs').get().n,0,'no 3D derivatives are generated');
   const kinds=f.db.prepare('SELECT kind FROM model_assets a JOIN model_versions v ON v.id=a.version_id WHERE v.provider_version_id=? ORDER BY kind').all(attempt.id).map(row=>row.kind);
-  assert.deepEqual(kinds,['dsm','dtm','ortho']);
+  assert.deepEqual(kinds,['dsm','dtm','ept','ortho']);
   const demOnly=fixture(t,{'skip-3dmodel':true,'skip-orthophoto':true});fetching(t,async()=>new Response(makeZip([{path:'odm_dem/dsm.tif',data:'dsm'}]),{headers:{'content-type':'application/zip'}}));
   demOnly.due();await processOne(demOnly.deps,'maps-worker');assert.equal(demOnly.processing.getAttempt(demOnly.attempt.id).status,'ready_for_review','a DSM alone is a valid 2D result');
   fetching(t,async()=>new Response(maps(),{headers:{'content-type':'application/zip'}}));

@@ -11,7 +11,7 @@ const { verifyServiceRequest, sha256Hex } = require('./serviceAuth');
 const { idempotent } = require('./serviceIdempotency');
 const { NodeOdmProvider } = require('./nodeOdmProvider');
 const {inspectIngestRecovery,validateIngestRecoveryStorage,ingestRecoveryCandidate}=require('./processingIngestRecovery');
-const { providerSubmissionState, skips3dModel, viewerOutputOptions, VIEWER_3D_OUTPUTS } = require('./providerSelection.mjs');
+const { providerSubmissionState, viewerOutputOptions, viewerOutputValue, VIEWER_3D_OUTPUTS } = require('./providerSelection.mjs');
 const { NO_AUTH_MARKER } = require('./providerAuth');
 const { admitProviderEndpoint } = require('./providerAdmission');
 const { adminOutputAssetKind, publicDerivativeKind, safeRelativePath, sanitizeLogMessage } = require('./processingSecurity');
@@ -193,7 +193,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
     if(!Array.isArray(p.capabilities?.options)||!p.capabilityFingerprint)return{error:'provider_capabilities_required',status:409};
     const preset=body?.presetId?processing.getPreset(body.presetId):null;if(body?.presetId&&(!preset||!preset.enabled))return{error:'invalid_preset',status:400};
     if(preset&&((preset.providerType&&preset.providerType!==p.type)||(preset.capabilityFingerprint&&preset.capabilityFingerprint!==p.capabilityFingerprint)))return{error:'stale_preset_capabilities',status:409};
-    const userOptions=body?.options||{},merged={...(preset?.options||{}),...userOptions},threeD=!skips3dModel(merged);if(threeD&&VIEWER_3D_OUTPUTS.some((name)=>Object.hasOwn(userOptions,name)&&userOptions[name]!==true))return{error:'required_output_cannot_be_disabled',status:400};
+    const userOptions=body?.options||{},merged={...(preset?.options||{}),...userOptions};if(VIEWER_3D_OUTPUTS.some((name)=>viewerOutputValue(name,merged)&&Object.hasOwn(userOptions,name)&&userOptions[name]!==true))return{error:'required_output_cannot_be_disabled',status:400};
     const options=viewerOutputOptions(merged),byName=new Map(p.capabilities.options.map((o)=>[o.name,o]));if(VIEWER_3D_OUTPUTS.some((name)=>!byName.has(name)))return{error:'provider_missing_viewer_outputs',status:409};const invalid=validateProviderOptions(options,byName);if(invalid)return{error:invalid,status:400};
     const task=taskId?processing.getTask(taskId):null,dataset=processing.getDataset(task?.datasetId||datasetId,true);if(taskId&&(!task||!dataset||dataset.projectId!==task.projectId))return{error:'task_dataset_project_mismatch',status:409};const maxImages=Number(p.capabilities.maxImages),photoCount=dataset?.files?.filter((file)=>/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i.test(file.relativePath)).length||0;if(Number.isSafeInteger(maxImages)&&maxImages>0&&photoCount>maxImages)return{error:'provider_image_limit_exceeded',status:409};
     return{value:{provider:p,preset,options}};

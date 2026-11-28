@@ -32,7 +32,7 @@ const requested = yours.map(([id, name, options]) => [id, name, Object.entries(o
 const expectedOptions = entries => Object.fromEntries(entries.map(([name, value]) =>
   [name, typeof value === 'string' && /^\d*\.?\d+$/.test(value) ? Number(value) : value]));
 const requiredOutputs = { 'pc-ept': true, gltf: true, '3d-tiles': true };
-const noViewer3d = { 'pc-ept': false, gltf: false, '3d-tiles': false };
+const noViewer3d = { 'pc-ept': true, gltf: false, '3d-tiles': false };
 const floatOptions = new Set(['crop', 'pc-sample', 'pc-filter', 'dem-resolution', 'orthophoto-resolution']);
 
 async function harness(t) {
@@ -187,6 +187,8 @@ test('turning 3D off turns 3D tiles off instead of rejecting the task', async t 
   const off = await submit('high-res-3d', { '3d-tiles': false });
   assert.equal(off.status, 400, 'a 3D task still needs 3D tiles');
   assert.equal((await off.json()).code, 'required_output_cannot_be_disabled');
+  const noEpt = await submit('high-res-2d-only', { 'pc-ept': false });
+  assert.equal(noEpt.status, 400, 'EPT stays on: NodeODM builds it for every task');
 });
 
 test('High-Res 3D uses node defaults for depthmap and pc-quality; explicit unsupported overrides still fail', async t => {

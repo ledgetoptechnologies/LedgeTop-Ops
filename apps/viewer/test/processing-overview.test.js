@@ -72,7 +72,7 @@ test('retry runs legacy ortho-only attempts as 2D-only without changing their sn
     });
     assert.equal(response.status, 202);
     const { attempt } = await response.json();
-    assert.deepEqual(attempt.options, { [scenario.invalidOption]: true, 'pc-ept': false, gltf: false, '3d-tiles': false });
+    assert.deepEqual(attempt.options, { [scenario.invalidOption]: true, 'pc-ept': true, gltf: false, '3d-tiles': false });
     assert.equal(f.processing.getAttempt(legacy.id).status, scenario.status);
     assert.deepEqual(f.processing.getAttempt(legacy.id).options, options);
     assert.equal(f.db.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE task_id=?').get(original.task.id).n, attemptsBefore + 1);
