@@ -321,6 +321,7 @@ function workspaceView(){return{section:state.section,selectedProjectId:state.se
 // Folders are expanded in place (saved per user), so the URL names the project and task only.
 function workspaceUrl(view=workspaceView()){const params=new URLSearchParams({section:WORKSPACE_SECTIONS.has(view.section)?view.section:'dashboard'});if(view.section==='dashboard'&&view.selectedProjectId)params.set('project',view.selectedProjectId);if(view.section==='dashboard'&&view.selectedProjectId&&view.expandedTaskId)params.set('task',view.expandedTaskId);if(view.section==='dashboard'&&view.selectedProjectId&&view.expandedTaskId&&['gcp','settings','files'].includes(view.taskPage))params.set('panel',view.taskPage);return`/workspace?${params}`}
 function applyWorkspaceView(view){
+  retireStoredGcpEntry();
   const nextSection=WORKSPACE_SECTIONS.has(view?.section)?view.section:'dashboard',nextProject=nextSection==='dashboard'&&view?.selectedProjectId?view.selectedProjectId:null;
   if(state.section!==nextSection||state.selectedProjectId!==nextProject)projectDataGeneration++;
   state.section=nextSection;state.selectedProjectId=nextProject;
@@ -338,7 +339,7 @@ function applyWorkspaceView(view){
 function validateWorkspaceView(){if(state.section!=='dashboard'){state.selectedProjectId=null;state.expandedTaskId=null;state.taskPage=null;return}const project=state.projects.find(item=>item.id===state.selectedProjectId);if(!project){state.selectedProjectId=null;state.expandedTaskId=null;state.taskPage=null;return}if(!state.tasks.some(task=>task.id===state.expandedTaskId&&task.projectId===project.id)){state.expandedTaskId=null;state.taskPage=null}}
 function syncWorkspaceView(mode='replace'){history[mode==='push'?'pushState':'replaceState'](null,'',workspaceUrl())}
 function navigateWorkspace(view,mode='push'){releaseAllGcpImages();applyWorkspaceView(view);validateWorkspaceView();syncWorkspaceView(mode);shell.classList.remove('nav-open');document.querySelector('#nav-toggle')?.setAttribute('aria-expanded','false');render();hydrateExpandedTask()}
-function hydrateExpandedTask(){const taskId=state.expandedTaskId;if(!taskId||state.taskDetails[taskId])return;state.taskDetails[taskId]={loading:true};render();void refreshTaskDetails(taskId)}
+function hydrateExpandedTask(){syncStoredGcpEntry();const taskId=state.expandedTaskId;if(!taskId||state.taskDetails[taskId])return;state.taskDetails[taskId]={loading:true};render();void refreshTaskDetails(taskId)}
 function responseError(message,status){const error=Error(message);error.status=status;return error}
 function clientAccessDiagnostic(error){
   const codes=['authentication_required','permission_denied','invalid_workspace_subject','operations_request_failed','operations_unavailable'];
@@ -930,6 +931,158 @@ function attemptHistory(taskId,attempts,currentId,allowRetry=true){const detail=
 function durationFromMs(value){if(!Number.isSafeInteger(value)||value<0)return'Unavailable';const total=Math.round(value/1000),hours=Math.floor(total/3600),minutes=Math.floor(total%3600/60);return hours?`${hours}h ${minutes}m`:`${minutes}m ${total%60}s`}
 function activeTaskAction(task,attempt){if(!can('viewer.processing.write')||task.status==='archived')return'';if(LIVE_ATTEMPT_STATUSES.has(attempt.status))return button('cancel-attempt',attempt.id,'Cancel');if(attempt.providerId&&['failed','cancelled'].includes(attempt.status))return button('retry-attempt',attempt.id,'Restart provider run',true);if(attempt.providerId&&attempt.status!=='ready_for_review')return button('restart-task',task.id,'Restart',false);return''}
 function gcpWorkspace(taskId){return state.gcpWorkspaces[taskId]||(state.gcpWorkspaces[taskId]={setId:null,pointId:null,mode:DEFAULT_GCP_SEARCH_MODE,radiusM:DEFAULT_GCP_RADIUS_M,activeImage:null,imageUrl:null,draftPixel:null,editingId:null,pointCache:{}})}
+// Stored GCP sources: entry-owned state, never detail.gcp or render-owned I/O.
+let storedGcpEntry=null;
+const storedGcpAttempts=new Map();
+function storedGcpContext(){
+  const task=state.tasks.find(item=>item.id===state.expandedTaskId&&item.projectId===state.selectedProjectId);
+  const project=state.projects.find(item=>item.id===task?.projectId),dataset=state.datasets.find(item=>item.id===task?.datasetId&&item.projectId===task?.projectId);
+  return state.section==='dashboard'&&state.taskPage==='gcp'&&state.token&&state.adminSession&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&project?.status==='active'&&task?.status!=='archived'&&dataset?.status==='finalized'?{task,dataset}:null;
+}
+function storedGcpCurrent(entry,write=false){const context=storedGcpContext();return Boolean(entry&&storedGcpEntry===entry&&context?.task.id===entry.taskId&&context?.dataset.id===entry.datasetId&&(!write||can('viewer.gcp.write')));}
+function retireStoredGcpEntry(){if(storedGcpEntry){storedGcpEntry.controller.abort();storedGcpEntry.previewController?.abort();storedGcpEntry.review=null;storedGcpEntry=null;}}
+function syncStoredGcpEntry(){
+  const context=storedGcpContext();
+  if(!context){retireStoredGcpEntry();return;}
+  if(storedGcpCurrent(storedGcpEntry))return;
+  retireStoredGcpEntry();
+  const entry={taskId:context.task.id,datasetId:context.dataset.id,controller:new AbortController(),rows:[],sets:[],cursor:null,loading:false,error:null};
+  entry.attempt=storedGcpAttempts.get(JSON.stringify([entry.taskId,entry.datasetId]))||null;
+  storedGcpEntry=entry;void loadStoredGcpSources(entry);
+}
+async function loadStoredGcpSources(entry,restart=false){
+  if(!storedGcpCurrent(entry)||entry.loading)return;
+  if(restart){entry.rows=[];entry.cursor=null;}
+  entry.loading=true;entry.error=null;entry.invalidCursor=false;paintStoredGcpSources(entry);
+  try{
+    const query=new URLSearchParams({limit:'20'});if(entry.cursor!==null)query.set('cursor',entry.cursor);
+    const [page,sets]=await Promise.all([api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sources?${query}`,{signal:entry.controller.signal}),api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets`,{signal:entry.controller.signal})]);
+    if(!storedGcpCurrent(entry))return;
+    const rows=new Map(entry.rows.map(row=>[row.fileId,row]));for(const row of page.sources)rows.set(row.fileId,row);
+    entry.rows=[...rows.values()];entry.cursor=page.nextCursor;entry.sets=sets.sets;
+  }catch(error){if(storedGcpCurrent(entry)){entry.error=error.message;entry.invalidCursor=error.code==='invalid_cursor';}}
+  finally{if(storedGcpCurrent(entry)){entry.loading=false;paintStoredGcpSources(entry);}}
+}
+function storedGcpSourcesMarkup(entry){
+  if(!storedGcpCurrent(entry))return '<p class="form-note">Stored sources unavailable for this task or grant.</p>';
+  const controls=(action,id,label)=>button(action,id,label,false);
+  return `<h4>Stored survey sources</h4><p class="form-note">Review a stored survey or upload a file manually below.</p>${entry.loading?'<p role="status">Loading stored sources…</p>':''}${entry.error?`<p role="alert">${esc(entry.error)}</p>${controls(entry.invalidCursor?'stored-gcp-restart':'stored-gcp-more','',entry.invalidCursor?'Restart source list':'Retry source page')}`:''}${!entry.loading&&!entry.error&&!entry.rows.length?'<p>No stored survey sources found.</p>':''}<div class="data-list">${entry.rows.map(row=>{
+    const imported=entry.sets.some(set=>set.id===row.importedSetId&&set.datasetId===entry.datasetId),units=row.errorCode==='gcp_units_required';
+    const status=row.importedSetId?'Imported':units?'Units required':row.importable?'Available':row.error?'Unavailable':'Unsupported';
+    return `<div class="manage-row"><div><strong>${esc(row.name)}</strong><small>${esc(status)} · ${esc(row.format||'Unknown format')}</small>${row.error?`<small>${esc(row.error)}</small>`:''}</div><div class="row-actions">${imported?controls('stored-gcp-select',row.fileId,'Select existing set'):''}${can('viewer.gcp.write')&&(row.importable||units)&&(!entry.attempt||entry.attempt.result)?controls('stored-gcp-review',row.fileId,'Review source'):''}</div></div>`;
+  }).join('')}</div>${entry.cursor!==null&&!entry.loading&&!entry.error?controls('stored-gcp-more','','Load more sources'):''}${storedGcpReviewMarkup(entry)}`;
+}
+function storedGcpReviewMarkup(entry){
+  const attempt=entry.attempt;
+  if(attempt)return `<div role="status"><p>${attempt.result?'Import acknowledged. The set and its point roles are retained.':attempt.pending?'Import request pending. Leaving this page does not roll back a dispatched import.':'Import outcome unresolved. Retry only the same request in its original session.'}</p>${attempt.error?`<p>${esc(attempt.error)}</p>`:''}${!attempt.pending&&!attempt.result&&storedGcpCurrent(entry,true)?button('stored-gcp-retry','','Retry same import'):''}${attempt.result?button('stored-gcp-read','','Refresh set list'):''}</div>`;
+  if(!entry.sourceId)return '';
+  const cancel=button('stored-gcp-cancel','','Cancel');
+  if(!storedGcpCurrent(entry,true))return `<p>Import permission is no longer available.</p>${cancel}`;
+  if(entry.previewLoading)return `<p role="status">Reviewing stored source…</p>${cancel}`;
+  if(entry.unitsRequired&&!entry.review)return `<form class="manage-form" data-stored-gcp-units><label><span>Survey coordinate units</span><select name="linearUnit" required><option value="">Choose units…</option><option value="m">Meters (m)</option><option value="ftUS">US survey feet (ftUS)</option></select></label><button class="secondary-button">Review with chosen units</button>${cancel}</form>`;
+  const review=entry.review;
+  if(!review)return `${entry.reviewError?`<p role="alert">${esc(entry.reviewError)}</p>`:''}${cancel}`;
+  const p=review.preview;
+  return `<section class="gcp-preview" aria-label="Review stored survey"><h4>Review stored survey</h4><p>${esc(p.name)} · ${esc(p.format)}</p><p>${esc(p.pointCount)} total · ${esc(p.controlCount)} controls · ${esc(p.checkpointCount)} checkpoints</p><p>Legacy CS/datum: unverified source metadata. This does not verify NAVD88 or geoid separation.</p><p>${esc(JSON.stringify(p.provenance||{}))}</p><div class="data-list">${(p.sample||[]).slice(0,5).map(point=>`<p>${esc(point.label||point.externalId)} · ${esc(point.latitude)}, ${esc(point.longitude)} · ${esc(point.elevationM)} m · ${esc(point.role)}</p>`).join('')}</div><div class="row-actions">${cancel}${button('stored-gcp-confirm','','Confirm stored import',true)}</div></section>`;
+}
+function cancelStoredGcpReview(entry){entry.previewController?.abort();entry.previewController=null;entry.review=null;entry.sourceId=null;entry.previewLoading=false;entry.reviewError=null;paintStoredGcpSources(entry);}
+async function reviewStoredGcpSource(entry,fileId){
+  if(!storedGcpCurrent(entry,true)||(entry.attempt&&!entry.attempt.result))return;
+  const row=entry.rows.find(row=>row.fileId===fileId);if(!row||(!row.importable&&row.errorCode!=='gcp_units_required'))return;
+  if(entry.attempt?.result){storedGcpAttempts.delete(JSON.stringify([entry.taskId,entry.datasetId]));entry.attempt=null;}
+  cancelStoredGcpReview(entry);entry.sourceId=fileId;entry.unitsRequired=row.errorCode==='gcp_units_required';
+  if(entry.unitsRequired){paintStoredGcpSources(entry);return;}
+  return previewStoredGcpSource(entry);
+}
+async function previewStoredGcpSource(entry,linearUnit){
+  if(!storedGcpCurrent(entry,true)||!entry.sourceId||entry.attempt)return;
+  if(entry.unitsRequired&&!['m','ftUS'].includes(linearUnit))return;
+  entry.previewController?.abort();const controller=new AbortController();entry.previewController=controller;
+  entry.review=null;entry.previewLoading=true;entry.reviewError=null;
+  const fileId=entry.sourceId,body={fileId,...(entry.unitsRequired?{declarations:{linearUnit}}:{})};
+  const current=()=>storedGcpCurrent(entry,true)&&entry.previewController===controller&&!controller.signal.aborted&&entry.sourceId===fileId;
+  paintStoredGcpSources(entry);
+  try{
+    const preview=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source-preview`,{method:'POST',body,signal:controller.signal,beforeDispatch:()=>()=>{if(!current())throw Error('Stored source review cancelled.');}});
+    if(current()&&preview.fileId===fileId&&preview.confirmationToken)entry.review={preview,body};
+  }catch(error){if(current()){entry.reviewError=error.message;if(error.code==='gcp_units_required')entry.unitsRequired=true;}}
+  finally{if(current()){entry.previewLoading=false;paintStoredGcpSources(entry);}}
+}
+function storedGcpReceiptScope(){return JSON.stringify([state.adminSession?.id,state.adminSession?.subject]);}
+async function confirmStoredGcpSource(entry,retry=false){
+  if(!storedGcpCurrent(entry,true))return;
+  let attempt=entry.attempt;
+  if(attempt){if(!retry||attempt.pending||attempt.result)return;}
+  else{
+    const review=entry.review;if(!review||entry.sourceId!==review.body.fileId)return;
+    const workspace=gcpWorkspace(entry.taskId);
+    attempt={body:JSON.stringify({...review.body,confirmationToken:review.preview.confirmationToken}),key:crypto.randomUUID(),scope:storedGcpReceiptScope(),
+      review,selectedSet:workspace.setId,selectedPoint:workspace.pointId,draft:workspace.draftPixel,image:workspace.activeImage,pending:false,dispatched:false};
+    entry.attempt=attempt;storedGcpAttempts.set(JSON.stringify([entry.taskId,entry.datasetId]),attempt);
+  }
+  const current=()=>storedGcpCurrent(entry,true)&&entry.attempt===attempt&&storedGcpReceiptScope()===attempt.scope;
+  if(!current()){attempt.error='Authenticated session changed. The unresolved request cannot be replayed by this session.';paintStoredGcpSources(entry);return;}
+  attempt.pending=true;attempt.error=null;paintStoredGcpSources(entry);
+  try{
+    const result=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source`,{method:'POST',body:JSON.parse(attempt.body),headers:{'Idempotency-Key':attempt.key},beforeDispatch:()=>()=>{
+      if(!current()||(!attempt.dispatched&&(entry.review!==attempt.review||entry.sourceId!==attempt.review.body.fileId)))throw Object.assign(Error('Import cancelled before dispatch or authenticated session changed.'),{code:'stored_gcp_cancelled'});
+      attempt.dispatched=true;
+    }});
+    if(!result?.set?.id||result.set.datasetId!==entry.datasetId||!Array.isArray(result.points))throw Error('The import acknowledgement could not be read. Retry the same request.');
+    attempt.result=result; // Keep the receipt even if selection/related reads fail or navigation superseded it.
+    if(!current())return;
+    const detail=state.taskDetails[entry.taskId],workspace=gcpWorkspace(entry.taskId);
+    if(detail){detail.gcp={...(detail.gcp||{}),sets:[...(detail.gcp?.sets||[]).filter(set=>set.id!==result.set.id),result.set]};workspace.pointCache[result.set.id]=result.points;}
+    entry.sets=[...entry.sets.filter(set=>set.id!==result.set.id),result.set];
+    const row=entry.rows.find(row=>row.fileId===JSON.parse(attempt.body).fileId);if(row)row.importedSetId=result.set.id;
+    if(workspace.setId===attempt.selectedSet&&workspace.pointId===attempt.selectedPoint&&workspace.draftPixel===attempt.draft&&workspace.activeImage===attempt.image){
+      await changeGcpSet(entry.taskId,result.set.id);
+    }
+  }catch(error){
+    attempt.error=error.message;
+    const definitive=Number.isInteger(error.status)&&error.status>=400&&error.status<500&&!['idempotency_in_progress'].includes(error.code)&&error.status!==408&&error.status!==429;
+    if(definitive&&error.code!=='stored_gcp_cancelled'){
+      storedGcpAttempts.delete(JSON.stringify([entry.taskId,entry.datasetId]));entry.attempt=null;entry.review=null;entry.reviewError=error.message;
+      // A stale preview is never retried as a write. The user must review and confirm again.
+    }
+  }finally{attempt.pending=false;if(storedGcpCurrent(entry))paintStoredGcpSources(entry);}
+}
+async function selectStoredGcpSet(entry,fileId){
+  if(!storedGcpCurrent(entry))return;
+  const row=entry.rows.find(row=>row.fileId===fileId),set=entry.sets.find(set=>set.id===row?.importedSetId&&set.datasetId===entry.datasetId);
+  if(!set)return;
+  const detail=state.taskDetails[entry.taskId];if(!detail)return;
+  detail.gcp={...(detail.gcp||{}),sets:[...(detail.gcp?.sets||[]).filter(item=>item.id!==set.id),set]};
+  return changeGcpSet(entry.taskId,set.id);
+}
+function paintStoredGcpSources(entry=storedGcpEntry){
+  const region=content.querySelector('[data-stored-gcp-sources]');if(!region)return;
+  region.innerHTML=storedGcpSourcesMarkup(entry);bindStoredGcpSources(region);
+}
+function bindStoredGcpSources(region){
+  region.onkeydown=event=>{if(event.key==='Escape'&&storedGcpEntry){event.preventDefault();cancelStoredGcpReview(storedGcpEntry);}};
+  const units=region.querySelector('[data-stored-gcp-units]');
+  if(units)units.onsubmit=event=>{event.preventDefault();return previewStoredGcpSource(storedGcpEntry,units.elements.linearUnit.value);};
+  region.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>{
+    const entry=storedGcpEntry;if(!storedGcpCurrent(entry))return;
+    if(element.dataset.action==='stored-gcp-more')return loadStoredGcpSources(entry);
+    if(element.dataset.action==='stored-gcp-restart')return loadStoredGcpSources(entry,true);
+    if(element.dataset.action==='stored-gcp-review')return reviewStoredGcpSource(entry,element.dataset.id);
+    if(element.dataset.action==='stored-gcp-cancel')return cancelStoredGcpReview(entry);
+    if(element.dataset.action==='stored-gcp-confirm')return confirmStoredGcpSource(entry);
+    if(element.dataset.action==='stored-gcp-retry')return confirmStoredGcpSource(entry,true);
+    if(element.dataset.action==='stored-gcp-select')return selectStoredGcpSet(entry,element.dataset.id);
+    if(element.dataset.action==='stored-gcp-read')return loadStoredGcpSources(entry);
+  });
+}
+function mountStoredGcpSources(){
+  if(state.section!=='dashboard'||state.taskPage!=='gcp')return;
+  const section=content.querySelector('.task-subsection');if(!section)return;
+  let region=section.querySelector('[data-stored-gcp-sources]');
+  if(!region){region=document.createElement('section');region.className='task-subsection';region.setAttribute('data-stored-gcp-sources','');region.setAttribute('aria-label','Stored survey sources');section.prepend(region);}
+  paintStoredGcpSources();
+}
+// End stored GCP sources
 function gcpImageName(image){return String(image?.relativePath||image?.id||'Image').split('/').at(-1)}
 function gcpPointName(point){return point?.label||point?.externalId||point?.id||'Unknown point'}
 function gcpPointOptionName(point){return `${gcpPointName(point)}${point?.role==='checkpoint'?' · checkpoint':''}`}
@@ -1051,7 +1204,7 @@ function globalDiagnosticHistory(){if(state.diagnosticRunsError&&!state.diagnost
 function diagnostics(){const lifecycle=state.ready?.lifecycle||[],failed=state.failedMutations||[];const failedRows=failed.map(item=>`<div class="manage-row"><div><strong>${esc(item.type)} ${esc(item.entityType)}</strong><small>${esc(item.entityId)}</small><small>${esc(item.errorCode||'lifecycle_failed')}: ${esc(item.errorMessage||'The storage operation requires operator repair.')}</small></div>${badge(item.status)}<div class="row-actions">${can('viewer.storage.purge')?button('retry-storage-mutation',item.id,'Retry'):''}</div></div>`).join('')||empty('No failed storage mutations.');const trashCount=state.storage?.trash?.items?.length||0;return`<div class="metric-grid"><div id="storage-usage-cards" style="display:contents">${storageUsageCards(state.storage?.usage)}</div>${metric('Processing worker',state.ready?.worker?.live?'Live':'Unavailable','Queue and worker health')}${metric('Platform',state.ready?.ok?'Ready':'Attention needed','Aggregated readiness')}</div><div class="diagnostic-grid top-gap">${card('Queue & provider health',`<div class="data-list">${state.providers.map(provider=>`<div class="manage-row"><div><strong>${esc(provider.displayName)}</strong><small>${esc(provider.endpoint)}</small></div>${badge(provider.runtimeHealth||provider.lastHealth||'unknown')}<div></div></div>`).join('')||empty('No providers configured.')} ${lifecycle.map(item=>`<div class="manage-row"><div><strong>${esc(item.status)}</strong><small>Storage lifecycle operations</small></div><strong>${item.count}</strong><div></div></div>`).join('')}</div>`)}${card('Failed storage mutations',`<div class="data-list">${failedRows}</div><p class="form-note">Repair the reported storage conflict before retrying. A failed row keeps processing readiness blocked.</p>`)}${card('Storage trash & recovery',`${state.trashLoadError?`<p class="load-error" role="alert">Recycle Bin load failed: ${esc(state.trashLoadError)}</p>`:`<p class="card-copy">${trashCount} deleted item${trashCount===1?'':'s'} currently remain recoverable.</p>`}${button('open-trash','trash','Open Recycle Bin',true)}`)}</div><div class="top-gap">${globalDiagnosticHistory()}</div>`}
 
 function render(){if(draggedFolderTask)clearTaskDrag();loadTreeState();const treeFocus=treeFocusKey();clearInterval(state.logTimer);renderNav();updateActivityIndicator();document.querySelector('#page-title').textContent=NAV.find(item=>item[0]===state.section)?.[2]||'Dashboard';if(state.taskPage)document.querySelector('#page-title').textContent={gcp:'Ground control points',settings:'Task settings',files:'Task files'}[state.taskPage];content.innerHTML=`<div id="workspace-section">${(state.section==='dashboard'&&state.taskPage?taskWorkspacePage:({dashboard,background,providers,trash,diagnostics}[state.section]||dashboard))()}</div>`;bind();syncTreeTabStop();restoreTreeFocus(treeFocus);if(state.section==='providers')bindModalActions(content.querySelector('.provider-workspace'));refreshOpenedProvider();bindTaskDisclosures();hydrateOrthophotoPreviews();storageUsagePoll.sync();scheduleProjectRefresh();if(state.expandedTaskId){const task=state.tasks.find(item=>item.id===state.expandedTaskId);if(LIVE_ATTEMPT_STATUSES.has(task?.latestAttempt?.status))state.logTimer=setInterval(()=>refreshTaskDetails(task.id,true),5000)}}
-function bindProjectActions(root){root.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));}
+function bindProjectActions(root){root.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));mountStoredGcpSources();}
 function bind(){content.querySelectorAll('[data-section]').forEach(element=>element.onclick=()=>navigateWorkspace({section:element.dataset.section},'push'));bindProjectActions(content);const filter=content.querySelector('#project-filter');if(filter)filter.oninput=()=>{state.projectQuery=filter.value;const query=state.projectQuery.trim().toLocaleLowerCase('en-US');content.querySelectorAll('[data-project-name]').forEach(row=>row.hidden=Boolean(query&&!row.dataset.projectName.includes(query)))};const backgroundSearch=content.querySelector('#background-search-form');if(backgroundSearch)backgroundSearch.onsubmit=event=>{event.preventDefault();state.backgroundQuery=backgroundSearch.elements.query.value.trim();state.backgroundImportLimit=3;state.backgroundDerivativeLimit=3;render()};content.querySelectorAll('.gcp-import-form').forEach(form=>form.onsubmit=importGcp);content.querySelectorAll('.gcp-set-select').forEach(select=>select.onchange=()=>changeGcpSet(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-point-select').forEach(select=>select.onchange=()=>changeGcpPoint(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-role-select').forEach(select=>select.onchange=()=>changeGcpRole(select.dataset.taskId,select.dataset.pointId,select.value));content.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>{gcpWorkspace(form.dataset.taskId).mode=form.elements.mode.value;render()};form.onsubmit=event=>refreshGcpCandidates(event)});content.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});content.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)})}
 function expandTask(id){if(state.expandedTaskId)releaseGcpImage(gcpWorkspace(state.expandedTaskId));const opened=state.tasks.find(item=>item.id===id);if(opened&&opened.projectId!==state.selectedProjectId){state.selectedProjectId=opened.projectId;touchOpenProject(opened.projectId);saveTreeState();}state.expandedTaskId=id;state.taskDetails[id]={loading:true};syncWorkspaceView('push');render();animateOpenedTask(id);return refreshTaskDetails(id)}
 async function action(element){
@@ -1172,12 +1325,50 @@ async function refreshTaskDetails(taskId,quiet=false){
 
 function releaseGcpImage(workspace){if(workspace?.imageUrl){URL.revokeObjectURL(workspace.imageUrl);workspace.imageUrl=null}if(workspace){workspace.activeImage=null;workspace.imageLoading=false;workspace.draftPixel=null;workspace.editingId=null}}
 function releaseAllGcpImages(){Object.values(state.gcpWorkspaces).forEach(releaseGcpImage)}
-async function refreshGcpWorkspace(taskId,shouldRender=true){const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;let sets=detail.gcp?.sets||[];if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace)}let points=[];if(workspace.setId){const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);points=setPayload.points||[];workspace.pointCache[workspace.setId]=points;sets=sets.map(set=>set.id===workspace.setId?{...set,...setPayload.set}:set);if(!points.some(point=>point.id===workspace.pointId)){workspace.pointId=points[0]?.id||null;releaseGcpImage(workspace)}}const correspondences=(await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`)).correspondences||[];let candidates=[],ranking=null;if(workspace.pointId){const query=new URLSearchParams({pointId:workspace.pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);candidates=response.images||[];ranking=response.ranking||null}let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`)}catch{checkpointReport=null}}detail.gcp={sets,points,correspondences,candidates,ranking,checkpointReport,error:null};if(shouldRender&&state.expandedTaskId===taskId)render()}
-async function changeGcpSet(taskId,setId){const workspace=gcpWorkspace(taskId);workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
-async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
+async function refreshGcpWorkspace(taskId,shouldRender=true){
+  const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;
+  const generation=workspace.readGeneration=(workspace.readGeneration||0)+1,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope();
+  const current=()=>workspace.readGeneration===generation&&state.taskDetails[taskId]===detail&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&state.tasks.some(item=>item.id===taskId&&item.datasetId===task.datasetId);
+  let sets=detail.gcp?.sets||[];
+  if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
+  const setId=workspace.setId,oldPointId=workspace.pointId;let pointId=oldPointId,points=[];
+  if(workspace.setId){
+    const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);if(!current()||workspace.setId!==setId||workspace.pointId!==oldPointId)return;
+    points=setPayload.points||[];sets=sets.map(set=>set.id===setId?{...set,...setPayload.set}:set);
+    if(!points.some(point=>point.id===pointId))pointId=points[0]?.id||null;
+  }
+  const correspondences=(await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`)).correspondences||[];if(!current())return;
+  let candidates=[],ranking=null;
+  if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!current())return;candidates=response.images||[];ranking=response.ranking||null;}
+  let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
+  if(!current()||workspace.setId!==setId||workspace.pointId!==oldPointId)return;
+  if(setId)workspace.pointCache[setId]=points;
+  if(workspace.pointId!==pointId){workspace.pointId=pointId;releaseGcpImage(workspace);}
+  detail.gcp={sets,points,correspondences,candidates,ranking,checkpointReport,error:null};if(shouldRender&&state.expandedTaskId===taskId)render();
+}
+async function permitGcpSelection(taskId){
+  const workspace=gcpWorkspace(taskId),draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId;
+  const saved=state.taskDetails[taskId]?.gcp?.correspondences?.find(mark=>mark.pointId===pointId&&mark.imageFileId===workspace.activeImage?.id);
+  if(draft&&workspace.activeImage&&(!saved||saved.pixelX!==draft.pixelX||saved.pixelY!==draft.pixelY)){
+    if(!await dialogs.confirm('Discard the unsaved image mark and change selection?',{title:'Unsaved image mark',submitLabel:'Change selection'}))return false;
+  }
+  return workspace.draftPixel===draft&&workspace.setId===setId&&workspace.pointId===pointId;
+}
+async function changeGcpSet(taskId,setId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId))return;workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
+async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId))return;workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
 async function refreshGcpCandidates(event){event.preventDefault();const form=event.currentTarget,workspace=gcpWorkspace(form.dataset.taskId);try{const mode=form.elements.mode.value,radiusM=mode==='radius'?gcpRadiusMeters(form.elements.radius.value,form.dataset.radiusUnits):workspace.radiusM;workspace.mode=mode;workspace.radiusM=radiusM;await refreshGcpWorkspace(form.dataset.taskId)}catch(error){toast(error.message,true)}}
 async function privateGcpImage(datasetId,fileId){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store'});if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}const type=response.headers.get('content-type')||'';if(!type.toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return URL.createObjectURL(await response.blob())}
-async function openGcpImage(taskId,imageFileId,editingId=null){const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail||!workspace.pointId)return;const image=detail.gcp?.candidates?.find(candidate=>candidate.id===imageFileId)||{id:imageFileId,relativePath:imageFileId,width:null,height:null},mark=detail.gcp?.correspondences?.find(item=>item.id===editingId)||detail.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);releaseGcpImage(workspace);workspace.activeImage={...image};workspace.imageLoading=true;workspace.editingId=mark?.id||null;workspace.draftPixel=mark?{pixelX:mark.pixelX,pixelY:mark.pixelY}:null;render();try{workspace.imageUrl=await privateGcpImage(task.datasetId,imageFileId);workspace.imageLoading=false;render();queueMicrotask(()=>content.querySelector('.gcp-mark-image')?.focus())}catch(error){workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);render()}}}
+async function openGcpImage(taskId,imageFileId,editingId=null){
+  const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail||!workspace.pointId)return;
+  const image=detail.gcp?.candidates?.find(candidate=>candidate.id===imageFileId)||{id:imageFileId,relativePath:imageFileId,width:null,height:null},mark=detail.gcp?.correspondences?.find(item=>item.id===editingId)||detail.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);
+  releaseGcpImage(workspace);workspace.activeImage={...image};workspace.imageLoading=true;workspace.editingId=mark?.id||null;workspace.draftPixel=mark?{pixelX:mark.pixelX,pixelY:mark.pixelY}:null;
+  const active=workspace.activeImage,pointId=workspace.pointId,entry=storedGcpEntry,token=state.token;
+  const current=()=>workspace.activeImage===active&&workspace.pointId===pointId&&storedGcpEntry===entry&&state.token===token&&state.expandedTaskId===taskId;
+  render();try{
+    const url=await privateGcpImage(task.datasetId,imageFileId);if(!current()){URL.revokeObjectURL(url);return;}
+    workspace.imageUrl=url;workspace.imageLoading=false;render();queueMicrotask(()=>{if(current())content.querySelector('.gcp-mark-image')?.focus();});
+  }catch(error){if(!current())return;workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);render();}}
+}
 function configureGcpImage(image){const workspace=gcpWorkspace(image.dataset.taskId);if(!workspace.activeImage)return;workspace.activeImage.width=image.naturalWidth;workspace.activeImage.height=image.naturalHeight;image.tabIndex=0;image.setAttribute('role','button');image.setAttribute('aria-label',`${image.alt}. Click to set the control point pixel.`);const form=content.querySelector(`.gcp-mark-form[data-task-id="${CSS.escape(image.dataset.taskId)}"]`);if(form){form.elements.pixelX.max=String(Math.max(0,image.naturalWidth-0.001));form.elements.pixelY.max=String(Math.max(0,image.naturalHeight-0.001))}positionGcpMarker(image.dataset.taskId)}
 function positionGcpMarker(taskId){const workspace=gcpWorkspace(taskId),marker=content.querySelector(`.gcp-mark-image[data-task-id="${CSS.escape(taskId)}"]`)?.parentElement.querySelector('.gcp-marker');if(!marker)return;const style=gcpMarkerStyle(workspace);marker.hidden=!style;if(style)marker.style.cssText=style}
 function setGcpDraft(taskId,pixelX,pixelY){const workspace=gcpWorkspace(taskId);workspace.draftPixel=Number.isFinite(pixelX)&&Number.isFinite(pixelY)?{pixelX,pixelY}:null;positionGcpMarker(taskId)}

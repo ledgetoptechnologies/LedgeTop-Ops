@@ -11,6 +11,188 @@ const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'workspace-projects.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'workspace-management.css'), 'utf8');
 
+function storedFixture() {
+  const requests = [], region = { innerHTML: '', querySelectorAll: () => [], querySelector: () => null };
+  const task = { id: 'task', projectId: 'project', datasetId: 'dataset', status: 'draft' };
+  const state = { section: 'dashboard', taskPage: 'gcp', selectedProjectId: 'project', expandedTaskId: 'task', token: 'synthetic',
+    adminSession: { id: 'session', subject: 'synthetic', permissions: ['viewer.gcp.read', 'viewer.gcp.write'], displayUnits: 'imperial' },
+    projects: [{ id: 'project', status: 'active' }], tasks: [task], datasets: [{ id: 'dataset', projectId: 'project', status: 'finalized' }],
+    taskDetails: { task: { gcp: { sets: [], points: [] } } }, gcpWorkspaces: {} };
+  const context = vm.createContext({ ...searchPolicy, state, AbortController, crypto: require('node:crypto').webcrypto, URLSearchParams,
+    content: { querySelector: () => region }, can: p => state.adminSession.permissions.includes(p), workspaceAuthorizationClearing: false,
+    dialogs: { confirm: async () => true }, render() {}, toast() {}, releaseGcpImage() {},
+    api: async (url, options = {}) => { requests.push({ url, options }); return url.includes('gcp-sources') ? { sources: [{ fileId: 'opaque/id', name: '<survey>', importable: true }], nextCursor: 'opaque+/=' } : { sets: [] }; } });
+  vm.runInContext(source.match(/^const esc=.+$/m)[0], context);
+  vm.runInContext(source.match(/^const button=.+$/m)[0], context);
+  vm.runInContext(source.match(/^function gcpWorkspace\(.+$/m)[0], context);
+  // An empty slice on the old UI deliberately leaves hydration as the real entry point.
+  const start = source.indexOf('// Stored GCP sources:');
+  if (start >= 0) vm.runInContext(source.slice(start, source.indexOf('// End stored GCP sources', start)), context);
+  context.render = () => {};
+  context.refreshTaskDetails = () => {};
+  vm.runInContext(source.match(/^function hydrateExpandedTask\(.+$/m)[0], context);
+  return { context, state, requests, region, task };
+}
+
+test('stored GCP cached entry discovers exact IDs once, independently of render and manual draft', async () => {
+  const f = storedFixture();
+  const workspace = f.context.gcpWorkspace('task'); workspace.draftPixel = { pixelX: 7, pixelY: 8 };
+  f.context.hydrateExpandedTask();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.requests.filter(r => r.url.includes('/gcp-sources')).length, 1, 'cached GCP entry must discover stored sources');
+  f.context.hydrateExpandedTask(); f.context.render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.requests.filter(r => r.url.includes('/gcp-sources')).length, 1);
+  assert.equal(workspace.draftPixel.pixelX, 7);
+  assert.match(f.region.innerHTML, /&lt;survey&gt;/);
+  assert.match(f.region.innerHTML, /opaque\/id/);
+});
+
+test('stored GCP review requires explicit units and a distinct confirmation with a stable lost-reply receipt', async () => {
+  const f = storedFixture(); f.context.hydrateExpandedTask(); await new Promise(resolve => setImmediate(resolve));
+  const entry = vm.runInContext('storedGcpEntry', f.context);
+  entry.rows[0].errorCode = 'gcp_units_required'; entry.rows[0].importable = false;
+  f.context.api = async (url, options = {}) => {
+    f.requests.push({ url, options });
+    if (url.endsWith('import-source-preview')) return { fileId: 'opaque/id', name: '<survey>', format: 'emlid-all-columns-v1', pointCount: 2, controlCount: 1, checkpointCount: 1, confirmationToken: 'review-token', sample: [{ label: '<P>', role: 'checkpoint', elevationM: 7 }], provenance: { coordinateSystem: '<legacy CS>', verticalDatum: 'NAVD88' } };
+    if (url.endsWith('import-source')) throw new TypeError('Lost reply');
+    return {};
+  };
+  assert.equal(typeof f.context.reviewStoredGcpSource, 'function', 'shipped review handler must exist');
+  await f.context.reviewStoredGcpSource(entry, 'opaque/id');
+  assert.equal(f.requests.some(r => r.url.endsWith('import-source-preview')), false, 'display units must not become declarations');
+  assert.match(f.region.innerHTML, /Choose units/);
+  await f.context.previewStoredGcpSource(entry, 'ftUS');
+  assert.equal(f.requests.some(r => r.url.endsWith('import-source')), false);
+  assert.match(f.region.innerHTML, /&lt;legacy CS&gt;/); assert.match(f.region.innerHTML, /unverified source metadata/);
+  await Promise.all([f.context.confirmStoredGcpSource(entry), f.context.confirmStoredGcpSource(entry)]);
+  let writes = f.requests.filter(r => r.url.endsWith('import-source')); assert.equal(writes.length, 1);
+  const first = writes[0]; assert.deepEqual(JSON.parse(JSON.stringify(first.options.body)), { fileId: 'opaque/id', declarations: { linearUnit: 'ftUS' }, confirmationToken: 'review-token' });
+  await f.context.confirmStoredGcpSource(entry, true);
+  writes = f.requests.filter(r => r.url.endsWith('import-source')); assert.equal(writes.length, 2);
+  assert.equal(writes[1].options.headers['Idempotency-Key'], first.options.headers['Idempotency-Key']);
+  assert.equal(JSON.stringify(writes[1].options.body), JSON.stringify(first.options.body));
+});
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+async function readyStoredFixture() { const f = storedFixture(); f.context.hydrateExpandedTask(); await tick(); f.entry = vm.runInContext('storedGcpEntry', f.context); return f; }
+function reviewed(f) { f.entry.sourceId = 'opaque/id'; f.entry.review = { body: { fileId: 'opaque/id' }, preview: { confirmationToken: 'token' } }; }
+
+test('stored GCP cancellation during asynchronous renewal prevents dispatch', async () => {
+  const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let dispatched = 0;
+  f.context.api = async (_url, options) => { await gate.promise; (await options.beforeDispatch())(); dispatched++; throw new TypeError('lost'); };
+  const pending = f.context.confirmStoredGcpSource(f.entry);
+  f.context.cancelStoredGcpReview(f.entry); gate.resolve(); await pending;
+  assert.equal(dispatched, 0, 'cancelled review must send no import after renewal');
+});
+
+test('stored GCP source pages retain rows and opaque cursor on failure, deduplicate IDs, and explicitly restart invalid cursor', async () => {
+  const f = await readyStoredFixture(); let fail = true;
+  f.context.api = async (url) => {
+    if (!url.includes('gcp-sources')) return { sets: [] };
+    f.requests.push({ url });
+    if (fail) throw Object.assign(Error('<failed page>'), { code: 'invalid_cursor' });
+    return { sources: [{ fileId: 'opaque/id', name: 'same ID updated', importable: true }, { fileId: 'second', name: 'same ID updated', importable: true }], nextCursor: null };
+  };
+  await f.context.loadStoredGcpSources(f.entry);
+  assert.equal(new URL(f.requests.at(-1).url, 'https://test').searchParams.get('cursor'), 'opaque+/=');
+  assert.equal(f.entry.rows.length, 1); assert.equal(f.entry.cursor, 'opaque+/=');
+  assert.match(f.region.innerHTML, /Restart source list/); assert.match(f.region.innerHTML, /&lt;failed page&gt;/);
+  fail = false; await f.context.loadStoredGcpSources(f.entry);
+  assert.equal(f.entry.rows.length, 2); assert.equal(f.entry.rows[0].name, 'same ID updated');
+  await f.context.loadStoredGcpSources(f.entry, true);
+  assert.equal(new URL(f.requests.at(-1).url, 'https://test').searchParams.has('cursor'), false);
+});
+
+test('stored GCP blocked contexts never discover sources, but draft task is allowed', async () => {
+  for (const change of [f => f.state.projects[0].status = 'archived', f => f.task.status = 'archived', f => f.state.datasets[0].status = 'draft', f => f.state.datasets[0].projectId = 'other', f => f.state.adminSession.permissions = [], f => f.state.taskPage = 'settings']) {
+    const f = storedFixture(); change(f); f.context.hydrateExpandedTask(); await tick(); assert.equal(f.requests.length, 0);
+  }
+  const f = await readyStoredFixture(); assert.equal(f.requests.length, 2);
+});
+
+test('stored GCP stale preview and A to B to A responses cannot adopt old reviews or discovery', async () => {
+  const f = await readyStoredFixture(), gate = deferred();
+  f.context.api = async () => gate.promise;
+  const pending = f.context.reviewStoredGcpSource(f.entry, 'opaque/id');
+  f.context.retireStoredGcpEntry(); f.context.hydrateExpandedTask(); const next = vm.runInContext('storedGcpEntry', f.context);
+  gate.resolve({ fileId: 'opaque/id', confirmationToken: 'stale', sources: [], sets: [], nextCursor: null }); await pending; await tick();
+  assert.equal(f.entry.review, null); assert.equal(next.review, undefined); assert.equal(f.entry.controller.signal.aborted, true);
+});
+
+test('stored GCP rows escape remote text and verify imported set ownership before read-only selection', async () => {
+  const f = await readyStoredFixture(); f.state.adminSession.permissions = ['viewer.gcp.read'];
+  f.entry.rows = [
+    { fileId: 'imported', name: '<imported>', importedSetId: 'set', error: '<broken>', errorCode: 'invalid_gcp_input' },
+    { fileId: 'units', name: '<units>', errorCode: 'gcp_units_required' },
+    { fileId: 'bad', name: '<bad>', error: '<missing>' }, { fileId: 'unknown', name: '<unsupported>' },
+  ];
+  f.entry.sets = [{ id: 'set', datasetId: 'other' }]; f.context.paintStoredGcpSources(f.entry);
+  assert.doesNotMatch(f.region.innerHTML, /stored-gcp-select|stored-gcp-review/);
+  f.entry.sets = [{ id: 'set', datasetId: 'dataset' }]; f.context.paintStoredGcpSources(f.entry);
+  assert.match(f.region.innerHTML, /stored-gcp-select/);
+  for (const state of ['Imported','Units required','Unavailable','Unsupported']) assert.match(f.region.innerHTML, new RegExp(state));
+  assert.doesNotMatch(f.region.innerHTML, /<imported>|<broken>|<units>|<missing>/);
+});
+
+test('stored GCP dispatch guard accepts same-session renewal but rejects replacement sessions and revoked grants', async () => {
+  for (const mode of ['renewal', 'replacement', 'revoked']) {
+    const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let dispatched = 0;
+    f.context.api = async (_url, options) => { await gate.promise; (await options.beforeDispatch())(); dispatched++; throw new TypeError('lost'); };
+    const pending = f.context.confirmStoredGcpSource(f.entry);
+    f.state.adminSession = { ...f.state.adminSession, ...(mode === 'replacement' ? { id: 'other-session' } : {}), ...(mode === 'revoked' ? { permissions: ['viewer.gcp.read'] } : {}), displayUnits: 'metric' };
+    gate.resolve(); await pending; assert.equal(dispatched, mode === 'renewal' ? 1 : 0, mode);
+    assert.ok(f.entry.attempt, 'ambiguous/unresolved attempt is retained, not new authority');
+  }
+});
+
+test('stored GCP acknowledged points survive related read failure and a newer draft prevents auto-selection', async () => {
+  for (const newer of [false, true]) {
+    const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let selections = 0;
+    f.context.api = async (_url, options) => { (await options.beforeDispatch())(); return gate.promise; };
+    f.context.changeGcpSet = async () => { selections++; throw Error('related read failed'); };
+    const pending = f.context.confirmStoredGcpSource(f.entry);
+    if (newer) f.context.gcpWorkspace('task').draftPixel = { pixelX: 99, pixelY: 88 };
+    gate.resolve({ set: { id: 'ack', datasetId: 'dataset' }, points: [{ id: 'c', role: 'control' }, { id: 'k', role: 'checkpoint' }] }); await pending;
+    assert.equal(selections, newer ? 0 : 1); assert.equal(f.entry.attempt.result.points[1].role, 'checkpoint');
+    assert.equal(f.state.taskDetails.task.gcp.sets[0].id, 'ack');
+    assert.equal(f.context.gcpWorkspace('task').pointCache.ack[1].role, 'checkpoint');
+    assert.match(f.region.innerHTML, /Refresh set list/); assert.doesNotMatch(f.region.innerHTML, /Retry same import/);
+  }
+});
+
+test('stored GCP selection refresh cannot restore superseded points or a late private image', async () => {
+  const f = await readyStoredFixture(), oldRead = deferred(), imageRead = deferred();
+  vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0], f.context);
+  vm.runInContext(source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), f.context);
+  vm.runInContext(source.slice(source.indexOf('async function openGcpImage('), source.indexOf('function configureGcpImage(')), f.context);
+  const workspace = f.context.gcpWorkspace('task'); workspace.setId = 'one';
+  f.state.taskDetails.task.gcp.sets = [{ id: 'one' }, { id: 'two' }];
+  f.context.api = async url => url.endsWith('/one') ? oldRead.promise : url.endsWith('/two') ? { set: { id: 'two' }, points: [{ id: 'two-point' }] } : { correspondences: [], images: [] };
+  const old = f.context.refreshGcpWorkspace('task');
+  await f.context.changeGcpSet('task', 'two');
+  oldRead.resolve({ set: { id: 'one' }, points: [{ id: 'one-point' }] }); await old;
+  assert.equal(workspace.pointId, 'two-point', 'late set response must not restore old points');
+  const revoked = []; f.context.URL = { revokeObjectURL: url => revoked.push(url) }; f.context.queueMicrotask = () => {};
+  f.context.privateGcpImage = async () => imageRead.promise;
+  const oldImage = f.context.openGcpImage('task', 'old-image');
+  await f.context.changeGcpPoint('task', 'newer-point');
+  imageRead.resolve('blob:late'); await oldImage;
+  assert.notEqual(workspace.imageUrl, 'blob:late'); assert.deepEqual(revoked, ['blob:late']);
+});
+
+test('stored GCP acknowledged import permits a fresh review but never repeats an unresolved write', async () => {
+  const f = await readyStoredFixture(); reviewed(f);
+  f.context.changeGcpSet = async () => {};
+  f.context.api = async url => url.endsWith('import-source') ? { set: { id: 'ack', datasetId: 'dataset' }, points: [] } : { fileId: 'opaque/id', confirmationToken: 'fresh' };
+  await f.context.confirmStoredGcpSource(f.entry);
+  assert.ok(f.entry.attempt.result);
+  await f.context.reviewStoredGcpSource(f.entry, 'opaque/id');
+  assert.equal(f.entry.review.preview.confirmationToken, 'fresh', 'acknowledged import allows another distinct review');
+  assert.equal(f.entry.attempt, null);
+});
+
 function gcpUiFixture() {
   const context = { ...searchPolicy, state: { gcpWorkspaces: {}, adminSession: { displayUnits: 'imperial' } },
     can: () => false, esc: value => String(value ?? ''), empty: value => `<p>${value}</p>`,

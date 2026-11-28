@@ -22,6 +22,7 @@ const context=vm.createContext({state,projectDataGeneration:0,draggedFolderTask:
   // this task-navigation harness. Capability refresh has its own focused tests.
   context.refreshProviderCapabilities=()=>{throw new Error('Task navigation must not refresh node capabilities');};
   context.attemptProviderName=attemptProviderName;context.REPROCESSABLE_STATUSES=REPROCESSABLE_STATUSES;
+  vm.runInContext(sourceBetween('// Stored GCP sources:', '// End stored GCP sources'),context);
   vm.runInContext(`let lastProviderEntry=null;\n${source.slice(source.indexOf('function refreshOpenedProvider('),source.indexOf('function providerDetail('))}`,context);
   vm.runInContext([...names,'gcpPointOptionName','gcpHeight','gcpCheckpointSection','taskOutputStage','logPanel'].map(declaration).concat(
     sourceBetween('function applyWorkspaceView(', '\nfunction validateWorkspaceView('),

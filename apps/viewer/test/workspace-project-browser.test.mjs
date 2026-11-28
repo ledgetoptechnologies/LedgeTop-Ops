@@ -13,6 +13,7 @@ import { writeArrayBuffer } from 'geotiff';
 import { acquireBrowserHarnessLock } from './browser-lock.mjs';
 import { spawnBrowser, stopBrowser } from './browser-launch.mjs';
 import { FINE_POINTER_SWITCH, assertFinePointer } from './fine-pointer.mjs';
+import { createHash } from 'node:crypto';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -452,7 +453,7 @@ function startFixtureServer() {
         const raw = Buffer.concat(chunks).toString();
         let body = {};
         if (raw) try { body = JSON.parse(raw); } catch {}
-        runtime.requests.push({ method: request.method, path: url.pathname, body, idempotencyKey: request.headers['idempotency-key']||null });
+        runtime.requests.push({ method: request.method, path: url.pathname, query: url.search, rawBody: raw, body, idempotencyKey: request.headers['idempotency-key']||null });
         if (url.pathname === '/api/v1/processing/outputs/output-johnson/assets/ortho' && runtime.orthophotoResponseGate) {
           await runtime.orthophotoResponseGate;
         }
@@ -460,7 +461,16 @@ function startFixtureServer() {
           await runtime.taskDetailResponseGate;
         }
         if (manualFixture && request.method !== 'GET') console.log(`Synthetic mutation: ${request.method} ${url.pathname}`);
-        if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
+        if(runtime.gcpBackend&&/\/(?:gcp-sources|gcp-sets|gcp-points|gcp-correspondences|gcp-images|gcp-checkpoints)(?:\/|$)/.test(url.pathname)){
+          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{})},...(raw?{body:raw}:{})});
+          const bytes=Buffer.from(await upstream.arrayBuffer());
+          runtime.gcpReplies.push({path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()});
+          // Chrome can transparently retry a socket closed before headers. Lose the
+          // receipt body instead, so fetch sees an ambiguous acknowledgement and
+          // only the user's explicit retry can replay the original request.
+          if(runtime.gcpLoseReplyOnce&&url.pathname.endsWith('/import-source')){runtime.gcpLoseReplyOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"set":');return;}
+          result={status:upstream.status,type:upstream.headers.get('content-type')||'application/json',body:bytes};
+        }else if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
           if(runtime.taskMoveResponseGate&&/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))await runtime.taskMoveResponseGate;
           const upstream=await fetch(`${runtime.folderBackend}${url.pathname}`,{method:request.method,headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':request.headers['idempotency-key']||'folder-browser-fixture-key'},...(raw?{body:raw}:{})});
           result={status:upstream.status,type:'application/json',body:Buffer.from(await upstream.arrayBuffer())};
@@ -1131,23 +1141,26 @@ async function treeScreenshot(client,name){
 }
 // Two projects on the real processing API; task-johnson (published in the fixture outputs) in
 // Johnson Road Survey, task-quarry in Alpha Quarry unless the test puts it beside task-johnson.
-async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure},run){
+async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false},run){
   const executable=browserPath();if(!executable)return t.skip('Chromium-family browser required');
   const release=await acquireBrowserHarnessLock({root});let server,runtime,origin,profile,browser,client,folderServer,folderDb,folderRoot;
   try{
     const express=require('express'),auth=require('../server/auth'),{openDatabase}=require('../server/database'),{ViewerRepository}=require('../server/repository'),{ProcessingRepository}=require('../server/processingRepository'),{createProcessingApi}=require('../server/processingApi');
     folderRoot=mkdtempSync(path.join(tmpdir(),`viewer-${name}-api-`));folderDb=openDatabase(path.join(folderRoot,'viewer.sqlite'));
     const repository=new ViewerRepository(folderDb),processing=new ProcessingRepository(folderDb);
-    processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
+    processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:storedSources?[...TREE_PERMISSIONS,'viewer.gcp.read','viewer.gcp.write']:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
     processing.createProject({id:'project-johnson',displayName:'Johnson Road Survey'});processing.createProject({id:'project-quarry',displayName:'Alpha Quarry'});
-    const johnson=processing.createDataset({id:'dataset-johnson',projectId:'project-johnson',displayName:'Source',rootKey:'datasets',relativePath:'synthetic',storageMode:'managed'});processing.finalizeDataset(johnson.id,[],'a'.repeat(64));
+    const johnson=processing.createDataset({id:'dataset-johnson',projectId:'project-johnson',displayName:'Source',rootKey:'datasets',relativePath:'synthetic',storageMode:'managed'});
+    processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot):[],'a'.repeat(64));
     processing.createTask({id:'task-johnson',projectId:'project-johnson',datasetId:johnson.id,displayName:'Johnson reconstruction'});
     const quarryProject=quarryInJohnson?'project-johnson':'project-quarry';
     const quarry=processing.createDataset({id:'dataset-quarry',projectId:quarryProject,displayName:'Quarry source',rootKey:'datasets',relativePath:'synthetic-quarry',storageMode:'managed'});processing.finalizeDataset(quarry.id,[],'b'.repeat(64));
     processing.createTask({id:'task-quarry',projectId:quarryProject,datasetId:quarry.id,displayName:'Quarry reconstruction'});
     const seeded=(await seed?.(processing))||{};
-    const app=express();app.use(express.json());app.use(createProcessingApi({repository,processing,storage:{}}));folderServer=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+    const storage=storedSources?{resolve:require('../server/storageManager').StorageManager.prototype.resolve,roots:{datasets:path.join(folderRoot,'datasets')}}:{};
+    const app=express();app.use(express.json({verify:(req,_res,bytes)=>{req.rawBody=Buffer.from(bytes);}}));app.use(createProcessingApi({repository,processing,storage}));folderServer=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
     ({server,runtime,origin}=await startFixtureServer());runtime.folderProcessing=processing;runtime.folderBackend=`http://127.0.0.1:${folderServer.address().port}`;
+    if(storedSources){runtime.gcpBackend=runtime.folderBackend;runtime.gcpReplies=[];runtime.taskOverrides={'task-johnson':{status:'draft',latestAttempt:null}};}
     configure?.(runtime);
     profile=mkdtempSync(path.join(tmpdir(),'ltds-viewer-browser-'));
     browser=spawnBrowser(executable,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--no-sandbox',...(fine?[FINE_POINTER_SWITCH]:[]),'--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
@@ -1156,7 +1169,7 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     await client.command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile,screenWidth:width,screenHeight:height});
     if(mobile)await client.command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
     if(fine)await assertFinePointer(expression=>client.evaluate(expression),name);
-    await run({client,runtime,origin,processing,...seeded});
+    await run({client,runtime,origin,processing,database:folderDb,...seeded});
     assert.deepEqual(client.events.filter(event=>event.method==='Runtime.exceptionThrown').map(event=>event.params?.exceptionDetails?.exception?.description),[]);
   }finally{
     if(client)client.close();
@@ -1164,6 +1177,91 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     if(server){server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));}if(folderServer){folderServer.closeAllConnections?.();await new Promise(resolve=>folderServer.close(resolve));}folderDb?.close();if(folderRoot)rmSync(folderRoot,{recursive:true,force:true});try{await removeBrowserProfile(profile,t);}finally{release();}
   }
 }
+function storedSourceBrowserFiles(root){
+  const entries=Array.from({length:20},(_,i)=>({id:`unsupported-${i}`,relativePath:`${String(i).padStart(2,'0')}-unsupported.csv`,content:'not,a,survey\n'}));
+  entries.push({id:'later-survey',relativePath:'zz-unitless.csv',content:'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name\nCTRL,GCP,1000,2000,820,nail,-89.5,44.5,700,Local synthetic grid\nCHECK,CP,1010,2010,822,nail,-89.50001,44.50001,702,Local synthetic grid\n'});
+  entries.push({id:'synthetic-image',relativePath:'image.svg',content:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="#555"/></svg>',contentType:'image/svg+xml',metadata:{width:100,height:80,gps:{latitude:44.5,longitude:-89.5}}});
+  return entries.map(({content,...entry})=>{const file=path.join(root,'datasets','synthetic',entry.relativePath);mkdirSync(path.dirname(file),{recursive:true});writeFileSync(file,content);return{...entry,byteSize:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex')};});
+}
+
+for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true}]){
+test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
+  const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
+  const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
+  const click=async selector=>{await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'});document.querySelector(${JSON.stringify(selector)}).click()`);};
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')",'source discovery did not settle');
+  assert.equal(count(),0);
+  assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,1);
+  await click('[data-action="stored-gcp-more"]');
+  await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-review\"][data-id=\"later-survey\"]'))",'later page missing');
+  assert.ok(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).at(-1).query.includes('cursor='));
+  await client.evaluate(`window.__manualFile=document.querySelector('.gcp-import-form input[type=file]');window.__manualName=document.querySelector('.gcp-import-form input[name=displayName]');window.__manualName.value='Unsubmitted manual fallback';`);
+  await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
+  assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').value`),'','no display-unit default');
+  assert.equal(writes().length,0);
+  await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').focus()`);
+  await pressKey(client,'Escape');
+  await waitFor(client,"!document.querySelector('[data-stored-gcp-units]')",'Escape must cancel unit choice');
+  await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
+  await click('[data-action="stored-gcp-cancel"]');
+  await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
+  await client.evaluate(`(()=>{const form=document.querySelector('[data-stored-gcp-units]');form.elements.linearUnit.value='ftUS';form.elements.linearUnit.dispatchEvent(new Event('change',{bubbles:true}));form.requestSubmit();})()`);
+  await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-confirm\"]'))",'separate review missing');
+  assert.equal(count(),0,'preview is read-only');assert.equal(writes().length,0,'no mutation before confirmation');
+  assert.equal(await client.evaluate(`window.__manualFile===document.querySelector('.gcp-import-form input[type=file]')&&window.__manualName.value==='Unsubmitted manual fallback'`),true,'source region patch preserves manual controls');
+  assert.match(await client.evaluate(`document.querySelector('.gcp-preview').textContent`),/2 total · 1 controls · 1 checkpoints/);
+  assert.equal(await client.evaluate(`(()=>{const b=document.querySelector('[data-action="stored-gcp-confirm"]');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth;})()`),true,'Confirm reachable without overflow');
+  runtime.gcpLoseReplyOnce=true;await click('[data-action="stored-gcp-confirm"]');
+  try{await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-retry\"]'))",'lost reply must offer same-request retry');}
+  catch(error){t.diagnostic(JSON.stringify({sources:await client.evaluate(`document.querySelector('[data-stored-gcp-sources]')?.textContent`),writes:writes(),replies:runtime.gcpReplies.filter(r=>r.path.includes('import-source'))}));throw error;}
+  assert.equal(count(),1);assert.equal(runtime.gcpReplies.find(r=>r.path.endsWith('/import-source')).status,201);
+  await click('[data-action="stored-gcp-retry"]');
+  await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Import acknowledged')",'same-key replay not acknowledged');
+  assert.equal(writes().length,2);assert.equal(writes()[0].rawBody,writes()[1].rawBody);assert.equal(writes()[0].idempotencyKey,writes()[1].idempotencyKey);
+  const replay=runtime.gcpReplies.filter(r=>r.path.endsWith('/import-source'))[1];assert.equal(replay.status,201);assert.equal(replay.replayed,'true');
+  const set=JSON.parse(replay.body).set;
+  await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(set.id)}`,'actual acknowledged set not selected');
+  await click('[data-action="stored-gcp-review"][data-id="later-survey"]');
+  await client.evaluate(`(()=>{const form=document.querySelector('[data-stored-gcp-units]');form.elements.linearUnit.value='ftUS';form.requestSubmit();})()`);
+  await click('[data-action="stored-gcp-confirm"]');
+  await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Import acknowledged')",'fresh-key reuse not acknowledged');
+  assert.equal(writes().length,3);assert.notEqual(writes()[2].idempotencyKey,writes()[1].idempotencyKey);
+  const reused=runtime.gcpReplies.filter(r=>r.path.endsWith('/import-source'))[2];assert.equal(reused.status,200);assert.equal(JSON.parse(reused.body).set.id,set.id);assert.equal(count(),1);
+  assert.equal(database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gcp.set_imported'").get().n,1);
+  const points=JSON.parse(reused.body).points;assert.deepEqual(Object.fromEntries(points.map(p=>[p.externalId,p.role])),{CHECK:'checkpoint',CTRL:'control'});
+  const control=points.find(p=>p.role==='control');
+  await client.evaluate(`(()=>{const select=document.querySelector('.gcp-point-select');select.value=${JSON.stringify(control.id)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(control.id)}`,'control selection did not settle');
+  await click('[data-action="gcp-open-image"][data-id="synthetic-image"]');
+  await waitFor(client,"Boolean(document.querySelector('.gcp-mark-form'))",'real private image did not open');
+  await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='12';form.elements.pixelY.value='14';form.requestSubmit();})()`);
+  await waitFor(client,"document.querySelector('.gcp-mark-row')?.textContent.includes('x 12, y 14')",'control marking failed');
+  const checkpoint=points.find(p=>p.role==='checkpoint');
+  await client.evaluate(`(()=>{const select=document.querySelector('.gcp-point-select');select.value=${JSON.stringify(checkpoint.id)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(checkpoint.id)}&&!document.querySelector('.gcp-mark-form')`,'checkpoint selection did not settle');
+  await click('[data-action="gcp-open-image"][data-id="synthetic-image"]');
+  await waitFor(client,"Boolean(document.querySelector('.gcp-mark-form'))",'checkpoint image missing');
+  await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='22';form.elements.pixelY.value='24';form.requestSubmit();})()`);
+  await waitFor(client,"document.querySelectorAll('.gcp-mark-row').length===2",'checkpoint marking failed');
+  const provider=processing.upsertProvider({type:'nodeodm',displayName:'Synthetic no-network',endpoint:'http://127.0.0.1:1',enabled:true});
+  const attempt=processing.createAttempt({taskId:'task-johnson',providerId:provider.id,options:{}});
+  assert.match(processing.getAttemptGcpSnapshot(attempt.id).content,/CTRL/);assert.doesNotMatch(processing.getAttemptGcpSnapshot(attempt.id).content,/CHECK/);
+  assert.deepEqual(processing.getAttemptGcpCheckpoints(attempt.id).content.points.map(p=>p.externalId),['CHECK']);
+  const discoveries=runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length;
+  await new Promise(resolve=>setTimeout(resolve,5200));assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,discoveries,'five-second polling must not discover sources');
+  await click('[data-action="task-return"]');await client.evaluate('history.back()');
+  await waitFor(client,"Boolean(document.querySelector('[data-stored-gcp-sources]'))&&new URL(location.href).searchParams.get('panel')==='gcp'",'Back entry missing');
+  await until(()=>runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length>discoveries,'Back must discover in a new entry');
+  await waitFor(client,"Boolean(document.querySelector('.gcp-import-form'))",'manual fallback form missing');
+  await client.evaluate(`(()=>{document.querySelector('.gcp-import-disclosure').open=true;const form=document.querySelector('.gcp-import-form'),transfer=new DataTransfer();transfer.items.add(new File(['point_id,label,latitude,longitude,elevation_m,role\\nMANUAL,Manual,44.5,-89.5,250,control\\n'],'manual.csv',{type:'text/csv'}));form.elements.file.files=transfer.files;form.elements.displayName.value='Manual fallback';form.elements.format.value='generic-csv-v1';form.requestSubmit();})()`);
+  await waitFor(client,"Boolean(document.querySelector('dialog[open] .gcp-confirm'))",'manual preview must retain separate confirmation');
+  assert.equal(count(),1,'manual preview must not import');
+  await client.evaluate(`document.querySelector('dialog[open] .gcp-confirm').click()`);
+  await until(()=>count()===2,'manual fallback did not create its set');
+}));
+}
+
 const nestedFolders=processing=>{
   const top=processing.createProjectFolder('project-johnson',{displayName:'Client folder'},'staff');
   const site=processing.createProjectFolder('project-johnson',{displayName:'Site folder',parentId:top.id},'staff');
