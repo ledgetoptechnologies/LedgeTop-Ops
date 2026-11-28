@@ -179,7 +179,9 @@ for (const explicit of [true, false]) {
 
 test('reuse preserves current edited points, labels, roles, marks, display name and creator', async (t) => {
   const c = await fixture(t), response = await c.auto(), original = await response.json();
-  const point = c.gcp.updatePoint(original.points[0].id, { label: 'Edited', latitude: 44.6, longitude: -88.2, elevationM: 260, role: 'checkpoint', description: 'Retained' });
+  const edited = c.gcp.updatePoint(original.points[0].id, { label: 'Edited', latitude: 44.6, longitude: -88.2, elevationM: 260, role: 'checkpoint', description: 'Retained' });
+  const point = c.gcp.setPointInclusion({datasetId:c.dataset.id,setId:original.set.id,pointId:edited.id,included:false});
+  assert.equal(point.included,false);
   c.database.prepare("INSERT INTO dataset_files(id,dataset_id,relative_path,byte_size,sha256,content_type,mime_type,created_at) VALUES (?,?,?,?,?,?,?,'2026-01-01T00:00:00.000Z')")
     .run('image', c.dataset.id, 'photo.jpg', 0, 'b'.repeat(64), 'image/jpeg', 'image/jpeg');
   const task = c.processing.createTask({ projectId: c.project.id, datasetId: c.dataset.id, displayName: 'Model' });
@@ -188,6 +190,7 @@ test('reuse preserves current edited points, labels, roles, marks, display name 
   assert.equal(again.status, 200);
   const reused = await again.json();
   assert.deepEqual(reused.points, [point]);
+  assert.equal(reused.points[0].included, false);
   assert.equal(reused.set.id, original.set.id);
   assert.equal(reused.set.displayName, original.set.displayName);
   assert.equal(reused.set.createdBy, 'ops:1');

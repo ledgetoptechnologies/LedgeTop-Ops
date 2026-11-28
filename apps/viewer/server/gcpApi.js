@@ -268,6 +268,18 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     return res.status(204).end();
   });
 
+  router.patch('/api/v1/datasets/:datasetId/gcp-sets/:setId/points/:pointId/inclusion', authorize('viewer.gcp.write'), mutate, (req, res) => {
+    if (!onlyKeys(req.body, ['included']) || typeof req.body.included !== 'boolean')
+      return error(res, 400, 'invalid_gcp_point', 'Include must be a boolean');
+    try {
+      const point = gcp.setPointInclusion({ ...req.params, included: req.body.included });
+      if (!point) return error(res, 404, 'gcp_point_not_found');
+      repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.point_inclusion_updated', entityType: 'gcp_point', entityId: point.id,
+        details: { datasetId: req.params.datasetId, setId: point.setId, included: point.included } });
+      return res.json({ point });
+    } catch (caught) { return fail(caught, res, error); }
+  });
+
   router.patch('/api/v1/gcp-points/:id', authorize('viewer.gcp.write'), mutate, (req, res) => {
     if (!onlyKeys(req.body, ['label', 'latitude', 'longitude', 'elevationM', 'description', 'role']))
       return error(res, 400, 'invalid_gcp_point');

@@ -51,7 +51,7 @@ class GcpRepository {
       elevationM: Number(row.elevation_m), description: row.description,
       easting: row.easting == null ? null : Number(row.easting), northing: row.northing == null ? null : Number(row.northing),
       ellipsoidalHeightM: row.ellipsoidal_height_m == null ? null : Number(row.ellipsoidal_height_m),
-      role: row.role || 'control',
+      role: row.role || 'control', included: row.included !== 0,
       createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
@@ -170,6 +170,14 @@ class GcpRepository {
     this.database.prepare(`UPDATE gcp_points SET label=?,latitude=?,longitude=?,elevation_m=?,description=?,role=?,updated_at=? WHERE id=?`)
       .run(next.label, next.latitude, next.longitude, next.elevationM, next.description, next.role, now(), id);
     return this.getPoint(id);
+  }
+
+  setPointInclusion({ datasetId, setId, pointId, included }) {
+    if (typeof included !== 'boolean') throw Object.assign(new Error('Include must be a boolean'), { code: 'invalid_gcp_point' });
+    const row = this.database.prepare(`UPDATE gcp_points SET included=?,updated_at=? WHERE id=? AND set_id=?
+      AND EXISTS (SELECT 1 FROM gcp_sets WHERE id=gcp_points.set_id AND dataset_id=?) RETURNING *`)
+      .get(Number(included), now(), pointId, setId, datasetId);
+    return this.point(row) || null;
   }
 
   deletePoint(id) { return this.database.prepare('DELETE FROM gcp_points WHERE id=?').run(id).changes === 1; }

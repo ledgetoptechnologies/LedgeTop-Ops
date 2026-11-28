@@ -442,6 +442,8 @@ async function api(path,{method='GET',body,headers={},signal,recoveryGuard,befor
   }
   if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}
   if(response.status===403)throw responseError('Your current Viewer grant does not permit this action',403);
+  if(!response.ok&&payload?.code==='gcp_manual_input_conflict')
+    throw responseError('The uploaded gcp_list.txt conflicts with the Viewer point selection. Include and mark a control, or use source files without the manual list.',response.status);
   if(!response.ok)throw Object.assign(responseError(payload?.message||payload?.error||`Request failed (${response.status})`,response.status),
     {serverResponse:true,...(payload?.code?{code:payload.code,grantId:payload.grantId}:{})});
   if(publicShareCreate&&response.status!==201)throw new Error('The link request outcome could not be read. Retry to check it.');
@@ -1434,8 +1436,9 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   const current=()=>workspace.readGeneration===generation&&Boolean(state.taskDetails[taskId])&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&(!entry||storedGcpCurrent(entry))&&state.tasks.some(item=>item.id===taskId&&item.projectId===task.projectId&&item.datasetId===task.datasetId)&&(!recovery||recovery.current());
   let sets=detail.gcp?.sets||[],selectedSet=null;
   if(recovery&&(!current()||workspace.setId!==recovery.target||!sets.some(set=>set.id===recovery.target)))return {status:'superseded',setId:recovery.target};
-  if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
+  if(!sets.some(set=>set.id===workspace.setId)){workspace.includeView=null;workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
   const setId=workspace.setId,setAtRead=sets.find(set=>set.id===setId),oldPointId=workspace.pointId,draft=workspace.draftPixel,image=workspace.activeImage;let pointId=oldPointId,points=[];
+  const inclusionAtRead=workspace.inclusionUpdates;
   const attempt=entry?.attempt,selection=workspace.selectionGeneration,mode=workspace.mode,radius=workspace.radiusM,intent=workspace.suggestionIntent||0,cancelGeneration=entry?.cancelGeneration;
   const targetCurrent=()=>current()&&(workspace.suggestionIntent||0)===intent&&workspace.selectionGeneration===selection&&workspace.setId===setId&&workspace.pointId===oldPointId&&workspace.mode===mode&&workspace.radiusM===radius&&workspace.draftPixel===draft&&workspace.activeImage===image&&(!setId||state.taskDetails[taskId]?.gcp?.sets?.some(set=>set.id===setId));
   const paint=()=>{if(state.expandedTaskId===taskId&&storedGcpCurrent(entry))paintRecoveredGcpMarkers(task,state.taskDetails[taskId]);};
@@ -1453,6 +1456,11 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!targetCurrent())return {status:'superseded',setId};candidates=response.images||[];ranking=response.ranking||null;}
   let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
   if(!targetCurrent())return {status:'superseded',setId};
+  // A marker read begun before an Include acknowledgement must not restore old checkbox values.
+  if(workspace.inclusionUpdates!==inclusionAtRead)points=points.map(point=>{
+    const update=workspace.inclusionUpdates?.get(point.id);
+    return update&&update!==inclusionAtRead?.get(point.id)?{...point,included:update.included}:point;
+  });
   if(setId)workspace.pointCache[setId]=points;
   if(workspace.pointId!==pointId){workspace.pointId=pointId;releaseGcpImage(workspace);}
   const live=state.taskDetails[taskId];
@@ -1513,6 +1521,79 @@ function bindGcpMarkers(next){
   next.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>changeGcpMode(form);form.onsubmit=event=>refreshGcpCandidates(event)});
   next.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});
   next.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)});
+  const controls=next.querySelector?.('.gcp-controls');if(controls)mountGcpInclusion(controls);
+}
+function mountGcpInclusion(controls){
+  const entry=storedGcpEntry;
+  if(!storedGcpCurrent(entry))return;
+  const workspace=gcpWorkspace(entry.taskId),setId=workspace.setId,gcp=state.taskDetails[entry.taskId]?.gcp;
+  const points=gcp?.pointsSetId===setId&&!gcp.loading?gcp.points||[]:[];
+  if(!points.length||controls.querySelector('.gcp-include-list'))return;
+  const session=state.adminSession,token=state.token;
+  const view=workspace.includeView?.entry===entry&&workspace.includeView.setId===setId&&workspace.includeView.session===session
+    ?workspace.includeView:(workspace.includeView={entry,setId,session,rows:new Map()});
+  const canWrite=can('viewer.gcp.write');
+  controls.querySelector('.gcp-candidate-form').insertAdjacentHTML('beforebegin',`<section class="gcp-include-list" aria-label="Include points in processing" data-set-id="${esc(setId)}"><strong>Include points</strong>${points.map(point=>`<div><label><input type="checkbox" class="gcp-include-checkbox" data-point-id="${esc(point.id)}" ${canWrite?'':'disabled'}> Include ${esc(gcpPointName(point))}</label><small role="alert" hidden></small></div>`).join('')}</section>`);
+  const paint=(checkbox,point,row)=>{
+    checkbox.defaultChecked=checkbox.checked=point.included!==false;
+    checkbox.indeterminate=Boolean(row?.unknown);
+    checkbox.setAttribute('aria-disabled',String(Boolean(row?.pending||row?.unknown)));
+    checkbox.setAttribute('aria-busy',String(Boolean(row?.pending)));
+    const message=checkbox.closest('div').querySelector('[role="alert"]');
+    message.textContent=row?.error||'';message.hidden=!row?.error;
+  };
+  controls.querySelectorAll('.gcp-include-checkbox').forEach(checkbox=>{
+    const pointId=checkbox.dataset.pointId;
+    const live=()=>state.taskDetails[entry.taskId]?.gcp;
+    const find=()=>live()?.pointsSetId===setId&&live().points?.find(p=>p.id===pointId&&p.setId===setId);
+    const current=()=>storedGcpCurrent(entry,true)&&state.adminSession===session&&state.token===token&&state.gcpWorkspaces[entry.taskId]===workspace&&workspace.includeView===view&&workspace.setId===setId&&Boolean(find());
+    paint(checkbox,points.find(p=>p.id===pointId),view.rows.get(pointId));
+    if(!canWrite)return;
+    checkbox.onchange=async()=>{
+      const included=checkbox.checked;
+      checkbox.checked=checkbox.defaultChecked;
+      const previous=view.rows.get(pointId);
+      if(!checkbox.isConnected||!current()||previous?.pending||previous?.unknown){checkbox.indeterminate=Boolean(previous?.unknown);return;}
+      const row={pending:true};view.rows.set(pointId,row);
+      const repaint=()=>{
+        if(!current())return;
+        const target=content.querySelector(`.gcp-include-list[data-set-id="${CSS.escape(setId)}"] .gcp-include-checkbox[data-point-id="${CSS.escape(pointId)}"]`);
+        if(target)paint(target,find(),row);
+      };
+      repaint();
+      const valid=point=>point?.id===pointId&&point.setId===setId&&typeof point.included==='boolean';
+      const setPath=`/api/v1/gcp-sets/${encodeURIComponent(setId)}`;
+      const route=`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/${encodeURIComponent(setId)}/points/${encodeURIComponent(pointId)}/inclusion`;
+      const adopt=point=>{
+        const update=p=>p.id===pointId?{...p,included:point.included}:p;
+        live().points=live().points.map(update);
+        if(workspace.pointCache[setId])workspace.pointCache[setId]=workspace.pointCache[setId].map(update);
+        workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included});
+      };
+      try{
+        const result=await api(route,{method:'PATCH',body:{included},recoveryGuard:current});
+        if(!current())return;
+        if(!valid(result?.point)||result.point.included!==included)throw Error('Unconfirmed Include change');
+        adopt(result.point);
+      }catch{
+        if(!current())return;
+        try{
+          const result=await api(setPath,{recoveryGuard:current});
+          if(!current())return;
+          const point=result?.points?.find(valid);
+          if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
+          adopt(point);
+          row.error=`Could not confirm the Include change. This point is ${point.included?'currently included':included?'still excluded':'currently excluded'}.`;
+        }catch{
+          if(!current())return;
+          row.unknown=true;row.error='Could not verify the saved Include setting. Reload the page before changing it again.';
+        }
+      }finally{
+        row.pending=false;
+        repaint();
+      }
+    };
+  });
 }
 async function permitGcpSelection(taskId){
   const workspace=gcpWorkspace(taskId),generation=workspace.selectionGeneration||0,draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId,entry=storedGcpEntry,scope=storedGcpReceiptScope(),datasetId=state.tasks.find(task=>task.id===taskId)?.datasetId;
@@ -1522,7 +1603,7 @@ async function permitGcpSelection(taskId){
   }
   return storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&storedGcpContext()?.task.id===taskId&&storedGcpContext()?.dataset.id===datasetId&&(workspace.selectionGeneration||0)===generation&&workspace.draftPixel===draft&&workspace.setId===setId&&workspace.pointId===pointId;
 }
-async function changeGcpSet(taskId,setId,selectionGuard=()=>true,readOwnership=null){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)||!selectionGuard()){content.querySelectorAll('.gcp-set-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.setId||'';});return;}workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);const recovery=readOwnership?.();paintStoredGcpSources();try{return await refreshGcpWorkspace(taskId,!recovery,recovery)}catch(error){toast(error.message,true)}}
+async function changeGcpSet(taskId,setId,selectionGuard=()=>true,readOwnership=null){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)||!selectionGuard()){content.querySelectorAll('.gcp-set-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.setId||'';});return;}workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;if(workspace.setId!==setId)workspace.includeView=null;workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);const recovery=readOwnership?.();paintStoredGcpSources();try{return await refreshGcpWorkspace(taskId,!recovery,recovery)}catch(error){toast(error.message,true)}}
 async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)){content.querySelectorAll('.gcp-point-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.pointId||'';});return;}workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
 async function refreshGcpCandidates(event){event.preventDefault();const form=event.currentTarget,workspace=gcpWorkspace(form.dataset.taskId);try{const mode=form.elements.mode.value,radiusM=mode==='radius'?gcpRadiusMeters(form.elements.radius.value,form.dataset.radiusUnits):workspace.radiusM;workspace.mode=mode;workspace.radiusM=radiusM;await refreshGcpWorkspace(form.dataset.taskId)}catch(error){toast(error.message,true)}}
 async function privateGcpImage(datasetId,fileId){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store'});if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}const type=response.headers.get('content-type')||'';if(!type.toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return URL.createObjectURL(await response.blob())}
@@ -1590,7 +1671,7 @@ async function editGcpMark(taskId,id){
     if(points.some(point=>point.id===targetPoint)){located=set.id;break;}
   }
   if(!located)return toast('The marked control point is no longer available',true);
-  releaseGcpImage(workspace);workspace.setId=located;workspace.pointId=targetPoint;
+  releaseGcpImage(workspace);if(workspace.setId!==located)workspace.includeView=null;workspace.setId=located;workspace.pointId=targetPoint;
   const generation=workspace.selectionGeneration;
   const selected=()=>current()&&workspace.selectionGeneration===generation&&workspace.setId===located&&workspace.pointId===targetPoint&&hasSet(located);
   try{

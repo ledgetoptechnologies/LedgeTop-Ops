@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import database from '../server/database.js';
+import gcpRepository from '../server/gcpRepository.js';
 import marksRepository from '../server/viewerMarkRepository.js';
 import processing from '../server/processingRepository.js';
 import schema from '../server/viewerMarkSchema.js';
@@ -89,6 +91,31 @@ function populated(t, level) {
   assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, level);
   return { db, open, filename, dir };
 }
+
+test('Include migration upgrades populated v93 points and retains their roles and marks', t => {
+  const { db, open } = populated(t, 93);
+  const datasetId = db.prepare('SELECT id FROM datasets').get().id;
+  const taskId = db.prepare('SELECT id FROM processing_tasks').get().id;
+  const imageFileId = db.prepare('SELECT id FROM dataset_files').get().id;
+  db.prepare("UPDATE dataset_files SET content_type='image/jpeg' WHERE id=?").run(imageFileId);
+  const gcp = new gcpRepository.GcpRepository(db);
+  const source = 'synthetic source';
+  const set = gcp.importSet({datasetId,displayName:'Synthetic',sourceFormat:'generic-csv-v1',sourceContent:source,
+    sourceSha256:createHash('sha256').update(source).digest('hex'),crs:'EPSG:4326',elevationUnits:'m',points:
+      ['control','checkpoint'].map(role=>({externalId:role,label:role,role,latitude:44,longitude:-89,elevationM:250,description:null}))});
+  for (const point of set.points) gcp.createCorrespondence({taskId,pointId:point.id,imageFileId,pixelX:12,pixelY:20});
+  const before = snapshot(db);
+  db.close();
+  const upgraded = open();
+  assert.equal(upgraded.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 94);
+  const after = snapshot(upgraded);
+  assert.deepEqual(after.rows.gcp_points,before.rows.gcp_points.map(point=>({...point,included:1})));
+  assert.deepEqual(after.rows.gcp_image_correspondences,before.rows.gcp_image_correspondences);
+  assert.deepEqual(new gcpRepository.GcpRepository(upgraded).getSet(set.id,true).points.map(p=>[p.role,p.included]),
+    [['checkpoint',true],['control',true]]);
+  assert.throws(()=>upgraded.prepare('UPDATE gcp_points SET included=2').run(),/CHECK constraint/);
+  healthy(upgraded);
+});
 
 test('84 sits between 83 and 85 in the registry and is one fixed schema', () => {
   assert.deepEqual(MIGRATIONS.filter(item => item.version > 42).map(item => [item.version, item.name]).slice(1, 4),
@@ -289,12 +316,12 @@ test('schema 90 to 92 preserves populated Marks data, sharing behavior and the l
   assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 90);
 
   applyMigrations(db);
-  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 93,
-    'schema 90 must advance to 93 through the additive first-share and GCP role migrations');
+  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 94,
+    'schema 90 must advance to 94 through the additive first-share, GCP role and Include migrations');
   const after = snapshot(db);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version <= 90), before.rows.schema_migrations);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version > 90).map(({ version, name }) => [version, name]),
-    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles']]);
+    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles'], [94, 'gcp_point_inclusion']]);
   for (const name of markTables) {
     assert.deepEqual(after.rows[name], before.rows[name], `${name}: every stored value survives`);
     assert.deepEqual(after.objects.filter(row => row.name === name), before.objects.filter(row => row.name === name));

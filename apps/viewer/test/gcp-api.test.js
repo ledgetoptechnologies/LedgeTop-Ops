@@ -48,6 +48,36 @@ test('GCP administrative routes enforce dedicated permissions, idempotency middl
   const changed=await fetch(imageRoute,{headers:{authorization:'Bearer admin'}});assert.equal(changed.status,409);assert.equal((await changed.json()).code,'dataset_image_changed');
 });
 
+test('point Include PATCH requires a boolean, write permission, request key and matching dataset/set/point',async(t)=>{
+  const {base,dataset,required}=await fixture(t);
+  const sets=`${base}/api/v1/datasets/${dataset.id}/gcp-sets`;
+  const headers={authorization:'Bearer admin','content-type':'application/json','idempotency-key':'include-import'};
+  const imported=await fetch(`${sets}/import`,{method:'POST',headers,body:JSON.stringify({displayName:'Control',format:'generic-csv-v1',fileName:'control.csv',content:'point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n'})});
+  assert.equal(imported.status,201);
+  const {set,points:[point]}=await imported.json(), detail=`${sets}/${set.id}`, route=`${detail}/points/${point.id}/inclusion`;
+  assert.equal(point.included,true);
+  let key=0;
+  const patch=(url,body,overrides={})=>fetch(url,{method:'PATCH',headers:{...headers,'idempotency-key':`include-${++key}`,...overrides},body:JSON.stringify(body)});
+  const read=async()=>{const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers});assert.equal(response.status,200);return (await response.json()).points[0];};
+  required.length=0;
+  assert.equal((await patch(route,{included:false},{authorization:'Bearer denied'})).status,401);
+  assert.deepEqual(required,['viewer.gcp.write']);
+  assert.equal((await patch(route,{included:false},{'idempotency-key':''})).status,400);
+  for(const body of [{included:0},{included:'false'},{included:null},{},{included:false,role:'checkpoint'}])
+    assert.equal((await patch(route,body)).status,400);
+  for(const id of [dataset.id,set.id,point.id])
+    assert.equal((await patch(route.replace(id,'other'),{included:false})).status,404);
+  assert.deepEqual(await read(),point);
+  const saved=await patch(route,{included:false});assert.equal(saved.status,200);
+  assert.equal((await saved.json()).point.included,false);
+  const off=await read();assert.deepEqual({...off,included:true,updatedAt:point.updatedAt},point);
+  const role=await patch(`${base}/api/v1/gcp-points/${point.id}`,{role:'checkpoint'});
+  assert.equal(role.status,200);
+  assert.equal((await read()).included,false);
+  assert.equal((await patch(route,{included:true})).status,200);
+  assert.deepEqual([(await read()).included,(await read()).role],[true,'checkpoint']);
+});
+
 test('unexpected repository details are not reflected in GCP responses',async(t)=>{
   const {base,dataset}=await fixture(t),source='point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n';
   const response=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers:{authorization:'Bearer admin','content-type':'application/json','idempotency-key':'bad-source'},

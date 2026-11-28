@@ -708,7 +708,9 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
       if(markCount>100000)throw Object.assign(new Error('task has too many GCP image correspondences'),{code:'too_many_gcp_correspondences'});
       // Before schema 93 (older fixtures and upgrade rehearsals) every point is a control;
       // before schema 19 there is no import provenance or ellipsoidal height.
-      const roleColumn=this.database.prepare('PRAGMA table_info(gcp_points)').all().some(column=>column.name==='role')?'points.role':"'control'";
+      const pointColumns=this.database.prepare('PRAGMA table_info(gcp_points)').all();
+      const roleColumn=pointColumns.some(column=>column.name==='role')?'points.role':"'control'";
+      const hasInclusion=pointColumns.some(column=>column.name==='included');
       const hasProvenance=Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gcp_import_provenance'").get());
       const marks=this.database.prepare(`SELECT points.id pointId,points.external_id externalId,points.label,${roleColumn} role,
         points.longitude,points.latitude,points.elevation_m elevationM,${hasProvenance?'points.ellipsoidal_height_m':'NULL'} ellipsoidalHeightM,
@@ -718,10 +720,18 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         JOIN gcp_points points ON points.id=marks.gcp_point_id
         ${hasProvenance?'LEFT JOIN gcp_import_provenance provenance ON provenance.set_id=points.set_id':''}
         JOIN dataset_files files ON files.id=marks.dataset_file_id
-        WHERE marks.task_id=? ORDER BY points.external_id,files.relative_path,marks.id`).all(task.id);
+        WHERE marks.task_id=? ${hasInclusion?'AND points.included=1':''} ORDER BY points.external_id,files.relative_path,marks.id`).all(task.id);
       // Controls go to ODM; checkpoints stay out of the solve and are frozen for the accuracy report.
       const controls=marks.filter(mark=>mark.role!=='checkpoint'),checkpointMarks=marks.filter(mark=>mark.role==='checkpoint');
       const gcpList=odmGcpList(controls);
+      // Without a generated list the worker would forward a manual list verbatim.
+      // Refuse contradictory input here, while the Viewer selection is being frozen;
+      // delayed submissions must not revisit live points or change earlier decisions.
+      if(hasInclusion&&!gcpList&&(markCount||this.database.prepare(`SELECT 1 FROM gcp_points points
+        JOIN gcp_sets sets ON sets.id=points.set_id WHERE sets.dataset_id IN (?,?)
+        AND (points.included=0 OR points.role='checkpoint') LIMIT 1`).get(task.datasetId,datasetId))&&
+        this.getDataset(datasetId,true).files.some(file=>file.processingRole==='provider_input'&&path.basename(file.relativePath).toLowerCase()==='gcp_list.txt'))
+        throw Object.assign(new Error('A manual gcp_list.txt conflicts with the Viewer point selection. Include and mark a control or use source files without the manual list.'),{code:'gcp_manual_input_conflict'});
       if(gcpList&&Buffer.byteLength(gcpList)>16*1024*1024)throw Object.assign(new Error('generated ODM GCP input is too large'),{code:'gcp_snapshot_too_large'});
       // ODM georeferences from EXIF and ignores gcp_list.txt when use-exif is on (several presets set it).
       const options={...(input.options||{}),...(gcpList?{'use-exif':false}:{})};

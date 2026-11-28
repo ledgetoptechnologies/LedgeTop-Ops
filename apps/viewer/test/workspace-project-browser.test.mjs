@@ -470,6 +470,7 @@ function startFixtureServer() {
         }
         if (manualFixture && request.method !== 'GET') console.log(`Synthetic mutation: ${request.method} ${url.pathname}`);
         if(runtime.gcpBackend&&/\/(?:gcp-sources|gcp-sets|gcp-points|gcp-correspondences|gcp-images|gcp-checkpoints)(?:\/|$)/.test(url.pathname)){
+          if(runtime.gcpRejectIncludeOnce&&request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){runtime.gcpRejectIncludeOnce=false;response.writeHead(409,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_include_rejected'}));return;}
           if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
           const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{})},...(raw?{body:raw}:{})});
           const bytes=Buffer.from(await upstream.arrayBuffer());
@@ -478,6 +479,10 @@ function startFixtureServer() {
           // receipt body instead, so fetch sees an ambiguous acknowledgement and
           // only the user's explicit retry can replay the original request.
           if(runtime.gcpLoseReplyOnce&&url.pathname.endsWith('/import-source')){runtime.gcpLoseReplyOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"set":');return;}
+          if(request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){
+            if(runtime.gcpIncludeReplyGate){const gate=runtime.gcpIncludeReplyGate;runtime.gcpIncludeReplyGate=null;await gate;}
+            if(runtime.gcpLoseIncludeOnce){runtime.gcpLoseIncludeOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"point":');return;}
+          }
           result={status:upstream.status,type:upstream.headers.get('content-type')||'application/json',body:bytes};
           if(runtime.gcpCandidateForPoint&&url.pathname.endsWith('/gcp-images'))result=json({images:[{id:runtime.gcpCandidateForPoint(url.searchParams.get('pointId')),relativePath:'Synthetic target image'}]});
         }else if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
@@ -1131,9 +1136,9 @@ async function verifyViewport(devTools, origin, viewport, runtime) {
 
 // ---- Folder drill-down tree, in a real browser against the real folder and move API ----
 const TREE_PERMISSIONS=['viewer.projects.read','viewer.projects.write','viewer.datasets.write','viewer.processing.read','viewer.processing.write','viewer.processing.publish'];
-const KEY_CODES={ArrowDown:40,ArrowUp:38,ArrowLeft:37,ArrowRight:39,Home:36,End:35,Enter:13,Escape:27,F2:113,F10:121,Delete:46};
+const KEY_CODES={ArrowDown:40,ArrowUp:38,ArrowLeft:37,ArrowRight:39,Home:36,End:35,Enter:13,Escape:27,F2:113,F10:121,Delete:46,Space:32};
 async function pressKey(client,name,{shift=false}={}){
-  for(const type of ['keyDown','keyUp'])await client.command('Input.dispatchKeyEvent',{type,key:name,code:name,windowsVirtualKeyCode:KEY_CODES[name],nativeVirtualKeyCode:KEY_CODES[name],modifiers:shift?8:0,...(type==='keyDown'&&name==='Enter'?{text:'\r'}:{})});
+  for(const type of ['keyDown','keyUp'])await client.command('Input.dispatchKeyEvent',{type,key:name==='Space'?' ':name,code:name,windowsVirtualKeyCode:KEY_CODES[name],nativeVirtualKeyCode:KEY_CODES[name],modifiers:shift?8:0,...(type==='keyDown'&&name==='Enter'?{text:'\r'}:{})});
 }
 async function until(read,message,timeout=10_000){
   for(const deadline=Date.now()+timeout;Date.now()<deadline;){const value=read();if(value)return value;await new Promise(resolve=>setTimeout(resolve,50));}
@@ -1613,6 +1618,55 @@ async function createBrowserGcpSet(origin,label,role='control'){
  const response=await fetch(`${origin}/api/v1/datasets/dataset-johnson/gcp-sets/import`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':crypto.randomUUID()},body:JSON.stringify({displayName:label,format:'generic-csv-v1',fileName:`${label}.csv`,content:`point_id,label,latitude,longitude,elevation_m,role\n${label},${label},44.5,-89.5,250,${role}\n`})});
  assert.equal(response.status,201);return response.json();
 }
+for(const mobile of [false,true])test(`GCP stored sources compiled Include survives keyboard, failed save and reload: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-include-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin,database})=>{
+  const old=await createBrowserGcpSet(origin,'Other point','checkpoint'),{set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
+  const url=`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`;
+  const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`, element=`document.querySelector(${JSON.stringify(selector)})`;
+  const saved=()=>database.prepare('SELECT included FROM gcp_points WHERE id=?').get(point.id).included;
+  const writes=()=>runtime.requests.filter(r=>r.method==='PATCH'&&r.path.endsWith('/inclusion'));
+  const reads=()=>runtime.requests.filter(r=>r.method==='GET'&&r.path===`/api/v1/gcp-sets/${set.id}`).length;
+  const settled=(value)=>waitFor(client,`${element}?.checked===${value} && ${element}?.getAttribute('aria-disabled')!=='true'`,'Include did not settle');
+  const toggle=async()=>{
+    await centreOf(client,selector);
+    await client.evaluate(`${element}.focus();window.__nativeInclude=null;${element}.addEventListener('change',e=>window.__nativeInclude=e.isTrusted,{once:true})`);
+    await pressKey(client,'Space');
+    assert.equal(await client.evaluate('window.__nativeInclude'),true);
+  };
+  await client.command('Page.navigate',{url});
+  await waitFor(client,`document.querySelector('.gcp-point-select')?.value===${JSON.stringify(point.id)}`,'point did not load');
+  assert.deepEqual(await client.evaluate(`(()=>{const c=${element};return c&&[c.type,c.checked,c.disabled,c.labels[0].textContent.trim()];})()`),['checkbox',true,false,'Include Synthetic point']);
+  await client.evaluate(`document.querySelector('[data-action="gcp-open-image"][data-id="synthetic-image"]').click()`);
+  await waitFor(client,"Boolean(document.querySelector('.gcp-mark-form'))",'source image did not load');
+  await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='12';form.elements.pixelY.value='14';form.dispatchEvent(new Event('input',{bubbles:true}));window.__includeForm=form;window.__includeImage=document.querySelector('.gcp-mark-image');const manual=document.querySelector('.gcp-import-form input[type=file]'),files=new DataTransfer();files.items.add(new File(['synthetic'],'unsent.csv'));manual.files=files.files;window.__includeFile=manual;})()`);
+  await toggle();await settled(false);assert.equal(saved(),0);
+  assert.deepEqual(writes().map(r=>r.body),[{included:false}]);assert.ok(writes()[0].idempotencyKey);
+  assert.equal(await client.evaluate(`document.activeElement===${element}&&window.__includeForm===document.querySelector('.gcp-mark-form')&&window.__includeForm.elements.pixelX.value==='12'&&window.__includeImage===document.querySelector('.gcp-mark-image')&&window.__includeFile===document.querySelector('.gcp-import-form input[type=file]')&&window.__includeFile.files[0].name==='unsent.csv'`),true);
+  const beforeReject=reads();runtime.gcpRejectIncludeOnce=true;
+  await toggle();await settled(false);assert.equal(saved(),0);assert.equal(reads(),beforeReject+1);
+  assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*still excluded/i);
+  const beforeLost=reads();runtime.gcpLoseIncludeOnce=true;
+  await toggle();await settled(true);assert.equal(saved(),1);assert.equal(reads(),beforeLost+1);
+  assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*currently included/i);
+  await toggle();await settled(false);
+  await client.command('Page.reload');await settled(false);
+  assert.equal(await client.evaluate(`document.querySelector('.gcp-point-select')?.value`),point.id,'excluded point remains selectable');
+  await toggle();await settled(true);assert.equal(saved(),1);
+  assert.equal(await client.evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
+  if(!mobile){
+    let release;runtime.gcpIncludeReplyGate=new Promise(resolve=>{release=resolve});
+    try{
+      await toggle();await until(()=>!runtime.gcpIncludeReplyGate&&saved()===0,'inclusion write before held response');
+      await client.evaluate(`document.querySelector('.gcp-set-select').focus()`);await pressKey(client,'End');
+      const other=`document.querySelector('.gcp-include-checkbox[data-point-id="${old.points[0].id}"]')`;
+      await waitFor(client,`${other}?.checked===true`,'replacement set did not settle');
+      await client.evaluate(`window.__replacementInclude=${other};${other}.focus()`);
+      release();
+      await waitFor(client,`performance.getEntriesByType('resource').filter(e=>e.name.endsWith('/inclusion')).length>=2`,'retired acknowledgement did not settle');
+      assert.equal(await client.evaluate(`window.__replacementInclude===${other}&&document.activeElement===${other}&&${other}.checked&&!document.querySelector('.gcp-include-list [role=alert]:not([hidden])')`),true);
+    }finally{release();}
+  }
+}));
+
 for(const mobile of [false,true])test(`GCP stored sources compiled failed B never offers A points: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-failed-b-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{
  const b=await createBrowserGcpSet(origin,'B-checkpoint','checkpoint'),a=await createBrowserGcpSet(origin,'A-control');
  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
@@ -1737,6 +1791,7 @@ test('GCP stored sources read-only staff: compiled discovery and verified select
   await tap('[data-action="stored-gcp-select"][data-id="later-survey"]');
   await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}`,'readonly verified selection');
   await waitFor(client,`document.querySelector('.gcp-point-select')?.textContent.includes('CTRL') && !document.querySelector('.gcp-point-select')?.textContent.includes('Distinct hydrated A')`,'B distinct displayed point');
+  assert.deepEqual(await client.evaluate(`Array.from(document.querySelectorAll('.gcp-include-checkbox'),c=>[c.checked,c.disabled])`),[[true,true],[true,true]]);
   assert.equal(runtime.requests.filter(r=>r.method==='GET'&&r.path===`/api/v1/gcp-sets/${imported.set.id}`).length,markerReads+1,'selection fetches B markers rather than crediting hydration');
   assert.equal(database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n,2);
   assert.deepEqual(database.prepare('SELECT * FROM gcp_sets ORDER BY id').all(),setsBefore);

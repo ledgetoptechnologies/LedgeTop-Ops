@@ -2366,6 +2366,12 @@ const MIGRATIONS = [
       && database.prepare(`SELECT count(*) AS count FROM sqlite_master WHERE (type='table' AND name='processing_attempt_gcp_checkpoints')
         OR (type='trigger' AND name IN ('processing_attempt_gcp_checkpoints_no_update','processing_attempt_gcp_checkpoints_no_delete'))`).get().count === 3;
   }},
+  {version:94,name:'gcp_point_inclusion',sql:`
+    ALTER TABLE gcp_points ADD COLUMN included INTEGER NOT NULL DEFAULT 1 CHECK(included IN (0,1));
+  `,verify(database){
+    const included=database.prepare('PRAGMA table_info(gcp_points)').all().find(column=>column.name==='included');
+    return included?.type==='INTEGER'&&included.notnull===1&&included.dflt_value==='1';
+  }},
 ];
 
 const LEDGER_CHECKED_FROM_VERSION = 43;

@@ -125,3 +125,42 @@ test('an attempt with only checkpoint marks sends no gcp_list.txt but keeps the 
   assert.equal(c.processing.getAttemptGcpCheckpoints(attempt.id).content.points.length, 1);
   assert.equal(c.processing.getAttempt(attempt.id).options['use-exif'], true);
 });
+
+test('Include independently freezes enabled controls and checkpoints without removing either role’s marks', (t) => {
+  const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
+  const set = importEmlid(c, dataset.id);
+  const [excludedCheckpoint, enabledControl, excludedControl] = set.points;
+  const enabledCheckpoint = c.gcp.updatePoint(excludedControl.id, { role: 'checkpoint' });
+  // Use a second set so both control states and both checkpoint states are present.
+  const other = importEmlid(c, dataset.id).points.find(point=>point.externalId==='GCP2');
+  const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
+  const points = [excludedCheckpoint, enabledControl, enabledCheckpoint, other];
+  const marks = points.map((point,index)=>c.gcp.createCorrespondence({taskId:task.id,pointId:point.id,imageFileId:'img0',pixelX:10+index,pixelY:20}));
+  const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
+  const start = () => c.processing.createAttempt({taskId:task.id,providerId:provider.id,options:{'use-exif':true}});
+  const snapshot = id => [c.processing.getAttemptGcpSnapshot(id),c.processing.getAttemptGcpCheckpoints(id)];
+  const save = (point,included)=>c.gcp.setPointInclusion({datasetId:dataset.id,setId:point.setId,pointId:point.id,included});
+  const before = start(), original = snapshot(before.id);
+  c.processing.cancelAttempt(before.id);
+  save(excludedCheckpoint,false);save(other,false);
+  const filtered = start(), [solve, report] = snapshot(filtered.id);
+  assert.equal(solve.correspondenceCount,1);
+  const [header,line]=solve.content.trimEnd().split('\n');
+  assert.equal(header,'EPSG:4326');
+  const [x,y,z,px,py,image,label]=line.split(' ');
+  assert.deepEqual([x,y,px,py,image,label],['-89.5','44.5','11','20','a.jpg','GCP1']);
+  assert.ok(Math.abs(Number(z)-820*FT_US)<1e-6);
+  assert.deepEqual(report.content.points.map(point=>point.pointId),[enabledCheckpoint.id]);
+  assert.deepEqual(snapshot(before.id),original);
+  c.processing.cancelAttempt(filtered.id);
+  for(const point of [enabledControl,enabledCheckpoint])save(point,false);
+  const off=start();assert.deepEqual(snapshot(off.id),[null,null]);
+  assert.equal(off.options['use-exif'],true);
+  c.processing.cancelAttempt(off.id);
+  for(const point of points)save(point,true);
+  const again=start(), [restoredSolve,restoredReport]=snapshot(again.id);
+  assert.equal(restoredSolve.sha256,original[0].sha256);
+  assert.deepEqual(restoredReport.content.points,original[1].content.points);
+  assert.deepEqual(snapshot(filtered.id),[solve,report]);
+  assert.deepEqual(marks.map(mark=>c.gcp.getCorrespondence(mark.id)),marks);
+});
