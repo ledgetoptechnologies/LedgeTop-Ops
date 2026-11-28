@@ -1,5 +1,10 @@
 // Shared browser/server submission policy. Busy healthy nodes may queue work;
 // enabled alone is never evidence that a node can accept a new submission.
+// Viewer 3D outputs. A task that skips the 3D model (skip-3dmodel or fast-orthophoto) makes no textured mesh, so it gets
+// none of them: no glTF, 3D tiles or EPT is made or stored, only its 2D maps. Every other task gets all three.
+export const VIEWER_3D_OUTPUTS=['pc-ept','gltf','3d-tiles'];
+export const skips3dModel=options=>options?.['skip-3dmodel']===true||options?.['fast-orthophoto']===true;
+export const viewerOutputOptions=options=>({...options,...Object.fromEntries(VIEWER_3D_OUTPUTS.map(name=>[name,!skips3dModel(options)]))});
 export const PROVIDER_HEALTH_MAX_AGE_MS = 10 * 60_000;
 export function providerSubmissionState(provider, {now=Date.now(),maxHealthAgeMs=PROVIDER_HEALTH_MAX_AGE_MS}={}) {
   const blocked=(status,label,reason)=>({eligible:false,status,label,reason});

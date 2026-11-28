@@ -1,5 +1,6 @@
 // The server remains the authority for capability, preset and submission checks.
-const REQUIRED = new Set(['pc-ept', 'gltf', '3d-tiles']);
+import { VIEWER_3D_OUTPUTS, skips3dModel } from './server/providerSelection.mjs';
+const REQUIRED = new Set(VIEWER_3D_OUTPUTS), SKIP_3D = new Set(['skip-3dmodel', 'fast-orthophoto']);
 const FILE_OPTIONS = new Set(['align', 'cameras', 'boundary', 'geo', 'gcp', 'image-groups', 'input', 'output', 'project-path']);
 const scalar = value => ['string', 'number', 'boolean'].includes(typeof value) && (typeof value !== 'number' || Number.isFinite(value));
 export function taskOptionDomain(spec) {
@@ -89,10 +90,12 @@ export function createTaskOptionsModel({ provider = null, presetOptions = {} } =
     overrides = new Map();
     for (const [name, value] of Object.entries(values || {})) if (!REQUIRED.has(name) && overrides.size < 200) overrides.set(name, value);
   }
-  return { update, setOverride, seed, validate, getOptions, entries: () => [
-    ...specs.map(spec => ({ spec, restriction: taskOptionRestriction(spec), inherited: REQUIRED.has(spec.name) ? true : Object.hasOwn(inherited, spec.name) ? inherited[spec.name] : spec.value, inheritedFrom: REQUIRED.has(spec.name) ? 'Viewer requirement' : Object.hasOwn(inherited, spec.name) ? 'Preset' : 'Node default', overridden: overrides.has(spec.name), value: overrides.has(spec.name) ? overrides.get(spec.name) : undefined })),
+  // 3D outputs follow the task: on for a 3D task, off and locked when the preset or a change skips the 3D model.
+  function threeD() { const effective = { ...inherited }; for (const name of SKIP_3D) if (overrides.has(name)) effective[name] = overrides.get(name) === true || overrides.get(name) === 'true'; return !skips3dModel(effective); }
+  return { update, setOverride, seed, validate, getOptions, entries: () => { const on = threeD(); return [
+    ...specs.map(spec => ({ spec, restriction: REQUIRED.has(spec.name) && !on ? 'Off: this task makes no 3D model.' : taskOptionRestriction(spec), inherited: REQUIRED.has(spec.name) ? on : Object.hasOwn(inherited, spec.name) ? inherited[spec.name] : spec.value, inheritedFrom: REQUIRED.has(spec.name) ? on ? 'Viewer requirement' : '2D-only task' : Object.hasOwn(inherited, spec.name) ? 'Preset' : 'Node default', overridden: overrides.has(spec.name), value: overrides.has(spec.name) ? overrides.get(spec.name) : undefined })),
     ...[...overrides].filter(([name])=>!specs.some(spec=>spec.name===name)).map(([name,value])=>({spec:{name,type:'string'},restriction:'This node no longer supports this option. Your draft is retained until you explicitly remove it.',missing:true,overridden:true,value,inheritedFrom:'Previous draft'}))
-  ] };
+  ]; } };
 }
 
 // NodeODM help strings are Python argparse templates. The inherited value is already shown before the help, so a
@@ -142,8 +145,9 @@ export function mountTaskOptions({ container, provider = null, presetOptions = {
         let changed = true;
         try { changed = parseTaskOption(spec, raw) !== entry.inherited; } catch { /* Keep invalid drafts visible for validation. */ }
         model.setOverride(spec.name, changed ? raw : undefined); showModified(changed); status.textContent = '';
+        if (SKIP_3D.has(spec.name)) render();
       }
-      reset.addEventListener('click', () => { if (disabled || !entry.overridden&&!model.entries().find(item=>item.spec.name===spec.name)?.overridden) return; model.setOverride(spec.name, undefined);if(entry.missing){render();return}showValue(entry.inherited); showModified(false); status.textContent = ''; });
+      reset.addEventListener('click', () => { if (disabled || !entry.overridden&&!model.entries().find(item=>item.spec.name===spec.name)?.overridden) return; model.setOverride(spec.name, undefined);if(entry.missing||SKIP_3D.has(spec.name)){render();return}showValue(entry.inherited); showModified(false); status.textContent = ''; });
       control.addEventListener('input', save); control.addEventListener('change', save);
       rows.push({ element: row, search: `${spec.name} ${optionHelpText(spec)}`.toLowerCase() }); list.append(row);
     }

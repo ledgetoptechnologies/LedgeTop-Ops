@@ -11,7 +11,7 @@ const { verifyServiceRequest, sha256Hex } = require('./serviceAuth');
 const { idempotent } = require('./serviceIdempotency');
 const { NodeOdmProvider } = require('./nodeOdmProvider');
 const {inspectIngestRecovery,validateIngestRecoveryStorage,ingestRecoveryCandidate}=require('./processingIngestRecovery');
-const { providerSubmissionState } = require('./providerSelection.mjs');
+const { providerSubmissionState, skips3dModel, viewerOutputOptions, VIEWER_3D_OUTPUTS } = require('./providerSelection.mjs');
 const { NO_AUTH_MARKER } = require('./providerAuth');
 const { admitProviderEndpoint } = require('./providerAdmission');
 const { adminOutputAssetKind, publicDerivativeKind, safeRelativePath, sanitizeLogMessage } = require('./processingSecurity');
@@ -47,7 +47,6 @@ function onlyKeys(value,allowed){return value&&typeof value==='object'&&!Array.i
 function requireIdempotencyKey(req,res,next){const key=req.get('Idempotency-Key');if(!key)return error(res,428,'idempotency_key_required','Idempotency-Key is required');if(!/^[A-Za-z0-9._:-]{8,128}$/.test(key))return error(res,400,'invalid_idempotency_key');next();}
 function optionDomain(spec){if(Array.isArray(spec.domain))return spec.domain;if(spec.domain&&typeof spec.domain==='object')return spec.domain;if(typeof spec.domain==='string'){try{return JSON.parse(spec.domain);}catch{return null;}}return null;}
 function validateProviderOptions(options,byName){if(!options||Array.isArray(options)||typeof options!=='object'||Object.keys(options).length>200||Buffer.byteLength(JSON.stringify(options))>64*1024)return'invalid_provider_options';for(const[name,value]of Object.entries(options)){const spec=byName.get(name);if(!spec)return'invalid_provider_option';if(spec.type==='bool'&&typeof value!=='boolean')return'invalid_provider_option';if(spec.type==='int'&&!Number.isInteger(value))return'invalid_provider_option';if(spec.type==='float'&&(typeof value!=='number'||!Number.isFinite(value)))return'invalid_provider_option';if(!['bool','int','float'].includes(spec.type)&&(typeof value!=='string'||value.length>4000))return'invalid_provider_option';const domain=optionDomain(spec);if(Array.isArray(domain)&&!domain.includes(value))return'invalid_provider_option';if(domain&&!Array.isArray(domain)&&typeof value==='number'&&((Number.isFinite(domain.min)&&value<domain.min)||(Number.isFinite(domain.max)&&value>domain.max)))return'invalid_provider_option';}return null;}
-function viewerOutputOptionConflict(options){const option=['fast-orthophoto','skip-3dmodel'].find(name=>options?.[name]===true);return option?{error:'viewer_3d_outputs_required',message:`Viewer requires a full 3D result; turn off ${option} and submit again.`}:null;}
 
 function createProcessingApi({ repository, processing, storage, providerCredentials, providerFetch, clientGrantFetch, propertyLinesBoundaries = null }) {
   const router=trackedRouter();
@@ -183,7 +182,6 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
     if(!provider||!Array.isArray(provider.capabilities?.options)||!provider.capabilityFingerprint)return{error:'provider_capabilities_required'};
     const options=body.options??current?.options??{},invalid=validateProviderOptions(options,new Map(provider.capabilities.options.map((item)=>[item.name,item])));
     if(invalid)return{error:invalid};
-    const outputConflict=viewerOutputOptionConflict(options);if(outputConflict)return outputConflict;
     if(body.enabled!==undefined&&typeof body.enabled!=='boolean')return{error:'invalid_enabled'};
     if(body.displayName!==undefined&&(typeof body.displayName!=='string'||!body.displayName.trim()))return{error:'display_name_required'};
     if(body.description!==undefined&&body.description!==null&&typeof body.description!=='string')return{error:'invalid_description'};
@@ -195,8 +193,8 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
     if(!Array.isArray(p.capabilities?.options)||!p.capabilityFingerprint)return{error:'provider_capabilities_required',status:409};
     const preset=body?.presetId?processing.getPreset(body.presetId):null;if(body?.presetId&&(!preset||!preset.enabled))return{error:'invalid_preset',status:400};
     if(preset&&((preset.providerType&&preset.providerType!==p.type)||(preset.capabilityFingerprint&&preset.capabilityFingerprint!==p.capabilityFingerprint)))return{error:'stale_preset_capabilities',status:409};
-    const userOptions=body?.options||{},required=['pc-ept','gltf','3d-tiles'];if(required.some((name)=>Object.hasOwn(userOptions,name)&&userOptions[name]!==true))return{error:'required_output_cannot_be_disabled',status:400};
-    const options={...(preset?.options||{}),...userOptions},byName=new Map(p.capabilities.options.map((o)=>[o.name,o]));const outputConflict=viewerOutputOptionConflict(options);if(outputConflict)return{...outputConflict,status:400};if(required.some((name)=>!byName.has(name)))return{error:'provider_missing_viewer_outputs',status:409};for(const name of required)options[name]=true;const invalid=validateProviderOptions(options,byName);if(invalid)return{error:invalid,status:400};
+    const userOptions=body?.options||{},merged={...(preset?.options||{}),...userOptions},threeD=!skips3dModel(merged);if(threeD&&VIEWER_3D_OUTPUTS.some((name)=>Object.hasOwn(userOptions,name)&&userOptions[name]!==true))return{error:'required_output_cannot_be_disabled',status:400};
+    const options=viewerOutputOptions(merged),byName=new Map(p.capabilities.options.map((o)=>[o.name,o]));if(VIEWER_3D_OUTPUTS.some((name)=>!byName.has(name)))return{error:'provider_missing_viewer_outputs',status:409};const invalid=validateProviderOptions(options,byName);if(invalid)return{error:invalid,status:400};
     const task=taskId?processing.getTask(taskId):null,dataset=processing.getDataset(task?.datasetId||datasetId,true);if(taskId&&(!task||!dataset||dataset.projectId!==task.projectId))return{error:'task_dataset_project_mismatch',status:409};const maxImages=Number(p.capabilities.maxImages),photoCount=dataset?.files?.filter((file)=>/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i.test(file.relativePath)).length||0;if(Number.isSafeInteger(maxImages)&&maxImages>0&&photoCount>maxImages)return{error:'provider_image_limit_exceeded',status:409};
     return{value:{provider:p,preset,options}};
   }
@@ -639,7 +637,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       return next(e);
     }
   });
-  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res)=>{const previous=processing.getAttempt(req.params.id),conflict=previous&&['failed','cancelled'].includes(previous.status)?viewerOutputOptionConflict(previous.options):null;if(conflict)return error(res,409,conflict.error,conflict.message);const a=processing.retryAttempt(req.params.id,req.actorId);return a?res.status(202).json({attempt:a}):error(res,409,'attempt_not_retryable');});
+  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res)=>{const a=processing.retryAttempt(req.params.id,req.actorId);return a?res.status(202).json({attempt:a}):error(res,409,'attempt_not_retryable');});
   router.post('/api/v1/attempts/:id/review-sessions',authorize('viewer.processing.publish'),mutate,(req,res)=>{
     if(!onlyKeys(req.body,[]))return error(res,400,'invalid_request');
     const attempt=processing.getAttempt(req.params.id);

@@ -12,7 +12,7 @@ const {makeZip}=require('./helpers/zipFixture');
 const linux={skip:process.platform!=='linux'&&'real StorageManager mount identity and archive durability require Linux'};
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const socketFailure=()=>Object.assign(new TypeError('fetch failed PRIVATE detail'),{cause:Object.assign(new Error('PRIVATE socket'),{code:'ECONNRESET'})});
-function fixture(t){
+function fixture(t,attemptOptions=undefined){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'result-transfer-retry-')),db=new DatabaseSync(':memory:');
   t.after(()=>{db.close();fs.rmSync(root,{recursive:true,force:true});});
   db.exec('PRAGMA foreign_keys=ON');applyMigrations(db);
@@ -21,7 +21,7 @@ function fixture(t){
   const storage=new StorageManager(config);storage.initialize();
   const project=processing.createProject({displayName:'Synthetic delivery'}),dataset=processing.createDataset({projectId:project.id,displayName:'Input',rootKey:'datasets',relativePath:'input'});
   const files=[{relativePath:'photo.jpg',byteSize:4,sha256:sha('jpeg'),processingRole:'image'}];processing.finalizeDataset(dataset.id,files,sha(JSON.stringify(files)));
-  const provider=processing.upsertProvider({type:'nodeodm',displayName:'Fixture',endpoint:'http://provider.test:3000',enabled:true}),task=processing.createTask({projectId:project.id,datasetId:dataset.id,displayName:'Delivery'}),attempt=processing.createAttempt({taskId:task.id,providerId:provider.id});
+  const provider=processing.upsertProvider({type:'nodeodm',displayName:'Fixture',endpoint:'http://provider.test:3000',enabled:true}),task=processing.createTask({projectId:project.id,datasetId:dataset.id,displayName:'Delivery'}),attempt=processing.createAttempt({taskId:task.id,providerId:provider.id,...(attemptOptions?{options:attemptOptions}:{})});
   const submit=processing.claimJob('submit-owner'),init=processing.beginAttemptInitialization(submit.id,'submit-owner',{freshTaskMissing:true});
   assert.equal(processing.acknowledgeAttemptInitialization(submit.id,'submit-owner',init.generation,attempt.providerTaskId),true);
   assert.equal(processing.setSubmissionStateForJob(submit.id,'submit-owner','committed',1),true);
@@ -137,4 +137,16 @@ test('the result transfer timer is retryable while an explicit caller abort is n
   }}))});
   const keepAlive=setTimeout(()=>{},1000);
   try{const response=await bodyProvider.downloadAll('existing-task');await assert.rejects(response.arrayBuffer(),{code:'provider_result_transfer_unavailable'});}finally{clearTimeout(keepAlive);}
+});
+
+test('a 2D-only result ingests its maps with no mesh, EPT or tiles, and a 3D task still needs them',linux,async t=>{
+  const maps=()=>makeZip([{path:'odm_orthophoto/odm_orthophoto.tif',data:'ortho'},{path:'odm_dem/dsm.tif',data:'dsm'},{path:'odm_dem/dtm.tif',data:'dtm'}]);
+  const f=fixture(t,{'skip-3dmodel':true,'pc-ept':false,gltf:false,'3d-tiles':false});fetching(t,async()=>new Response(maps(),{headers:{'content-type':'application/zip'}}));
+  f.due();await processOne(f.deps,'maps-worker');assert.equal(f.job().status,'complete');
+  const attempt=f.processing.getAttempt(f.attempt.id);assert.equal(attempt.status,'ready_for_review');
+  assert.equal(f.db.prepare('SELECT count(*) n FROM derivative_jobs').get().n,0,'no 3D derivatives are generated');
+  const kinds=f.db.prepare('SELECT kind FROM model_assets a JOIN model_versions v ON v.id=a.version_id WHERE v.provider_version_id=? ORDER BY kind').all(attempt.id).map(row=>row.kind);
+  assert.deepEqual(kinds,['dsm','dtm','ortho']);
+  const threeD=fixture(t);threeD.due();await processOne(threeD.deps,'maps-worker');
+  assert.equal(threeD.processing.getAttempt(threeD.attempt.id).status,'failed');assert.equal(threeD.job().error_code,'missing_required_output');
 });

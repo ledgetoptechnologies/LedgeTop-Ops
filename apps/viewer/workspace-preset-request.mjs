@@ -1,3 +1,8 @@
+// Your presets first, then the NodeODX built-ins in their own group, so the two never read as one list.
+export function presetOptionGroups(presets,escape){
+  const group=(label,items)=>items.length?`<optgroup label="${label}">${items.map(preset=>`<option value="${escape(preset.id)}">${escape(preset.displayName)}</option>`).join('')}</optgroup>`:'';
+  return group('Your presets',presets.filter(preset=>!preset.builtIn))+group('Built-in (NodeODX)',presets.filter(preset=>preset.builtIn));
+}
 // The API remains authoritative; this builder prevents accidental preset edits
 // when the user meant to save a separate copy of a task draft.
 export function presetSaveRequest({provider,selectedPreset,overrides={},name='',update=false}) {

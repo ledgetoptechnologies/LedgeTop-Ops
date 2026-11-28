@@ -13,6 +13,7 @@ const {sanitizeLogMessage}=require('./processingSecurity');
 const {readOdmTaskMetadata}=require('./odmTaskMetadata');
 const {processingCameraPhotoLinks,readShotsDocument}=require('./cameraPhotos');
 const {lodDerivativeSpecs}=require('./lodDerivativePolicy');
+const {skips3dModel}=require('./providerSelection.mjs');
 const {buildMeshRecoveryManifest}=require('./retainedManifest');
 const {canonicalDerivativeInput}=require('./derivativeInputSnapshot');
 const {verifyRecoveredIngestSources}=require('./processingIngestRecovery');
@@ -182,8 +183,11 @@ async function processIngest(job,{processing,repository,storage,config,providerC
   // Ordinary historical jobs retain their existing unreceipted-directory
   // behavior; an audited recovery can never enter that compatibility path.
   const found=discoverOutputs(destination);if(!found.some((asset)=>['glb','obj','pointCloud','ortho','ept'].includes(asset.kind)))throw Object.assign(new Error('provider archive has no supported outputs'),{code:'missing_required_output'});
-  if(!found.some((asset)=>asset.kind==='ept'))throw Object.assign(new Error('provider did not generate required EPT output'),{code:'missing_required_output'});
-  const meshManifest=await verifyProviderMeshClosure(destination,found,{signal});
+  // A 2D-only task needs its maps; a 3D task needs EPT and a textured mesh.
+  const twoD=skips3dModel(attempt.options);
+  if(twoD&&!found.some((asset)=>['ortho','dsm','dtm'].includes(asset.kind)))throw Object.assign(new Error('provider did not generate an orthophoto or elevation model'),{code:'missing_required_output'});
+  if(!twoD&&!found.some((asset)=>asset.kind==='ept'))throw Object.assign(new Error('provider did not generate required EPT output'),{code:'missing_required_output'});
+  const meshManifest=twoD?null:await verifyProviderMeshClosure(destination,found,{signal});
   // Camera positions are an optional companion: register shots.geojson only
   // when it is a readable camera collection, and link its photos to the exact
   // indexed files of the attempt's own dataset.
@@ -194,14 +198,14 @@ async function processIngest(job,{processing,repository,storage,config,providerC
   const nativeTiles=found.find((asset)=>asset.kind==='nativeTiles'),candidateAssets=found.filter((asset)=>asset.kind!=='nativeTiles');
   const assets=[];for(const asset of candidateAssets){let integrity;if(asset.kind==='ept'){const tree=await hashTree(path.dirname(asset.absolutePath),{signal}),header=tree.files.find(file=>file.relativePath===path.basename(asset.absolutePath));if(!header)throw Object.assign(new Error('EPT header missing from verified tree'),{code:'invalid_asset_tree'});integrity={sha256:header.sha256,manifestSha256:tree.manifestSha256,manifestFiles:tree.files};}else integrity=await hashFileChunks(asset.absolutePath,{signal});assets.push({...asset,rootKey:'models',relativePath:`${relative}/${asset.relativePath}`,storageMode:'managed',published:false,sourceAttemptId:attempt.id,...integrity});}
   const derivatives=[];
-  derivatives.push(...lodDerivativeSpecs([
+  if(!twoD)derivatives.push(...lodDerivativeSpecs([
     ...assets,
     ...(nativeTiles?[{...nativeTiles,rootKey:'models',relativePath:`${relative}/${nativeTiles.relativePath}`}]:[]),
   ],{
     meshDerivativesEnabled:config.meshDerivativesEnabled,
     required:true,
   }));
-  const obj=found.find((asset)=>asset.kind==='obj'),meshDirectory=path.posix.dirname(obj.relativePath),meshFiles=meshManifest.files.map((file)=>({
+  const obj=found.find((asset)=>asset.kind==='obj'),meshDirectory=obj&&path.posix.dirname(obj.relativePath),meshFiles=(meshManifest?.files||[]).map((file)=>({
     role:file.role,
     rootKey:'models',
     relativePath:path.posix.join(relative,meshDirectory,file.relativePath),

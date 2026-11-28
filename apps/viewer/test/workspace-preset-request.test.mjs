@@ -15,3 +15,9 @@ test('missing, built-in and incompatible presets cannot be updated implicitly',(
   for(const selectedPreset of [undefined,{...preset,builtIn:true},{...preset,capabilityFingerprint:'old'}])assert.throws(()=>presetSaveRequest({provider,selectedPreset,update:true}));
   assert.throws(()=>presetSaveRequest({provider,name:''}));assert.throws(()=>presetSaveRequest({name:'Preset'}));
 });
+test('preset pickers list your presets first and NodeODX built-ins in their own group',async()=>{
+  const {presetOptionGroups}=await import('../workspace-preset-request.mjs');
+  const html=presetOptionGroups([{id:'standard',displayName:'Standard',builtIn:true},{id:'mine',displayName:'High-res 3D <x>',builtIn:false}],value=>String(value).replace(/</g,'&lt;'));
+  assert.match(html,/^<optgroup label="Your presets"><option value="mine">High-res 3D &lt;x>.*<\/optgroup><optgroup label="Built-in \(NodeODX\)"><option value="standard">Standard<\/option><\/optgroup>$/);
+  assert.equal(presetOptionGroups([{id:'standard',displayName:'Standard',builtIn:true}],String),'<optgroup label="Built-in (NodeODX)"><option value="standard">Standard</option></optgroup>');
+});

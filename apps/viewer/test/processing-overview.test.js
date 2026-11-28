@@ -43,7 +43,7 @@ test('overview counts only current attempts and drops resolved failures after re
   assert.equal(f.processing.getAttempt(original.attempt.id).status, 'failed');
 });
 
-test('retry rejects legacy ortho-only attempts without changing immutable snapshots or queue counts', async t => {
+test('retry runs legacy ortho-only attempts as 2D-only without changing their snapshots', async t => {
   const f = fixture(t);
   const token = 'retry-legacy-output-token-000000000000';
   f.processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:retry',
@@ -65,20 +65,17 @@ test('retry rejects legacy ortho-only attempts without changing immutable snapsh
     f.processing.transitionAttempt(legacy.id, scenario.status, { errorCode: 'missing_required_output' });
     f.db.prepare("UPDATE processing_jobs SET status='failed' WHERE attempt_id=?").run(legacy.id);
     const attemptsBefore = f.db.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE task_id=?').get(original.task.id).n;
-    const jobsBefore = f.db.prepare('SELECT COUNT(*) n FROM processing_jobs j JOIN processing_attempts a ON a.id=j.attempt_id WHERE a.task_id=?').get(original.task.id).n;
 
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/attempts/${legacy.id}/retry`, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
         'idempotency-key': scenario.key }, body: '{}',
     });
-    assert.equal(response.status, 409);
-    const payload = await response.json();
-    assert.equal(payload.code, 'viewer_3d_outputs_required');
-    assert.match(payload.error, new RegExp(`turn off ${scenario.invalidOption}`));
+    assert.equal(response.status, 202);
+    const { attempt } = await response.json();
+    assert.deepEqual(attempt.options, { [scenario.invalidOption]: true, 'pc-ept': false, gltf: false, '3d-tiles': false });
     assert.equal(f.processing.getAttempt(legacy.id).status, scenario.status);
     assert.deepEqual(f.processing.getAttempt(legacy.id).options, options);
-    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE task_id=?').get(original.task.id).n, attemptsBefore);
-    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM processing_jobs j JOIN processing_attempts a ON a.id=j.attempt_id WHERE a.task_id=?').get(original.task.id).n, jobsBefore);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE task_id=?').get(original.task.id).n, attemptsBefore + 1);
   }
 });
 
