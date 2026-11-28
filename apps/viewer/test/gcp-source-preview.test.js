@@ -21,6 +21,104 @@ const csv = (cs = 'Local grid', count = 7) => 'Name,Code,Easting,Northing,Elevat
 const GENERIC = 'point_id,label,latitude,longitude,elevation_m,role\np,p,44,-89,250,checkpoint\n';
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
+test('malformed stored UTF8 refuses preview, discovery and import before issuing tokens or mutating GCPs', async (t) => {
+  const text = csv('Grid (m) height (m)'), index = text.indexOf('nail');
+  const entries = [Buffer.from([0x80]), Buffer.from([0x81]), Buffer.from([0xc0, 0xaf]), Buffer.from([0xe2, 0x82])]
+    .map((invalid, i) => [`bad${i}`, `bad${i}.csv`, Buffer.concat([Buffer.from(text.slice(0, index)), invalid, Buffer.from(text.slice(index + 1))])]);
+  assert.notEqual(sha(entries[0][2]), sha(entries[1][2]));
+  assert.equal(entries[0][2].toString('utf8'), entries[1][2].toString('utf8'), 'distinct raw sources collide under lossy decoding');
+  const c = await fixture(t, entries), before = c.counts(), results = [];
+  const discovery = await fetch(`${c.base}/api/v1/datasets/${c.dataset.id}/gcp-sources`, { headers: { authorization: `Bearer ${c.tokens.read}` } });
+  assert.equal(discovery.status, 200);
+  const sources = (await discovery.json()).sources;
+  for (const [fileId] of entries) {
+    for (const response of [await c.preview({ fileId }), await c.importSource({ fileId })])
+      results.push({ status: response.status, body: await response.json() });
+  }
+  for (const { status, body } of results) {
+    assert.equal(status, 400);
+    assert.equal(body.code, 'invalid_gcp_input');
+    assert.equal(body.error, 'GCP coordinates or units are invalid or ambiguous.');
+    assert.equal(Object.hasOwn(body, 'confirmationToken'), false);
+    assert.equal(Object.hasOwn(body, 'sourceSha256'), false);
+  }
+  for (const source of sources) {
+    assert.equal(source.importable, false); assert.equal(source.errorCode, 'invalid_gcp_input');
+  }
+  const after = c.counts(); delete before.admin_idempotency; delete after.admin_idempotency;
+  assert.deepEqual(after, before, 'rejected imports create no GCPs, provenance or audit writes');
+});
+
+test('unitless Emlid point overflow wins over missing units in parser, preview, discovery and import', async (t) => {
+  const content = csv('Local grid', 5001), c = await fixture(t, [['source', 'points.csv', content]]), before = c.counts();
+  let parserError;
+  try { parseGcpInterchange({ format: FORMAT, content }); } catch (error) { parserError = error; }
+  const preview = await c.preview({ fileId: 'source' }), p = await preview.json();
+  const imported = await c.importSource({ fileId: 'source' }), i = await imported.json();
+  const discovery = await fetch(`${c.base}/api/v1/datasets/${c.dataset.id}/gcp-sources`, { headers: { authorization: `Bearer ${c.tokens.read}` } });
+  assert.equal(discovery.status, 200);
+  const sources = (await discovery.json()).sources;
+  assert.equal(parserError?.code, 'gcp_input_too_large');
+  assert.equal(parserError.message, 'GCP input exceeds 5000 points');
+  for (const [response, body] of [[preview, p], [imported, i]]) {
+    assert.equal(response.status, 400); assert.equal(body.code, 'gcp_input_too_large');
+    assert.equal(Object.hasOwn(body, 'confirmationToken'), false);
+  }
+  assert.equal(sources[0].importable, false); assert.equal(sources[0].errorCode, 'gcp_input_too_large');
+  const after = c.counts(); delete before.admin_idempotency; delete after.admin_idempotency;
+  assert.deepEqual(after, before);
+});
+
+test('lossless Unicode including encoded replacement characters and BOM retains raw stored source identity', async (t) => {
+  const entries = [];
+  for (const bom of ['', '\uFEFF']) for (const format of ['emlid', 'generic']) {
+    const text = format === 'emlid' ? csv('Grid (m) height (m)', 1).replace('nail', 'café 測量 🛰 \uFFFD') : GENERIC.replace('p,p,', 'p,café 測量 🛰 \uFFFD,');
+    const fileId = `${format}-${bom ? 'bom' : 'plain'}`;
+    entries.push([fileId, `${fileId}.csv`, Buffer.from(bom + text, 'utf8')]);
+  }
+  const c = await fixture(t, entries);
+  const discovery = await fetch(`${c.base}/api/v1/datasets/${c.dataset.id}/gcp-sources`, { headers: { authorization: `Bearer ${c.tokens.read}` } });
+  assert.equal(discovery.status, 200);
+  for (const source of (await discovery.json()).sources) assert.equal(source.importable, true);
+  for (const [fileId, , bytes] of entries) {
+    const response = await c.preview({ fileId }); assert.equal(response.status, 200);
+    const p = await response.json(); assert.equal(p.sourceSha256, sha(bytes));
+    assert.equal(fileId.startsWith('emlid') ? p.sample[0].description : p.sample[0].label, 'café 測量 🛰 \uFFFD');
+    const imported = await c.importSource({ fileId, confirmationToken: p.confirmationToken });
+    assert.equal(imported.status, 201);
+    assert.equal((await imported.json()).set.sourceSha256, sha(bytes));
+  }
+});
+
+test('exactly 5000 Emlid points still require units and import when explicitly confirmed', async (t) => {
+  const content = csv('Local grid', 5000), declarations = { linearUnit: 'm' };
+  assert.throws(() => parseGcpInterchange({ format: FORMAT, content }), (error) => error.code === 'gcp_units_required');
+  assert.equal(parseGcpInterchange({ format: FORMAT, content, declarations }).points.length, 5000);
+  const c = await fixture(t, [['source', 'points.csv', content]]);
+  const bare = await c.preview({ fileId: 'source' });
+  assert.equal(bare.status, 400); assert.equal((await bare.json()).code, 'gcp_units_required');
+  const response = await c.preview({ fileId: 'source', declarations }); assert.equal(response.status, 200);
+  const p = await response.json(); assert.equal(p.pointCount, 5000);
+  const imported = await c.importSource({ fileId: 'source', declarations, confirmationToken: p.confirmationToken });
+  assert.equal(imported.status, 201); assert.equal((await imported.json()).points.length, 5000);
+  assert.equal(c.counts().gcp_points, 5000);
+});
+
+test('manual preview token matches the fixed accepted pre-feature legacy vector', async (t) => {
+  // Captured from a1a91f904257b3a2262f3ce184f1bd143a33df6f, not the current encoder.
+  const content = 'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name\nP0,GCP,1000,2000,820,nail,-89.5,44.5,706.6,Local grid\n';
+  const expected = 'cfe8f482e6b4e9c8c3bec82209b5e6bcd195ab4d1f52fe1e070c0d5e235326fb';
+  const declarations = { linearUnit: 'm' }, parsed = parseGcpInterchange({ format: FORMAT, content, declarations });
+  assert.equal(parsed.sourceSha256, 'f11244c6fc0c9a007ed58ff65ee5e19d72a50f7c29131c76f72385da0aac2a63');
+  assert.equal(confirmationToken(parsed), expected);
+  const c = await fixture(t, [['source', 'points.csv', content]]);
+  const response = await c.post('import-preview', { format: FORMAT, content, declarations });
+  assert.equal(response.status, 200); assert.equal((await response.json()).confirmationToken, expected);
+  const imported = await c.post('import', { displayName: 'Legacy vector', format: FORMAT, content, declarations,
+    confirmationToken: expected }, { key: crypto.randomUUID() });
+  assert.equal(imported.status, 201);
+});
+
 async function fixture(t, files = [['source', 'survey/points.csv', csv()]]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gcp-stored-preview-'));
   const database = openDatabase(path.join(root, 'viewer.sqlite'));

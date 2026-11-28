@@ -89,7 +89,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       if (count !== file.byte_size || (await handle.stat()).size !== file.byte_size ||
           crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256)
         throw sourceError({ code: 'gcp_source_changed' });
-      return bytes.toString('utf8');
+      const content = bytes.toString('utf8');
+      if (!Buffer.from(content, 'utf8').equals(bytes)) throw sourceError({ code: 'invalid_gcp_input' });
+      return content;
     } catch (caught) { throw sourceError(caught); }
     finally {
       if (handle) {

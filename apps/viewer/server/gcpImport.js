@@ -81,6 +81,7 @@ function parseEmlid(source, declarations = {}) {
     if (cells.length !== headers.length) throw invalid(`Emlid CSV row ${index + 2} has the wrong number of columns`);
     return Object.fromEntries(headers.map((header, column) => [header, cells[column]]));
   });
+  if (records.length > MAX_POINTS) throw invalid(`GCP input exceeds ${MAX_POINTS} points`, 'gcp_input_too_large');
   const coordinateSystems = new Set(records.map((record) => text(record['cs name'], 300, 'CS name', { required: true })));
   if (coordinateSystems.size !== 1) throw invalid('Emlid CSV rows must use one consistent CS name');
   const coordinateSystem = [...coordinateSystems][0];
