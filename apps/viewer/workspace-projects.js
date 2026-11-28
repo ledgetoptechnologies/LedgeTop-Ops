@@ -1560,7 +1560,44 @@ function positionGcpMarker(taskId){const workspace=gcpWorkspace(taskId),marker=c
 function setGcpDraft(taskId,pixelX,pixelY){const workspace=gcpWorkspace(taskId);workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.draftPixel=Number.isFinite(pixelX)&&Number.isFinite(pixelY)?{pixelX,pixelY}:null;positionGcpMarker(taskId)}
 function markGcpImage(event){if(!can('viewer.gcp.write'))return;const image=event.currentTarget,rect=image.getBoundingClientRect();if(!rect.width||!rect.height||!image.naturalWidth||!image.naturalHeight)return;const pixelX=Math.max(0,Math.min(image.naturalWidth-0.001,(event.clientX-rect.left)*image.naturalWidth/rect.width)),pixelY=Math.max(0,Math.min(image.naturalHeight-0.001,(event.clientY-rect.top)*image.naturalHeight/rect.height)),form=content.querySelector(`.gcp-mark-form[data-task-id="${CSS.escape(image.dataset.taskId)}"]`);if(!form)return;form.elements.pixelX.value=pixelX.toFixed(2);form.elements.pixelY.value=pixelY.toFixed(2);setGcpDraft(image.dataset.taskId,pixelX,pixelY)}
 async function saveGcpMark(event){event.preventDefault();const form=event.currentTarget,taskId=form.dataset.taskId,workspace=gcpWorkspace(taskId),pixelX=Number(form.elements.pixelX.value),pixelY=Number(form.elements.pixelY.value),imageFileId=form.elements.imageFileId.value,existing=state.taskDetails[taskId]?.gcp?.correspondences?.find(item=>item.id===workspace.editingId)||state.taskDetails[taskId]?.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);if(!workspace.pointId||!Number.isFinite(pixelX)||!Number.isFinite(pixelY))return toast('Select a control point and valid image coordinates',true);if(state.busy)return;state.busy=true;try{const result=await navigationWork.trackGcpSave(()=>existing?api(`/api/v1/gcp-correspondences/${encodeURIComponent(existing.id)}`,{method:'PATCH',body:{pixelX,pixelY}}):api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`,{method:'POST',body:{pointId:workspace.pointId,imageFileId,pixelX,pixelY}}));workspace.editingId=result.correspondence.id;workspace.draftPixel={pixelX:result.correspondence.pixelX,pixelY:result.correspondence.pixelY};const acknowledgedMarks=state.taskDetails[taskId]?.gcp?.correspondences;if(Array.isArray(acknowledgedMarks)){const index=acknowledgedMarks.findIndex(mark=>mark.id===result.correspondence.id);if(index<0)acknowledgedMarks.push(result.correspondence);else acknowledgedMarks[index]=result.correspondence;}toast(existing?'GCP image mark updated':'GCP image mark saved');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}finally{state.busy=false}}
-async function editGcpMark(taskId,id){const detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId),mark=detail?.gcp?.correspondences?.find(item=>item.id===id);if(!mark)return;let located=null;for(const set of detail.gcp.sets||[]){let points=workspace.pointCache[set.id];if(!points){try{points=(await api(`/api/v1/gcp-sets/${encodeURIComponent(set.id)}`)).points||[];workspace.pointCache[set.id]=points}catch{continue}}if(points.some(point=>point.id===mark.pointId)){located=set.id;break}}if(!located)return toast('The marked control point is no longer available',true);workspace.setId=located;workspace.pointId=mark.pointId;try{await refreshGcpWorkspace(taskId,false);await openGcpImage(taskId,mark.imageFileId,id)}catch(error){toast(error.message,true)}}
+async function editGcpMark(taskId,id){
+  const liveGcp=()=>state.taskDetails[taskId]?.gcp;
+  const findMark=()=>liveGcp()?.correspondences?.find(item=>item.id===id);
+  const mark=findMark(),context=storedGcpContext();
+  if(!mark||context?.task.id!==taskId)return;
+  const {pointId:targetPoint,imageFileId}=mark,workspace=gcpWorkspace(taskId),entry=storedGcpEntry,scope=storedGcpReceiptScope(),token=state.token;
+  const {setId,pointId,selectionGeneration,draftPixel,activeImage,editingId}=workspace;
+  const current=()=>{
+    const live=storedGcpContext(),correspondence=findMark();
+    return storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&state.token===token&&can('viewer.gcp.write')&&live?.task.id===taskId&&live.task.projectId===context.task.projectId&&live.dataset.id===context.dataset.id&&state.gcpWorkspaces[taskId]===workspace&&correspondence?.pointId===targetPoint&&correspondence.imageFileId===imageFileId;
+  };
+  const original=()=>current()&&workspace.selectionGeneration===selectionGeneration&&workspace.setId===setId&&workspace.pointId===pointId&&workspace.draftPixel===draftPixel&&workspace.activeImage===activeImage&&workspace.editingId===editingId;
+  if(!original()||!await permitGcpSelection(taskId)||!original())return;
+
+  // Saved correspondences are task-wide; locate their point in the live sets.
+  const hasSet=id=>liveGcp()?.sets?.some(set=>set.id===id);
+  let located=null;
+  for(const set of liveGcp().sets||[]){
+    if(!hasSet(set.id))continue;
+    let points=workspace.pointCache[set.id];
+    if(!points){
+      try{points=(await api(`/api/v1/gcp-sets/${encodeURIComponent(set.id)}`)).points||[];}
+      catch{if(!original())return;continue;}
+      if(!original())return;
+      if(!hasSet(set.id))continue;
+      workspace.pointCache[set.id]=points;
+    }
+    if(points.some(point=>point.id===targetPoint)){located=set.id;break;}
+  }
+  if(!located)return toast('The marked control point is no longer available',true);
+  releaseGcpImage(workspace);workspace.setId=located;workspace.pointId=targetPoint;
+  const generation=workspace.selectionGeneration;
+  const selected=()=>current()&&workspace.selectionGeneration===generation&&workspace.setId===located&&workspace.pointId===targetPoint&&hasSet(located);
+  try{
+    const read=await refreshGcpWorkspace(taskId,false);
+    if(read?.status==='applied'&&selected())await openGcpImage(taskId,imageFileId,id);
+  }catch(error){if(selected())toast(error.message,true);}
+}
 async function changeGcpRole(taskId,pointId,role){if(state.busy){render();return}state.busy=true;try{await api(`/api/v1/gcp-points/${encodeURIComponent(pointId)}`,{method:'PATCH',body:{role}});toast(role==='checkpoint'?'Checkpoint: kept out of processing and used to check accuracy':'Control point: used in processing');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true);render()}finally{state.busy=false}}
 async function deleteGcpMark(taskId,id){if(!await dialogs.confirm('Delete this saved image correspondence?',{title:'Delete image mark',submitLabel:'Delete mark',destructive:true}))return;if(state.busy)return;state.busy=true;try{await api(`/api/v1/gcp-correspondences/${encodeURIComponent(id)}`,{method:'DELETE'});const workspace=gcpWorkspace(taskId);if(workspace.editingId===id){workspace.editingId=null;workspace.draftPixel=null}toast('GCP image mark deleted');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}finally{state.busy=false}}
 function newProjectModal(){openModal('Create project',`<form id="project-form" class="manage-form">${field('Project name','displayName','required maxlength="240"')}${field('Description','description','maxlength="1000"')}<button class="primary-button">Create project</button></form>`);modalContent.querySelector('#project-form').onsubmit=event=>{event.preventDefault();modal.close();mutate('/api/v1/projects',{method:'POST',body:values(event.currentTarget)},'Project created')}}
