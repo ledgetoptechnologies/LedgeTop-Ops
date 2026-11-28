@@ -95,7 +95,7 @@ class GcpRepository {
   importSet(input) { return this.importSetResult(input).set; }
 
   importSetResult({ datasetId, displayName, sourceFormat, sourceFileId = null, sourceFilename = null, sourceSha256, sourceContent, crs, elevationUnits, provenance, points, createdBy },
-    { allowArchivedSourceReuse = false, auditImport } = {}) {
+    { allowArchivedSourceReuse = false, auditImport, observedSourceLocation } = {}) {
     provenance ||= { adapter: sourceFormat, coordinateSystem: crs, verticalDatum: 'unspecified', linearUnit: elevationUnits };
     const sourceByteSize=Buffer.byteLength(String(sourceContent||''),'utf8');
     if(!sourceContent||sourceByteSize>2*1024*1024)throw Object.assign(new Error('GCP source content is invalid'),{code:'invalid_gcp_input'});
@@ -107,6 +107,8 @@ class GcpRepository {
       if (sourceFileId) {
         const source = this.database.prepare('SELECT id,relative_path,sha256,byte_size FROM dataset_files WHERE id=? AND dataset_id=?').get(sourceFileId, datasetId);
         if (!source || source.sha256 !== sourceSha256 || source.byte_size !== sourceByteSize ||
+            (observedSourceLocation && (dataset.root_key !== observedSourceLocation.rootKey ||
+              dataset.relative_path !== observedSourceLocation.datasetRelativePath || source.relative_path !== observedSourceLocation.fileRelativePath)) ||
             (sourceFilename && pathBasename(source.relative_path).toLocaleLowerCase('en-US') !== pathBasename(sourceFilename).toLocaleLowerCase('en-US')))
           throw Object.assign(new Error('GCP source file does not match this dataset and input'), { code: 'invalid_source_file' });
       }

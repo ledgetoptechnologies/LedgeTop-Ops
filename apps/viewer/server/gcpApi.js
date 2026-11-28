@@ -154,6 +154,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       const { set, reused } = gcp.importSetResult({ datasetId: req.params.datasetId, displayName, sourceFormat: format, sourceFileId: file.id, sourceFilename: path.posix.basename(file.relative_path),
         sourceSha256: parsed.sourceSha256, sourceContent: content, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance,
         points: parsed.points, createdBy: req.actorId }, { allowArchivedSourceReuse: true,
+        observedSourceLocation: { rootKey: file.root_key, datasetRelativePath: file.dataset_relative_path, fileRelativePath: file.relative_path },
         auditImport: (set) => repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
           details: { datasetId: set.datasetId, sourceFormat: format, pointCount: set.pointCount, sourceFileId: file.id } }) });
       return res.status(reused ? 200 : 201).json({ set, points: set.points });

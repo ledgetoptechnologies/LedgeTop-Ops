@@ -49,7 +49,7 @@ async function fixture(t) {
   return { root, filename, database, processing, repository, gcp, project, dataset, input, post, auto, manual, counts };
 }
 
-function readBarrier(t, count) {
+function readBarrier(t, count, { requests = () => [], timeoutMs = 5000 } = {}) {
   const open = fs.promises.open.bind(fs.promises);
   let arrived = 0, release, ready;
   const blocked = new Promise((resolve) => { release = resolve; });
@@ -65,33 +65,73 @@ function readBarrier(t, count) {
     };
   });
   t.after(release);
-  return { reached, release };
+  return {
+    release,
+    get reached() {
+      let timer;
+      return Promise.race([
+        reached,
+        ...requests().map((request) => request.then(
+          (response) => { throw new Error(`request completed before read barrier: HTTP ${response.status} (${arrived}/${count} reads)`); },
+          (error) => { throw new Error(`request failed before read barrier: ${error.message}`); })),
+        new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`read barrier timed out: ${arrived}/${count} reads after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
+    },
+  };
+}
+
+for (const earlyResponse of [false, true]) {
+  test(`read barrier reports ${earlyResponse ? 'premature HTTP 400' : 'local readiness timeout'} and releases blocked reads on failure`, async (t) => {
+    const c = await fixture(t);
+    let pending, early, watchdog;
+    const gate = readBarrier(t, 2, { requests: () => early ? [pending, early] : [pending], timeoutMs: 100 });
+    try {
+      pending = c.auto();
+      if (earlyResponse) early = c.post('import-source', { fileId: 'source', unexpected: true });
+      const outcome = await Promise.race([
+        gate.reached.then(() => 'unexpected readiness', (error) => error.message),
+        new Promise((resolve) => { watchdog = setTimeout(() => resolve('outer watchdog expired'), 1000); }),
+      ]);
+      assert.match(outcome, earlyResponse ? /request completed before read barrier.*400/ : /read barrier timed out.*1\/2/);
+    } finally {
+      clearTimeout(watchdog);
+      gate.release();
+      if (pending) assert.equal((await pending).status, 201);
+      if (early) assert.equal((await early).status, 400);
+    }
+  });
 }
 
 test('overlapping automatic imports synchronize at actual source reads and create one audited bundle', async (t) => {
-  const c = await fixture(t), gate = readBarrier(t, 2);
+  const c = await fixture(t), gate = readBarrier(t, 2, { requests: () => [first, second] });
   const first = c.auto(), second = c.auto();
-  await gate.reached; gate.release();
-  const responses = await Promise.all([first, second]);
-  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 201]);
-  const bodies = await Promise.all(responses.map((r) => r.json()));
-  assert.equal(bodies[0].set.id, bodies[1].set.id);
-  assert.deepEqual(Object.keys(bodies[0]).sort(), ['points', 'set']);
-  assert.deepEqual(c.counts(), { gcp_sets: 1, gcp_import_provenance: 1, gcp_points: 1, audit_events: 1 });
+  try {
+    await gate.reached; gate.release();
+    const responses = await Promise.all([first, second]);
+    assert.deepEqual(responses.map((r) => r.status).sort(), [200, 201]);
+    const bodies = await Promise.all(responses.map((r) => r.json()));
+    assert.equal(bodies[0].set.id, bodies[1].set.id);
+    assert.deepEqual(Object.keys(bodies[0]).sort(), ['points', 'set']);
+    assert.deepEqual(c.counts(), { gcp_sets: 1, gcp_import_provenance: 1, gcp_points: 1, audit_events: 1 });
+  } finally { gate.release(); await Promise.allSettled([first, second]); }
 });
 
 for (const explicit of [true, false]) {
   test(`manual ${explicit ? 'explicit' : 'inferred'} source wins while automatic source read is blocked`, async (t) => {
-    const c = await fixture(t), gate = readBarrier(t, 1), automatic = c.auto();
-    await gate.reached;
-    const manual = await c.manual(explicit);
-    assert.equal(manual.status, 201);
-    const created = await manual.json();
-    gate.release();
-    const reused = await automatic;
-    assert.equal(reused.status, 200);
-    assert.equal((await reused.json()).set.id, created.set.id);
-    assert.deepEqual(c.counts(), { gcp_sets: 1, gcp_import_provenance: 1, gcp_points: 1, audit_events: 1 });
+    const c = await fixture(t), gate = readBarrier(t, 1, { requests: () => [automatic] }), automatic = c.auto();
+    try {
+      await gate.reached;
+      const manual = await c.manual(explicit);
+      assert.equal(manual.status, 201);
+      const created = await manual.json();
+      gate.release();
+      const reused = await automatic;
+      assert.equal(reused.status, 200);
+      assert.equal((await reused.json()).set.id, created.set.id);
+      assert.deepEqual(c.counts(), { gcp_sets: 1, gcp_import_provenance: 1, gcp_points: 1, audit_events: 1 });
+    } finally { gate.release(); await Promise.allSettled([automatic]); }
   });
 
   test(`automatic source wins with ${explicit ? 'explicit' : 'inferred'} manual request in flight at descriptor close`, async (t) => {
@@ -132,6 +172,37 @@ test('reuse preserves current edited points, labels, roles, marks, display name 
 
 const snapshot = (database) => JSON.stringify(['gcp_sets', 'gcp_import_provenance', 'gcp_points', 'gcp_image_correspondences', 'audit_events']
   .map((table) => database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+
+for (const reuse of [false, true]) {
+  for (const drift of ['file relative path', 'dataset relative path', 'dataset root key']) {
+    test(`automatic ${reuse ? 'reuse' : 'creation'} refuses literal ${drift} drift after reading the old location`, async (t) => {
+      const c = await fixture(t);
+      if (reuse) assert.equal((await c.auto()).status, 201);
+      const before = snapshot(c.database), gate = readBarrier(t, 1, { requests: () => [pending] }), pending = c.auto();
+      try {
+        await gate.reached;
+        const exec = c.database.exec.bind(c.database);
+        let changedInTransaction = false;
+        t.mock.method(c.database, 'exec', (sql) => {
+          const result = exec(sql);
+          if (sql === 'BEGIN IMMEDIATE') {
+            changedInTransaction = true;
+            if (drift === 'file relative path') c.database.prepare("UPDATE dataset_files SET relative_path='nested/../points.csv' WHERE id='source'").run();
+            if (drift === 'dataset relative path') c.database.prepare("UPDATE datasets SET relative_path='flight/.' WHERE id=?").run(c.dataset.id);
+            if (drift === 'dataset root key') c.database.prepare("UPDATE datasets SET root_key='alternate' WHERE id=?").run(c.dataset.id);
+          }
+          return result;
+        });
+        gate.release();
+        const response = await pending;
+        assert.equal(changedInTransaction, true);
+        assert.equal(response.status, 400);
+        assert.deepEqual(await response.json(), { code: 'invalid_source_file', error: 'GCP source file does not match this dataset and input' });
+        assert.equal(snapshot(c.database), before);
+      } finally { gate.release(); await pending; }
+    });
+  }
+}
 
 const incompatible = [
   ['source body', "UPDATE gcp_sets SET source_content='corrupt'"],
@@ -236,20 +307,22 @@ test('a controlled competing SQLite writer is revalidated after BEGIN IMMEDIATE,
 
 for (const drift of ['digest', 'byte size', 'dataset association', 'dataset status']) {
   test(`automatic import revalidates ${drift} changed during actual source read`, async (t) => {
-    const c = await fixture(t), gate = readBarrier(t, 1), pending = c.auto();
-    await gate.reached;
-    if (drift === 'digest') c.database.prepare('UPDATE dataset_files SET sha256=? WHERE id=?').run('b'.repeat(64), 'source');
-    if (drift === 'byte size') c.database.prepare('UPDATE dataset_files SET byte_size=1 WHERE id=?').run('source');
-    if (drift === 'dataset status') c.database.prepare("UPDATE datasets SET status='archived' WHERE id=?").run(c.dataset.id);
-    if (drift === 'dataset association') {
-      const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Other', storageMode: 'managed', rootKey: 'datasets', relativePath: 'other' });
-      c.database.prepare('UPDATE dataset_files SET dataset_id=? WHERE id=?').run(other.id, 'source');
-    }
-    gate.release();
-    const response = await pending;
-    assert.equal(response.status, drift === 'dataset status' ? 409 : 400);
-    assert.equal((await response.json()).code, drift === 'dataset status' ? 'dataset_not_available' : 'invalid_source_file');
-    assert.deepEqual(c.counts(), { gcp_sets: 0, gcp_import_provenance: 0, gcp_points: 0, audit_events: 0 });
+    const c = await fixture(t), gate = readBarrier(t, 1, { requests: () => [pending] }), pending = c.auto();
+    try {
+      await gate.reached;
+      if (drift === 'digest') c.database.prepare('UPDATE dataset_files SET sha256=? WHERE id=?').run('b'.repeat(64), 'source');
+      if (drift === 'byte size') c.database.prepare('UPDATE dataset_files SET byte_size=1 WHERE id=?').run('source');
+      if (drift === 'dataset status') c.database.prepare("UPDATE datasets SET status='archived' WHERE id=?").run(c.dataset.id);
+      if (drift === 'dataset association') {
+        const other = c.processing.createDataset({ projectId: c.project.id, displayName: 'Other', storageMode: 'managed', rootKey: 'datasets', relativePath: 'other' });
+        c.database.prepare('UPDATE dataset_files SET dataset_id=? WHERE id=?').run(other.id, 'source');
+      }
+      gate.release();
+      const response = await pending;
+      assert.equal(response.status, drift === 'dataset status' ? 409 : 400);
+      assert.equal((await response.json()).code, drift === 'dataset status' ? 'dataset_not_available' : 'invalid_source_file');
+      assert.deepEqual(c.counts(), { gcp_sets: 0, gcp_import_provenance: 0, gcp_points: 0, audit_events: 0 });
+    } finally { gate.release(); await Promise.allSettled([pending]); }
   });
 }
 
