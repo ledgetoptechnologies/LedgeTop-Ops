@@ -80,6 +80,111 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 async function readyStoredFixture() { const f = storedFixture(); f.context.hydrateExpandedTask(); await tick(); f.entry = vm.runInContext('storedGcpEntry', f.context); return f; }
 function reviewed(f) { f.entry.sourceId = 'opaque/id'; f.entry.review = { scope: f.context.storedGcpReceiptScope(), body: { fileId: 'opaque/id' }, preview: { confirmationToken: 'token' } }; }
 
+test('Main review5: retired receipt is not published in replacement markup', async () => {
+  const f = await readyStoredFixture(), gate = deferred(); reviewed(f);
+  let writes = 0;
+  f.context.api = async (url, options) => {
+    if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); writes++; return gate.promise; }
+    return url.includes('/gcp-sources') ? { sources: [{ fileId: 'opaque/id', importable: true }], nextCursor: null } : { sets: [] };
+  };
+  const pending = f.context.confirmStoredGcpSource(f.entry); await tick(); const old = f.entry.attempt;
+  const body = old.body, key = old.key;
+  f.context.retireStoredGcpEntry(); f.context.hydrateExpandedTask(); await tick();
+  const replacement = vm.runInContext('storedGcpEntry', f.context); assert.notEqual(replacement, f.entry);
+  await f.context.reviewStoredGcpSource(replacement, 'opaque/id'); await f.context.confirmStoredGcpSource(replacement, true);
+  assert.equal(writes, 1, 'replacement cannot replay or duplicate unresolved write');
+  gate.resolve({ set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a', role: 'checkpoint' }] }); await pending;
+  assert.equal(old.result.set.id, 'A'); assert.equal(old.result.points[0].role, 'checkpoint');
+  assert.equal(old.body, body); assert.equal(old.key, key);
+  assert.equal(vm.runInContext('storedGcpReceipts.size', f.context), 1);
+  for (let paint = 0; paint < 2; paint++) {
+    f.context.paintStoredGcpSources();
+    assert.doesNotMatch(f.region.innerHTML, /Import acknowledged|stored-gcp-read|Retry same import/, 'private receipt cannot become replacement visible state');
+  }
+});
+
+test('Main review5: initial acknowledgement read cannot render over a newer review', async () => {
+  for (const reject of [false, true]) {
+    const f = await readyStoredFixture(), gate = deferred(); reviewed(f); loadMarkerHandlers(f); let reads = 0, renders = 0;
+    f.context.render = () => { renders++; };
+    f.context.api = async (url, options) => {
+      if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); return { set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a' }] }; }
+      if (url.endsWith('/A')) { reads++; return gate.promise; }
+      return { correspondences: [], images: [] };
+    };
+    const pending = f.context.confirmStoredGcpSource(f.entry); await tick(); assert.equal(reads, 1, 'initial marker read must be held');
+    f.entry.rows[0].importable = false; f.entry.rows[0].errorCode = 'gcp_units_required';
+    await f.context.reviewStoredGcpSource(f.entry, 'opaque/id'); f.entry.linearUnit = 'ftUS'; const before = renders;
+    if (reject) gate.reject(Error('old initial failure')); else gate.resolve({ set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a' }] });
+    await pending;
+    assert.equal(renders, before, 'initial read must not destroy newer review focus or FileList via full render');
+  }
+});
+
+test('Main review5: replacement keeps uncertain slot private without admitting another write', async () => {
+  const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let writes = 0;
+  f.context.api = async (url, options) => {
+    if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); writes++; return gate.promise; }
+    return url.includes('/gcp-sources') ? { sources: [{ fileId: 'opaque/id', importable: true }], nextCursor: null } : { sets: [] };
+  };
+  const pending = f.context.confirmStoredGcpSource(f.entry); await tick(); const old = f.entry.attempt;
+  f.context.retireStoredGcpEntry(); f.context.hydrateExpandedTask(); await tick();
+  const replacement = vm.runInContext('storedGcpEntry', f.context);
+  gate.reject(new TypeError('private retired transport error')); await pending;
+  for (let paint = 0; paint < 2; paint++) {
+    await f.context.reviewStoredGcpSource(replacement, 'opaque/id');
+    await f.context.confirmStoredGcpSource(replacement, true); f.context.paintStoredGcpSources();
+    assert.equal(replacement.attempt, old); assert.equal(old.uncertain, true);
+    assert.doesNotMatch(f.region.innerHTML, /private retired transport error|stored-gcp-retry|stored-gcp-read|stored-gcp-confirm/);
+  }
+  assert.equal(writes, 1);
+});
+
+test('Main review5: stale discovery cannot remove acknowledged source verification', async () => {
+  for (const ackFirst of [true, false]) {
+    const f = await readyStoredFixture(), gate = deferred(); reviewed(f); f.context.changeGcpSet = async () => {};
+    f.context.api = async (url, options) => {
+      if (url.endsWith('/import-source')) { (await options.beforeDispatch())(); return { set: { id: 'A', datasetId: 'dataset' }, points: [{ id: 'a' }] }; }
+      if (url.includes('/gcp-sources')) return { sources: [{ fileId: 'opaque/id', importable: true }], nextCursor: null };
+      if (url.endsWith('/gcp-sets')) return gate.promise;
+      throw Error('unexpected route');
+    };
+    const load = f.context.loadStoredGcpSources(f.entry); await tick(); assert.equal(f.entry.loading, true);
+    if (ackFirst) await f.context.confirmStoredGcpSource(f.entry);
+    gate.resolve({ sets: [] }); await load;
+    if (!ackFirst) await f.context.confirmStoredGcpSource(f.entry);
+    assert.equal(f.entry.sets.some(set => set.id === 'A'), true, 'stale pre-import list must not remove acknowledged set');
+    assert.equal(f.entry.rows.find(row => row.fileId === 'opaque/id').importedSetId, 'A');
+    assert.match(f.region.innerHTML, /Select existing set/);
+    f.context.api = async url => url.includes('/gcp-sources') ? { sources: [{ fileId: 'opaque/id', importable: true }], nextCursor: null } : { sets: [] };
+    await f.context.loadStoredGcpSources(f.entry);
+    assert.equal(f.entry.sets.length, 0, 'genuinely newer list may remove an acknowledged set');
+    assert.doesNotMatch(f.region.innerHTML, /Select existing set/);
+  }
+});
+
+test('Main review5: selection revalidates live detail after discard dialog', async () => {
+  for (const mode of ['missing', 'present', 'declined', 'revoked']) {
+    const f = await readyStoredFixture(), gate = deferred(); loadMarkerHandlers(f); const ws = f.context.gcpWorkspace('task');
+    const draft = { pixelX: 1, pixelY: 2 }, image = { id: 'image' };
+    Object.assign(ws, { setId: 'old', pointId: 'p', activeImage: image, draftPixel: draft });
+    const oldDetail = { gcp: { sets: [{ id: 'old', datasetId: 'dataset' }] } }; f.state.taskDetails.task = oldDetail;
+    f.entry.rows = [{ fileId: 'file', importedSetId: 'next' }]; f.entry.sets = [{ id: 'next', datasetId: 'dataset', name: 'stale' }];
+    f.context.dialogs.confirm = async () => gate.promise;
+    const reads = []; f.context.api = async url => { reads.push(url); return url.endsWith('/next') ? { set: { id: 'next', datasetId: 'dataset' }, points: [{ id: 'n' }] } : { correspondences: [], images: [] }; };
+    const pending = f.context.selectStoredGcpSet(f.entry, 'file'); await tick();
+    const current = { id: 'next', datasetId: 'dataset', name: 'new metadata' };
+    const live = { gcp: { sets: [{ id: 'B', datasetId: 'dataset' }, ...(mode === 'present' ? [current] : [])] } }; f.state.taskDetails.task = live;
+    if (mode === 'revoked') f.state.adminSession.permissions = [];
+    gate.resolve(mode !== 'declined'); await pending;
+    assert.equal(oldDetail.gcp.sets.some(set => set.id === 'next'), false, 'must not insert into detached detail object');
+    assert.notEqual(ws.setId, 'B'); assert.equal(reads.some(url => url.endsWith('/B')), false);
+    if (mode === 'declined' || mode === 'revoked') { assert.equal(ws.setId, 'old'); assert.equal(ws.draftPixel, draft); assert.equal(ws.activeImage, image); assert.equal(reads.length, 0); }
+    else { assert.equal(ws.setId, 'next'); assert.ok(live.gcp.sets.some(set => set.id === 'next')); }
+    if (mode === 'present') assert.equal(live.gcp.sets.find(set => set.id === 'next').name, current.name);
+  }
+});
+
 function loadMarkerHandlers(f) {
   vm.runInContext(source.match(/^function releaseGcpImage\(.+$/m)[0], f.context);
   vm.runInContext(source.slice(source.indexOf('async function refreshGcpWorkspace('), source.indexOf('async function refreshGcpCandidates(')), f.context);

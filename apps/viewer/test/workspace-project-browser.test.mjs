@@ -1274,7 +1274,48 @@ test('GCP stored sources native DOM: invalid cursor Retry retains page and Resta
   assert.equal(new URL((await client.evaluate('window.__cursor.requests'))[3],'https://test').searchParams.has('cursor'),false);
 }));
 
-for (const kind of ['recovery', 'image']) for (const reject of [false, true]) {
+test('GCP stored sources native DOM: retired receipt stays private in replacement entry on later paints', {timeout:120000}, async t => withTreeBrowser(t, {name:'gcp-native-private-receipt'}, async ({client,origin}) => {
+  t.diagnostic('Isolated Chromium rendered-DOM test using shipped handlers, not compiled-app acceptance.');
+  const source=readFileSync(path.join(root,'workspace-projects.js'),'utf8');
+  const shipped=[source.match(/^const esc=.+$/m)[0],source.match(/^const button=.+$/m)[0],source.match(/^function gcpWorkspace\(.+$/m)[0],source.slice(source.indexOf('// Stored GCP sources:'),source.indexOf('// End stored GCP sources'))].join('\n');
+  await client.command('Page.navigate',{url:`${origin}/worker-native-dom-harness`});
+  await waitFor(client,`location.pathname==='/worker-native-dom-harness'&&document.readyState==='complete'`,'receipt harness missing');
+  await client.evaluate(`(()=>{
+    document.body.innerHTML='<main><section data-stored-gcp-sources></section></main>';
+    const content=document.querySelector('main'),workspaceAuthorizationClearing=false,DEFAULT_GCP_SEARCH_MODE='radius',DEFAULT_GCP_RADIUS_M=15.24;
+    const state={section:'dashboard',taskPage:'gcp',selectedProjectId:'project',expandedTaskId:'task',token:'synthetic',adminSession:{id:'session',subject:'synthetic'},projects:[{id:'project',status:'active'}],tasks:[{id:'task',projectId:'project',datasetId:'dataset',status:'draft'}],datasets:[{id:'dataset',projectId:'project',status:'finalized'}],taskDetails:{task:{gcp:{sets:[]}}},gcpWorkspaces:{}};
+    const can=()=>true;let release,writes=0,settled=false,old;
+    const held=new Promise(resolve=>{release=resolve;});
+    const api=async(url,options={})=>{
+      if(url.endsWith('/import-source')){(await options.beforeDispatch())();writes++;return held;}
+      if(url.endsWith('/import-source-preview'))return {fileId:'source',confirmationToken:'token',sample:[]};
+      return url.includes('/gcp-sources')?{sources:[{fileId:'source',name:'Survey',importable:true}],nextCursor:null}:{sets:[]};
+    };
+    ${shipped}
+    const realConfirm=confirmStoredGcpSource;confirmStoredGcpSource=(...args)=>realConfirm(...args).finally(()=>{settled=true;});
+    syncStoredGcpEntry();
+    window.__receipt={get writes(){return writes;},get settled(){return settled;},replace:()=>{old=storedGcpEntry.attempt;retireStoredGcpEntry();syncStoredGcpEntry();},release:()=>release({set:{id:'private-ack',datasetId:'dataset'},points:[{id:'p',role:'checkpoint'}]}),paint:()=>paintStoredGcpSources(),get archived(){return storedGcpReceipts.get(old.key)===old&&old.result.points[0].role==='checkpoint';},get published(){return storedGcpEntry.sets.length||state.taskDetails.task.gcp.sets.length;}};
+  })()`);
+  for(const action of ['stored-gcp-review','stored-gcp-confirm']){
+    await waitFor(client,`Boolean(document.querySelector('[data-action="${action}"]'))`,'missing '+action);
+    await client.evaluate(`document.querySelector('[data-action="${action}"]').focus()`);await pressKey(client,'Enter');
+  }
+  await waitFor(client,'window.__receipt.writes===1','import was not dispatched');
+  await client.evaluate('window.__receipt.replace()');
+  await waitFor(client,`document.querySelector('[data-stored-gcp-sources]').textContent.includes('Survey')`,'replacement discovery absent');
+  assert.doesNotMatch(await client.evaluate(`document.querySelector('[data-stored-gcp-sources]').innerHTML`),/Import acknowledged|stored-gcp-read|stored-gcp-retry|stored-gcp-confirm/);
+  await client.evaluate('window.__receipt.release()');
+  await waitFor(client,'window.__receipt.settled','old acknowledgement did not settle');
+  for(let paint=0;paint<2;paint++){
+    await client.evaluate('window.__receipt.paint()');
+    assert.doesNotMatch(await client.evaluate(`document.querySelector('[data-stored-gcp-sources]').innerHTML`),/Import acknowledged|stored-gcp-read|stored-gcp-retry/);
+  }
+  assert.equal(await client.evaluate('window.__receipt.archived'),true);
+  assert.equal(await client.evaluate('window.__receipt.published'),0);
+  assert.equal(await client.evaluate('window.__receipt.writes'),1);
+}));
+
+for (const kind of ['initial', 'recovery', 'image']) for (const reject of [false, true]) {
 test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'success'} preserves fresh review and manual file`, {timeout:120000}, async t => withTreeBrowser(t, {name:`gcp-native-${kind}-${reject}`}, async ({client,origin}) => {
   t.diagnostic('Isolated Chromium real-DOM/native-input regression with shipped handlers, not a compiled-app test.');
   const source = readFileSync(path.join(root, 'workspace-projects.js'), 'utf8');
@@ -1287,6 +1328,7 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     const state={section:'dashboard',taskPage:'gcp',selectedProjectId:'project',expandedTaskId:'task',token:'synthetic',adminSession:{id:'session',subject:'synthetic',permissions:['viewer.gcp.read','viewer.gcp.write']},projects:[{id:'project',status:'active'}],tasks:[{id:'task',projectId:'project',datasetId:'dataset',status:'draft'}],datasets:[{id:'dataset',projectId:'project',status:'finalized'}],taskDetails:{task:{gcp:{sets:[{id:'A',datasetId:'dataset'}]}}},gcpWorkspaces:{}};
     const can=permission=>state.adminSession.permissions.includes(permission),dialogs={confirm:async()=>true},toast=()=>{};
     let release,fail,heldRead=false,settled=false,writes=0;const held=new Promise((resolve,reject)=>{release=resolve;fail=reject;});
+    window.__unhandled=[];window.addEventListener('unhandledrejection',event=>window.__unhandled.push(String(event.reason)));
     const revoked=[];URL.revokeObjectURL=url=>revoked.push(url);
     const privateGcpImage=()=>held;
     const api=async(url,options={})=>{
@@ -1301,7 +1343,11 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
     render();syncStoredGcpEntry();
     const realRetry=retryStoredGcpRead;retryStoredGcpRead=(...args)=>realRetry(...args).finally(()=>{settled=true;});
     window.__dom={get settled(){return settled;},get writes(){return writes;},get revoked(){return revoked;},get loading(){return gcpWorkspace('task').imageLoading;},start:async()=>{
-      if(${JSON.stringify(kind)}==='recovery'){
+      if(${JSON.stringify(kind)}==='initial'){
+        storedGcpEntry.sourceId='unitless';storedGcpEntry.review={scope:storedGcpReceiptScope(),body:{fileId:'unitless'},preview:{confirmationToken:'token'}};
+        heldRead=true;
+        void confirmStoredGcpSource(storedGcpEntry).finally(()=>{settled=true;});
+      }else if(${JSON.stringify(kind)}==='recovery'){
         storedGcpEntry.sourceId='unitless';storedGcpEntry.review={scope:storedGcpReceiptScope(),body:{fileId:'unitless'},preview:{confirmationToken:'token'}};
         await confirmStoredGcpSource(storedGcpEntry);heldRead=true;
 
@@ -1321,14 +1367,16 @@ test(`GCP stored sources native DOM: retired ${kind} ${reject ? 'failure' : 'suc
   const {root:doc}=await client.command('DOM.getDocument');
   const {nodeId}=await client.command('DOM.querySelector',{nodeId:doc.nodeId,selector:'.gcp-import-form input[type=file]'});
   await client.command('DOM.setFileInputFiles',{nodeId,files:[path.join(root,'test/workspace-gcp-marking.test.js')]});
-  await client.evaluate(`window.__manualFile=document.querySelector('.gcp-import-form input');document.querySelector('[data-stored-gcp-units] select').focus();window.__unitControl=document.activeElement;window.__nativeUnit=null;document.addEventListener('input',e=>{window.__nativeUnit={trusted:e.isTrusted,value:e.target.value};},{once:true});`);
+  await client.evaluate(`window.__manualFile=document.querySelector('.gcp-import-form input');window.__manualFiles=window.__manualFile.files;document.querySelector('[data-stored-gcp-units] select').focus();window.__unitControl=document.activeElement;window.__nativeUnit=null;document.addEventListener('input',e=>{window.__nativeUnit={trusted:e.isTrusted,value:e.target.value};},{once:true});`);
   await pressKey(client, 'End');
   assert.deepEqual(await client.evaluate('window.__nativeUnit'),{trusted:true,value:'ftUS'});
   await client.evaluate('window.__dom.release()'); await waitFor(client, 'window.__dom.settled', 'retired request did not settle');
   assert.equal(await client.evaluate('document.activeElement===window.__unitControl'),true,'retired settlement preserves native focus');
   assert.equal(await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').value`),'ftUS');
   assert.equal(await client.evaluate(`document.querySelector('.gcp-import-form input')===window.__manualFile&&window.__manualFile.files.length===1`),true,'selected manual file survives');
-  assert.equal(await client.evaluate('window.__dom.writes'),kind==='recovery'?1:0,'no import replay');
+  assert.equal(await client.evaluate('window.__manualFile.files===window.__manualFiles'),true,'actual FileList identity survives');
+  assert.deepEqual(await client.evaluate('window.__unhandled'),[],'retired read has no unhandled rejection');
+  assert.equal(await client.evaluate('window.__dom.writes'),(kind==='recovery'||kind==='initial')?1:0,'no import replay');
   if(kind==='image'){
     assert.equal(await client.evaluate('window.__dom.loading'),false);
     assert.deepEqual(await client.evaluate('window.__dom.revoked'),reject?[]:['blob:retired']);
