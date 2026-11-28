@@ -132,6 +132,52 @@ test('Main review2: rejected old-session preview settles its loading state', asy
   assert.equal(f.entry.review, null); assert.equal(f.entry.previewLoading, false, 'discarded preview must not leave an infinite busy state');
 });
 
+test('stored GCP old undispatched settlement preserves newer same-entry review', async () => {
+  for (const outcome of ['guard', 'refusal']) {
+    const f = await readyStoredFixture(), gate = deferred(); reviewed(f); let sends = 0;
+    f.context.api = async (_url, options) => {
+      await gate.promise;
+      if (outcome === 'refusal') throw Error('Renewal refused before dispatch');
+      (await options.beforeDispatch())(); sends++; return {};
+    };
+    const pending = f.context.confirmStoredGcpSource(f.entry); await tick();
+    f.context.cancelStoredGcpReview(f.entry);
+    assert.equal(f.entry.attempt, null, 'Cancel releases the known-undispatched slot');
+    f.context.api = async () => ({ fileId: 'opaque/id', confirmationToken: 'fresh-review' });
+    await f.context.reviewStoredGcpSource(f.entry, 'opaque/id');
+    const fresh = f.entry.review; assert.ok(fresh);
+    gate.resolve(); await pending;
+    assert.equal(sends, 0);
+    assert.equal(f.entry.review, fresh, 'old zero-dispatch settlement must not clear a newer same-entry review');
+    assert.equal(f.entry.reviewError, null, 'old failure must not attach to the newer review');
+    assert.equal(f.entry.attempt, null);
+  }
+});
+
+test('stored GCP old settlement preserves newer same-entry in-flight confirmation', async () => {
+  const f = await readyStoredFixture(), old = deferred(), fresh = deferred(); reviewed(f); let sends = 0;
+  f.context.api = async (_url, options) => { await old.promise; (await options.beforeDispatch())(); sends++; return {}; };
+  const pending = f.context.confirmStoredGcpSource(f.entry); await tick();
+  f.context.cancelStoredGcpReview(f.entry);
+  f.context.api = async () => ({ fileId: 'opaque/id', confirmationToken: 'fresh-review' });
+  await f.context.reviewStoredGcpSource(f.entry, 'opaque/id');
+  const review = f.entry.review;
+  f.context.api = async (_url, options) => { await fresh.promise; (await options.beforeDispatch())(); sends++; throw new TypeError('lost reply'); };
+  const confirming = f.context.confirmStoredGcpSource(f.entry); await tick();
+  const replacement = f.entry.attempt, body = replacement.body, key = replacement.key;
+  old.resolve(); await pending;
+  assert.equal(sends, 0);
+  assert.equal(f.entry.attempt, replacement, 'old release must preserve the exact replacement slot');
+  assert.equal(replacement.pending, true);
+  assert.equal(f.entry.review, review, 'old finally must preserve the replacement dispatch guard review');
+  assert.equal(f.entry.reviewError, null);
+  fresh.resolve(); await confirming;
+  assert.equal(sends, 1, 'new confirmation remains dispatchable');
+  assert.equal(f.entry.attempt, replacement);
+  assert.equal(replacement.body, body); assert.equal(replacement.key, key);
+  assert.equal(replacement.uncertain, true);
+});
+
 test('stored GCP cancelled renewal settlement cannot delete a replacement map slot', async () => {
   const f = await readyStoredFixture(), old = deferred(), fresh = deferred(); reviewed(f); let calls = 0;
   review2Transport(f, { workspaceRenewal: { expiresAtMs: 0, waitForRenewal: () => (++calls === 1 ? old.promise : fresh.promise) }, fetch: async () => { throw Error('no dispatch allowed'); } });

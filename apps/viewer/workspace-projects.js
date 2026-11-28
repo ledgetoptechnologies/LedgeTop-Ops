@@ -1053,10 +1053,11 @@ async function confirmStoredGcpSource(entry,retry=false){
     attempt.error=error.message;
     const definitive=!priorUncertainty&&!attempt.uncertain&&error.serverResponse===true&&current()&&error.status===409&&['gcp_preview_confirmation_required','gcp_source_changed'].includes(error.code);
     if(!attempt.dispatched||definitive){
-      releaseStoredGcpAttempt(entry,attempt);entry.review=null;entry.reviewError=error.message;
+      releaseStoredGcpAttempt(entry,attempt);
+      if(entry.review===attempt.review){entry.review=null;entry.reviewError=error.message;}
       // A stale preview is never retried as a write. The user must review and confirm again.
     }else if(!attempt.result)attempt.uncertain=true;
-  }finally{attempt.pending=false;entry.review=null;if(attempt.result){storedGcpReceipts.set(storedGcpSlot(entry),attempt);releaseStoredGcpAttempt(entry,attempt);}if(!attempt.dispatched)releaseStoredGcpAttempt(entry,attempt);if(storedGcpCurrent(storedGcpEntry))paintStoredGcpSources();}
+  }finally{attempt.pending=false;if(entry.review===attempt.review)entry.review=null;if(attempt.result){storedGcpReceipts.set(storedGcpSlot(entry),attempt);releaseStoredGcpAttempt(entry,attempt);}if(!attempt.dispatched)releaseStoredGcpAttempt(entry,attempt);if(storedGcpCurrent(storedGcpEntry))paintStoredGcpSources();}
 }
 async function selectStoredGcpSet(entry,fileId){
   if(!storedGcpCurrent(entry))return;
