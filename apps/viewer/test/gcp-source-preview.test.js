@@ -58,6 +58,74 @@ async function fixture(t, files = [['source', 'survey/points.csv', csv()]]) {
   return { root, database, processing, repository, dataset, project, storage, addDataset, base, tokens, post, preview, importSource, counts };
 }
 
+for (const unit of ['m', 'ftUS']) for (const selfDescribing of [true, false]) for (const first of ['manual', 'stored']) {
+  test(`legacy Emlid ${unit} ${selfDescribing ? 'self-described' : 'declared'} ${first}-first reuse retains edited set and exact provenance`, async (t) => {
+    const content = csv(selfDescribing ? `Grid (${unit}) height (${unit})` : 'Local grid');
+    const c = await fixture(t, [['source', 'points.csv', content]]);
+    const declarations = selfDescribing ? undefined : { linearUnit: unit };
+    const parsed = parseGcpInterchange({ format: FORMAT, content, declarations });
+    const manualPreview = await c.post('import-preview', { format: FORMAT, content, ...(declarations ? { declarations } : {}) });
+    assert.equal(manualPreview.status, 200);
+    const manual = await manualPreview.json();
+    const storedPreview = await c.preview({ fileId: 'source', ...(declarations ? { declarations } : {}) });
+    assert.equal(storedPreview.status, 200);
+    const stored = await storedPreview.json();
+    const imports = {
+      manual: () => c.post('import', { displayName: 'Legacy manual', format: FORMAT, content, sourceFileId: 'source',
+        fileName: 'points.csv', ...(declarations ? { declarations } : {}), confirmationToken: manual.confirmationToken }, { key: crypto.randomUUID() }),
+      stored: () => c.importSource({ fileId: 'source', ...(declarations ? { declarations, confirmationToken: stored.confirmationToken } : {}) }),
+    };
+    const createdResponse = await imports[first](); assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json();
+    const patch = { label: 'Survey edit', elevationM: 251.25, description: 'Retain this edit', role: 'checkpoint' };
+    const edit = await fetch(`${c.base}/api/v1/gcp-points/${created.points[0].id}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json', authorization: `Bearer ${c.tokens.write}`, 'idempotency-key': crypto.randomUUID() },
+      body: JSON.stringify(patch), signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(edit.status, 200);
+    const editedPoint = (await edit.json()).point;
+    const retained = await (await fetch(`${c.base}/api/v1/gcp-sets/${created.set.id}`, { headers: { authorization: `Bearer ${c.tokens.read}` } })).json();
+    const provenanceRow = c.database.prepare('SELECT * FROM gcp_import_provenance WHERE set_id=?').get(created.set.id);
+    const reusedResponse = await imports[first === 'manual' ? 'stored' : 'manual']();
+    const reused = await reusedResponse.json();
+    assert.equal(reusedResponse.status, 200, JSON.stringify(reused));
+    assert.equal(reused.set.id, created.set.id);
+    assert.deepEqual(reused, retained, 'reuse must preserve the entire edited set and point identities');
+    assert.deepEqual(reused.points[0], editedPoint);
+    assert.deepEqual(reused.points.slice(1), created.points.slice(1), 'unedited coordinates and roles remain unchanged');
+    assert.deepEqual(reused.set.provenance, parsed.provenance);
+    assert.deepEqual(stored.provenance, parsed.provenance, 'retain legacy metadata, not a datum certification');
+    assert.deepEqual(c.database.prepare('SELECT * FROM gcp_import_provenance WHERE set_id=?').get(created.set.id), provenanceRow);
+    assert.equal(c.counts().gcp_sets, 1); assert.equal(c.counts().gcp_points, 7); assert.equal(c.counts().gcp_import_provenance, 1);
+    assert.equal(c.database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gcp.set_imported'").get().n, 1);
+  });
+}
+
+for (const mismatch of ['linearUnit', 'verticalDatum']) {
+  test(`legacy Emlid contradictory ${mismatch} still conflicts without changing the original set`, async (t) => {
+    const content = csv(), c = await fixture(t, [['source', 'points.csv', content]]);
+    const declarations = { linearUnit: mismatch === 'linearUnit' ? 'ftUS' : 'm',
+      ...(mismatch === 'verticalDatum' ? { verticalDatum: 'Legacy explicit metadata' } : {}) };
+    const previewResponse = await c.post('import-preview', { format: FORMAT, content, declarations });
+    assert.equal(previewResponse.status, 200);
+    const manual = await previewResponse.json();
+    const createdResponse = await c.post('import', { displayName: 'Legacy conflicting metadata', format: FORMAT, content,
+      sourceFileId: 'source', fileName: 'points.csv', declarations, confirmationToken: manual.confirmationToken }, { key: crypto.randomUUID() });
+    assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json();
+    const storedResponse = await c.preview(); assert.equal(storedResponse.status, 200);
+    const stored = await storedResponse.json();
+    const before = c.database.prepare('SELECT * FROM gcp_import_provenance WHERE set_id=?').get(created.set.id);
+    const conflict = await c.importSource({ fileId: 'source', declarations: { linearUnit: 'm' }, confirmationToken: stored.confirmationToken });
+    assert.equal(conflict.status, 409); assert.equal((await conflict.json()).code, 'gcp_source_conflict');
+    const retained = await (await fetch(`${c.base}/api/v1/gcp-sets/${created.set.id}`, { headers: { authorization: `Bearer ${c.tokens.read}` } })).json();
+    assert.deepEqual(retained, created);
+    assert.deepEqual(c.database.prepare('SELECT * FROM gcp_import_provenance WHERE set_id=?').get(created.set.id), before);
+    assert.equal(c.counts().gcp_sets, 1); assert.equal(c.counts().gcp_points, 7); assert.equal(c.counts().gcp_import_provenance, 1);
+    assert.equal(c.database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gcp.set_imported'").get().n, 1);
+  });
+}
+
 test('stored preview requires real write authorization, but no receipt, and returns bounded canonical points without writes', async (t) => {
   const c = await fixture(t), before = c.counts();
   for (const [who, status] of [['none', 401], ['read', 403], ['expired', 401], ['revoked', 401]])
@@ -69,7 +137,7 @@ test('stored preview requires real write authorization, but no receipt, and retu
   assert.equal(p.fileId, 'source'); assert.equal(p.name, 'survey/points.csv'); assert.equal(p.format, FORMAT);
   assert.equal(p.sourceSha256, sha(csv())); assert.equal(p.pointCount, 7); assert.equal(p.controlCount, 4); assert.equal(p.checkpointCount, 3);
   assert.equal(p.sample.length, 5); assert.deepEqual(p.sample.map((p) => p.role), ['control', 'checkpoint', 'control', 'checkpoint', 'control']);
-  assert.equal(p.provenance.linearUnit, 'm'); assert.equal(p.provenance.verticalDatum, 'unspecified');
+  assert.equal(p.provenance.linearUnit, 'm'); assert.equal(p.provenance.verticalDatum, 'Local grid');
   assert.equal(p.sample[0].elevationM, 820);
   assert.match(p.confirmationToken, /^[a-f0-9]{64}$/);
   assert.deepEqual(await (await c.preview()).json(), p, 'preview is deterministic');
@@ -146,7 +214,7 @@ test('zero, one and two consistent unit markers accept only explicit or self-des
     if (n < 2) assert.equal((await bare.json()).code, 'gcp_units_required');
     const response = await c.preview({ fileId, declarations }); assert.equal(response.status, 200);
     const p = await response.json();
-    assert.equal(p.provenance.verticalDatum, 'unspecified', 'CS text does not certify NAVD88');
+    assert.equal(p.provenance.verticalDatum, `NAVD88 label${` (${unit})`.repeat(n)}`, 'preserve legacy source text, not a datum certification');
     assert.equal(p.provenance.linearUnit, unit);
     assert.ok(Math.abs(p.sample[0].elevationM - 820 * (unit === 'm' ? 1 : 1200 / 3937)) < 1e-9);
     if (n) {
@@ -184,7 +252,7 @@ test('tokens bind exact dataset, file, normalized declaration and stored protoco
   const p = await (await c.preview({ fileId: 'source', declarations })).json();
   const parsed = parseGcpInterchange({ format: FORMAT, content, declarations });
   const expected = sha(JSON.stringify({ domain: 'gcp-stored-source-preview', version: 1, datasetId: c.dataset.id, fileId: 'source',
-    sourceSha256: sha(content), format: FORMAT, declarations, provenance: { ...parsed.provenance, verticalDatum: 'unspecified' }, pointCount: 7,
+    sourceSha256: sha(content), format: FORMAT, declarations, provenance: parsed.provenance, pointCount: 7,
     rootKey: 'datasets', datasetRelativePath: c.dataset.relativePath, fileRelativePath: 'points.csv' }));
   assert.equal(p.confirmationToken, expected);
   const manual = await (await c.post('import-preview', { format: FORMAT, content, declarations })).json();

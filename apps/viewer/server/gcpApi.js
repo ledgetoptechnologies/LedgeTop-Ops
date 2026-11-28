@@ -112,9 +112,6 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     if (declarations !== undefined && format !== 'emlid-all-columns-v1')
       throw sourceError({ code: 'invalid_gcp_input' });
     const parsed = parseGcpInterchange({ format, content, declarations });
-    // A coordinate-system label is not evidence of a vertical datum. Keep the
-    // manual parser's legacy provenance untouched, but do not assert it here.
-    if (format === 'emlid-all-columns-v1') parsed.provenance.verticalDatum = 'unspecified';
     return { format, parsed };
   };
   const storedToken = (datasetId, file, format, declarations, parsed) => storedConfirmationToken({ datasetId, fileId: file.id,
