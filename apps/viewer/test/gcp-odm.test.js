@@ -117,10 +117,31 @@ test('horizontal preview and genuine single-source fallbacks remain unchanged', 
     assert.equal(odmGcpList([parsedEmlidRow(cs)]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
 });
 
+test('standalone WISCRS preview and solve use 6318 regardless of supported height placement', () => {
+  const cs = 'NAD83(2011) / WISCRS Dane (m)';
+  const line = '-88.75 43.25 271.25 10 20 a.jpg A\n';
+  for (const verticalDatum of [undefined, 'NAVD88', 'declared by source', 'unspecified']) {
+    const point = parsedEmlidRow(cs, verticalDatum);
+    assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
+    assert.equal(odmGcpList([point]), `EPSG:6318\n${line}`);
+  }
+  const independent = { ...parsedEmlidRow(cs, 'NAVD88'), setId: 'independent' };
+  const inline = { ...parsedEmlidRow(`${cs} + NAVD88`), setId: 'inline' };
+  assert.equal(odmGcpList([independent, inline]), `EPSG:6318\n${line}${line}`);
+  const withoutHeight = { ...parsedEmlidRow(cs), setId: 'independent' };
+  assert.throws(() => odmGcpList([withoutHeight, inline]), { code: 'gcp_incompatible_frames' });
+});
+
+test('word-only unsupported compound height allows horizontal preview but refuses solve', () => {
+  const point = parsedEmlidRow('WGS84 + Baltic Sea Datum');
+  assert.throws(() => odmGcpList([point]), { code: 'gcp_unsupported_frame' });
+  assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
+});
+
 test('legacy unknown declarations and the generic source boundary preserve exact bytes and fallback status', () => {
   const legacy = [null, 'Local grid', 'XNAD83(2011)', 'NAD83(2011ish)', 'NAD83(2011)-like',
     'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS)'].map(emlid);
-  legacy.push({ ...emlid('Local grid'), verticalDatum: 'Local grid' },
+  legacy.push(emlid(undefined), { ...emlid('Local grid'), verticalDatum: 'Local grid' },
     { ...row, sourceFormat: 'generic-csv-v1', coordinateSystem: 'NAD83(2011)' });
   for (const point of legacy) {
     assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });

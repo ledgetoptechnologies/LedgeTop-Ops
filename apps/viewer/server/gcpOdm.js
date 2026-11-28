@@ -20,8 +20,6 @@ const wgs84 = /^(?:EPSG:4326|WGS ?84)$/i;
 const nad83 = /^(?:EPSG:6318|NAD83\s*\(2011\))$/i;
 const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
 const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
-const verticalCue = /\b(?:(?:NGVD|NAVD|EGM)|(?:height|ellipsoidal|geoid)\b)/i;
-const legacyQualifier = /^[a-z]+(?:\s+[a-z]+)*$/i;
 
 function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
   const label = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
@@ -34,9 +32,9 @@ function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
   const isWgs = wgs84.test(name);
   const isNad = nad83.test(name);
   const isCounty = countyGrid.test(name);
-  // A plain, unmarked qualifier (e.g. "local survey grid") can be part of
-  // a legacy unknown label. After a qualified county grid, '+' starts a height.
-  const explicit = suffix !== undefined && (isCounty || verticalCue.test(suffix) || !legacyQualifier.test(suffix));
+  // Only this legacy unknown label uses '+' without declaring a height.
+  const legacyCompound = name === 'WGS84' && suffix === 'local survey grid';
+  const hasVerticalComponent = suffix !== undefined && !legacyCompound;
 
   // Keep legacy unknown qualifiers distinct from a recognized frame with
   // leftover text or competing horizontal declarations.
@@ -47,20 +45,20 @@ function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
       (nadQualifier && /^WISCRS\b/i.test(nadQualifier[1]) && !isCounty) ||
       /^(?:WGS[ _-]*84\s*\/\s*(?:EPSG:6318|NAD83)|ITRF\w*\b)/i.test(name) ||
       (emlid && !isWgs && !isNad && /^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) ||
-      (explicit && !isWgs && !isNad && !isCounty)) return unsupported;
+      (hasVerticalComponent && !isWgs && !isNad && !isCounty)) return unsupported;
 
-  const compoundHeight = explicit ? heightIdentity(suffix) : null;
+  const compoundHeight = hasVerticalComponent ? heightIdentity(suffix) : null;
   // An exact copied CS is not independent evidence. Other non-placeholder
   // vertical declarations must match the full vertical grammar on their own.
   const separate = String(verticalDatum ?? '').trim();
   const independent = separate !== label && !/^(?:declared by source|unspecified)?$/i.test(separate);
   const separateHeight = independent ? heightIdentity(separate) : null;
-  const admissible = (!explicit || Boolean(compoundHeight)) && (!independent ||
+  const admissible = (!hasVerticalComponent || Boolean(compoundHeight)) && (!independent ||
     (Boolean(separateHeight) && (!compoundHeight || separateHeight === compoundHeight)));
 
   // Preview describes the horizontal part, not whether its vertical part can solve.
-  const declared = suffix === undefined || explicit;
-  const outputCrs = declared && emlid && (isNad || (explicit && isCounty)) ? 'EPSG:6318' : 'EPSG:4326';
+  const declared = !legacyCompound;
+  const outputCrs = emlid && (isNad || isCounty) ? 'EPSG:6318' : 'EPSG:4326';
   const frameStatus = declared && (isWgs || outputCrs === 'EPSG:6318') ? 'declared' : 'unverified_fallback';
   return { frame: { outputCrs, frameStatus }, admissible, height: separateHeight || compoundHeight };
 }

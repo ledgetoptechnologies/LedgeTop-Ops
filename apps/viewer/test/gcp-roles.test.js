@@ -243,6 +243,7 @@ for (const [name, sources, expected] of [
 for (const [cs, verticalDatum] of [
   ['WGS84 + NGVD29 (m)'],
   ['WGS84 + NGVD29 height (m)'],
+  ['WGS84 + Ordnance Datum Newlyn'],
   ['WGS84', 'NGVD29'],
   ['WGS84 + NAVD88 (m) + NGVD29 (m)'],
   ['WGS84 + NAVD88 (m) + NAVD88 (m)'],
@@ -295,6 +296,31 @@ test('short and canonical WISCRS declarations freeze identical 6318 solve bytes 
     return snapshot.content;
   });
   assert.equal(snapshots[0], snapshots[1]);
+});
+
+test('standalone WISCRS with independent NAVD88 freezes 6318 controls and retains the checkpoint', t => {
+  const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
+  const cs = 'NAD83(2011) / WISCRS Dane (m)';
+  const set = importEmlid(c, dataset.id, EMLID.replaceAll(CS, cs), { linearUnit: 'm', verticalDatum: 'NAVD88' });
+  assert.deepEqual(set.provenance, {
+    adapter: 'emlid-all-columns-v1', coordinateSystem: cs, verticalDatum: 'NAVD88',
+    linearUnit: 'm', elevationSource: 'Elevation', geographicCrossCheck: 'Latitude/Longitude/Ellipsoidal height',
+  });
+  const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
+  const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
+  for (const role of ['control', 'checkpoint']) {
+    const point = set.points.find(row => row.role === role);
+    c.gcp.createCorrespondence({ taskId: task.id, pointId: point.id, imageFileId: 'img0', pixelX: 5, pixelY: 6 });
+  }
+  const attempt = c.processing.createAttempt({ taskId: task.id, providerId: provider.id });
+  assert.equal(c.processing.getAttemptGcpSnapshot(attempt.id).content, 'EPSG:6318\n-89.5 44.5 820 5 6 a.jpg GCP1\n');
+  const checkpoints = c.processing.getAttemptGcpCheckpoints(attempt.id);
+  assert.equal(checkpoints.content.verticalDatum, 'NAVD88');
+  assert.equal(checkpoints.content.points.length, 1);
+  const [point] = checkpoints.content.points;
+  assert.deepEqual([point.externalId, point.outputCrs, point.frameStatus, point.elevationM, point.ellipsoidalHeightM],
+    ['CHK1', 'EPSG:6318', 'declared', 822.5, 709.1]);
+  assert.deepEqual(point.marks, [{ image: 'a.jpg', pixelX: 5, pixelY: 6 }]);
 });
 
 for (const [role, otherPhoto] of [['control', 'another.jpg'], ['checkpoint', 'flight-b/a.jpg']]) {
