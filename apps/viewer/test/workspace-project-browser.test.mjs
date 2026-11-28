@@ -1562,6 +1562,8 @@ test(`GCP stored sources ${viewport.name}: compiled entry replaces incomplete hy
     await client.evaluate('history.back()');
     await waitFor(client,`new URL(location.href).searchParams.get('panel')==='gcp'&&document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}&&Array.from(document.querySelector('.gcp-point-select')?.options||[]).some(option=>option.value===${JSON.stringify(imported.points[0].id)})`,'Back must restore cached complete exact markers');
     await until(()=>runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length===2,'Back creates exactly one new source entry');
+    await until(()=>runtime.gcpReplies.filter(r=>r.path.endsWith('/gcp-sources')).length===2,'Back source discovery response completes');
+    await waitFor(client,`Boolean(document.querySelector('[data-stored-gcp-sources]'))&&!document.querySelector('[data-stored-gcp-sources]').textContent.includes('Loading stored sources')&&document.querySelector('[data-stored-gcp-sources]').textContent.includes('Unsupported')`,'Back source discovery and set-list read settle before teardown');
   }catch(error){t.diagnostic(JSON.stringify({imported,requests:runtime.requests.filter(r=>/gcp/.test(r.path)),replies:runtime.gcpReplies,dom:await client.evaluate(`document.querySelector('.task-workspace-page')?.textContent`)}));throw error;}finally{release();}
 }));
 }
