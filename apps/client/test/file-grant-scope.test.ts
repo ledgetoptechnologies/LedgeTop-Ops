@@ -15,7 +15,7 @@ describe("file grant scope column, closed until creation ships", { timeout: 60_0
       const statements = splitD1MigrationStatements(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
       if (statements.length) await db.batch(statements.map(s => db.prepare(s)));
     }
-  });
+  }, 60_000); // describe timeout does not cover hooks
   afterAll(async () => { await runtime?.dispose(); });
 
   it("adds a nullable object_path and a folder-only view", async () => {
