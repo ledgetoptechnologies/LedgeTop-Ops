@@ -1189,12 +1189,28 @@ for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
   const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
+  let nonzeroConfirmationOffset=false;
   const click=async selector=>{
     await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);
-    const point=await centreOf(client,selector);
-    assert.equal(await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)}),r=element.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&!element.disabled;})()`),true,'native action visible and enabled');
-    if(viewport.mobile){await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
-    else{await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);assert.equal(await client.evaluate(`document.activeElement===document.querySelector(${JSON.stringify(selector)})`),true);await pressKey(client,'Enter');}
+    if(viewport.mobile){
+      // CDP touch takes visual-viewport CSS pixels, not layout-viewport pixels.
+      // Read the post-scroll box and visual offsets in the same browser turn.
+      const geometry=await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)});element.scrollIntoView({block:'center'});const r=element.getBoundingClientRect(),v=visualViewport,x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);window.__gcpNativePointer=null;document.addEventListener('pointerdown',event=>{window.__gcpNativePointer={target:Boolean(event.target.closest(${JSON.stringify(selector)})),trusted:event.isTrusted};},{once:true,capture:true});return{point:{x:x-v.offsetLeft,y:y-v.offsetTop},offsetLeft:v.offsetLeft,offsetTop:v.offsetTop,width:v.width,height:v.height,visible:r.left>=v.offsetLeft&&r.right<=v.offsetLeft+v.width&&r.top>=v.offsetTop&&r.bottom<=v.offsetTop+v.height&&!element.disabled,hit:element.contains(document.elementFromPoint(x,y))};})()`);
+      const {point}=geometry;
+      assert.equal(geometry.visible,true,'native action visible and enabled in visual viewport');
+      assert.ok(point.x>=0&&point.x<geometry.width&&point.y>=0&&point.y<geometry.height,'native touch coordinates inside visual viewport');
+      assert.equal(geometry.hit,true,'native touch center must hit requested action');
+      if(selector==='[data-action="stored-gcp-confirm"]'&&(geometry.offsetTop!==0||geometry.offsetLeft!==0)){
+        nonzeroConfirmationOffset=true;t.diagnostic(JSON.stringify({nativeConfirmation:geometry}));
+      }
+      await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+      assert.deepEqual(await client.evaluate('window.__gcpNativePointer'),{target:true,trusted:true},'native touch must land on the requested action');
+    }
+    else{
+      await centreOf(client,selector);
+      assert.equal(await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)}),r=element.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&!element.disabled;})()`),true,'native action visible and enabled');
+      await client.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);assert.equal(await client.evaluate(`document.activeElement===document.querySelector(${JSON.stringify(selector)})`),true);await pressKey(client,'Enter');
+    }
   };
   const chooseUnits=async()=>{
     await client.evaluate(`document.querySelector('[data-stored-gcp-units] select').focus()`);
@@ -1227,6 +1243,7 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.match(await client.evaluate(`document.querySelector('.gcp-preview').textContent`),/2 total · 1 controls · 1 checkpoints/);
   assert.equal(await client.evaluate(`(()=>{const b=document.querySelector('[data-action="stored-gcp-confirm"]');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth;})()`),true,'Confirm reachable without overflow');
   runtime.gcpLoseReplyOnce=true;await click('[data-action="stored-gcp-confirm"]');
+  if(viewport.mobile)assert.equal(nonzeroConfirmationOffset,true,'native confirmation must exercise a nonzero visual viewport offset');
   try{await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-retry\"]'))",'lost reply must offer same-request retry');}
   catch(error){t.diagnostic(JSON.stringify({sources:await client.evaluate(`document.querySelector('[data-stored-gcp-sources]')?.textContent`),writes:writes(),replies:runtime.gcpReplies.filter(r=>r.path.includes('import-source'))}));throw error;}
   assert.equal(count(),1);assert.equal(runtime.gcpReplies.find(r=>r.path.endsWith('/import-source')).status,201);
