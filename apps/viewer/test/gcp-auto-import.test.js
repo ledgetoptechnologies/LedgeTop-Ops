@@ -363,7 +363,7 @@ test('invalid parser input stays unimportable with safe coordinates or units tex
   assert.deepEqual(sources.map((source) => source.fileId).sort(), ['invalid', 'units']);
   for (const source of sources) {
     assert.equal(source.importable, false);
-    assert.equal(source.errorCode, 'invalid_gcp_input');
+    assert.equal(source.errorCode, source.fileId === 'units' ? 'gcp_units_required' : 'invalid_gcp_input');
     assert.match(source.error, /coordinates|units/i);
     assert.doesNotMatch(source.error, /private|host|input,/);
     const response = await c.post(source.fileId);

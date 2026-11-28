@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
-const { parseGcpInterchange, confirmationToken, detectGcpFormat, MAX_SOURCE_BYTES } = require('./gcpImport');
+const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, MAX_SOURCE_BYTES } = require('./gcpImport');
 const { hashFile } = require('./storageManager');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
 
@@ -16,7 +16,7 @@ function onlyKeys(value, allowed) {
 function fail(error, res, respond) {
   const code = error?.code || 'invalid_gcp_request';
   const conflict = new Set(['dataset_not_available', 'correspondence_exists', 'gcp_dataset_mismatch', 'gcp_source_conflict']);
-  const safeValidationCodes=new Set(['invalid_gcp_input','gcp_input_too_large','unsupported_gcp_format','invalid_source_file',
+  const safeValidationCodes=new Set(['invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format','invalid_source_file',
     'invalid_gcp_point','invalid_pixel_coordinates','invalid_gcp_image','gcp_pixel_out_of_bounds','correspondence_exists','gcp_dataset_mismatch']);
   const message=safeValidationCodes.has(code)?String(error?.message||code).replace(/[\r\n\t]+/g,' ').slice(0,400):code;
   return respond(res, conflict.has(code) ? 409 : 400, code, message);
@@ -54,6 +54,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     gcp_source_changed: 'The file changed after upload.',
     gcp_source_unavailable: 'The stored source is unavailable.',
     invalid_gcp_input: 'GCP coordinates or units are invalid or ambiguous.',
+    gcp_units_required: 'GCP units are not explicit; preview and confirm linearUnit.',
     unsupported_gcp_format: 'This CSV is not an Emlid export or a GCP CSV.',
   };
   const sourceError = (caught) => {
@@ -99,6 +100,44 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   };
   const importedSetId = (datasetId, fileId) => processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_file_id=? ORDER BY created_at LIMIT 1').get(datasetId, fileId)?.id || null;
 
+  const storedFile = (datasetId, fileId) => processing.database.prepare(`SELECT files.id,files.relative_path,files.byte_size,files.sha256,
+    datasets.root_key,datasets.relative_path dataset_relative_path FROM dataset_files files JOIN datasets ON datasets.id=files.dataset_id
+    WHERE files.dataset_id=? AND files.id=? AND lower(files.relative_path) LIKE '%.csv'`).get(datasetId, fileId);
+  const validStoredBody = (body, keys) => onlyKeys(body, keys) && typeof body.fileId === 'string' && body.fileId.length > 0 && body.fileId.length <= 128 &&
+    (!Object.hasOwn(body, 'declarations') || (onlyKeys(body.declarations, ['linearUnit']) &&
+      typeof body.declarations.linearUnit === 'string' && ['m', 'ftUS'].includes(body.declarations.linearUnit)));
+  const parseStored = (content, declarations) => {
+    const format = detectGcpFormat(content);
+    if (!format) throw sourceError({ code: 'unsupported_gcp_format' });
+    if (declarations !== undefined && format !== 'emlid-all-columns-v1')
+      throw sourceError({ code: 'invalid_gcp_input' });
+    const parsed = parseGcpInterchange({ format, content, declarations });
+    // A coordinate-system label is not evidence of a vertical datum. Keep the
+    // manual parser's legacy provenance untouched, but do not assert it here.
+    if (format === 'emlid-all-columns-v1') parsed.provenance.verticalDatum = 'unspecified';
+    return { format, parsed };
+  };
+  const storedToken = (datasetId, file, format, declarations, parsed) => storedConfirmationToken({ datasetId, fileId: file.id,
+    rootKey: file.root_key, datasetRelativePath: file.dataset_relative_path, fileRelativePath: file.relative_path,
+    format, declarations: declarations ?? null, parsed });
+
+  router.post('/api/v1/datasets/:datasetId/gcp-sets/import-source-preview', authorize('viewer.gcp.write'), async (req, res) => {
+    if (!validStoredBody(req.body, ['fileId', 'declarations'])) return error(res, 400, 'invalid_gcp_preview');
+    const file = storedFile(req.params.datasetId, req.body.fileId);
+    if (!file) return error(res, 404, 'gcp_source_not_found');
+    try {
+      const content = await readCsv(file), { format, parsed } = parseStored(content, req.body.declarations);
+      const checkpointCount = parsed.points.filter((point) => point.role === 'checkpoint').length;
+      return res.json({ fileId: file.id, name: file.relative_path, format, sourceSha256: parsed.sourceSha256,
+        pointCount: parsed.points.length, controlCount: parsed.points.length - checkpointCount, checkpointCount,
+        provenance: parsed.provenance, sample: parsed.points.slice(0, 5),
+        confirmationToken: storedToken(req.params.datasetId, file, format, req.body.declarations, parsed) });
+    } catch (caught) {
+      const safe = sourceError(caught);
+      return error(res, safe.code === 'gcp_source_changed' ? 409 : 400, safe.code, safe.message);
+    }
+  });
+
   router.get('/api/v1/datasets/:datasetId/gcp-sources', authorize('viewer.gcp.read'), async (req, res, next) => {
     const dataset = gcp.dataset(req.params.datasetId);
     if (!dataset) return error(res, 404, 'dataset_not_found');
@@ -137,19 +176,18 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
 
   // Import a dataset's own uploaded file. Only explicit, unambiguous files: units come from the file, never a guess.
   router.post('/api/v1/datasets/:datasetId/gcp-sets/import-source', authorize('viewer.gcp.write'), mutate, async (req, res, next) => {
-    if (!onlyKeys(req.body, ['fileId', 'displayName']) || typeof req.body.fileId !== 'string' || req.body.fileId.length > 128)
+    if (!validStoredBody(req.body, ['fileId', 'displayName', 'declarations', 'confirmationToken']))
       return error(res, 400, 'invalid_gcp_import');
-    const file = processing.database.prepare(`SELECT files.id,files.relative_path,files.byte_size,files.sha256,
-      datasets.root_key,datasets.relative_path dataset_relative_path FROM dataset_files files JOIN datasets ON datasets.id=files.dataset_id
-      WHERE files.dataset_id=? AND files.id=? AND lower(files.relative_path) LIKE '%.csv'`).get(req.params.datasetId, req.body.fileId);
+    const file = storedFile(req.params.datasetId, req.body.fileId);
     if (!file) return error(res, 404, 'gcp_source_not_found');
     try {
       let content;
       try { content = await readCsv(file); }
       catch (caught) { if (caught?.code === 'gcp_source_changed') return error(res, 409, 'gcp_source_changed', 'The file changed after upload.'); throw caught; }
-      const format = detectGcpFormat(content);
-      if (!format) return error(res, 400, 'unsupported_gcp_format', 'This CSV is not an Emlid export or a GCP CSV.');
-      const parsed = parseGcpInterchange({ format, content });
+      const { format, parsed } = parseStored(content, req.body.declarations);
+      if ((Object.hasOwn(req.body, 'declarations') || Object.hasOwn(req.body, 'confirmationToken')) &&
+          req.body.confirmationToken !== storedToken(req.params.datasetId, file, format, req.body.declarations, parsed))
+        return error(res, 409, 'gcp_preview_confirmation_required');
       const displayName = typeof req.body.displayName === 'string' && req.body.displayName.trim() ? req.body.displayName.trim().slice(0, 160) : path.posix.basename(file.relative_path);
       const { set, reused } = gcp.importSetResult({ datasetId: req.params.datasetId, displayName, sourceFormat: format, sourceFileId: file.id, sourceFilename: path.posix.basename(file.relative_path),
         sourceSha256: parsed.sourceSha256, sourceContent: content, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance,

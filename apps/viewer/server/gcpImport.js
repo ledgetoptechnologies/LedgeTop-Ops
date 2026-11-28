@@ -99,7 +99,7 @@ function parseEmlid(source, declarations = {}) {
   if (annotatedUnit && declaredUnit && annotatedUnit !== declaredUnit)
     throw invalid('declared linearUnit does not match Emlid CS name');
   const linearUnit = inferredUnit || declaredUnit;
-  if (!linearUnit) throw invalid('Emlid units are not explicit; preview and confirm linearUnit');
+  if (!linearUnit) throw invalid('Emlid units are not explicit; preview and confirm linearUnit', 'gcp_units_required');
   const verticalDatum = text(declarations.verticalDatum, 160, 'verticalDatum') || coordinateSystem;
   const sourceToMeters = linearUnit === 'ftUS' ? 1200 / 3937 : 1;
   const points = validatePoints(records.map((record, index) => {
@@ -243,6 +243,15 @@ function confirmationToken(parsed) {
   return crypto.createHash('sha256').update(JSON.stringify({ sourceSha256: parsed.sourceSha256, provenance: parsed.provenance, pointCount: parsed.points.length })).digest('hex');
 }
 
+// Public deterministic context binding, not authentication or a secret/MAC.
+function storedConfirmationToken({ datasetId, fileId, rootKey, datasetRelativePath, fileRelativePath, format, declarations, parsed }) {
+  return crypto.createHash('sha256').update(JSON.stringify({ domain: 'gcp-stored-source-preview', version: 1,
+    datasetId, fileId, sourceSha256: parsed.sourceSha256, format,
+    declarations: declarations === null ? null : { linearUnit: declarations.linearUnit },
+    provenance: parsed.provenance, pointCount: parsed.points.length,
+    rootKey, datasetRelativePath, fileRelativePath })).digest('hex');
+}
+
 module.exports = {
   CSV_REQUIRED,
   MAX_POINTS,
@@ -250,5 +259,6 @@ module.exports = {
   EMLID_REQUIRED,
   parseGcpInterchange,
   confirmationToken,
+  storedConfirmationToken,
   detectGcpFormat,
 };
