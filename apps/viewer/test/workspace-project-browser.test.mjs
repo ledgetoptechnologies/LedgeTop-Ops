@@ -1185,7 +1185,18 @@ function storedSourceBrowserFiles(root){
   return entries.map(({content,...entry})=>{const file=path.join(root,'datasets','synthetic',entry.relativePath);mkdirSync(path.dirname(file),{recursive:true});writeFileSync(file,content);return{...entry,byteSize:Buffer.byteLength(content),sha256:createHash('sha256').update(content).digest('hex')};});
 }
 
-for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true}]){
+async function storedSourceNativeTouch(client,selector){
+  // CDP input is visual-viewport relative. DOM boxes and hit-testing are layout relative.
+  const geometry=await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)});element.scrollIntoView({block:'center'});const r=element.getBoundingClientRect(),v=visualViewport,x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);window.__gcpNativePointer=null;document.addEventListener('pointerdown',event=>{window.__gcpNativePointer={target:Boolean(event.target.closest(${JSON.stringify(selector)})),trusted:event.isTrusted};},{once:true,capture:true});return{point:{x:x-v.offsetLeft,y:y-v.offsetTop},offsetLeft:v.offsetLeft,offsetTop:v.offsetTop,width:v.width,height:v.height,visible:r.left>=v.offsetLeft&&r.right<=v.offsetLeft+v.width&&r.top>=v.offsetTop&&r.bottom<=v.offsetTop+v.height&&!element.disabled,hit:element.contains(document.elementFromPoint(x,y))};})()`);
+  const {point}=geometry;
+  assert.equal(geometry.visible,true,'native action visible and enabled in visual viewport');
+  assert.ok(point.x>=0&&point.x<geometry.width&&point.y>=0&&point.y<geometry.height,'native touch coordinates inside visual viewport');
+  assert.equal(geometry.hit,true,'native touch center must hit requested action');
+  await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+  assert.deepEqual(await client.evaluate('window.__gcpNativePointer'),{target:true,trusted:true},'native touch must land on the requested action');
+  return geometry;
+}
+for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
   const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
@@ -1193,18 +1204,11 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   const click=async selector=>{
     await waitFor(client,`Boolean(document.querySelector(${JSON.stringify(selector)}))`,`missing action ${selector}`);
     if(viewport.mobile){
-      // CDP touch takes visual-viewport CSS pixels, not layout-viewport pixels.
-      // Read the post-scroll box and visual offsets in the same browser turn.
-      const geometry=await client.evaluate(`(()=>{const element=document.querySelector(${JSON.stringify(selector)});element.scrollIntoView({block:'center'});const r=element.getBoundingClientRect(),v=visualViewport,x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);window.__gcpNativePointer=null;document.addEventListener('pointerdown',event=>{window.__gcpNativePointer={target:Boolean(event.target.closest(${JSON.stringify(selector)})),trusted:event.isTrusted};},{once:true,capture:true});return{point:{x:x-v.offsetLeft,y:y-v.offsetTop},offsetLeft:v.offsetLeft,offsetTop:v.offsetTop,width:v.width,height:v.height,visible:r.left>=v.offsetLeft&&r.right<=v.offsetLeft+v.width&&r.top>=v.offsetTop&&r.bottom<=v.offsetTop+v.height&&!element.disabled,hit:element.contains(document.elementFromPoint(x,y))};})()`);
-      const {point}=geometry;
-      assert.equal(geometry.visible,true,'native action visible and enabled in visual viewport');
-      assert.ok(point.x>=0&&point.x<geometry.width&&point.y>=0&&point.y<geometry.height,'native touch coordinates inside visual viewport');
-      assert.equal(geometry.hit,true,'native touch center must hit requested action');
+      const geometry=await storedSourceNativeTouch(client,selector);
       if(selector==='[data-action="stored-gcp-confirm"]'&&(geometry.offsetTop!==0||geometry.offsetLeft!==0)){
         nonzeroConfirmationOffset=true;t.diagnostic(JSON.stringify({nativeConfirmation:geometry}));
       }
-      await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-      assert.deepEqual(await client.evaluate('window.__gcpNativePointer'),{target:true,trusted:true},'native touch must land on the requested action');
+
     }
     else{
       await centreOf(client,selector);
@@ -1242,8 +1246,16 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   assert.equal(await client.evaluate(`window.__manualFile===document.querySelector('.gcp-import-form input[type=file]')&&window.__manualName.value==='Unsubmitted manual fallback'`),true,'source region patch preserves manual controls');
   assert.match(await client.evaluate(`document.querySelector('.gcp-preview').textContent`),/2 total · 1 controls · 1 checkpoints/);
   assert.equal(await client.evaluate(`(()=>{const b=document.querySelector('[data-action="stored-gcp-confirm"]');b.scrollIntoView({block:'center'});const r=b.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth;})()`),true,'Confirm reachable without overflow');
+  if(viewport.mobile){
+    // DevTools page scale establishes the driver's coordinate-space regression
+    // deterministically without changing product markup or input assertions.
+    await client.command('Emulation.setPageScaleFactor',{pageScaleFactor:1.1});
+    await client.evaluate(`document.querySelector('[data-action="stored-gcp-confirm"]').scrollIntoView({block:'center'})`);
+    await waitFor(client,'visualViewport.scale>1 && (visualViewport.offsetTop>0 || visualViewport.offsetLeft>0)','deterministic visual viewport offset');
+  }
   runtime.gcpLoseReplyOnce=true;await click('[data-action="stored-gcp-confirm"]');
   if(viewport.mobile)assert.equal(nonzeroConfirmationOffset,true,'native confirmation must exercise a nonzero visual viewport offset');
+  if(viewport.mobile)await client.command('Emulation.setPageScaleFactor',{pageScaleFactor:1});
   try{await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-retry\"]'))",'lost reply must offer same-request retry');}
   catch(error){t.diagnostic(JSON.stringify({sources:await client.evaluate(`document.querySelector('[data-stored-gcp-sources]')?.textContent`),writes:writes(),replies:runtime.gcpReplies.filter(r=>r.path.includes('import-source'))}));throw error;}
   assert.equal(count(),1);assert.equal(runtime.gcpReplies.find(r=>r.path.endsWith('/import-source')).status,201);
@@ -1324,19 +1336,28 @@ test('GCP stored sources read-only staff: compiled discovery and verified select
   const prefix='/api/v1/datasets/dataset-johnson/gcp-sets/';
   const preview=await request(`${prefix}import-source-preview`,{fileId:'later-survey',declarations:{linearUnit:'m'}});
   const imported=await request(`${prefix}import-source`,{fileId:'later-survey',declarations:{linearUnit:'m'},confirmationToken:preview.confirmationToken});
+  // Set hydration is newest-first. Only B is associated with the later-page source.
+  const a=await request(`${prefix}import`,{displayName:'Hydrated set A',format:'generic-csv-v1',fileName:'a.csv',content:'point_id,label,latitude,longitude,elevation_m,role\nA,Distinct hydrated A,44.5,-89.5,250,control\n'});
+  const setsBefore=database.prepare('SELECT * FROM gcp_sets ORDER BY id').all(),auditBefore=database.prepare('SELECT * FROM audit_events ORDER BY id').all();
   runtime.permissions=['viewer.projects.read','viewer.datasets.read','viewer.processing.read','viewer.gcp.read'];
   const session=processing.getAdminSessionByHash(require('../server/auth').hashToken(token));
   processing.renewAdminSession(session.id,{permissions:runtime.permissions,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
   const before=runtime.requests.length;
   await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
   await waitFor(client,"document.querySelector('[data-stored-gcp-sources]')?.textContent.includes('Unsupported')",'readonly source discovery');
-  const tap=async selector=>{const point=await centreOf(client,selector);await client.command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await client.command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});};
+  await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(a.set.id)} && document.querySelector('.gcp-point-select')?.textContent.includes('Distinct hydrated A')`,'actual hydrated A before recorded selection');
+  const tap=selector=>storedSourceNativeTouch(client,selector);
   await tap('[data-action="stored-gcp-more"]');
   await waitFor(client,"Boolean(document.querySelector('[data-action=\"stored-gcp-select\"][data-id=\"later-survey\"]'))",'verified readonly imported source');
   assert.equal(await client.evaluate(`Boolean(document.querySelector('[data-action="stored-gcp-review"],[data-action="stored-gcp-confirm"],.gcp-import-form,.gcp-role-select'))`),false);
+  const markerReads=runtime.requests.filter(r=>r.method==='GET'&&r.path===`/api/v1/gcp-sets/${imported.set.id}`).length;
   await tap('[data-action="stored-gcp-select"][data-id="later-survey"]');
   await waitFor(client,`document.querySelector('.gcp-set-select')?.value===${JSON.stringify(imported.set.id)}`,'readonly verified selection');
-  assert.equal(database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n,1);
+  await waitFor(client,`document.querySelector('.gcp-point-select')?.textContent.includes('CTRL') && !document.querySelector('.gcp-point-select')?.textContent.includes('Distinct hydrated A')`,'B distinct displayed point');
+  assert.equal(runtime.requests.filter(r=>r.method==='GET'&&r.path===`/api/v1/gcp-sets/${imported.set.id}`).length,markerReads+1,'selection fetches B markers rather than crediting hydration');
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n,2);
+  assert.deepEqual(database.prepare('SELECT * FROM gcp_sets ORDER BY id').all(),setsBefore);
+  assert.deepEqual(database.prepare('SELECT * FROM audit_events ORDER BY id').all(),auditBefore);
   assert.equal(runtime.requests.slice(before).filter(r=>r.method!=='GET'&&/gcp/.test(r.path)).length,0,'read-only user performs no preview/import/mark mutation');
 }));
 
