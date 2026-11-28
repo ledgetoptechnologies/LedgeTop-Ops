@@ -12,6 +12,7 @@ const shareStore = require('./shareStore');
 const auth = require('./auth');
 const { createAssetRateLimiter } = require('./assetRateLimiter');
 const {revisionMatches,assetAllowed,reportAllowed}=require('./publicSharePolicy');
+const { originalFiles, originalsFileName, sendOriginalsZip } = require('./datasetOriginals');
 const { isAdminRequest } = require('./adminAuth');
 const { SHARE_COOKIE } = require('./shareApi');
 const { VIEWER_COOKIE } = require('./apiV1');
@@ -166,16 +167,14 @@ function canonicalAssetRoot(model, rootKey) {
   // remain under the provider's configured read-only mount.
   const scoped = scopedStorageRootKey(rootKey);
   if (scoped === 'webodm') return config.webodmMediaMount;
-  if (scoped === 'terra_import') return config.terraImportMount;
 
-  // Managed derivatives can belong to a WebODM/Terra import while being stored
+  // Managed derivatives can belong to a WebODM import while being stored
   // in Viewer-owned roots. Authorization remains asset- and version-scoped in
   // publishedAssetMatch, so provider identity must not hide these roots.
   if (rootKey === 'models') return config.modelsMount;
   if (rootKey === 'datasets') return config.datasetsMount;
 
   if (source.catalogImport && rootKey === 'webodm') return config.webodmMediaMount;
-  if (source.catalogImport && rootKey === 'terra') return config.terraImportMount;
   if (model.provider === 'webodm' && source.projectId !== null && source.taskId !== null) {
     if (rootKey === 'webodm') {
       return path.join(config.webodmMediaMount, 'project', String(source.projectId), 'task', String(source.taskId), 'assets');
@@ -254,7 +253,7 @@ async function pathTokenAuthorization(req, projectId) {
         && share.modelId === requestedModelId
         && model?.status === 'ready'
         && (share.versionPolicy !== 'pinned' || share.modelVersionId === model.activeVersionId);
-      return allowed ? { model, share, review: false, cameras: share.permissions?.cameras !== false, download: share.permissions?.download === true, report: reportAllowed(share.permissions) } : false;
+      return allowed ? { model, share, review: false, cameras: share.permissions?.cameras !== false, download: share.permissions?.download === true, report: reportAllowed(share.permissions), originals: share.permissions?.originals === true } : false;
     }
     return legacyShareAccess(payload.shareId, projectId);
   }
@@ -278,7 +277,6 @@ function xAccelLocation(abs) {
   const roots = [
     ['webodm', config.webodmMediaMount],
     ['derivatives', config.derivativesMount],
-    ['terra', config.terraImportMount],
     ['datasets', config.datasetsMount],
     ['models', config.modelsMount],
   ];
@@ -442,14 +440,23 @@ function productAssets(version){
 }
 // The model report has its own permission; every other product follows download permission.
 function productPermitted(access,kind){return kind==='report'?access?.report===true:access?.download===true;}
+// Only a staff link that allows original photos reaches the photos of the shared output's dataset.
+function sharedOriginals(access){
+  if(access?.originals!==true||!access.share||!processingRepository)return null;
+  const output=processingRepository.getModelOutput(access.model?.activeVersion?.id),attempt=output&&processingRepository.getAttempt(output.attemptId);
+  const dataset=attempt?.datasetId?processingRepository.getDataset(attempt.datasetId,true):null;
+  return dataset?.status==='finalized'&&dataset.rootKey==='datasets'&&originalFiles(dataset).length?dataset:null;
+}
+function originalsProduct(dataset){const files=originalFiles(dataset);return{kind:'originals',label:'Original photos',format:'ZIP',byteSize:files.reduce((sum,file)=>sum+file.byteSize,0),fileName:originalsFileName(dataset)};}
 
 router.get('/session-products/:token/:id', async (req,res,next) => {
   try {
     const access=await pathTokenAuthorization(req,req.params.id);
-    if(!access?.download&&!access?.report)return res.status(403).json({error:'Downloads are not permitted for this model'});
+    const originals=sharedOriginals(access);
+    if(!access?.download&&!access?.report&&!originals)return res.status(403).json({error:'Downloads are not permitted for this model'});
     res.setHeader('Cache-Control','private, no-store');
     const base=`/session-products/${encodeURIComponent(req.params.token)}/${encodeURIComponent(req.params.id)}`;
-    res.json({products:registeredProducts(productAssets(access.model?.activeVersion).filter(asset=>productPermitted(access,asset.kind)&&(!access.share||assetAllowed(access.share,asset.kind))),{review:access.review,cameras:access.cameras,modelReport:access.report===true})
+    res.json({products:[...registeredProducts(productAssets(access.model?.activeVersion).filter(asset=>productPermitted(access,asset.kind)&&(!access.share||assetAllowed(access.share,asset.kind))),{review:access.review,cameras:access.cameras,modelReport:access.report===true}),...(originals?[originalsProduct(originals)]:[])]
       .map(product=>({...product,grantUrl:`${base}/${encodeURIComponent(product.kind)}/download-grants`}))});
   }catch(error){next(error);}
 });
@@ -460,6 +467,15 @@ router.post('/session-products/:token/:id/:kind/download-grants',async(req,res,n
     if(origin&&origin!==new URL(config.publicBaseUrl||`${req.protocol}://${req.get('host')}`).origin)return res.sendStatus(403);
     if(canonicalRepository?.rateLimited(`product-grant:${auth.hashToken(req.params.token)}:${req.ip}`,120,5*60_000))return res.sendStatus(429);
     const access=await pathTokenAuthorization(req,req.params.id);
+    if(req.params.kind==='originals'){
+      const dataset=sharedOriginals(access);if(!dataset)return res.sendStatus(403);
+      const original={params:{token:req.params.token}},id=req.params.id,datasetId=dataset.id,manifest=dataset.manifestSha256;
+      // Every request re-checks the live link: revoked, expired or no longer allowing originals refuses.
+      const ticket=productTickets.issue(()=>pathTokenAuthorization(original,id).then(current=>{const live=sharedOriginals(current);return live?.id===datasetId&&live.manifestSha256===manifest?{originals:live}:null;}));
+      canonicalRepository?.audit?.({actorType:'share',actorId:access.share.id,action:'share.originals_download_granted',entityType:'dataset',entityId:datasetId});
+      res.setHeader('Cache-Control','private, no-store');
+      return res.status(201).json({url:`/session-product-downloads/${ticket.token}`,expiresAt:ticket.expiresAt,fileName:originalsFileName(dataset)});
+    }
     if(!productPermitted(access,req.params.kind))return res.sendStatus(403);
     const asset=productAssets(access.model?.activeVersion).find(candidate=>candidate.kind===req.params.kind);
     if(access.share&&!assetAllowed(access.share,asset?.kind))return res.sendStatus(403);
@@ -487,6 +503,11 @@ router.get('/session-product-downloads/:token',async(req,res,next)=>{
   try {
     const admitted=await productTickets.acquire(req.params.token),selected=admitted?.value;
     if(!selected)return res.status(403).json({error:'Download expired or access revoked. Open Downloads to try again.'});
+    if(selected.originals){
+      const dataset=selected.originals,controller=new AbortController();res.on('close',()=>controller.abort());
+      return await sendOriginalsZip(res,{root:path.join(config.datasetsMount,dataset.relativePath),dataset,files:originalFiles(dataset),signal:controller.signal})
+        .catch(error=>{if(!res.headersSent)next(error);else res.destroy(error);});
+    }
     const {model,asset,product}=selected,root=canonicalAssetRoot(model,asset.rootKey),absolute=root&&safeExistingFile(root,asset.relativePath);
     if(!absolute)return res.sendStatus(404);
     let opened;try{opened=await openForDelivery(absolute);}catch{return res.sendStatus(404);}

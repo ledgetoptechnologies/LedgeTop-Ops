@@ -82,32 +82,9 @@ async function scanWebodm(config, progress = async () => {}) {
   return candidates;
 }
 
-async function scanTerra(config, progress = async () => {}) {
-  const root = config.terraImportMount;
-  if (!root || !fs.existsSync(root)) throw Object.assign(new Error('Terra import mount is unavailable'), { code: 'source_unavailable' });
-  const top = fs.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory());
-  const candidates = [];let totalFiles=0;const maxFiles=config.uploadMaxFiles||100000;
-  for (let index = 0; index < top.length; index += 1) {
-    const projectRoot = path.join(root, top[index].name), children = fs.readdirSync(projectRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory());
-    const taskRoots = children.length ? children.map((entry) => ({ name: entry.name, root: path.join(projectRoot, entry.name) })) : [{ name: top[index].name, root: projectRoot }];
-    let found = false;
-    for (const task of taskRoots) {
-      const discovered = await discoverAssets(task.root);totalFiles+=discovered.files.length;if(totalFiles>maxFiles)throw Object.assign(new Error('catalog scan contains too many files'),{code:'too_many_files'});
-      if (!discovered.assets.length) continue;
-      found = true;
-      candidates.push({provider:'terra',externalProjectId:top[index].name,externalTaskId:task.name,sourceRootKey:'terra_import',sourceRelativePath:path.relative(root,task.root).replaceAll('\\','/'),sourceFingerprint:discovered.sourceFingerprint,suggestedProjectName:safeName(top[index].name,'Terra Import'),suggestedTaskName:safeName(task.name,'Terra Model'),assets:discovered.assets});
-    }
-    if (!found) {
-      const discovered = await discoverAssets(projectRoot);totalFiles+=discovered.files.length;if(totalFiles>maxFiles)throw Object.assign(new Error('catalog scan contains too many files'),{code:'too_many_files'});
-      if (discovered.assets.length) candidates.push({provider:'terra',externalProjectId:top[index].name,externalTaskId:top[index].name,sourceRootKey:'terra_import',sourceRelativePath:top[index].name,sourceFingerprint:discovered.sourceFingerprint,suggestedProjectName:safeName(top[index].name,'Terra Import'),suggestedTaskName:safeName(top[index].name,'Terra Model'),assets:discovered.assets});
-    }
-    await progress((index + 1) / Math.max(1, top.length));
-  }
-  return candidates;
-}
-
 async function scanCatalog(provider, config, progress) {
-  return provider === 'webodm' ? scanWebodm(config, progress) : scanTerra(config, progress);
+  if (provider !== 'webodm') throw Object.assign(new Error('unsupported import provider'), { code: 'invalid_provider' });
+  return scanWebodm(config, progress);
 }
 
 function manifestHash(files) {
@@ -149,7 +126,7 @@ async function mapCatalogCandidate(operation, { processing, repository, storage,
   let task = processing.getTask(ids.taskId);
   if (!task) task = processing.createTask({id:ids.taskId,projectId:project.id,datasetId:dataset.id,displayName:request.taskDisplayName,createdBy:operation.subject,metadata:{catalogCandidateId:candidate.id,catalogImportOperationId:operation.id,provider:candidate.provider,externalProjectId:candidate.externalProjectId,externalTaskId:candidate.externalTaskId}});
   const attempt = processing.createImportedAttempt({id:ids.attemptId,taskId:task.id,datasetId:dataset.id,providerTaskId:`${candidate.provider}:${candidate.externalProjectId}:${candidate.externalTaskId}`,createdBy:operation.subject,displayName:request.taskDisplayName,metadata:{catalogImport:true},staged:true});
-  const assetRootKey=request.storageMode==='external_reference'?(candidate.provider==='webodm'?'webodm':'terra'):'datasets';
+  const assetRootKey=request.storageMode==='external_reference'?'webodm':'datasets';
   const assetPrefix=sourceRelativePath;
   const originalRoot=request.storageMode==='external_reference'?storage.resolve(candidate.sourceRootKey,candidate.sourceRelativePath,{mustExist:true}):storage.resolve('datasets',dataset.relativePath,{mustExist:true}),assets=[];
   for(const asset of candidate.assets){const relativePath=[assetPrefix,asset.relativePath].filter(Boolean).join('/'),entry={kind:asset.kind,rootKey:assetRootKey,relativePath,format:asset.format,contentType:asset.contentType||null,byteSize:asset.byteSize,sha256:asset.sha256,chunks:asset.chunks||[],storageMode:request.storageMode,published:false,sourceAttemptId:attempt.id};if(['ept','tiles'].includes(asset.kind)){const tree=await hashTree(path.dirname(path.join(originalRoot,...asset.relativePath.split('/'))));entry.manifestSha256=tree.manifestSha256;entry.manifestFiles=tree.files;}assets.push(entry);}
@@ -164,4 +141,4 @@ async function mapCatalogCandidate(operation, { processing, repository, storage,
   return {project,task:processing.getTask(task.id),attempt:processing.getAttempt(attempt.id),model:repository.getModelVersion(model.id,ids.versionId),candidate:currentCandidate,requiredDerivatives:lodDerivatives};
 }
 
-module.exports = { ASSET_RULES, discoverAssets, mapCatalogCandidate, scanCatalog, scanTerra, scanWebodm, walkFiles };
+module.exports = { ASSET_RULES, discoverAssets, mapCatalogCandidate, scanCatalog, scanWebodm, walkFiles };

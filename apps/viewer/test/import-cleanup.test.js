@@ -1410,7 +1410,7 @@ test('cleanup journal matrix never schedules operator folders or mounted catalog
     'matrix-folder': ['staging_tree'],
     'matrix-node': ['staging_tree'],
   });
-  assert.equal(c.db.prepare("SELECT COUNT(*) n FROM import_cleanup_jobs WHERE root_key IN ('webodm','terra_import')").get().n, 0);
+  assert.equal(c.db.prepare("SELECT COUNT(*) n FROM import_cleanup_jobs WHERE root_key='webodm'").get().n, 0);
 });
 
 test('transient ZIP quarantine rename failure resumes from its empty private intent', async (t) => {

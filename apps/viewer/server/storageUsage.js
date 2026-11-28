@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { setImmediate: yieldTurn, setTimeout: pause } = require('node:timers/promises');
 
-const ROOT_KEYS = ['datasets', 'models', 'cache', 'trash', 'dataset_import', 'terra_import'];
+const ROOT_KEYS = ['datasets', 'models', 'cache', 'trash', 'dataset_import'];
 const CATEGORIES = ['sources', 'products', 'cache', 'trash', 'other'];
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
 const identity = stat => stat.ino ? `${stat.dev}:${stat.ino}` : null;
@@ -91,7 +91,7 @@ async function measureStorageUsage({ roots, database, categories, maxEntries = 5
           if (!info.isFile()) { issue(key, 'special_file_skipped'); continue; }
           if (!inside(boundary, await io.realpath(absolute))) { issue(key, 'path_outside_root'); continue; }
           const id = identity(info) || absolute;
-          const rootKey = owner(absolute), category = rootKey === 'trash' ? 'trash' : ['cache', 'dataset_import', 'terra_import'].includes(rootKey) ? 'cache' : classified.get(absolute) || 'other';
+          const rootKey = owner(absolute), category = rootKey === 'trash' ? 'trash' : ['cache', 'dataset_import'].includes(rootKey) ? 'cache' : classified.get(absolute) || 'other';
           const previous = seenFiles.get(id), rank = { sources: 5, products: 4, other: 3, trash: 2, cache: 1 };
           if (previous) {
             if (info.size !== previous.bytes) issue(key, 'file_changed_during_measurement');

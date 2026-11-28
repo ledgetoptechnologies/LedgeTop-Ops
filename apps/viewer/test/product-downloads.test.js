@@ -209,3 +209,35 @@ test('a public link with the model report off refuses it; an older link keeps it
   const grant=await(await fetch(`${base}/report/download-grants`,{method:'POST'})).json();
   share.permissions.report=false;assert.equal((await fetch(c.origin+grant.url)).status,403);
 });
+
+test('a staff link offers the original photos only when it allows them and stops on revocation',async t=>{
+  const c=await fixture(t),{config}=require('../server/config'),previous=config.datasetsMount,{extractZipDescriptor}=require('../server/safeZip');
+  const photos=path.join(c.root,'datasets'),body=Buffer.from('original photo bytes');
+  fs.mkdirSync(path.join(photos,'dataset-one','flight'),{recursive:true});fs.writeFileSync(path.join(photos,'dataset-one','flight','DJI_0001.JPG'),body);
+  config.datasetsMount=photos;t.after(()=>{config.datasetsMount=previous;});
+  const dataset={id:'dataset-one',displayName:'Example flight',sourceType:'server_import',rootKey:'datasets',relativePath:'dataset-one',status:'finalized',manifestSha256:'m',
+    files:[{relativePath:'flight/DJI_0001.JPG',byteSize:body.length,sha256:crypto.createHash('sha256').update(body).digest('hex'),processingRole:'image'}]};
+  c.output.attemptId='attempt';c.processing.getAttempt=id=>id==='attempt'?{id,datasetId:'dataset-one'}:null;c.processing.getDataset=id=>id==='dataset-one'?dataset:null;
+  const share={id:'share',modelId:'model',permissions:{view:true,download:false,originals:false},versionPolicy:'active'};
+  c.repository.getPublicShare=id=>id==='share'?share:null;c.repository.publicShareLive=value=>!!value&&!value.revokedAt;
+  const token=auth.sign({kind:'share-asset',shareId:'share',modelId:'model'},60000),base=`${c.base}/session-products/${token}/model`;
+  assert.equal((await fetch(base)).status,403,'a link without downloads or originals offers nothing');
+  assert.equal((await fetch(`${base}/originals/download-grants`,{method:'POST'})).status,403);
+  // The viewer session of a client grant never carries originals, even if asked.
+  c.session.permissions.originals=true;
+  assert.deepEqual((await(await fetch(`${c.base}/session-products/${c.viewerToken}/model`)).json()).products.map(p=>p.kind),['ortho']);
+  assert.equal((await fetch(`${c.base}/session-products/${c.viewerToken}/model/originals/download-grants`,{method:'POST'})).status,403);
+  share.permissions.originals=true;
+  const list=await(await fetch(base)).json();
+  assert.deepEqual(list.products.map(p=>[p.kind,p.byteSize]),[['originals',body.length]]);
+  const grant=await(await fetch(`${base}/originals/download-grants`,{method:'POST'})).json();
+  assert.equal(grant.fileName,'Example-flight-originals.zip');
+  const response=await fetch(c.base+grant.url),zip=Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status,200);
+  const archive=path.join(c.root,'o.zip');fs.writeFileSync(archive,zip);const fd=fs.openSync(archive,'r');
+  try{await extractZipDescriptor(fd,zip.length,path.join(c.root,'out'),{maxEntries:10,maxBytes:1024});}finally{fs.closeSync(fd);}
+  assert.equal(fs.readFileSync(path.join(c.root,'out','flight','DJI_0001.JPG'),'utf8'),'original photo bytes');
+  const again=await(await fetch(`${base}/originals/download-grants`,{method:'POST'})).json();
+  share.revokedAt=new Date().toISOString();
+  assert.equal((await fetch(c.base+again.url)).status,403);
+});
