@@ -244,6 +244,15 @@ for (const [cs, verticalDatum] of [
   ['WGS84 + NGVD29 (m)'],
   ['WGS84 + NGVD29 height (m)'],
   ['WGS84', 'NGVD29'],
+  ['WGS84 + NAVD88 (m) + NGVD29 (m)'],
+  ['WGS84 + NAVD88 (m) + NAVD88 (m)'],
+  ['WGS84 + NAVD88 (m) + EPSG:4326'],
+  ['WGS84 + NAVD88 (m) +'],
+  ['WGS84 ++ NAVD88 (m)'],
+  ['WGS84 + NAVD88 (m) junk'],
+  ['WGS84 + NAVD88(GEOID12) (m)'],
+  ['WGS84 + NAVD88 (m)', 'NAVD88 (m) + NGVD29 (m)'],
+  ['WGS84 + NAVD88 (m)', 'EGM96'],
 ]) test(`attempt refuses ${verticalDatum ?? cs} without writing solve or checkpoint state`, t => {
   const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
   const content = EMLID.replaceAll(CS, cs);
@@ -263,6 +272,29 @@ for (const [cs, verticalDatum] of [
   for (const suffix of ['attempts', 'jobs', 'attempt_gcp_snapshots', 'attempt_gcp_checkpoints'])
     assert.equal(c.database.prepare(`SELECT COUNT(*) n FROM processing_${suffix}`).get().n, 0, suffix);
   assert.deepEqual(c.processing.getTask(task.id), taskBefore);
+});
+
+test('short and canonical WISCRS declarations freeze identical 6318 solve bytes with selected Elevation', t => {
+  const snapshots = ['NAD83(2011) / WISCRS Dane (m) + NAVD88(GEOID18) height (m)',
+    'NAD83(2011) / WISCRS Dane (m) + NAVD88(GEOID18) (m)'].map(cs => {
+    const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
+    const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
+    const set = importEmlid(c, dataset.id, EMLID.replaceAll(CS, cs), { linearUnit: 'm' });
+    assert.deepEqual(set.provenance, {
+      adapter: 'emlid-all-columns-v1', coordinateSystem: cs, verticalDatum: cs,
+      linearUnit: 'm', elevationSource: 'Elevation', geographicCrossCheck: 'Latitude/Longitude/Ellipsoidal height',
+    });
+    const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
+    for (const role of ['control', 'checkpoint']) {
+      const point = set.points.find(row => row.role === role);
+      c.gcp.createCorrespondence({ taskId: task.id, pointId: point.id, imageFileId: 'img0', pixelX: 5, pixelY: 6 });
+    }
+    const attempt = c.processing.createAttempt({ taskId: task.id, providerId: provider.id });
+    const snapshot = c.processing.getAttemptGcpSnapshot(attempt.id);
+    assert.equal(snapshot.content, 'EPSG:6318\n-89.5 44.5 820 5 6 a.jpg GCP1\n');
+    return snapshot.content;
+  });
+  assert.equal(snapshots[0], snapshots[1]);
 });
 
 for (const [role, otherPhoto] of [['control', 'another.jpg'], ['checkpoint', 'flight-b/a.jpg']]) {

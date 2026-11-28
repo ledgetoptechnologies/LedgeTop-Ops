@@ -94,18 +94,47 @@ test('supported height identities stay distinct and preserve exact ODM bytes', (
   const points = names.map(name => parsedEmlidRow(`WGS84 + ${name} height (m)`));
   for (const [index, point] of points.entries()) {
     assert.equal(odmGcpList([point]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+    const short = parsedEmlidRow(`WGS84 + ${names[index]} (m)`, `${names[index]} height (m)`);
+    assert.deepEqual(gcpOutputFrame(short), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
+    assert.equal(odmGcpList([short]), odmGcpList([point]));
+    assert.equal(odmGcpList([{ ...point, setId: 'a' }, { ...short, setId: 'b' }]),
+      'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n-88.75 43.25 271.25 10 20 a.jpg A\n');
     for (const other of points.slice(index + 1))
       assert.throws(() => odmGcpList([{ ...point, setId: 'a' }, { ...other, setId: 'b' }]), { code: 'gcp_incompatible_frames' });
   }
   const county = parsedEmlidRow('NAD83(2011) / WISCRS Dane (m) + NAVD88(GEOID18) height (m)');
   assert.equal(odmGcpList([county]), 'EPSG:6318\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+  assert.deepEqual(gcpOutputFrame(parsedEmlidRow('NAD83(2011) / WISCRS Dane (m) + NAVD88(GEOID18) (m)')),
+    { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
 });
 
 test('horizontal preview and genuine single-source fallbacks remain unchanged', () => {
-  assert.deepEqual(gcpOutputFrame(parsedEmlidRow('WGS84 + NGVD29 height (m)')),
-    { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
-  for (const cs of ['WGS84 + NGVD29 (m)', 'Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
+  for (const cs of ['WGS84 + NGVD29 height (m)', 'WGS84 + NGVD29 (m)'])
+    assert.deepEqual(gcpOutputFrame(parsedEmlidRow(cs)), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
+  for (const cs of ['Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
     assert.deepEqual(gcpOutputFrame(parsedEmlidRow(cs)), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });
   for (const cs of ['Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
     assert.equal(odmGcpList([parsedEmlidRow(cs)]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+});
+
+test('legacy unknown declarations and the generic source boundary preserve exact bytes and fallback status', () => {
+  const legacy = [null, 'Local grid', 'XNAD83(2011)', 'NAD83(2011ish)', 'NAD83(2011)-like',
+    'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS)'].map(emlid);
+  legacy.push({ ...emlid('Local grid'), verticalDatum: 'Local grid' },
+    { ...row, sourceFormat: 'generic-csv-v1', coordinateSystem: 'NAD83(2011)' });
+  for (const point of legacy) {
+    assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });
+    assert.equal(odmGcpList([point]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg\n');
+  }
+});
+
+for (const [cs, verticalDatum] of [
+  ['WGS84 junk + NAVD88 (m)'], ['WGS84 + NAVD88 (m) - EGM96 (m)'],
+  ['NAD83(2011) / WISCRS Dane (m) junk + NAVD88 (m)'],
+  ['NAD83(2011) / Arbitrary grid (m) + NAVD88 (m)'], ['WGS84 + arbitrary height (m)'],
+  ['Local grid', 'NAVD88 (m) junk'], ['WGS84 + ITRF2014 (m)'],
+  ['EPSG:6318 trailing junk'], ['WGS84 + local survey grid -NGVD29'],
+  ['NAD83(2011) / WISCRS Dane (m) + unknown datum'],
+]) test(`solve refuses unconsumed or unsupported declaration: ${cs} / ${verticalDatum ?? 'copied CS'}`, () => {
+  assert.throws(() => odmGcpList([parsedEmlidRow(cs, verticalDatum)]), { code: 'gcp_unsupported_frame' });
 });

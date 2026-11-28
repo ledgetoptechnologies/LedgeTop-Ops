@@ -14,30 +14,59 @@ function labelToken(value) {
   return String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/\s+/g, '_').slice(0, 160);
 }
 
-const heightLabel = value => String(value ?? '').trim().toUpperCase()
-  .replace(/\s*\((?:M|FTUS)\)$/, '').replace(/\s+HEIGHT$/, '').trim();
-const heightIdentity = label => /^(?:NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)$/.test(label) ? label : null;
-const compoundHeight = /^([^+]+?)\s*\+\s*([^+]+\s+height(?:\s+\([^()]+\))?)$/i;
-const heightFamily = /^(?:NGVD29|NAVD88|EGM96|EGM2008)(?:$|\s*\()/;
+const verticalPart = /^(NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)(?:\s+height)?(?:\s*\((?:m|ftUS)\))?$/i;
+const heightIdentity = label => verticalPart.exec(label)?.[1].toUpperCase() ?? null;
+const wgs84 = /^(?:EPSG:4326|WGS ?84)$/i;
+const nad83 = /^(?:EPSG:6318|NAD83\s*\(2011\))$/i;
 const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
+const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
+const verticalCue = /\b(?:(?:NGVD|NAVD|EGM)|(?:height|ellipsoidal|geoid)\b)/i;
+const legacyQualifier = /^[a-z]+(?:\s+[a-z]+)*$/i;
 
-function gcpOutputFrame({ sourceFormat, coordinateSystem }) {
+function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
   const label = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
-  const compound = compoundHeight.exec(label);
-  const name = compound ? compound[1].trim() : label;
-  const unsupported = { outputCrs: null, frameStatus: 'unsupported' };
-  if (/^(?:EPSG:4326|WGS ?84)$/i.test(name)) return { outputCrs: 'EPSG:4326', frameStatus: 'declared' };
-  if (/^WGS[ _-]*84\s*[/+]\s*EPSG:6318\b/i.test(name)) return unsupported;
-  if (sourceFormat === 'emlid-all-columns-v1') {
-    if (/^(?:EPSG:6318|NAD83\s*\(2011\))$/i.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
-    if (/^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) return unsupported;
-    const nad = /^NAD83\s*\(2011\)\s*[/+]\s*(.+)$/i.exec(name);
-    const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
-    if ((nad && competing.test(nad[1])) || /^WGS[ _-]*84\s*[/+]\s*NAD83\b/i.test(name)) return unsupported;
-    // Admit the supported county-grid syntax, not arbitrary qualifiers on a datum name.
-    if (compound && countyGrid.test(name)) return { outputCrs: 'EPSG:6318', frameStatus: 'declared' };
-  }
-  return { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' };
+  const parts = label.split('+').map(part => part.trim());
+  const unsupported = { frame: { outputCrs: null, frameStatus: 'unsupported' }, admissible: false };
+  if (parts.length > 2 || (parts.length === 2 && parts.some(part => !part))) return unsupported;
+  const [name, suffix] = parts;
+  const emlid = sourceFormat === 'emlid-all-columns-v1';
+  const nadQualifier = /^NAD83\s*\(2011\)\s*\/\s*(.*)$/i.exec(name);
+  const isWgs = wgs84.test(name);
+  const isNad = nad83.test(name);
+  const isCounty = countyGrid.test(name);
+  // A plain, unmarked qualifier (e.g. "local survey grid") can be part of
+  // a legacy unknown label. After a qualified county grid, '+' starts a height.
+  const explicit = suffix !== undefined && (isCounty || verticalCue.test(suffix) || !legacyQualifier.test(suffix));
+
+  // Keep legacy unknown qualifiers distinct from a recognized frame with
+  // leftover text or competing horizontal declarations.
+  if ((suffix && competing.test(suffix)) || (nadQualifier && competing.test(nadQualifier[1])) ||
+      (!isWgs && /^(?:EPSG:4326|WGS ?84)/i.test(name)) ||
+      (!isNad && /^EPSG:6318/i.test(name)) ||
+      (!isNad && !nadQualifier && /^NAD83\s*\(2011\)[^\w-]/i.test(name)) ||
+      (nadQualifier && /^WISCRS\b/i.test(nadQualifier[1]) && !isCounty) ||
+      /^(?:WGS[ _-]*84\s*\/\s*(?:EPSG:6318|NAD83)|ITRF\w*\b)/i.test(name) ||
+      (emlid && !isWgs && !isNad && /^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) ||
+      (explicit && !isWgs && !isNad && !isCounty)) return unsupported;
+
+  const compoundHeight = explicit ? heightIdentity(suffix) : null;
+  // An exact copied CS is not independent evidence. Other non-placeholder
+  // vertical declarations must match the full vertical grammar on their own.
+  const separate = String(verticalDatum ?? '').trim();
+  const independent = separate !== label && !/^(?:declared by source|unspecified)?$/i.test(separate);
+  const separateHeight = independent ? heightIdentity(separate) : null;
+  const admissible = (!explicit || Boolean(compoundHeight)) && (!independent ||
+    (Boolean(separateHeight) && (!compoundHeight || separateHeight === compoundHeight)));
+
+  // Preview describes the horizontal part, not whether its vertical part can solve.
+  const declared = suffix === undefined || explicit;
+  const outputCrs = declared && emlid && (isNad || (explicit && isCounty)) ? 'EPSG:6318' : 'EPSG:4326';
+  const frameStatus = declared && (isWgs || outputCrs === 'EPSG:6318') ? 'declared' : 'unverified_fallback';
+  return { frame: { outputCrs, frameStatus }, admissible, height: separateHeight || compoundHeight };
+}
+
+function gcpOutputFrame(source) {
+  return parseDeclaration(source).frame;
 }
 
 // Rows are enabled controls only. ODM/GDAL receives longitude, latitude and
@@ -59,22 +88,11 @@ function buildOdmGcpInput(rows) {
     const key = JSON.stringify(source);
     let frame = sourceFrames.get(key);
     if (!frame) {
-      frame = { ...source, ...gcpOutputFrame(source) };
-      // Emlid copies the entire CS name to verticalDatum when no separate height is supplied.
-      const name = String(source.coordinateSystem ?? '').trim();
-      const compound = compoundHeight.exec(name);
-      const suffix = heightLabel(compound ? compound[2] : name.split('+')[1]);
-      const separate = String(source.verticalDatum ?? '').trim() === name ? '' : heightLabel(source.verticalDatum);
-      const explicit = heightIdentity(suffix);
-      // The generic parser and older repository imports used literal placeholders.
-      const independent = ['DECLARED BY SOURCE', 'UNSPECIFIED'].includes(separate) ? '' : separate;
-      // A known height family in the CS suffix is explicit for solve admission
-      // even without the word "height". Leave horizontal preview unchanged.
-      if (!frame.outputCrs || ((compound || heightFamily.test(suffix)) && !explicit) ||
-          (frame.frameStatus === 'declared' && independent && !heightIdentity(independent)) ||
-          (explicit && independent && independent !== suffix))
+      const declaration = parseDeclaration(source);
+      if (!declaration.admissible)
         throw Object.assign(new Error('An included control declares an unsupported or contradictory frame.'), { code: 'gcp_unsupported_frame' });
-      heights.add(heightIdentity(independent) || explicit);
+      frame = { ...source, ...declaration.frame };
+      heights.add(declaration.height);
       sourceFrames.set(key, frame);
     }
     if (outputCrs && outputCrs !== frame.outputCrs) throw incompatible();
