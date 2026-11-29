@@ -483,6 +483,9 @@ function startFixtureServer() {
           const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})});
           const bytes=Buffer.from(await upstream.arrayBuffer());
           runtime.gcpReplies.push({path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()});
+          if(runtime.gcpCapturedSetGate?.path===url.pathname&&request.method==='GET'){
+            const {promise}=runtime.gcpCapturedSetGate;runtime.gcpCapturedSetGate=null;await promise;
+          }
           if(request.method==='PATCH'&&url.pathname.includes('/gcp-correspondences/')&&runtime.gcpMarkReplyGate){
             const gate=runtime.gcpMarkReplyGate;runtime.gcpMarkReplyGate=null;await gate;
           }
@@ -1835,8 +1838,8 @@ for(const superseded of [false,true])test(`GCP stored sources compiled Include $
     if(superseded){assert.equal(receipt.status,409);assert.equal(JSON.parse(receipt.body).code,'gcp_inclusion_superseded');}
     else{assert.equal(receipt.status,200);assert.equal(receipt.replayed,'true');assert.equal(JSON.parse(receipt.body).point.included,false);}
     await settled(true);
-    assert.deepEqual(requests().map(r=>r.method),['PATCH','PATCH','GET','PATCH',...(superseded?[]:['GET'])]);
-    assert.deepEqual(replies().filter(r=>r.path===setPath).map(r=>JSON.parse(r.body).points.find(p=>p.id===point.id).included),superseded?[true]:[true,true]);
+    assert.deepEqual(requests().map(r=>r.method),['PATCH','PATCH','GET','PATCH','GET']);
+    assert.deepEqual(replies().filter(r=>r.path===setPath).map(r=>JSON.parse(r.body).points.find(p=>p.id===point.id).included),[true,true]);
     assert.deepEqual(audit(),superseded?[1]:[0,1]);assert.equal(stored(),1);
     assert.equal(await client.evaluate(`document.activeElement===${element}`),true);
     if(superseded){
@@ -1852,6 +1855,87 @@ for(const superseded of [false,true])test(`GCP stored sources compiled Include $
     assert.equal(writes().length,4);assert.notEqual(writes()[3].idempotencyKey,original.idempotencyKey);
     assert.deepEqual(writes()[3].body,{included:false});assert.equal(stored(),0);assert.deepEqual(audit(),superseded?[1,0]:[0,1,0]);
   }finally{release();database.exec('DROP TRIGGER IF EXISTS temp.browser_include_fault');}
+}));
+
+for(const mode of ['late refusal','replacement uncertainty','newer marker observation'])test(`GCP stored sources compiled Include ordering: ${mode}`,{timeout:45000},async t=>withTreeBrowser(t,{name:`gcp-order-${mode}`,storedSources:true,mobile:mode==='late refusal',width:mode==='late refusal'?390:1280},async({client,runtime,origin,database})=>{
+  const other=await createBrowserGcpSet(origin,'Other point'),{set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
+  const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`,box=`document.querySelector(${JSON.stringify(selector)})`;
+  const message=`${box}.closest('div').querySelector('[role=alert]')`;
+  const route=`/api/v1/datasets/dataset-johnson/gcp-sets/${set.id}/points/${point.id}/inclusion`,setPath=`/api/v1/gcp-sets/${set.id}`;
+  const newerKey=crypto.randomUUID(),writes=()=>runtime.requests.filter(r=>r.path===route&&r.idempotencyKey!==newerKey);
+  const replies=()=>runtime.gcpReplies.filter(r=>r.path===route);
+  const stored=()=>database.prepare('SELECT included FROM gcp_points WHERE id=?').get(point.id).included;
+  const update=async included=>{
+    const response=await fetch(`${origin}${route}`,{method:'PATCH',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':newerKey},body:JSON.stringify({included})});
+    assert.equal(response.status,200);assert.equal((await response.json()).point.included,included);
+  };
+  const toggle=async()=>{
+    await centreOf(client,selector);
+    await client.evaluate(`${box}.focus();window.__includeTrusted=false;${box}.addEventListener('change',e=>window.__includeTrusted=e.isTrusted,{once:true})`);
+    await pressKey(client,'Space');assert.equal(await client.evaluate('window.__includeTrusted'),true);
+  };
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await waitFor(client,`${box}?.checked===true`,'initial point');
+  await client.evaluate(`(()=>{const c=${box},change=c.onchange;c.onchange=async e=>{try{await change(e)}finally{window.__orderingSettled=true}}})()`);
+  const abortOriginal=mode!=='newer marker observation';
+  if(abortOriginal)database.exec(`CREATE TEMP TRIGGER browser_include_order_fault BEFORE UPDATE ON main.admin_idempotency
+    WHEN NEW.response_status=200 AND NEW.path LIKE '%/inclusion' BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END`);
+  let original,replay,captured;
+  runtime.gcpIncludeReplyGate=new Promise(resolve=>{original=resolve});
+  try{
+    await toggle();await until(()=>!runtime.gcpIncludeReplyGate,'original arrived at response gate');
+    assert.equal(replies()[0].status,abortOriginal?503:200);assert.equal(stored(),abortOriginal?1:0);
+    database.exec('DROP TRIGGER IF EXISTS temp.browser_include_order_fault');
+    if(abortOriginal)runtime.gcpIncludeDispatchGate=new Promise(resolve=>{replay=resolve});
+    else runtime.gcpIncludeReplyGate=new Promise(resolve=>{replay=resolve});
+    runtime.gcpLoseIncludeOnce=true;original();
+    await until(()=>abortOriginal?!runtime.gcpIncludeDispatchGate:!runtime.gcpIncludeReplyGate,'same-key replay held');
+    const [first,recovery]=writes();
+    assert.ok(first.idempotencyKey);assert.deepEqual([recovery.idempotencyKey,recovery.rawBody],[first.idempotencyKey,first.rawBody]);
+    assert.deepEqual(first.body,{included:false});
+    const observed=()=>JSON.parse(runtime.gcpReplies.filter(r=>r.path===setPath).at(-1).body).points.find(p=>p.id===point.id).included;
+    assert.equal(observed(),abortOriginal,'first observation is before the replay');
+    if(mode==='late refusal'){
+      await update(false);assert.equal(stored(),0);
+      replay();
+    }else if(mode==='replacement uncertainty'){
+      const select=`document.querySelector('.gcp-set-select')`;
+      const away=await client.evaluate(`${select}.focus();${select}.selectedIndex===0?'End':'Home'`);
+      await pressKey(client,away);
+      await waitFor(client,`Boolean(document.querySelector('.gcp-include-checkbox[data-point-id="${other.points[0].id}"]'))`,'set B mounted');
+      assert.equal(await client.evaluate("Boolean(document.querySelector('.gcp-include-list [role=alert]:not([hidden])'))"),false);
+      await client.evaluate(`${select}.focus()`);await pressKey(client,away==='End'?'Home':'End');
+      await waitFor(client,`${box}?.checked===true&&${box}.getAttribute('aria-disabled')==='true'`,'successor A locked at old value');
+      runtime.gcpFailMarkerReadOnce=true;replay();
+    }else{
+      runtime.gcpCapturedSetGate={path:setPath,promise:new Promise(resolve=>{captured=resolve;})};
+      replay();await until(()=>!runtime.gcpCapturedSetGate,'post-receipt GET captured old value');
+      assert.equal(observed(),false);
+      await update(true);
+      await client.evaluate("document.querySelector('.gcp-candidate-form').requestSubmit()");
+      await waitFor(client,`${box}?.checked===true&&${box}.getAttribute('aria-disabled')==='true'`,'newer marker refresh applied');
+      assert.equal(observed(),true);captured();
+    }
+    await waitFor(client,'window.__orderingSettled===true','original Include lifecycle settled');
+    assert.equal(await client.evaluate(`${box}.getAttribute('aria-disabled')`),'false');assert.equal(writes().length,2);
+    if(mode==='late refusal'){
+      const refusal=replies().at(-1);assert.equal(refusal.status,409);assert.equal(JSON.parse(refusal.body).code,'gcp_inclusion_superseded');
+      assert.match(await client.evaluate(`${message}.textContent`),/not applied.*superseded/i);
+      assert.equal(await client.evaluate(`${box}.checked`),false,'checkbox must reflect the post-refusal observation');
+      assert.equal(observed(),false);
+      await toggle();await waitFor(client,`${box}?.checked===true`,'new user choice acknowledged');
+      assert.equal(writes().length,3);assert.notEqual(writes()[2].idempotencyKey,first.idempotencyKey);
+      assert.deepEqual(writes()[2].body,{included:true});assert.equal(stored(),1);
+    }else if(mode==='replacement uncertainty'){
+      assert.equal(replies().at(-1).status,200);assert.equal(stored(),0);assert.equal(runtime.gcpFailMarkerReadOnce,false);
+      assert.equal(await client.evaluate(`${message}.hidden`),false,'the successor must show uncertainty');
+      assert.match(await client.evaluate(`${message}.textContent`),/current.*could not be verified/i);
+    }else{
+      assert.equal(stored(),1);assert.equal(await client.evaluate(`${box}.checked`),true,'older Include GET must not replace the marker refresh');
+      assert.doesNotMatch(await client.evaluate(`${message}.textContent`),/currently excluded/i);
+    }
+    assert.equal(await client.evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
+  }finally{original();replay?.();captured?.();database.exec('DROP TRIGGER IF EXISTS temp.browser_include_order_fault');}
 }));
 
 for(const mobile of [false,true])test(`GCP stored sources compiled failed B never offers A points: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-failed-b-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{

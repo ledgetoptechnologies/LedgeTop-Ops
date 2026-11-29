@@ -1469,12 +1469,16 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!targetCurrent())return {status:'superseded',setId};candidates=response.images||[];ranking=response.ranking||null;}
   let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
   if(!targetCurrent())return {status:'superseded',setId};
-  // A marker read begun before an Include acknowledgement must not restore old checkbox values.
+  // An older marker read must not restore values replaced by an Include
+  // acknowledgement or by an Include observation started after that read.
   if(workspace.inclusionUpdates!==inclusionAtRead)points=points.map(point=>{
     const update=workspace.inclusionUpdates?.get(point.id);
-    return update&&update!==inclusionAtRead?.get(point.id)?{...point,included:update.included}:point;
+    return update&&update!==inclusionAtRead?.get(point.id)&&(update.readGeneration==null||update.readGeneration>=generation)?{...point,included:update.included}:point;
   });
-  if(setId)workspace.pointCache[setId]=points;
+  if(setId){
+    workspace.pointCache[setId]=points;
+    (workspace.appliedPointReads??=new Map()).set(setId,generation);
+  }
   if(workspace.pointId!==pointId){workspace.pointId=pointId;releaseGcpImage(workspace);}
   const live=state.taskDetails[taskId];
   for(const [id,mark] of workspace.markUpdates||[]){
@@ -1553,9 +1557,10 @@ function mountGcpInclusion(controls){
   const projectId=storedGcpContext().task.projectId;
   let scope=workspace.includeScope;
   if(!scope||scope.session!==session||scope.token!==token||scope.datasetId!==entry.datasetId||scope.projectId!==projectId)
-    scope=workspace.includeScope={session,token,datasetId:entry.datasetId,projectId,grantEpoch:0,operations:new Map()};
+    scope=workspace.includeScope={session,token,datasetId:entry.datasetId,projectId,grantEpoch:0,operations:new Map(),uncertainties:new Map()};
   const operations=scope.operations;
-  const authorized=()=>workspace.includeScope===scope&&state.gcpWorkspaces[entry.taskId]===workspace&&state.token===token&&storedGcpReceiptScope()===session;
+  const authorized=()=>workspace.includeScope===scope&&state.gcpWorkspaces[entry.taskId]===workspace&&state.token===token&&storedGcpReceiptScope()===session&&
+    state.tasks.some(task=>task.id===entry.taskId&&task.datasetId===entry.datasetId&&task.projectId===projectId);
   const old=workspace.includeView;
   const view=old?.setId===setId&&old.scope===scope&&old.authorized()
     ?old:(workspace.includeView={setId,scope,authorized:gcpOperationAuthority(entry),messages:new Map()});
@@ -1571,16 +1576,21 @@ function mountGcpInclusion(controls){
   };
   const live=()=>state.taskDetails[entry.taskId]?.gcp;
   const find=pointId=>live()?.pointsSetId===setId&&live().points?.find(p=>p.id===pointId&&p.setId===setId);
+  const newerMarkerRead=generation=>(workspace.appliedPointReads?.get(setId)||0)>generation;
+  const displayRow=pointId=>{
+    const warning=scope.uncertainties.get(pointId);
+    return operations.get(pointId)||(warning?.setId===setId&&warning.grantEpoch===scope.grantEpoch&&!newerMarkerRead(warning.generation)?warning:view.messages.get(pointId));
+  };
   const current=()=>authorized()&&view.authorized()&&workspace.includeView===view&&workspace.setId===setId;
   view.paintPoint=pointId=>{
     const point=current()&&find(pointId);
     if(!point)return;
     const target=content.querySelector(`.gcp-include-list[data-set-id="${CSS.escape(setId)}"] .gcp-include-checkbox[data-point-id="${CSS.escape(pointId)}"]`);
-    if(target)paint(target,point,operations.get(pointId)||view.messages.get(pointId));
+    if(target)paint(target,point,displayRow(pointId));
   };
   controls.querySelectorAll('.gcp-include-checkbox').forEach(checkbox=>{
     const pointId=checkbox.dataset.pointId;
-    paint(checkbox,points.find(p=>p.id===pointId),operations.get(pointId)||view.messages.get(pointId));
+    paint(checkbox,points.find(p=>p.id===pointId),displayRow(pointId));
     if(!canWrite)return;
     checkbox.onchange=async()=>{
       const included=checkbox.checked;
@@ -1590,6 +1600,7 @@ function mountGcpInclusion(controls){
       const row={pending:true,key:crypto.randomUUID(),body:{included}};
       const grantEpoch=scope.grantEpoch;
       view.messages.delete(pointId);
+      scope.uncertainties.delete(pointId);
       operations.set(pointId,row);
       const owns=()=>authorized()&&operations.get(pointId)===row;
       const sameGrant=()=>scope.grantEpoch===grantEpoch&&gcpSessionSignature(state.adminSession)===signature&&!workspaceAuthorizationClearing;
@@ -1601,12 +1612,12 @@ function mountGcpInclusion(controls){
       const valid=point=>point?.id===pointId&&point.setId===setId&&typeof point.included==='boolean';
       const setPath=`/api/v1/gcp-sets/${encodeURIComponent(setId)}`;
       const route=`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/${encodeURIComponent(setId)}/points/${encodeURIComponent(pointId)}/inclusion`;
-      const adopt=point=>{
+      const adopt=(point,readGeneration)=>{
         if(!sameGrant())return;
         const update=p=>p.id===pointId?{...p,included:point.included}:p;
         if(find(pointId))live().points=live().points.map(update);
         if(workspace.pointCache[setId])workspace.pointCache[setId]=workspace.pointCache[setId].map(update);
-        workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included});
+        workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included,readGeneration});
       };
       const guard=()=>{if(!owns()||!sameGrant())throw Error('Include authorization changed');};
       const patch=async replay=>{
@@ -1623,14 +1634,30 @@ function mountGcpInclusion(controls){
       const superseded=error=>error?.serverResponse===true&&error.status===409&&error.code==='gcp_inclusion_superseded';
       const refusal=error=>error?.serverResponse===true&&(superseded(error)||(error.status===404&&error.code==='gcp_point_not_found')||
         (error.status===400&&['invalid_gcp_point','ERR_SQLITE_ERROR'].includes(error.code)));
-      const observe=async()=>{
+      const observe=async generation=>{
         guard();
         const result=await api(setPath,{beforeDispatch:()=>guard});
         guard();
         const point=result?.points?.find(valid);
         if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
-        adopt(point);
+        if(newerMarkerRead(generation))return null;
+        adopt(point,generation);
         return point;
+      };
+      const refusalMessage='The Include change was not applied because it was superseded by a newer change.';
+      let uncertainty;
+      const finishObservation=async refused=>{
+        // Receipt settlement (including refusal) does not make an earlier
+        // GET current. A replacement view can display uncertainty in this scope.
+        const generation=workspace.readGeneration||0;
+        const message=refused?refusalMessage:'Could not confirm the original Include reply. The original request was recovered.';
+        try{
+          const point=await observe(generation);
+          row.error=!refused&&point?`Could not confirm the original Include reply. After recovering it, this point was verified as ${point.included?'currently included':'currently excluded'}.`:message;
+        }catch{
+          row.error=message;
+          uncertainty={setId,grantEpoch,generation,error:refused?`${message} The current setting could not be verified.`:'The original Include request was confirmed, but the current setting could not be verified.'};
+        }
       };
       let definitive=false;
       try{
@@ -1641,12 +1668,12 @@ function mountGcpInclusion(controls){
         if(!owns())return;
         if(!row.dispatched){definitive=true;row.error='The Include change was not sent.';return;}
         definitive=Boolean(refusal(error));
+        if(superseded(error)){await finishObservation(true);return;}
         let observed;
         try{
-          const point=observed=await observe();
-          row.error=`Could not confirm the Include change. This point is ${point.included?'currently included':included?'still excluded':'currently excluded'}.`;
+          const point=observed=await observe(workspace.readGeneration||0);
+          if(point)row.error=`Could not confirm the Include change. This point is ${point.included?'currently included':included?'still excluded':'currently excluded'}.`;
         }catch{row.error='Could not verify the saved Include setting.';}
-        if(superseded(error))row.error='The Include change was not applied because it was superseded by a newer change.';
         if(!owns()||definitive)return;
         // A GET only observes the current value. Within this short window, the
         // original key and body can recover a receipt without a second effect.
@@ -1654,7 +1681,7 @@ function mountGcpInclusion(controls){
           await patch(true);
         }catch(recoveryError){
           definitive=Boolean(refusal(recoveryError));
-          if(superseded(recoveryError))row.error='The Include change was not applied because it was superseded by a newer change.';
+          if(superseded(recoveryError))await finishObservation(true);
           else if(!definitive){
             row.unknown=true;
             row.error=`${observed?row.error+' ':''}The Include change is unconfirmed; further changes to this point are blocked.`;
@@ -1663,18 +1690,17 @@ function mountGcpInclusion(controls){
         }
         if(!owns())return;
         definitive=true;
-        // A recovered receipt may predate another mutation, and the earlier
-        // GET may predate this commit. Only a new read can verify current state.
-        try{
-          const point=await observe();
-          row.error=`Could not confirm the original Include reply. After recovering it, this point was verified as ${point.included?'currently included':'currently excluded'}.`;
-        }catch{
-          row.error='The original Include request was confirmed, but the current setting could not be verified.';
-        }
+        await finishObservation(false);
       }finally{
         row.pending=false;
         if(owns()){
-          if(definitive){operations.delete(pointId);if(row.error&&current())view.messages.set(pointId,row);}
+          if(definitive){
+            operations.delete(pointId);
+            if(sameGrant()){
+              if(uncertainty)scope.uncertainties.set(pointId,uncertainty);
+              if(row.error&&current())view.messages.set(pointId,row);
+            }
+          }
           repaint();
         }
       }

@@ -631,7 +631,7 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
     if(mode==='source retired')f.context.retireStoredGcpEntry();
     gate.resolve();await pending;
     if(mode==='source retired'){f.context.syncStoredGcpEntry();await tick();mount();}
-    const finalRead=['historical','delayed commit','final read failure','source retired'].includes(mode);
+    const finalRead=['historical','delayed commit','final read failure','source retired','superseded'].includes(mode);
     assert.deepEqual(trace,mode==='direct'?['PATCH']:['PATCH','GET:true','PATCH',...(finalRead?[`GET:${stored}`]:[])]);
     const expected=!['direct','delayed commit'].includes(mode);
     assert.equal(gcp.points[0].included,expected);assert.equal(ws.pointCache.A[0].included,expected);
@@ -651,6 +651,86 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
     }
   });
 }
+
+for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
+  const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),writes=[],trace=[];
+  loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
+  vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
+  const ws=f.context.gcpWorkspace('task'),sets=['A','B'].map(id=>({id,datasetId:'dataset'}));
+  const point=(id,included)=>({id:id.toLowerCase(),setId:id,included});
+  Object.assign(ws,{setId:'A',pointId:'a'});ws.pointCache.A=[point('A',true)];
+  f.state.taskDetails.task.gcp={sets,pointsSetId:'A',points:ws.pointCache.A};
+  let mounted,stored=true,reads=0;
+  f.context.CSS={escape:s=>s};
+  f.context.content.querySelector=s=>s==='[data-stored-gcp-sources]'?f.region:s.includes(`data-set-id="${ws.setId}"`)?mounted.checkbox:null;
+  const mount=()=>{
+    if(mounted)mounted.checkbox.isConnected=false;
+    const attrs={},alert={},checkbox={dataset:{pointId:ws.setId.toLowerCase()},isConnected:true,
+      setAttribute:(k,v)=>{attrs[k]=v;},closest:()=>({querySelector:()=>alert})};
+    mounted={checkbox,attrs,alert};
+    f.context.mountGcpInclusion({querySelector:s=>s==='.gcp-include-list'?null:{insertAdjacentHTML(){}},querySelectorAll:()=>[checkbox]});
+  };
+  f.context.api=async(url,o={})=>{
+    o.beforeDispatch?.()();
+    if(o.method==='PATCH'){
+      writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body)]);trace.push('PATCH');
+      if(mode==='older marker observation'||writes.length===3)return {point:point('A',stored=o.body.included)};
+      if(writes.length===1)throw Error('lost original reply');
+      if(mode==='replacement failed read'){entered.resolve();await gate.promise;}
+      stored=false;
+      if(mode==='late supersession')throw Object.assign(Error('refused'),{status:409,code:'gcp_inclusion_superseded',serverResponse:true});
+      return {point:point('A',false)};
+    }
+    const set=sets.find(s=>url.endsWith(`/gcp-sets/${s.id}`));
+    if(!set)return {sets,images:[],correspondences:[],sources:[]};
+    const captured=set.id==='B'||stored;
+    if(o.beforeDispatch){reads++;trace.push(`GET:${captured}`);}
+    if(mode==='replacement failed read'&&o.beforeDispatch&&reads===2)throw Error('final read unavailable');
+    if(mode==='older marker observation'||(mode==='newer marker observation'&&o.beforeDispatch&&reads===2)){
+      entered.resolve();await gate.promise;
+    }
+    return {set,points:[point(set.id,captured)]};
+  };
+  const toggle=value=>{mounted.checkbox.checked=value;return mounted.checkbox.onchange();};
+  const live=()=>f.state.taskDetails.task.gcp.points[0].included;
+  mount();
+  if(mode==='older marker observation'){
+    const read=f.context.refreshGcpWorkspace('task',false);await entered.promise;
+    await toggle(false);assert.equal(mounted.checkbox.checked,false,'direct acknowledgement updates the view');
+    gate.resolve();assert.equal((await read).status,'applied');
+    assert.equal(live(),false);assert.equal(ws.pointCache.A[0].included,false);
+    assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');return;
+  }
+  const pending=toggle(false);
+  if(mode==='replacement failed read'){
+    await entered.promise;
+    await f.context.changeGcpSet('task','B');mount();assert.equal(mounted.alert.hidden,true);
+    await f.context.changeGcpSet('task','A');mount();assert.equal(mounted.attrs['aria-disabled'],'true');
+  }
+  if(mode==='newer marker observation'){
+    await entered.promise;stored=true;
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');
+    assert.equal(live(),true);
+  }
+  gate.resolve();await pending;
+  assert.equal(mounted.attrs['aria-disabled'],'false');assert.equal(ws.includeScope.operations.size,0);
+  assert.ok(writes[0][0]);assert.deepEqual(writes,[writes[0],writes[0]]);assert.equal(writes[0][1],'{"included":false}');
+  if(mode==='late supersession'){
+    assert.match(mounted.alert.textContent,/not applied.*superseded/i);
+    assert.equal(mounted.checkbox.checked,false,'typed refusal must not present the pre-replay GET as current');
+    assert.deepEqual(trace,['PATCH','GET:true','PATCH','GET:false']);
+    await toggle(true);assert.notEqual(writes[2][0],writes[0][0]);assert.equal(writes[2][1],'{"included":true}');
+    assert.equal(mounted.checkbox.checked,true);
+  }else if(mode==='replacement failed read'){
+    assert.equal(mounted.alert.hidden,false,'replacement must display the current-value warning');
+    assert.match(mounted.alert.textContent,/current.*could not be verified/i);
+    await f.context.changeGcpSet('task','B');mount();assert.equal(mounted.alert.hidden,true,'different set must not show A’s warning');
+  }else{
+    assert.equal(live(),true,'older Include GET cannot overwrite the newer marker observation');
+    assert.equal(ws.pointCache.A[0].included,true);assert.equal(mounted.checkbox.checked,true);
+    assert.doesNotMatch(mounted.alert.textContent,/currently excluded/i);
+  }
+});
 
 test('saved-mark Edit: declining preserves selection and draft without requests', async () => {
   const f = await savedEditFixture(); let prompts = 0;
