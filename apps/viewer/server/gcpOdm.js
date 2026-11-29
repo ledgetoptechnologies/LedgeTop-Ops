@@ -19,47 +19,32 @@ const heightIdentity = label => verticalPart.exec(label)?.[1].toUpperCase() ?? n
 const wgs84 = /^(?:EPSG:4326|WGS ?84)$/i;
 const nad83 = /^(?:EPSG:6318|NAD83\s*\(2011\))$/i;
 const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
-const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+)\b/i;
+const competing = /\b(?:NAD[ _-]*\d+|WGS[ _-]*\d+|ITRF\w*|EPSG|ETRS\w*|GDA[ _-]*\d+|grid)\b/i;
 
 function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
-  const label = typeof coordinateSystem === 'string' ? coordinateSystem.trim() : '';
-  const parts = label.split('+').map(part => part.trim());
   const unsupported = { frame: { outputCrs: null, frameStatus: 'unsupported' }, admissible: false };
+  if (coordinateSystem != null && typeof coordinateSystem !== 'string') return unsupported;
+  const label = coordinateSystem?.trim() ?? '';
+  const parts = label.split('+').map(part => part.trim());
   if (parts.length > 2 || (parts.length === 2 && parts.some(part => !part))) return unsupported;
   const [name, suffix] = parts;
   const emlid = sourceFormat === 'emlid-all-columns-v1';
-  const nadQualifier = /^NAD83\s*\(2011\)\s*\/\s*(.*)$/i.exec(name);
   const isWgs = wgs84.test(name);
-  const isNad = nad83.test(name);
-  const isCounty = countyGrid.test(name);
-  // Only this legacy unknown label uses '+' without declaring a height.
-  const legacyCompound = name === 'WGS84' && suffix === 'local survey grid';
-  const hasVerticalComponent = suffix !== undefined && !legacyCompound;
+  const isNad = emlid && (nad83.test(name) || countyGrid.test(name));
+  if ((label && !isWgs && !isNad) || (suffix && competing.test(suffix))) return unsupported;
 
-  // Keep legacy unknown qualifiers distinct from a recognized frame with
-  // leftover text or competing horizontal declarations.
-  if ((suffix && competing.test(suffix)) || (nadQualifier && competing.test(nadQualifier[1])) ||
-      (!isWgs && /^(?:EPSG:4326|WGS ?84)/i.test(name)) ||
-      (!isNad && /^EPSG:6318/i.test(name)) ||
-      (!isNad && !nadQualifier && /^NAD83\s*\(2011\)[^\w-]/i.test(name)) ||
-      (nadQualifier && /^WISCRS\b/i.test(nadQualifier[1]) && !isCounty) ||
-      /^(?:WGS[ _-]*84\s*\/\s*(?:EPSG:6318|NAD83)|ITRF\w*\b)/i.test(name) ||
-      (emlid && !isWgs && !isNad && /^(?:EPSG:\d+|NAD83(?:\s*\((?:HARN|HPGN|NSRS2007|CSRS\d*|CORS96|PA11|MA11)\))?)(?:\s*$|\s*[/+])/i.test(name)) ||
-      (hasVerticalComponent && !isWgs && !isNad && !isCounty)) return unsupported;
-
-  const compoundHeight = hasVerticalComponent ? heightIdentity(suffix) : null;
+  const compoundHeight = suffix === undefined ? null : heightIdentity(suffix);
   // An exact copied CS is not independent evidence. Other non-placeholder
   // vertical declarations must match the full vertical grammar on their own.
   const separate = String(verticalDatum ?? '').trim();
   const independent = separate !== label && !/^(?:declared by source|unspecified)?$/i.test(separate);
   const separateHeight = independent ? heightIdentity(separate) : null;
-  const admissible = (!hasVerticalComponent || Boolean(compoundHeight)) && (!independent ||
+  const admissible = (suffix === undefined || Boolean(compoundHeight)) && (!independent ||
     (Boolean(separateHeight) && (!compoundHeight || separateHeight === compoundHeight)));
 
   // Preview describes the horizontal part, not whether its vertical part can solve.
-  const declared = !legacyCompound;
-  const outputCrs = emlid && (isNad || isCounty) ? 'EPSG:6318' : 'EPSG:4326';
-  const frameStatus = declared && (isWgs || outputCrs === 'EPSG:6318') ? 'declared' : 'unverified_fallback';
+  const outputCrs = isNad ? 'EPSG:6318' : 'EPSG:4326';
+  const frameStatus = label ? 'declared' : 'unverified_fallback';
   return { frame: { outputCrs, frameStatus }, admissible, height: separateHeight || compoundHeight };
 }
 

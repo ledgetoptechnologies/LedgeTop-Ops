@@ -211,9 +211,9 @@ for (const [name, sources, expected] of [
   ['contradictory separate height', [[qualified(dodge, 'ftUS', model), 'NAVD88']], 'gcp_unsupported_frame'],
   ['mixed vertical datums', [[CS], [qualified(dane, 'm', 'EGM96')]], 'gcp_incompatible_frames'],
   ['mixed vertical qualifiers', [[CS], [qualified(dane, 'm', model)]], 'gcp_incompatible_frames'],
-  ['two unidentified sets', [['Local grid'], ['Local grid']], 'gcp_incompatible_frames'],
+  ['two named unsupported sets', [['Local grid'], ['Local grid']], 'gcp_unsupported_frame'],
   ['separate WISCRS grids and original units', [[qualified(dodge, 'ftUS', model)], [qualified(dane, 'm', model), model]], 'EPSG:6318'],
-  ['one unidentified set', [['Local grid']], 'EPSG:4326'],
+  ['one named unsupported set', [['Local grid']], 'gcp_unsupported_frame'],
   ['excluded contradictory geography', [[qualified(dodge, 'ftUS', model)], [qualified('GDA2020', 'm', model), undefined, false]], 'EPSG:6318'],
 ]) test(`attempt admission: ${name}`, t => {
   const c = fixture(t), {project, dataset} = datasetWithPhotos(c, ['a.jpg', 'b.jpg']);
@@ -241,6 +241,9 @@ for (const [name, sources, expected] of [
 });
 
 for (const [cs, verticalDatum] of [
+  ['EPSG:26916 (m)'],
+  ['NAD83(2011) / Grid (ftUS)'],
+  ['WGS84 + local survey grid'],
   ['WGS84 + NGVD29 (m)'],
   ['WGS84 + NGVD29 height (m)'],
   ['WGS84 + Ordnance Datum Newlyn'],
@@ -257,10 +260,11 @@ for (const [cs, verticalDatum] of [
 ]) test(`attempt refuses ${verticalDatum ?? cs} without writing solve or checkpoint state`, t => {
   const c = fixture(t), { project, dataset } = datasetWithPhotos(c, ['a.jpg']);
   const content = EMLID.replaceAll(CS, cs);
-  const set = importEmlid(c, dataset.id, content, { linearUnit: 'm', verticalDatum });
+  const linearUnit = cs.includes('(ftUS)') ? 'ftUS' : 'm';
+  const set = importEmlid(c, dataset.id, content, { linearUnit, verticalDatum });
   assert.deepEqual(set.provenance, {
     adapter: 'emlid-all-columns-v1', coordinateSystem: cs, verticalDatum: verticalDatum ?? cs,
-    linearUnit: 'm', elevationSource: 'Elevation', geographicCrossCheck: 'Latitude/Longitude/Ellipsoidal height',
+    linearUnit, elevationSource: 'Elevation', geographicCrossCheck: 'Latitude/Longitude/Ellipsoidal height',
   });
   const task = c.processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Model' });
   const provider = c.processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });

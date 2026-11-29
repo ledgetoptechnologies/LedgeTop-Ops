@@ -14,13 +14,18 @@ function onlyKeys(value, allowed) {
     Object.keys(value).every((key) => allowed.includes(key));
 }
 
-function fail(error, res, respond) {
+function failure(error) {
   const code = error?.code || 'invalid_gcp_request';
   const conflict = new Set(['dataset_not_available', 'correspondence_exists', 'gcp_dataset_mismatch', 'gcp_source_conflict']);
   const safeValidationCodes=new Set(['invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format','invalid_source_file',
     'invalid_gcp_point','invalid_pixel_coordinates','invalid_gcp_image','gcp_pixel_out_of_bounds','correspondence_exists','gcp_dataset_mismatch']);
   const message=safeValidationCodes.has(code)?String(error?.message||code).replace(/[\r\n\t]+/g,' ').slice(0,400):code;
-  return respond(res, conflict.has(code) ? 409 : 400, code, message);
+  return { status: conflict.has(code) ? 409 : 400, body: { error: message, code } };
+}
+
+function fail(error, res, respond) {
+  const { status, body } = failure(error);
+  return respond(res, status, body.code, body.error);
 }
 
 function mountGcpRoutes(router, { repository, processing, storage, authorize, mutate, error }) {
@@ -274,19 +279,103 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     return res.status(204).end();
   });
 
-  router.patch('/api/v1/datasets/:datasetId/gcp-sets/:setId/points/:pointId/inclusion', authorize('viewer.gcp.write'), mutate, (req, res) => {
-    if (!onlyKeys(req.body, ['included']) || typeof req.body.included !== 'boolean')
-      return error(res, 400, 'invalid_gcp_point', 'Include must be a boolean');
+  const includeAuditHead = pointId => processing.database.prepare(`SELECT id FROM audit_events
+    WHERE entity_id=? AND action='gcp.point_inclusion_updated' ORDER BY rowid DESC LIMIT 1`).get(pointId)?.id ?? null;
+  const validInclusion = body => onlyKeys(body, ['included']) && typeof body.included === 'boolean';
+  const claimIdentity = 'session_id=? AND idempotency_key=? AND method=? AND path=? AND request_hash=? AND created_at=?';
+  const receiptUnavailable = res => error(res, 503, 'gcp_inclusion_receipt_unavailable');
+
+  function reserveInclusion(req, res, next) {
+    const key = req.get('Idempotency-Key'), sessionId = req.adminPrincipal?.id;
+    if (!sessionId || req.servicePrincipal || !/^[A-Za-z0-9._:-]{8,128}$/.test(key ?? '') ||
+        req.get('X-Viewer-Share-Receipt-Only') !== undefined) return mutate(req, res, next);
+    const requestHash = crypto.createHash('sha256').update(`${req.method}\n${req.originalUrl}\n`)
+      .update(req.rawBody || Buffer.alloc(0)).digest('hex');
+    const matches = row => row?.method === req.method && row.path === req.originalUrl && row.request_hash === requestHash;
+    const fields = row => [sessionId, key, req.method, req.originalUrl, requestHash, row.created_at];
+    let proceed = false, conflict;
     try {
-      const point = processing.transaction(() => {
+      processing.transaction(() => {
+        const previous = processing.getAdminIdempotency(sessionId, key);
+        if (previous?.response_status === null) {
+          if (!matches(previous)) { conflict = 'idempotency_conflict'; return; }
+          const marker = JSON.parse(previous.response_json || 'null');
+          if (marker?.kind !== 'gcp-inclusion-v1') { conflict = 'idempotency_in_progress'; return; }
+          req.gcpInclusionClaim = { fields: fields(previous), marker: previous.response_json, auditId: marker.auditId };
+          proceed = true;
+          return;
+        }
+        // Let the generic middleware validate, reserve and handle completed replays.
+        // Do not run the route until this new claim and its recovery proof commit.
+        mutate(req, res, () => {
+          if (req.adminIdempotency && validInclusion(req.body)) {
+            const row = processing.getAdminIdempotency(sessionId, key);
+            if (!matches(row) || row.response_status !== null || row.response_json !== null ||
+                (req.adminIdempotency.claimedAt && req.adminIdempotency.claimedAt !== row.created_at))
+              throw new Error('Include reservation is unavailable');
+            const auditId = includeAuditHead(req.params.pointId), marker = JSON.stringify({ kind: 'gcp-inclusion-v1', auditId });
+            // Replace only the exact fresh reservation, under the same write lock.
+            // This proof is not a receipt; it must survive a receipt UPDATE fault.
+            const inserted = processing.database.prepare(`INSERT OR REPLACE INTO admin_idempotency
+              (session_id,idempotency_key,method,path,request_hash,created_at,expires_at,response_json)
+              SELECT session_id,idempotency_key,method,path,request_hash,created_at,expires_at,?
+              FROM admin_idempotency WHERE ${claimIdentity} AND response_status IS NULL AND response_json IS NULL`)
+              .run(marker, ...fields(row));
+            if (inserted.changes !== 1) throw new Error('Include recovery proof was not stored');
+            req.gcpInclusionClaim = { fields: fields(row), marker, auditId };
+          }
+          proceed = true;
+        });
+      });
+    } catch (caught) {
+      return res.headersSent ? next(caught) : receiptUnavailable(res);
+    }
+    if (conflict) return error(res, 409, conflict);
+    if (proceed) return next();
+  }
+
+  function completeInclusion(claim, status, body) {
+    if (claim) {
+      const stored = JSON.stringify(body);
+      const updated = processing.database.prepare(`UPDATE admin_idempotency SET response_status=?,response_json=?
+        WHERE ${claimIdentity} AND response_status IS NULL AND response_json=?`).run(status, stored, ...claim.fields, claim.marker);
+      const receipt = processing.database.prepare(`SELECT response_status,response_json FROM admin_idempotency
+        WHERE ${claimIdentity}`).get(...claim.fields);
+      if (updated.changes !== 1 || receipt?.response_status !== status || receipt.response_json !== stored)
+        throw new Error('Include receipt was not stored');
+    }
+    return { status, body };
+  }
+
+  router.patch('/api/v1/datasets/:datasetId/gcp-sets/:setId/points/:pointId/inclusion', authorize('viewer.gcp.write'), reserveInclusion, (req, res) => {
+    if (!validInclusion(req.body))
+      return error(res, 400, 'invalid_gcp_point', 'Include must be a boolean');
+    const claim = req.gcpInclusionClaim;
+    let finishing = false, outcome;
+    try {
+      outcome = processing.transaction(() => {
+        if (claim && includeAuditHead(req.params.pointId) !== claim.auditId) {
+          finishing = true;
+          return completeInclusion(claim, 409, { error: 'gcp_inclusion_superseded', code: 'gcp_inclusion_superseded' });
+        }
         const updated = gcp.setPointInclusion({ ...req.params, included: req.body.included });
         if (updated) repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.point_inclusion_updated', entityType: 'gcp_point', entityId: updated.id,
           details: { datasetId: req.params.datasetId, setId: updated.setId, included: updated.included } });
-        return updated;
+        finishing = true;
+        return updated ? completeInclusion(claim, 200, { point: updated }) :
+          completeInclusion(claim, 404, { error: 'gcp_point_not_found', code: 'gcp_point_not_found' });
       });
-      if (!point) return error(res, 404, 'gcp_point_not_found');
-      return res.json({ point });
-    } catch (caught) { return fail(caught, res, error); }
+    } catch (caught) {
+      if (!claim) return fail(caught, res, error);
+      if (finishing) return receiptUnavailable(res);
+      // Preserve cached validation/audit errors, but never race a different
+      // completion or cache a transient failure to write the receipt itself.
+      const { status, body } = failure(caught);
+      try { outcome = processing.transaction(() => completeInclusion(claim, status, body)); }
+      catch { return receiptUnavailable(res); }
+    }
+    if (claim) req.adminIdempotencyCompleted = true;
+    return res.status(outcome.status).json(outcome.body);
   });
 
   router.patch('/api/v1/gcp-points/:id', authorize('viewer.gcp.write'), mutate, (req, res) => {

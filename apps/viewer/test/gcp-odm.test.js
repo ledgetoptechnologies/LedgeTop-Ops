@@ -30,20 +30,19 @@ test('the NAD83(2011) declaration selects EPSG:6318 without changing XYZ', () =>
   assert.match(odmGcpList([emlid('NAD83 (2011)')]), /^EPSG:6318\n/);
 });
 
-test('legacy, WGS84 and misleading declarations retain the 4326 wire fallback, not 6318', () => {
-  for (const name of [null, 'WGS 84', 'Local grid', 'XNAD83(2011)', 'NAD83(2011ish)',
-    'NAD83(2011)-like', 'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS'])
+test('only an unstated frame falls back; WGS84 is declared and misleading horizontal names are refused', () => {
+  for (const name of [null, 'WGS 84', 'EPSG:4326'])
     assert.match(odmGcpList([emlid(name)]), /^EPSG:4326\n/, String(name));
-  // Known contradictory declarations, unlike malformed or unknown metadata, are refused.
-  for (const name of ['NAD83(2011) / WGS84', 'WGS84 / NAD83(2011)',
+  for (const name of ['Local grid', 'XNAD83(2011)', 'NAD83(2011ish)', 'NAD83(2011)-like',
+    'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS', 'EPSG:26916 (m)', 'NAD83(2011) / WGS84', 'WGS84 / NAD83(2011)',
     'NAD83(2011) / WGS_84', 'NAD83(2011) / Grid + WGS-84'])
     assert.throws(() => odmGcpList([emlid(name)]), {code:'gcp_unsupported_frame'}, name);
-  assert.match(odmGcpList([{...row, sourceFormat:'generic-csv-v1', coordinateSystem:'NAD83(2011)'}]), /^EPSG:4326\n/);
+  assert.throws(() => odmGcpList([{...row, sourceFormat:'generic-csv-v1', coordinateSystem:'NAD83(2011)'}]), {code:'gcp_unsupported_frame'});
 });
 
 test('incompatible controls and other declared NAD83 realizations cannot be serialized together', () => {
   assert.throws(() => odmGcpList([emlid('NAD83(2011)'), emlid('WGS84')]), {code:'gcp_incompatible_frames'});
-  assert.throws(() => odmGcpList([emlid('NAD83(2011)'), emlid('Local grid')]), {code:'gcp_incompatible_frames'});
+  assert.throws(() => odmGcpList([emlid('NAD83(2011)'), emlid('Local grid')]), {code:'gcp_unsupported_frame'});
   for (const name of ['NAD83', 'NAD83(HARN) / Synthetic Zone (m)', 'NAD83(NSRS2007)', 'NAD83(CSRS)'])
     assert.throws(() => odmGcpList([emlid(name)]), {code:'gcp_unsupported_frame'});
 });
@@ -56,7 +55,7 @@ test('solve refuses explicit unsupported declarations independently of horizonta
   assert.deepEqual(gcpOutputFrame(compound), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
   for (const verticalDatum of ['declared by source', 'unspecified'])
     assert.match(odmGcpList([{ ...emlid('EPSG:6318'), verticalDatum }]), /^EPSG:6318\n/);
-  assert.match(odmGcpList([{ ...emlid('Local grid'), verticalDatum: 'Local grid' }]), /^EPSG:4326\n/);
+  assert.throws(() => odmGcpList([{ ...emlid('Local grid'), verticalDatum: 'Local grid' }]), {code:'gcp_unsupported_frame'});
 });
 
 test('the serializer does not treat a known horizontal contradiction as absent adapter metadata', () => {
@@ -108,13 +107,14 @@ test('supported height identities stay distinct and preserve exact ODM bytes', (
     { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
 });
 
-test('horizontal preview and genuine single-source fallbacks remain unchanged', () => {
+test('horizontal preview separates recognized geography with unknown height from unsupported horizontal names', () => {
   for (const cs of ['WGS84 + NGVD29 height (m)', 'WGS84 + NGVD29 (m)'])
     assert.deepEqual(gcpOutputFrame(parsedEmlidRow(cs)), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
-  for (const cs of ['Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
-    assert.deepEqual(gcpOutputFrame(parsedEmlidRow(cs)), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });
-  for (const cs of ['Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)'])
-    assert.equal(odmGcpList([parsedEmlidRow(cs)]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg A\n');
+  for (const cs of ['EPSG:26916 (m)', 'Local grid', 'WGS84 + local survey grid', 'NAVD88 label (m)']) {
+    const point = parsedEmlidRow(cs);
+    assert.deepEqual(gcpOutputFrame(point), { outputCrs: null, frameStatus: 'unsupported' }, cs);
+    assert.throws(() => odmGcpList([point]), {code:'gcp_unsupported_frame'}, cs);
+  }
 });
 
 test('standalone WISCRS preview and solve use 6318 regardless of supported height placement', () => {
@@ -138,14 +138,18 @@ test('word-only unsupported compound height allows horizontal preview but refuse
   assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
 });
 
-test('legacy unknown declarations and the generic source boundary preserve exact bytes and fallback status', () => {
-  const legacy = [null, 'Local grid', 'XNAD83(2011)', 'NAD83(2011ish)', 'NAD83(2011)-like',
-    'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS)'].map(emlid);
-  legacy.push(emlid(undefined), { ...emlid('Local grid'), verticalDatum: 'Local grid' },
-    { ...row, sourceFormat: 'generic-csv-v1', coordinateSystem: 'NAD83(2011)' });
-  for (const point of legacy) {
+test('only unstated declarations preserve exact fallback bytes; named metadata must be supported by its adapter', () => {
+  for (const point of [null, undefined, '', '  '].map(emlid)) {
     assert.deepEqual(gcpOutputFrame(point), { outputCrs: 'EPSG:4326', frameStatus: 'unverified_fallback' });
     assert.equal(odmGcpList([point]), 'EPSG:4326\n-88.75 43.25 271.25 10 20 a.jpg\n');
+  }
+  const named = ['Local grid', 'XNAD83(2011)', 'NAD83(2011ish)', 'NAD83(2011)-like',
+    'NAD83(2011) /', 'NAD83(2011) / Grid (ftUS)'].map(emlid);
+  named.push({ ...emlid('Local grid'), verticalDatum: 'Local grid' },
+    ...['NAD83(2011)', 'EPSG:6318'].map(coordinateSystem => ({ ...row, sourceFormat: 'generic-csv-v1', coordinateSystem })));
+  for (const point of named) {
+    assert.deepEqual(gcpOutputFrame(point), { outputCrs: null, frameStatus: 'unsupported' }, point.coordinateSystem);
+    assert.throws(() => odmGcpList([point]), {code:'gcp_unsupported_frame'}, point.coordinateSystem);
   }
 });
 

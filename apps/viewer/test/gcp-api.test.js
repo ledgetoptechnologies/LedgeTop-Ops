@@ -141,6 +141,46 @@ test('Include recovery receipt prevents late delivery of the original operation 
   assert.deepEqual(audit().map(event=>JSON.parse(event.details_json).included),[false,true]);
 });
 
+for(const phase of ['BEFORE','AFTER']) test(`real Include ${phase} receipt UPDATE fault rolls back the point and permits exact replay`,async t=>{
+  const {database,patch,read,stored,audit}=await realInclude(t);
+  const key='receipt-failure-key';
+  const before=stored(),events=audit();
+  database.exec(`CREATE TEMP TRIGGER abort_include_receipt ${phase} UPDATE ON main.admin_idempotency
+    WHEN NEW.idempotency_key='receipt-failure-key' BEGIN SELECT RAISE(FAIL,'synthetic receipt failure'); END;`);
+  const failed=await patch(false,key);
+  assert.deepEqual(stored(),before,'receipt failure must roll back the point');
+  assert.deepEqual(audit(),events,'receipt failure must roll back the audit');
+  assert.equal(failed.status,503);
+  const receiptStatus=()=>database.prepare('SELECT response_status FROM admin_idempotency WHERE idempotency_key=?').get(key).response_status;
+  assert.equal(receiptStatus(),null,'even an AFTER UPDATE fault must leave no success receipt');
+  assert.equal(await read(),true);
+  database.exec('DROP TRIGGER temp.abort_include_receipt');
+  const conflict=await patch(true,key);
+  assert.equal(conflict.status,409);assert.equal((await conflict.json()).code,'idempotency_conflict');
+  const retry=await patch(false,key);assert.equal(retry.status,200);
+  const receipt=await retry.json();assert.equal(receipt.point.included,false);assert.equal(receiptStatus(),200);
+  assert.equal(await read(),false);assert.equal(audit().length,1);
+  assert.equal((await patch(true,'newer-choice-key')).status,200);
+  const late=await patch(false,key);assert.equal(late.status,200);
+  assert.equal(late.headers.get('Idempotency-Replayed'),'true');assert.deepEqual(await late.json(),receipt);
+  assert.equal(await read(),true);
+  assert.deepEqual(audit().map(event=>JSON.parse(event.details_json).included),[false,true]);
+});
+
+test('real Include original cannot apply for the first time after a newer choice was acknowledged',async t=>{
+  const {database,patch,read,stored,audit}=await realInclude(t);
+  const key='receipt-failure-key';
+  database.exec(`CREATE TEMP TRIGGER abort_include_receipt BEFORE UPDATE ON main.admin_idempotency
+    WHEN NEW.idempotency_key='receipt-failure-key' BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;`);
+  assert.equal((await patch(false,key)).status,503);
+  database.exec('DROP TRIGGER temp.abort_include_receipt');
+  assert.equal((await patch(true,'newer-choice-key')).status,200);
+  const before=stored(),events=audit();assert.equal(events.length,1);
+  const late=await patch(false,key);assert.equal(late.status,409);
+  assert.equal((await late.json()).code,'gcp_inclusion_superseded');
+  assert.deepEqual(stored(),before);assert.deepEqual(audit(),events);assert.equal(await read(),true);
+});
+
 test('HTTP retry refuses a previous dataset that no longer matches the enabled GCP marks',async t=>{
   const {base,dataset,database,processing,point,send}=await realInclude(t);
   const other=processing.createDataset({projectId:dataset.projectId,displayName:'Other',storageMode:'managed',rootKey:'datasets',relativePath:crypto.randomUUID()});
