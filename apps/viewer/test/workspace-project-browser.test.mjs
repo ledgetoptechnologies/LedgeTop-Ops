@@ -458,7 +458,10 @@ function startFixtureServer() {
         const raw = Buffer.concat(chunks).toString();
         let body = {};
         if (raw) try { body = JSON.parse(raw); } catch {}
-        runtime.requests.push({ method: request.method, path: url.pathname, query: url.search, rawBody: raw, body, idempotencyKey: request.headers['idempotency-key']||null });
+        const received = { method: request.method, path: url.pathname, query: url.search, rawBody: raw, body, idempotencyKey: request.headers['idempotency-key']||null };
+        runtime.requests.push(received);
+        const trace = runtime.gcpBaselineTrace?.(received);
+        if(trace)response.once('finish',()=>trace('sent',{status:response.statusCode}));
         if (url.pathname === '/api/v1/processing/outputs/output-johnson/assets/ortho' && runtime.orthophotoResponseGate) {
           await runtime.orthophotoResponseGate;
         }
@@ -471,20 +474,23 @@ function startFixtureServer() {
           if(runtime.gcpSourcePageFailure){response.writeHead(400,{'Content-Type':'application/json'});response.end(JSON.stringify({code:'invalid_cursor',message:'Synthetic invalid cursor'}));return;}
         }
         if(runtime.gcpMarkerResponseGate&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){
-          const gate=runtime.gcpMarkerResponseGate;runtime.gcpMarkerResponseGate=null;await gate;
+          const gate=runtime.gcpMarkerResponseGate;runtime.gcpMarkerResponseGate=null;trace?.('held-before-upstream');await gate;
         }
         if (manualFixture && request.method !== 'GET') console.log(`Synthetic mutation: ${request.method} ${url.pathname}`);
         if(runtime.gcpBackend&&/\/(?:gcp-sources|gcp-sets|gcp-points|gcp-correspondences|gcp-images|gcp-checkpoints)(?:\/|$)/.test(url.pathname)){
           if(runtime.gcpIncludeDispatchGate&&request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){
-            const gate=runtime.gcpIncludeDispatchGate;runtime.gcpIncludeDispatchGate=null;await gate;
+            const gate=runtime.gcpIncludeDispatchGate;runtime.gcpIncludeDispatchGate=null;trace?.('held-before-upstream');await gate;
           }
           if(runtime.gcpRejectIncludeOnce&&request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){runtime.gcpRejectIncludeOnce=false;response.writeHead(400,{'Content-Type':'application/json'});response.end(JSON.stringify({code:'invalid_gcp_point',error:'synthetic_include_rejected'}));return;}
           if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
+          trace?.('upstream-admitted');
           const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})});
           const bytes=Buffer.from(await upstream.arrayBuffer());
-          runtime.gcpReplies.push({path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()});
+          const captured={path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()};
+          runtime.gcpReplies.push(captured);
+          trace?.('upstream-captured',captured);
           if(runtime.gcpCapturedSetGate?.path===url.pathname&&request.method==='GET'){
-            const {promise}=runtime.gcpCapturedSetGate;runtime.gcpCapturedSetGate=null;await promise;
+            const {promise}=runtime.gcpCapturedSetGate;runtime.gcpCapturedSetGate=null;trace?.('held-after-capture');await promise;
           }
           if(request.method==='PATCH'&&url.pathname.includes('/gcp-correspondences/')&&runtime.gcpMarkReplyGate){
             const gate=runtime.gcpMarkReplyGate;runtime.gcpMarkReplyGate=null;await gate;
@@ -494,9 +500,10 @@ function startFixtureServer() {
           // only the user's explicit retry can replay the original request.
           if(runtime.gcpLoseReplyOnce&&url.pathname.endsWith('/import-source')){runtime.gcpLoseReplyOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"set":');return;}
           if(request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){
-            if(runtime.gcpIncludeReplyGate){const gate=runtime.gcpIncludeReplyGate;runtime.gcpIncludeReplyGate=null;await gate;}
-            if(runtime.gcpLoseIncludeOnce){runtime.gcpLoseIncludeOnce=false;response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"point":');return;}
+            if(runtime.gcpIncludeReplyGate){const gate=runtime.gcpIncludeReplyGate;runtime.gcpIncludeReplyGate=null;trace?.('held-after-capture');await gate;}
+            if(runtime.gcpLoseIncludeOnce){runtime.gcpLoseIncludeOnce=false;trace?.('reply-lost',{status:upstream.status,body:'{"point":'});response.writeHead(upstream.status,{'Content-Type':'application/json'});response.end('{"point":');return;}
           }
+          trace?.('deliver',{status:upstream.status,body:captured.body});
           result={status:upstream.status,type:upstream.headers.get('content-type')||'application/json',body:bytes};
           if(runtime.gcpCandidateForPoint&&url.pathname.endsWith('/gcp-images'))result=json({images:[{id:runtime.gcpCandidateForPoint(url.searchParams.get('pointId')),relativePath:'Synthetic target image'}]});
         }else if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
@@ -2073,6 +2080,226 @@ for(const beforeDispatch of [true,false])test(`GCP stored sources compiled Inclu
     assert.equal(stored(),1);assert.deepEqual(audit(),beforeDispatch?[]:[0,1]);
   }finally{release?.();}
 }));
+
+for(const mode of ['direct success','marker before sample','marker after sample','cached audit refusal','changed grant lost reply'])test(`GCP stored sources compiled baseline: ${mode}`,{timeout:45000},async t=>{
+  assert.ok(browserPath(),'compiled baseline requires Chromium');
+  const mobile=mode==='cached audit refusal';
+  await withTreeBrowser(t,{name:`gcp-baseline-${mode}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin,database})=>{
+    const {set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
+    const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`,box=`document.querySelector(${JSON.stringify(selector)})`;
+    const setPath=`/api/v1/gcp-sets/${set.id}`,route=`/api/v1/datasets/dataset-johnson/gcp-sets/${set.id}/points/${point.id}/inclusion`;
+    const pointRow=database.prepare('SELECT included FROM gcp_points WHERE id=?');
+    const auditRows=database.prepare("SELECT json_extract(details_json,'$.included') included FROM audit_events WHERE action='gcp.point_inclusion_updated' AND entity_id=? ORDER BY rowid");
+    const state=()=>({stored:pointRow.get(point.id).included,audit:auditRows.all(point.id).map(row=>row.included)});
+    const receipt=key=>database.prepare('SELECT method,path,request_hash,response_status,response_json FROM admin_idempotency WHERE idempotency_key=?').get(key);
+    const update=async (key,included)=>{
+      const response=await fetch(`${origin}${route}`,{method:'PATCH',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':key},body:JSON.stringify({included}),signal:AbortSignal.timeout(8000)});
+      assert.equal(response.status,200);assert.equal((await response.json()).point.included,included);
+    };
+    const reverse=mode==='marker after sample',grant=mode==='changed grant lost reply',refusal=mode==='cached audit refusal';
+    if(reverse)await update(crypto.randomUUID(),false);
+    if(grant){
+      runtime.gcpRenewal=1;
+      await client.command('Page.addScriptToEvaluateOnNewDocument',{source:`(()=>{
+        const now=Date.now,origin='https://ops.example.test';
+        const controller={closed:false,postMessage(message,target){
+          if(target!==origin)return;
+          if(message.type==='ltds-viewer:workspace-session-expiring'){Date.now=now;window.__baselineGrantRequest=message.requestId;}
+          if(message.type==='ltds-viewer:workspace-session-renewed')window.__baselineGrantRenewed=true;
+        }};
+        Object.defineProperty(window,'opener',{value:controller});
+        window.__baselineRenew=()=>{
+          const expiry=Date.parse(JSON.parse(sessionStorage.getItem('ltds-viewer-workspace-session')).expiresAt);
+          Date.now=()=>expiry-60000;document.dispatchEvent(new Event('resume'));
+        };
+        window.__baselineDeliverGrant=()=>window.dispatchEvent(Object.assign(new Event('message'),{source:controller,origin,data:{version:1,type:'ltds-viewer:renew-workspace-session',requestId:window.__baselineGrantRequest,grant:'synthetic_browser_renewal_grant_01'}}));
+      })()`});
+    }
+    await client.command('Network.enable');
+    // Prevent Chromium's HTTP cache from serializing overlapping same-URL GETs.
+    await client.command('Network.setCacheDisabled',{cacheDisabled:true});
+    await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+    await waitFor(client,`${box}?.checked===${!reverse}&&!document.querySelector('[data-gcp-read-status]')`,'initial compiled point');
+    const browserStart=client.events.length,trace=[],requests=[],releases=[];
+    const note=(phase,detail={})=>trace.push({phase,...detail,...state()});
+    runtime.gcpBaselineTrace=request=>{
+      if(request.path!==setPath&&request.path!==route)return;
+      const id=requests.push(request);
+      note('proxy-received',{id,request});
+      return (phase,detail)=>note(phase,{id,...detail});
+    };
+    const event=(id,phase)=>trace.find(entry=>entry.id===id&&entry.phase===phase);
+    const seen=(id,phase)=>until(()=>event(id,phase),`inconclusive: request ${id} never reached ${phase}`,7500);
+    const read=async(id,value)=>{
+      const entry=await seen(id,'upstream-captured');
+      assert.equal(entry.path,setPath);assert.equal(entry.status,200);
+      assert.equal(JSON.parse(entry.body).points.find(p=>p.id===point.id).included,value,'actual router sample');
+      assert.equal(entry.stored,Number(value),'point state at captured sample');
+      return entry;
+    };
+    const gate=(name,captured=false)=>{
+      let release;const promise=new Promise(resolve=>{release=resolve;});releases.push(release);
+      runtime[name]=captured?{path:setPath,promise}:promise;return release;
+    };
+    const assertWrites=expected=>{
+      assert.ok(expected.every(([key])=>/^[A-Za-z0-9._:-]{8,128}$/.test(key??'')));
+      assert.deepEqual(requests.filter(r=>r.path===route).map(r=>[r.method,r.path,r.query,r.idempotencyKey,r.rawBody]),
+        expected.map(([key,included])=>['PATCH',route,'',key,JSON.stringify({included})]));
+    };
+    const focus=async target=>{
+      await centreOf(client,target);
+      assert.equal(await client.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(target)}),r=e.getBoundingClientRect(),v=visualViewport;
+        e.focus({preventScroll:true});return document.activeElement===e&&r.left>=v.offsetLeft&&r.right<=v.offsetLeft+v.width&&r.top>=v.offsetTop&&r.bottom<=v.offsetTop+v.height&&e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})()`),true,'native control focused, bounded and hit-testable');
+    };
+    const toggle=async()=>{
+      await focus(selector);
+      await client.evaluate(`${box}.addEventListener('change',e=>window.__baselineTrusted=e.isTrusted,{once:true});window.__baselineTrusted=null;`);
+      await pressKey(client,'Space');assert.equal(await client.evaluate('window.__baselineTrusted'),true);
+    };
+    const refresh=async()=>{
+      const button='.gcp-candidate-form button';await focus(button);
+      await client.evaluate(`window.__baselineSubmit=null;document.querySelector('.gcp-candidate-form').addEventListener('submit',e=>window.__baselineSubmit=e.isTrusted,{once:true});`);
+      await pressKey(client,'Enter');assert.equal(await client.evaluate('window.__baselineSubmit'),true);
+    };
+    const visible=async phase=>{
+      const dom=await client.evaluate(`(()=>{const c=${box},a=c?.closest('div').querySelector('[role=alert]');
+        return c?{checked:c.checked,mixed:c.indeterminate,disabled:c.disabled,locked:c.getAttribute('aria-disabled'),busy:c.getAttribute('aria-busy'),focused:document.activeElement===c,warning:a?.textContent,warningVisible:Boolean(a?.getClientRects().length&&!a.hidden)}:null;})()`);
+      note(phase,{dom});
+      t.diagnostic(JSON.stringify({mode,phase,dom,...state()}));
+      return dom;
+    };
+    const qualified=dom=>dom.warningVisible&&/current.*could not be verified|uncertain|last observed|unconfirmed/i.test(dom.warning);
+    const settled=()=>waitFor(client,'window.__baselineSettled===true','original Include handler completed');
+    const painted=()=>waitFor(client,`Boolean(${box})&&!document.querySelector('[data-gcp-read-status]')`,'marker DOM applied');
+    try{
+      await client.evaluate(`(()=>{const c=${box},change=c.onchange;window.__baselineOriginal=c;c.onchange=async e=>{try{await change(e)}finally{window.__baselineSettled=true}};})()`);
+      if(refusal)database.exec(`CREATE TEMP TRIGGER browser_baseline_audit_fault BEFORE INSERT ON main.audit_events
+        WHEN NEW.action='gcp.point_inclusion_updated' AND NEW.entity_id='${point.id}'
+        BEGIN SELECT RAISE(ABORT,'synthetic audit insert failure'); END`);
+      const release=gate('gcpIncludeReplyGate');
+      await toggle();
+      await seen(1,'held-after-capture');
+      const original=event(1,'upstream-captured'),key=requests[0].idempotencyKey;
+      assertWrites([[key,reverse]]);
+      assert.equal(original.status,refusal?400:200);
+      assert.deepEqual(state(),refusal?{stored:1,audit:[]}:{stored:Number(reverse),audit:reverse?[0,1]:[0]});
+      assert.equal(event(1,'sent'),undefined);
+      const durable=receipt(key);
+      assert.deepEqual({...durable},{method:'PATCH',path:route,request_hash:createHash('sha256').update(`PATCH\n${route}\n${requests[0].rawBody}`).digest('hex'),response_status:original.status,response_json:original.body});
+      note('original durable receipt',{durable});
+
+      if(mode==='direct success'){
+        release();await settled();
+        const dom=await visible('direct settled');
+        assert.deepEqual(requests.map(r=>r.method),['PATCH']);
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        assert.deepEqual(dom,{checked:false,mixed:false,disabled:false,locked:'false',busy:'false',focused:true,warning:'',warningVisible:false});
+      }else if(refusal){
+        assert.equal(JSON.parse(original.body).code,'ERR_SQLITE_ERROR');
+        database.exec('DROP TRIGGER temp.browser_baseline_audit_fault');
+        const replay=gate('gcpIncludeDispatchGate');
+        runtime.gcpLoseIncludeOnce=true;release();
+        await seen(3,'held-before-upstream');
+        await read(2,true);
+        assert.deepEqual(state(),{stored:1,audit:[]});
+        assert.equal(event(1,'reply-lost').body,'{"point":');
+        assert.equal(event(3,'upstream-admitted'),undefined);
+        assertWrites([[key,false],[key,false]]);
+        const otherKey=crypto.randomUUID();assert.notEqual(otherKey,key);
+        await update(otherKey,false);note('opposite write acknowledged');
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        replay();await settled();
+        const cached=await seen(3,'upstream-captured'),dom=await visible('cached refusal settled');
+        assert.deepEqual([cached.status,cached.replayed,cached.body],[400,'true',original.body]);
+        assert.deepEqual(receipt(key),durable);
+        assertWrites([[key,false],[key,false],[otherKey,false]]);
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        assert.ok(dom.focused&&dom.locked==='false'&&!dom.mixed,'definitive refusal releases reservation in place');
+        assert.ok(dom.warningVisible&&/refused/i.test(dom.warning),'refusal must remain visible');
+        assert.ok(qualified(dom)||(!dom.checked&&trace.some(entry=>entry.phase==='upstream-captured'&&entry.path===setPath&&trace.indexOf(entry)>trace.indexOf(cached)&&JSON.parse(entry.body).points.find(p=>p.id===point.id).included===false)),'PRODUCT: cached refusal requires a post-settlement value observation or explicit uncertainty');
+      }else if(grant){
+        const sessionHint=`JSON.parse(sessionStorage.getItem('ltds-viewer-workspace-session'))`;
+        // The stored hint omits permissions. Read the actual fixture envelopes
+        // from Chromium, project just their grant, and never log the bearer.
+        const browserGrant=async path=>{
+          const {requestId}=await until(()=>client.events.find(e=>e.method==='Network.responseReceived'&&new URL(e.params.response.url).pathname===path&&e.params.response.status===200)?.params,`inconclusive: missing browser session response ${path}`);
+          await until(()=>client.events.some(e=>e.method==='Network.loadingFinished'&&e.params.requestId===requestId),`inconclusive: incomplete browser session response ${path}`);
+          const {body,base64Encoded}=await client.command('Network.getResponseBody',{requestId});
+          const {id,subject,permissions}=JSON.parse(base64Encoded?Buffer.from(body,'base64').toString():body).session;
+          return {id,subject,permissions};
+        };
+        const before=await browserGrant('/api/v1/admin-sessions/current');
+        await client.evaluate('window.__baselineRenew()');
+        await waitFor(client,'Boolean(window.__baselineGrantRequest)','refresh handshake requested');
+        runtime.permissions=[...before.permissions.filter(p=>p!=='viewer.shares.create')];
+        await client.evaluate('window.__baselineDeliverGrant()');
+        await waitFor(client,'window.__baselineGrantRenewed===true','changed grant installed');
+        const after=await browserGrant('/api/v1/admin-sessions/redeem');
+        const hint=await client.evaluate(sessionHint);
+        assert.equal(after.id,before.id);assert.equal(after.subject,before.subject);
+        assert.deepEqual([hint.id,hint.subject],[after.id,after.subject]);
+        assert.notDeepEqual([...after.permissions].sort(),[...before.permissions].sort());
+        assert.ok(['viewer.gcp.read','viewer.gcp.write'].every(p=>after.permissions.includes(p)));
+        note('changed grant installed',{before,after});
+        await waitFor(client,`${box}&&${box}!==window.__baselineOriginal&&!${box}.disabled&&${box}.getAttribute('aria-busy')==='true'&&!document.querySelector('[data-gcp-read-status]')`,'eligible replacement mounted before response loss');
+        await visible('replacement mounted');
+        assert.equal(event(1,'sent'),undefined);
+        const readCount=()=>requests.filter(r=>r.path===setPath).length;
+        const beforeLoss=readCount();
+        runtime.gcpLoseIncludeOnce=true;release();await settled();
+        const unknown=await visible('retired response lost');
+        assert.equal(event(1,'reply-lost').body,'{"point":');
+        assert.equal(readCount(),beforeLoss,'retired operation cannot reconcile');
+        assertWrites([[key,false]]);
+        assert.ok(unknown.mixed&&unknown.locked==='true'&&unknown.busy==='false'&&!unknown.disabled,'replacement retains unresolved reservation');
+        const next=requests.length+1;
+        await refresh();await read(next,false);await painted();
+        await toggle();const final=await visible('trusted toggle after replacement GET');
+        assertWrites([[key,false]]);assert.deepEqual(state(),{stored:0,audit:[0]});
+        assert.ok(final.focused&&!final.checked&&final.mixed&&final.locked==='true','a valid GET cannot unlock the row');
+        assert.ok([unknown,final].every(dom=>dom.warningVisible&&/unconfirmed|unknown|blocked|could not be verified/i.test(dom.warning)),'PRODUCT: eligible replacement must explain its retained unknown lock');
+      }else{
+        const file=`document.querySelector('.gcp-import-form input[type=file]')`;
+        await client.evaluate(`window.__baselineFile=${file};window.__baselineFiles=${file}.files;`);
+        const marker=reverse?gate('gcpCapturedSetGate',true):gate('gcpMarkerResponseGate');
+        await refresh();
+        await seen(2,reverse?'held-after-capture':'held-before-upstream');
+        if(reverse)await read(2,true);
+        else assert.equal(event(2,'upstream-admitted'),undefined);
+        assert.equal(event(2,'sent'),undefined);
+        const otherKey=crypto.randomUUID();assert.notEqual(key,otherKey);
+        if(reverse){await update(otherKey,false);note('opposite write acknowledged');}
+        release();
+        const includeId=reverse?4:3;
+        await read(includeId,false);await settled();
+        await visible('Include observation handler completed before marker paint');
+        assert.equal(event(2,'deliver'),undefined);
+        if(!reverse){await update(otherKey,true);note('opposite write acknowledged');}
+        assert.deepEqual(state(),reverse?{stored:0,audit:[0,1,0]}:{stored:1,audit:[0,1]});
+        marker();await read(2,true);await painted();
+        const dom=await visible('conflicting marker painted');
+        assertWrites([[key,reverse],[otherKey,!reverse]]);
+        assert.deepEqual(requests.map(r=>r.method),reverse?['PATCH','GET','PATCH','GET']:['PATCH','GET','GET','PATCH']);
+        assert.equal(await client.evaluate(`${file}===window.__baselineFile&&${file}.files===window.__baselineFiles`),true);
+        assert.equal(dom.locked,'false');
+        if(reverse)assert.ok(!dom.checked||qualified(dom),'after-sample control: late marker delivery must not silently replace the Include observation');
+        else{
+          await refresh();await read(5,true);await painted();
+          const later=await visible('non-overlapping refresh painted');
+          assert.ok(later.checked&&!later.warningVisible,'subsequent non-overlapping read observes the saved value');
+          assert.ok(dom.checked||qualified(dom),'PRODUCT: a later marker sample must not be silently overwritten by an older conflicting Include sample');
+        }
+      }
+    }finally{
+      const browser=client.events.slice(browserStart).filter(e=>e.method==='Network.requestWillBeSent').flatMap(({params:{request,requestId,timestamp}})=>{
+        const {pathname,search}=new URL(request.url);return pathname===route||pathname===setPath?[{requestId,timestamp,method:request.method,path:pathname+search,rawBody:request.postData??'',key:Object.entries(request.headers).find(([name])=>name.toLowerCase()==='idempotency-key')?.[1]}]:[];
+      });
+      t.diagnostic(JSON.stringify({mode,browser,patchCount:requests.filter(r=>r.method==='PATCH').length,trace}));
+      releases.forEach(release=>release());
+      if(refusal)database.exec('DROP TRIGGER IF EXISTS temp.browser_baseline_audit_fault');
+    }
+  });
+});
 
 for(const mobile of [false,true])test(`GCP stored sources compiled failed B never offers A points: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-failed-b-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{
  const b=await createBrowserGcpSet(origin,'B-checkpoint','checkpoint'),a=await createBrowserGcpSet(origin,'A-control');
