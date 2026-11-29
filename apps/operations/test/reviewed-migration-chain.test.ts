@@ -153,6 +153,7 @@ describe("reviewed release migration fixtures", () => {
     ["client", "0242_client_ops_triage_inquiries.sql"],
     ["client", "0243_viewer_direct_grant_model_report.sql"],
     ["client", "0244_file_grant_scope.sql"],
+    ["client", "0245_open_file_grants.sql"],
   ] as const)("validates exact %s successor %s without expanding historical authority", (application, name) => {
     const fixture=copyMigrations(application);
     const reviewed=()=>application==="operations"?reviewedOperationsMigrationNames(fixture.url):reviewedClientMigrationNames(fixture.url);
@@ -176,6 +177,7 @@ describe("reviewed release migration fixtures", () => {
     ["0242_client_ops_triage_inquiries.sql", "0242_unreviewed_client_ops_triage_inquiries.sql"],
     ["0243_viewer_direct_grant_model_report.sql", "0243_unreviewed_viewer_direct_grant_model_report.sql"],
     ["0244_file_grant_scope.sql", "0244_unreviewed_file_grant_scope.sql"],
+    ["0245_open_file_grants.sql", "0245_unreviewed_open_file_grants.sql"],
   ])("rejects unknown successor names even with reviewed %s bytes", (name, unknown) => {
     const fixture = copyMigrations("client");
     const sql = readFileSync(join(fixture.directory, name), "utf8");

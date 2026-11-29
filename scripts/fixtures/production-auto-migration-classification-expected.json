@@ -4054,6 +4054,15 @@
     "portal_v2_authenticated_delivery_grants",
     "portal_v2_folder_delivery_grants"
    ]
+  },
+  {
+   "name": "0245_open_file_grants.sql",
+   "automatic": false,
+   "additive": false,
+   "permission": true,
+   "permissionTables": [
+    "portal_v2_authenticated_delivery_grants"
+   ]
   }
  ]
 }

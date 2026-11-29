@@ -318,12 +318,12 @@ test('unknown, tampered, or stale append profile refuses before provider request
   }), { code: 'append_readiness_stale' });
 });
 
-test('current 0244 Client source successor is refused by the unchanged Client profile before provider requests', async () => {
+test('current 0245 Client source successor is refused by the unchanged Client profile before provider requests', async () => {
   const provider = fakeProvider(baseRows);
   const currentClientNames = readdirSync(path.join(root, 'apps/client/migrations'))
     .filter((name) => name.endsWith('.sql')).sort();
-  assert.equal(currentClientNames.length, 163);
-  assert.equal(currentClientNames.at(-1), '0244_file_grant_scope.sql');
+  assert.equal(currentClientNames.length, 164);
+  assert.equal(currentClientNames.at(-1), '0245_open_file_grants.sql');
   const fixtureClientNames = readdirSync(path.join(approvedFixture, 'apps/client/migrations'))
     .filter((name) => name.endsWith('.sql')).sort();
   assert.equal(fixtureClientNames.length, 160);

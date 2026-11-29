@@ -24,10 +24,12 @@ describe("file grant scope column, closed until creation ships", { timeout: 60_0
     const view = await db.prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name='portal_v2_folder_delivery_grants'").first<{ sql: string }>();
     expect(view?.sql.replace(/\s+/g, " ")).toMatch(/FROM portal_v2_authenticated_delivery_grants WHERE object_path IS NULL/i);
   });
-  it("refuses to store a file grant, or to change a grant's scope, until creation ships", async () => {
+  it("lets staff store a file grant (0245), never with access terms, and never changes a grant's scope", async () => {
     const triggers = (await db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='portal_v2_authenticated_delivery_grants'").all<{ name: string; sql: string }>()).results;
-    const closed = triggers.find(t => /BEFORE INSERT/i.test(t.sql) && /NEW\.object_path IS NOT NULL/i.test(t.sql));
-    expect(closed?.sql).toMatch(/RAISE\(ABORT,\s*'file grants are not enabled'\)/);
+    expect(triggers.some(t => /file grants are not enabled/.test(t.sql))).toBe(false);
+    const noTerms = triggers.filter(t => /NEW\.object_path IS NOT NULL AND NEW\.access_terms_id IS NOT NULL/i.test(t.sql));
+    expect(noTerms.map(t => /BEFORE INSERT/i.test(t.sql) ? "insert" : /BEFORE UPDATE OF access_terms_id/i.test(t.sql) ? "update" : "other").sort()).toEqual(["insert", "update"]);
+    for (const t of noTerms) expect(t.sql).toMatch(/RAISE\(ABORT,\s*'file grants cannot carry access terms'\)/);
     const immutable = triggers.find(t => /BEFORE UPDATE OF object_path/i.test(t.sql));
     expect(immutable?.sql).toMatch(/RAISE\(ABORT,\s*'object_path is immutable'\)/);
     // The column itself refuses absolute paths and folder-looking paths.

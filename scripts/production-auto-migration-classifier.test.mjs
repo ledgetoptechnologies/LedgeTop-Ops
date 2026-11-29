@@ -37,6 +37,8 @@ test('every historical migration keeps its reviewed classification (new files mu
   assert.equal(client['0243'].permission, true, 'Client 0243 touches viewer_direct_client_grants');
   assert.equal(client['0244'].automatic, false, 'Client 0244 adds grant-table triggers and a grant view');
   assert.equal(client['0244'].permission, true, 'Client 0244 touches portal_v2_authenticated_delivery_grants');
+  assert.equal(client['0245'].automatic, false, 'Client 0245 drops and adds grant-table triggers');
+  assert.equal(client['0245'].permission, true, 'Client 0245 opens file grants on portal_v2_authenticated_delivery_grants');
 });
 
 test('additive forms apply automatically', () => {

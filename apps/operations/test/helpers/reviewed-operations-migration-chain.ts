@@ -98,6 +98,8 @@ const clientSuccessors = Object.freeze({
   "0243_viewer_direct_grant_model_report.sql": "203c4ac7d82b121662d4435a8dcf1396a5df9fd671b7042bee99833bbc3dea40",
   // Single-file grant scope: one nullable checked column, two guard triggers and a folder-only view.
   "0244_file_grant_scope.sql": "43ac849ffea16b29dfe264c5b7e9b040769896d4985f02264583894e96f8b51c",
+  // Opens single-file grants: drops 0244's closed insert trigger, adds two no-access-terms guard triggers.
+  "0245_open_file_grants.sql": "7da2cfbd0f80515aa36d3a636eaa0fbe76c0674248f532c86807017a5ac41ade",
 });
 
 function sha256(value: string | Uint8Array): string {

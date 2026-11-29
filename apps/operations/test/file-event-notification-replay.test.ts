@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
+import { applyFileGrantScope, splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
 import { reservePrimaryPortalSigningKeys } from "../../client/src/worker/project-alpha-portal-authority";
 import { primaryProjectionCheckpointStatement, primaryProjectionSourceStatements, primaryStaffReceiptStatement } from "./helpers/primary-delivery-fixture";
 
@@ -67,6 +67,7 @@ describe("file-event authenticated-change staging replay — migrated real D1", 
       .map(sql => db.prepare(sql)));
     await db.batch(splitD1MigrationStatements(readFileSync(new URL("../../client/migrations/0209_authenticated_delivery_change_recipient_events.sql", import.meta.url), "utf8"))
       .map(sql => db.prepare(sql)));
+    await applyFileGrantScope(db);
     env = {
       DELIVERY_DB: db,
       OPS_DB: opsDb,
