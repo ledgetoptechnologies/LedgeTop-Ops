@@ -1470,7 +1470,7 @@ for(const failure of [false,true])test(`GCP stored sources compiled pagination o
 
 for(const viewport of [{name:'desktop',width:1280,height:860,mobile:false},{name:'phone',width:390,height:844,mobile:true},{name:'small-phone',width:320,height:720,mobile:true},{name:'tablet',width:768,height:1024,mobile:true}]){
 const declaredFrame=['desktop','phone'].includes(viewport.name),storedSourceCs=declaredFrame?'NAD83(2011) / WISCRS Dodge and Jefferson (ftUS) + NAVD88 height':'Local synthetic grid';
-const outputFrame=declaredFrame?'EPSG:6318':'EPSG:4326 (unverified fallback)';
+const outputFrame=declaredFrame?'EPSG:6318':'Unsupported horizontal frame';
 test(`GCP stored sources ${viewport.name}: real receipts, later-page review, explicit units and marking`,{timeout:120000},async t=>withTreeBrowser(t,{...viewport,name:`gcp-${viewport.name}`,storedSources:true,storedSourceCs},async({client,runtime,origin,processing,database})=>{
   const writes=()=>runtime.requests.filter(request=>request.path.endsWith('/import-source'));
   const count=()=>database.prepare('SELECT COUNT(*) n FROM gcp_sets').get().n;
@@ -1600,9 +1600,18 @@ test(`GCP stored sources ${viewport.name}: real receipts, later-page review, exp
   await client.evaluate(`(()=>{const form=document.querySelector('.gcp-mark-form');form.elements.pixelX.value='22';form.elements.pixelY.value='24';form.requestSubmit();})()`);
   await waitFor(client,"document.querySelectorAll('.gcp-mark-row').length===2",'checkpoint marking failed');
   const provider=processing.upsertProvider({type:'nodeodm',displayName:'Synthetic no-network',endpoint:'http://127.0.0.1:1',enabled:true});
-  const attempt=processing.createAttempt({taskId:'task-johnson',providerId:provider.id,options:{}});
-  assert.match(processing.getAttemptGcpSnapshot(attempt.id).content,/CTRL/);assert.doesNotMatch(processing.getAttemptGcpSnapshot(attempt.id).content,/CHECK/);
-  assert.deepEqual(processing.getAttemptGcpCheckpoints(attempt.id).content.points.map(p=>p.externalId),['CHECK']);
+  const solve=()=>processing.createAttempt({taskId:'task-johnson',providerId:provider.id,options:{}});
+  if(declaredFrame){
+    const attempt=solve();
+    assert.match(processing.getAttemptGcpSnapshot(attempt.id).content,/CTRL/);assert.doesNotMatch(processing.getAttemptGcpSnapshot(attempt.id).content,/CHECK/);
+    assert.deepEqual(processing.getAttemptGcpCheckpoints(attempt.id).content.points.map(p=>p.externalId),['CHECK']);
+  }else{
+    const solveState=()=>['processing_attempts','processing_jobs','processing_attempt_gcp_snapshots','processing_attempt_gcp_checkpoints','processing_tasks']
+      .map(table=>database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const before=solveState();
+    assert.throws(solve,{code:'gcp_unsupported_frame'});
+    assert.deepEqual(solveState(),before,'refusal must not change processing attempts, jobs, snapshots, checkpoints or task state');
+  }
   const discoveries=runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length;
   await new Promise(resolve=>setTimeout(resolve,5200));assert.equal(runtime.requests.filter(r=>r.path.endsWith('/gcp-sources')).length,discoveries,'five-second polling must not discover sources');
   await click('[data-action="task-return"]');await client.evaluate('history.back()');
@@ -1716,7 +1725,8 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
   const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`, element=`document.querySelector(${JSON.stringify(selector)})`;
   const saved=()=>database.prepare('SELECT included FROM gcp_points WHERE id=?').get(point.id).included;
   const writes=()=>runtime.requests.filter(r=>r.method==='PATCH'&&r.path.endsWith('/inclusion'));
-  const reads=()=>runtime.requests.filter(r=>r.method==='GET'&&r.path===`/api/v1/gcp-sets/${set.id}`).length;
+  const setPath=`/api/v1/gcp-sets/${set.id}`;
+  const reads=()=>runtime.requests.filter(r=>r.method==='GET'&&r.path===setPath).length;
   const settled=(value)=>waitFor(client,`${element}?.checked===${value} && ${element}?.getAttribute('aria-disabled')!=='true'`,'Include did not settle');
   const toggle=async()=>{
     await centreOf(client,selector);
@@ -1752,14 +1762,16 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
   assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*still excluded/i);
   await client.evaluate(`window.__renewedCheckbox=${element}`);await renew();
   assert.equal(await client.evaluate(`window.__renewedCheckbox===${element}&&document.activeElement===${element}&&window.__includeFile.files[0].name==='unsent.csv'`),true);
-  const beforeLost=reads(),beforeWrite=writes().length;
+  const beforeLost=reads(),beforeWrite=writes().length,beforeRequests=runtime.requests.length;
   let finishLost;runtime.gcpLoseIncludeOnce=true;runtime.gcpIncludeReplyGate=new Promise(resolve=>{finishLost=resolve});
   try{
     await toggle();await until(()=>!runtime.gcpIncludeReplyGate&&saved()===1,'lost-reply write committed');
     await renew();assert.equal(await client.evaluate(`${element}?.getAttribute('aria-busy')`),'true');
-    finishLost();await settled(true);assert.equal(saved(),1);assert.equal(reads(),beforeLost+1);assert.equal(writes().length,beforeWrite+2);
+    finishLost();await settled(true);assert.equal(saved(),1);assert.equal(reads(),beforeLost+2);assert.equal(writes().length,beforeWrite+2);
     const [original,recovery]=writes().slice(beforeWrite);
     assert.deepEqual([recovery.path,recovery.idempotencyKey,recovery.body],[original.path,original.idempotencyKey,original.body]);
+    assert.deepEqual(runtime.requests.slice(beforeRequests).filter(r=>[original.path,setPath].includes(r.path)).map(r=>r.method),['PATCH','GET','PATCH','GET']);
+    assert.equal(JSON.parse(runtime.gcpReplies.filter(reply=>reply.path===setPath).at(-1).body).points.find(p=>p.id===point.id).included,true);
     assert.equal(runtime.gcpReplies.filter(reply=>reply.path===original.path).at(-1).replayed,'true');
   }finally{finishLost();}
   assert.match(await client.evaluate(`document.querySelector('.gcp-include-list [role=alert]:not([hidden])')?.textContent`),/could not confirm.*currently included/i);
@@ -1782,6 +1794,64 @@ for(const mobile of [false,true])test(`GCP stored sources compiled Include survi
       assert.equal(await client.evaluate(`window.__replacementInclude===${other}&&document.activeElement===${other}&&${other}.checked&&!document.querySelector('.gcp-include-list [role=alert]:not([hidden])')`),true);
     }finally{release();}
   }
+}));
+
+for(const superseded of [false,true])test(`GCP stored sources compiled Include ${superseded?'superseded refusal':'historical receipt'}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-include-settlement-${superseded}`,storedSources:true,mobile:superseded,width:superseded?390:1280},async({client,runtime,origin,database})=>{
+  const other=await createBrowserGcpSet(origin,'Other point'),{set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
+  const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`,element=`document.querySelector(${JSON.stringify(selector)})`;
+  const setPath=`/api/v1/gcp-sets/${set.id}`,route=`/api/v1/datasets/dataset-johnson/gcp-sets/${set.id}/points/${point.id}/inclusion`;
+  const stored=()=>database.prepare('SELECT included FROM gcp_points WHERE id=?').get(point.id).included;
+  const audit=()=>database.prepare("SELECT json_extract(details_json,'$.included') included FROM audit_events WHERE action='gcp.point_inclusion_updated' AND entity_id=? ORDER BY rowid").all(point.id).map(row=>row.included);
+  const settled=value=>waitFor(client,`${element}?.checked===${value}&&${element}.getAttribute('aria-disabled')==='false'`,'Include current value did not settle');
+  const toggle=async()=>{
+    await centreOf(client,selector);
+    await client.evaluate(`${element}.focus();window.__settlementTrusted=false;${element}.addEventListener('change',e=>window.__settlementTrusted=e.isTrusted,{once:true})`);
+    await pressKey(client,'Space');assert.equal(await client.evaluate('window.__settlementTrusted'),true);
+  };
+  await client.command('Page.navigate',{url:`${origin}/workspace?section=dashboard&project=project-johnson&task=task-johnson&panel=gcp`});
+  await settled(true);
+  const start=runtime.requests.length,replyStart=runtime.gcpReplies.length;
+  const requests=()=>runtime.requests.slice(start).filter(r=>r.path===route||r.path===setPath);
+  const replies=()=>runtime.gcpReplies.slice(replyStart).filter(r=>r.path===route||r.path===setPath);
+  const writes=()=>requests().filter(r=>r.method==='PATCH');
+  let release;runtime.gcpIncludeReplyGate=new Promise(resolve=>{release=resolve});
+  if(superseded)database.exec(`CREATE TEMP TRIGGER browser_include_fault BEFORE UPDATE ON main.admin_idempotency
+    WHEN NEW.response_status=200 AND NEW.path LIKE '%/inclusion' BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END`);
+  try{
+    await toggle();await until(()=>!runtime.gcpIncludeReplyGate,'original real response reached gate');
+    assert.equal(replies().find(r=>r.path===route).status,superseded?503:200);
+    assert.equal(stored(),superseded?1:0);assert.deepEqual(audit(),superseded?[]:[0]);
+    if(superseded)database.exec('DROP TRIGGER temp.browser_include_fault');
+    const newerKey=crypto.randomUUID();
+    const newer=await fetch(`${origin}${route}`,{method:'PATCH',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':newerKey},body:JSON.stringify({included:true})});
+    assert.equal(newer.status,200);assert.equal((await newer.json()).point.included,true);assert.equal(stored(),1);
+    assert.equal(await client.evaluate(`${element}.getAttribute('aria-disabled')`),'true');
+    runtime.gcpLoseIncludeOnce=true;release();
+    await until(()=>replies().filter(r=>r.path===route).length===3,'same-key recovery reached real router');
+    const [original,newerWrite,recovery]=writes();
+    assert.ok(original.idempotencyKey);assert.equal(newerWrite.idempotencyKey,newerKey);assert.notEqual(newerKey,original.idempotencyKey);
+    assert.deepEqual([recovery.idempotencyKey,recovery.rawBody],[original.idempotencyKey,original.rawBody]);
+    const receipt=replies().filter(r=>r.path===route).at(-1);
+    if(superseded){assert.equal(receipt.status,409);assert.equal(JSON.parse(receipt.body).code,'gcp_inclusion_superseded');}
+    else{assert.equal(receipt.status,200);assert.equal(receipt.replayed,'true');assert.equal(JSON.parse(receipt.body).point.included,false);}
+    await settled(true);
+    assert.deepEqual(requests().map(r=>r.method),['PATCH','PATCH','GET','PATCH',...(superseded?[]:['GET'])]);
+    assert.deepEqual(replies().filter(r=>r.path===setPath).map(r=>JSON.parse(r.body).points.find(p=>p.id===point.id).included),superseded?[true]:[true,true]);
+    assert.deepEqual(audit(),superseded?[1]:[0,1]);assert.equal(stored(),1);
+    assert.equal(await client.evaluate(`document.activeElement===${element}`),true);
+    if(superseded){
+      assert.match(await client.evaluate(`${element}.closest('div').querySelector('[role=alert]').textContent`),/not applied.*superseded/i);
+      const select='document.querySelector(".gcp-set-select")';
+      const away=await client.evaluate(`${select}.focus();${select}.selectedIndex===0?'End':'Home'`);
+      await pressKey(client,away);
+      await waitFor(client,`Boolean(document.querySelector('.gcp-include-checkbox[data-point-id="${other.points[0].id}"]'))`,'other set loaded');
+      await client.evaluate(`${select}.focus()`);await pressKey(client,away==='End'?'Home':'End');await settled(true);
+    }
+    assert.equal(writes().length,3,'no new operation without user input');
+    await toggle();await settled(false);
+    assert.equal(writes().length,4);assert.notEqual(writes()[3].idempotencyKey,original.idempotencyKey);
+    assert.deepEqual(writes()[3].body,{included:false});assert.equal(stored(),0);assert.deepEqual(audit(),superseded?[1,0]:[0,1,0]);
+  }finally{release();database.exec('DROP TRIGGER IF EXISTS temp.browser_include_fault');}
 }));
 
 for(const mobile of [false,true])test(`GCP stored sources compiled failed B never offers A points: mobile ${mobile}`,{timeout:120000},async t=>withTreeBrowser(t,{name:`gcp-failed-b-${mobile}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin})=>{

@@ -516,7 +516,7 @@ for (const mode of ['idle renewal','held renewal','lost renewal','grant replacem
   }else if(mode!=='idle renewal')renew();
   gate.resolve();await pending;
   assert.equal(writes,mode==='not dispatched'?0:mode==='lost renewal'?2:1);
-  assert.equal(reads,mode==='lost renewal'?1:0);
+  assert.equal(reads,mode==='lost renewal'?2:0);
   assert.equal(checkbox.checked,['grant replacement','not dispatched'].includes(mode));
   assert.equal(attributes['aria-busy'],'false');
 });
@@ -546,10 +546,11 @@ for (const schedule of ['held delivery', 'old reconciliation', 'failed reconcili
       const set=sets.find(s=>url.endsWith(`/gcp-sets/${s.id}`));
       if(set){
         if(schedule==='failed reconciliation'&&!readFailed){readFailed=true;throw Error('read failed');}
-        return {set,points:[point(set.id)]};
+        return {set,points:[{...point(set.id),included:!(schedule==='old reconciliation'&&writes.length===2&&replaySettled)}]};
       }
       return {sets,images:[],correspondences:[],sources:[]};
     };
+    let replaySettled=false;
     function mount(){
       if(mounted)mounted.checkbox.isConnected=false;
       const attrs={},alert={hidden:true},checkbox={dataset:{pointId:ws.setId.toLowerCase()},isConnected:true,
@@ -581,8 +582,73 @@ for (const schedule of ['held delivery', 'old reconciliation', 'failed reconcili
       }
     }
     const success={point:{...point('A'),included:false}};
-    original.resolve(success);replay.resolve(success);await first;
+    replaySettled=true;original.resolve(success);replay.resolve(success);await first;
     assert.equal(current.attrs['aria-disabled'],'false');assert.equal(current.checkbox.checked,false);
+  });
+}
+
+for (const mode of ['direct', 'historical', 'delayed commit', 'final read failure', 'superseded', 'unknown 409', 'local 409', 'grant revoked', 'source retired']) {
+  test(`GCP stored sources Include settlement: ${mode}`, async()=>{
+    const f=await readyStoredFixture(),gate=deferred(),trace=[],writes=[];
+    loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
+    vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
+    const ws=f.context.gcpWorkspace('task'),set={id:'A',datasetId:'dataset'},point={id:'a',setId:'A',included:true};
+    ws.setId='A';ws.pointCache.A=[point];
+    const gcp=f.state.taskDetails.task.gcp={sets:[set],pointsSetId:'A',points:[point]};
+    let checkbox,attrs,alert,stored=true,reads=0;
+    const mount=()=>{
+      if(checkbox)checkbox.isConnected=false;
+      attrs={};alert={};checkbox={dataset:{pointId:'a'},isConnected:true,setAttribute:(k,v)=>{attrs[k]=v;},closest:()=>({querySelector:()=>alert})};
+      f.context.mountGcpInclusion({querySelector:s=>s==='.gcp-include-list'?null:{insertAdjacentHTML(){}},querySelectorAll:()=>[checkbox]});
+    };
+    f.context.CSS={escape:s=>s};f.context.content.querySelector=s=>s==='[data-stored-gcp-sources]'?f.region:s.includes('.gcp-include-list')?checkbox:null;
+    f.context.api=async(url,o={})=>{
+      if(o.method==='PATCH'){
+        o.beforeDispatch()();trace.push('PATCH');writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body)]);
+        if(mode==='direct'||writes.length===3){stored=o.body.included;return {point:{...point,included:stored}};}
+        if(writes.length===1)throw Error('lost original reply');
+        await gate.promise;
+        if(['superseded','unknown 409','local 409'].includes(mode))throw Object.assign(Error('refused'),{status:409,
+          code:mode==='unknown 409'?'idempotency_in_progress':'gcp_inclusion_superseded',serverResponse:mode!=='local 409'});
+        if(mode==='delayed commit'||mode==='final read failure')stored=false;
+        return {point:{...point,included:false}};
+      }
+      if(url.endsWith('/A')){
+        o.beforeDispatch()();reads++;trace.push(`GET:${stored}`);
+        if(mode==='final read failure'&&reads===2)throw Error('unavailable');
+        return {set,points:[{...point,included:stored}]};
+      }
+      return {sets:[set],sources:[]};
+    };
+    const toggle=()=>{checkbox.checked=!checkbox.defaultChecked;return checkbox.onchange();};
+    mount();const pending=toggle();await tick();
+    if(mode!=='direct'){
+      assert.deepEqual(trace,['PATCH','GET:true','PATCH']);assert.ok(writes[0][0]);assert.deepEqual(writes[1],writes[0]);
+      await toggle();assert.equal(writes.length,2,'no conflicting user write while recovery is pending');
+    }
+    if(mode==='superseded')mount();
+    if(mode==='grant revoked')f.context.renewSameSession({session:{...f.state.adminSession,permissions:['viewer.gcp.read']}});
+    if(mode==='source retired')f.context.retireStoredGcpEntry();
+    gate.resolve();await pending;
+    if(mode==='source retired'){f.context.syncStoredGcpEntry();await tick();mount();}
+    const finalRead=['historical','delayed commit','final read failure','source retired'].includes(mode);
+    assert.deepEqual(trace,mode==='direct'?['PATCH']:['PATCH','GET:true','PATCH',...(finalRead?[`GET:${stored}`]:[])]);
+    const expected=!['direct','delayed commit'].includes(mode);
+    assert.equal(gcp.points[0].included,expected);assert.equal(ws.pointCache.A[0].included,expected);
+    if(mode==='grant revoked')return;
+    assert.equal(checkbox.checked,expected);
+    const locked=['unknown 409','local 409'].includes(mode);
+    assert.equal(attrs['aria-disabled'],String(locked));assert.equal(checkbox.indeterminate,locked);
+    if(mode==='final read failure')assert.match(alert.textContent,/current.*could not be verified/i);
+    if(mode==='historical')assert.match(alert.textContent,/currently included/i);
+    if(mode==='delayed commit')assert.match(alert.textContent,/currently excluded/i);
+    if(locked){await toggle();assert.equal(writes.length,2);}
+    if(mode==='superseded'){
+      assert.match(alert.textContent,/not applied.*superseded/i);
+      mount();assert.equal(writes.length,2,'settlement and remount do not send a new operation');
+      await toggle();assert.equal(writes.length,3);assert.notEqual(writes[2][0],writes[0][0]);assert.equal(writes[2][1],writes[0][1]);
+      assert.equal(checkbox.checked,false);
+    }
   });
 }
 

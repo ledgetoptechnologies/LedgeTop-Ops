@@ -1620,8 +1620,18 @@ function mountGcpInclusion(controls){
         if(!valid(result?.point)||result.point.included!==included)throw Error('Unconfirmed Include change');
         return result.point;
       };
-      const refusal=error=>error?.serverResponse&&((error.status===404&&error.code==='gcp_point_not_found')||
+      const superseded=error=>error?.serverResponse===true&&error.status===409&&error.code==='gcp_inclusion_superseded';
+      const refusal=error=>error?.serverResponse===true&&(superseded(error)||(error.status===404&&error.code==='gcp_point_not_found')||
         (error.status===400&&['invalid_gcp_point','ERR_SQLITE_ERROR'].includes(error.code)));
+      const observe=async()=>{
+        guard();
+        const result=await api(setPath,{beforeDispatch:()=>guard});
+        guard();
+        const point=result?.points?.find(valid);
+        if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
+        adopt(point);
+        return point;
+      };
       let definitive=false;
       try{
         const point=await patch(false);
@@ -1633,28 +1643,33 @@ function mountGcpInclusion(controls){
         definitive=Boolean(refusal(error));
         let observed;
         try{
-          guard();
-          const result=await api(setPath,{beforeDispatch:()=>guard});
-          guard();
-          const point=result?.points?.find(valid);
-          if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
-          observed=point;adopt(point);
+          const point=observed=await observe();
           row.error=`Could not confirm the Include change. This point is ${point.included?'currently included':included?'still excluded':'currently excluded'}.`;
         }catch{row.error='Could not verify the saved Include setting.';}
+        if(superseded(error))row.error='The Include change was not applied because it was superseded by a newer change.';
         if(!owns()||definitive)return;
         // A GET only observes the current value. Within this short window, the
         // original key and body can recover a receipt without a second effect.
         try{
-          const point=await patch(true);
-          if(!owns())return;
-          adopt(point);definitive=true;
-          row.error=`Could not confirm the original Include reply. This point is ${point.included?'currently included':'currently excluded'} (confirmed using the original request).`;
+          await patch(true);
         }catch(recoveryError){
           definitive=Boolean(refusal(recoveryError));
-          if(!definitive){
+          if(superseded(recoveryError))row.error='The Include change was not applied because it was superseded by a newer change.';
+          else if(!definitive){
             row.unknown=true;
             row.error=`${observed?row.error+' ':''}The Include change is unconfirmed; further changes to this point are blocked.`;
           }
+          return;
+        }
+        if(!owns())return;
+        definitive=true;
+        // A recovered receipt may predate another mutation, and the earlier
+        // GET may predate this commit. Only a new read can verify current state.
+        try{
+          const point=await observe();
+          row.error=`Could not confirm the original Include reply. After recovering it, this point was verified as ${point.included?'currently included':'currently excluded'}.`;
+        }catch{
+          row.error='The original Include request was confirmed, but the current setting could not be verified.';
         }
       }finally{
         row.pending=false;
