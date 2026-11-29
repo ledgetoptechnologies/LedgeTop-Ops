@@ -653,7 +653,7 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
   });
 }
 
-for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
+for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit','cached refusal','changed eligible grant','marker samples last'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
   const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),readGate=deferred(),readEntered=deferred(),writes=[],trace=[];
   const contested=mode.startsWith('direct ');
   loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
@@ -675,7 +675,7 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
   f.context.api=async(url,o={})=>{
     o.beforeDispatch?.()();
     if(o.method==='PATCH'){
-      writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body)]);trace.push('PATCH');
+      writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body),url]);trace.push('PATCH');
       if(contested){
         if(mode!=='direct before commit')stored=false;
         entered.resolve();await gate.promise;
@@ -683,14 +683,19 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
         return {point:point('A',false)};
       }
       if(mode==='older marker observation'||writes.length===3)return {point:point('A',stored=o.body.included)};
-      if(writes.length===1)throw Error('lost original reply');
-      if(mode==='replacement failed read'){entered.resolve();await gate.promise;}
+      if(writes.length===1){
+        if(mode==='changed eligible grant'||mode==='marker samples last'){entered.resolve();await gate.promise;}
+        throw Error('lost original reply');
+      }
+      if(mode==='replacement failed read'||mode==='cached refusal'){entered.resolve();await gate.promise;}
+      if(mode==='cached refusal')throw Object.assign(Error('refused'),{status:400,code:'ERR_SQLITE_ERROR',serverResponse:true});
       stored=false;
       if(mode==='late supersession')throw Object.assign(Error('refused'),{status:409,code:'gcp_inclusion_superseded',serverResponse:true});
       return {point:point('A',false)};
     }
     const set=sets.find(s=>url.endsWith(`/gcp-sets/${s.id}`));
     if(!set)return {sets,images:[],correspondences:[],sources:[]};
+    if(mode==='marker samples last'&&!o.beforeDispatch&&reads===0){readEntered.resolve();await readGate.promise;}
     const captured=set.id==='B'||stored;
     if(o.beforeDispatch){reads++;trace.push(`GET:${captured}`);}
     if(mode==='direct inflight read'&&!o.beforeDispatch){readEntered.resolve();await readGate.promise;}
@@ -711,6 +716,38 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');return;
   }
   const pending=toggle(false);
+  if(mode==='cached refusal'){
+    await entered.promise;stored=false;gate.resolve();await pending;
+    assert.deepEqual(writes,[writes[0],writes[0]],'same route, key and raw body');
+    assert.equal(mounted.attrs['aria-disabled'],'false');
+    assert.match(mounted.alert.textContent,/refused/i);
+    assert.equal(mounted.checkbox.checked,false,'cached refusal must observe the intervening write after replay');
+    assert.deepEqual(trace,['PATCH','GET:true','PATCH','GET:false']);return;
+  }
+  if(mode==='changed eligible grant'){
+    await entered.promise;stored=false;
+    const session=f.state.adminSession;
+    f.context.renewSameSession({session:{...session,permissions:[...session.permissions,'viewer.projects.read']}});
+    await tick();gate.resolve();await pending;
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,false);
+    assert.equal(mounted.attrs['aria-disabled'],'true');assert.equal(mounted.checkbox.indeterminate,true);
+    await toggle(true);assert.equal(writes.length,1,'no replay or new PATCH after the grant changed');
+    assert.match(mounted.alert.textContent,/unconfirmed.*blocked/i);assert.equal(mounted.alert.hidden,false);return;
+  }
+  if(mode==='marker samples last'){
+    await entered.promise;
+    const marker=f.context.refreshGcpWorkspace('task',false);await readEntered.promise;
+    gate.resolve();await pending;
+    assert.deepEqual(trace,['PATCH','GET:true','PATCH','GET:false']);
+    stored=true;readGate.resolve();assert.equal((await marker).status,'applied');mount();
+    assert.equal(mounted.attrs['aria-disabled'],'false','observational uncertainty is not a mutation lock');
+    assert.match(mounted.alert.textContent,/current.*could not be verified/i);assert.equal(mounted.alert.hidden,false);
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,true);
+    assert.doesNotMatch(mounted.alert.textContent,/current.*could not be verified/i,'fresh non-overlapping read clears value uncertainty');
+    assert.match(mounted.alert.textContent,/original request was recovered/i,'outcome remains separate');return;
+  }
   if(contested){
     await entered.promise;
     if(mode!=='direct before commit'){assert.equal(stored,false);stored=true;}
@@ -755,6 +792,7 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(live(),true,'older Include GET cannot overwrite the newer marker observation');
     assert.equal(ws.pointCache.A[0].included,true);assert.equal(mounted.checkbox.checked,true);
     assert.doesNotMatch(mounted.alert.textContent,/currently excluded/i);
+    assert.match(mounted.alert.textContent,/current.*could not be verified/i,'overlap is uncertain even when the newer-started read has already painted');
   }
 });
 

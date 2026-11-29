@@ -1446,22 +1446,29 @@ function releaseAllGcpImages(){Object.values(state.gcpWorkspaces).forEach(releas
 async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;
   const generation=workspace.readGeneration=(workspace.readGeneration||0)+1,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope();
-  const current=()=>workspace.readGeneration===generation&&Boolean(state.taskDetails[taskId])&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&(!entry||storedGcpCurrent(entry))&&state.tasks.some(item=>item.id===taskId&&item.projectId===task.projectId&&item.datasetId===task.datasetId)&&(!recovery||recovery.current());
+  const authorized=()=>Boolean(state.taskDetails[taskId])&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&(!entry||storedGcpCurrent(entry))&&state.tasks.some(item=>item.id===taskId&&item.projectId===task.projectId&&item.datasetId===task.datasetId)&&(!recovery||recovery.current());
+  const current=()=>workspace.readGeneration===generation&&authorized();
   let sets=detail.gcp?.sets||[],selectedSet=null;
   if(recovery&&(!current()||workspace.setId!==recovery.target||!sets.some(set=>set.id===recovery.target)))return {status:'superseded',setId:recovery.target};
   if(!sets.some(set=>set.id===workspace.setId)){workspace.includeView=null;workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
   const setId=workspace.setId,setAtRead=sets.find(set=>set.id===setId),oldPointId=workspace.pointId,draft=workspace.draftPixel,image=workspace.activeImage;let pointId=oldPointId,points=[];
   const inclusionAtRead=workspace.inclusionUpdates,marksAtRead=workspace.markUpdates;
   const attempt=entry?.attempt,selection=workspace.selectionGeneration,mode=workspace.mode,radius=workspace.radiusM,intent=workspace.suggestionIntent||0,cancelGeneration=entry?.cancelGeneration;
-  const targetCurrent=()=>current()&&(workspace.suggestionIntent||0)===intent&&workspace.selectionGeneration===selection&&workspace.setId===setId&&workspace.pointId===oldPointId&&workspace.mode===mode&&workspace.radiusM===radius&&workspace.draftPixel===draft&&workspace.activeImage===image&&(!setId||state.taskDetails[taskId]?.gcp?.sets?.some(set=>set.id===setId));
+  const targetAuthorized=()=>authorized()&&(workspace.suggestionIntent||0)===intent&&workspace.selectionGeneration===selection&&workspace.setId===setId&&workspace.pointId===oldPointId&&workspace.mode===mode&&workspace.radiusM===radius&&workspace.draftPixel===draft&&workspace.activeImage===image&&(!setId||state.taskDetails[taskId]?.gcp?.sets?.some(set=>set.id===setId));
+  const targetCurrent=()=>workspace.readGeneration===generation&&targetAuthorized();
   const paint=()=>{if(state.expandedTaskId===taskId&&storedGcpCurrent(entry))paintRecoveredGcpMarkers(task,state.taskDetails[taskId]);};
   // Pending target data is not actionable data for the newly selected point.
   const targetPoints=workspace.pointCache[setId]||(detail.gcp?.pointsSetId===setId?detail.gcp.points:[])||[];
   state.taskDetails[taskId].gcp={...state.taskDetails[taskId].gcp,points:targetPoints,pointsSetId:setId,candidates:[],ranking:null,loading:true,error:null};paint();
+  let finishIncludeSample,includeSample;
   try{
   if(workspace.setId){
     (workspace.startedPointReads??=new Map()).set(setId,generation);
-    const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);if(!targetCurrent())return {status:'superseded',setId};
+    const includeScope=workspace.includeScope;
+    if(includeScope?.session===scope&&includeScope.token===token&&includeScope.datasetId===task.datasetId&&includeScope.projectId===task.projectId)finishIncludeSample=beginGcpIncludeSample(workspace,setId,{fresh:true});
+    const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);
+    if(setPayload.set?.id===setId&&setPayload.set.datasetId===task.datasetId)includeSample=setPayload.points;
+    if(!targetCurrent())return {status:'superseded',setId};
     points=setPayload.points||[];selectedSet=setPayload.set;
     if(!points.some(point=>point.id===pointId))pointId=points[0]?.id||null;
   }
@@ -1470,8 +1477,9 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!targetCurrent())return {status:'superseded',setId};candidates=response.images||[];ranking=response.ranking||null;}
   let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
   if(!targetCurrent())return {status:'superseded',setId};
-  // An older marker read must not restore values replaced by an Include
-  // acknowledgement or by an Include observation started after that read.
+  finishIncludeSample?.(includeSample,true);
+  // Keep an already-painted fallback when reads overlap. The sample
+  // comparison qualifies conflicting values; start order does not rank them.
   if(workspace.inclusionUpdates!==inclusionAtRead)points=points.map(point=>{
     const update=workspace.inclusionUpdates?.get(point.id);
     return update&&update!==inclusionAtRead?.get(point.id)&&(update.readGeneration==null||update.readGeneration>=generation)?{...point,included:update.included}:point;
@@ -1503,11 +1511,38 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
     if(recovery)return {status:'failed',setId};
     throw error;
   }finally{
+    finishIncludeSample?.(targetAuthorized()?includeSample:null);
     // Busy ownership is independent of reply adoption and detail wrapper identity.
     // Superseded work settles only its lane, never a successor's placeholder.
     const live=state.taskDetails[taskId];
     if(workspace.readGeneration===generation&&live?.gcp?.loading){live.gcp={...live.gcp,loading:false};if(storedGcpCurrent(entry)&&state.expandedTaskId===taskId)content.querySelector('[data-gcp-read-status]')?.remove();}
   }
+}
+const GCP_INCLUDE_UNCERTAIN='The current Include setting could not be verified.';
+function beginGcpIncludeSample(workspace,setId,{fresh=false,settledRow}={}){
+  const scope=workspace.includeScope,epoch=scope.grantEpoch;
+  const active=(scope.samples??=new Set());
+  const peers=()=>[...active].filter(sample=>sample.setId===setId&&sample.epoch===epoch);
+  const overlapping=peers();
+  const sample={setId,epoch,clean:fresh&&!overlapping.length,seen:new Map(),blocked:new Set()};
+  for(const [id,row] of scope.operations)if(row.setId===setId&&row!==settledRow)sample.blocked.add(id);
+  for(const peer of overlapping)peer.clean=false;
+  active.add(sample);
+  return (points,adopted=false)=>{
+    if(!active.delete(sample)||workspace.includeScope!==scope||scope.grantEpoch!==epoch||!Array.isArray(points))return;
+    const pending=peers(),view=workspace.includeView;
+    for(const point of points){
+      if(point?.setId!==setId||typeof point.included!=='boolean')continue;
+      const id=point.id,bit=point.included?2:1;
+      if((sample.seen.get(id)||0)&(3^bit)){
+        scope.uncertainties.set(id,{setId});
+      }else if(adopted&&sample.clean&&!sample.blocked.has(id)&&scope.uncertainties.get(id)?.setId===setId){
+        scope.uncertainties.delete(id);
+      }
+      for(const peer of pending)peer.seen.set(id,(peer.seen.get(id)||0)|bit);
+      if(view?.scope===scope&&view.setId===setId)view.paintPoint(id);
+    }
+  };
 }
 function paintRecoveredGcpMarkers(task,detail){
   // The mounted source region is itself a task-subsection. Marker controls
@@ -1578,11 +1613,13 @@ function mountGcpInclusion(controls){
   const live=()=>state.taskDetails[entry.taskId]?.gcp;
   const find=pointId=>live()?.pointsSetId===setId&&live().points?.find(p=>p.id===pointId&&p.setId===setId);
   const newerMarkerRead=generation=>(workspace.appliedPointReads?.get(setId)||0)>generation;
+  const unknownMessage='The Include change is unconfirmed; further changes to this point are blocked.';
   const displayRow=pointId=>{
     const operation=operations.get(pointId);
-    if(operation)return operation.grantEpoch===scope.grantEpoch?operation:{pending:operation.pending,unknown:operation.unknown};
     const warning=scope.uncertainties.get(pointId);
-    return warning?.setId===setId&&warning.grantEpoch===scope.grantEpoch&&!newerMarkerRead(warning.generation)?warning:view.messages.get(pointId);
+    const row=operation||view.messages.get(pointId);
+    const outcome=operation?.unknown?unknownMessage:row?.grantEpoch===scope.grantEpoch?row.error:null;
+    return {...row,error:[outcome,warning?.setId===setId?GCP_INCLUDE_UNCERTAIN:null].filter(Boolean).join(' ')};
   };
   const current=()=>authorized()&&view.authorized()&&workspace.includeView===view&&workspace.setId===setId;
   view.paintPoint=pointId=>{
@@ -1601,9 +1638,8 @@ function mountGcpInclusion(controls){
       const previous=operations.get(pointId);
       if(!checkbox.isConnected||!current()||!find(pointId)||previous){checkbox.indeterminate=Boolean(previous?.unknown);return;}
       const grantEpoch=scope.grantEpoch;
-      const row={pending:true,grantEpoch,key:crypto.randomUUID(),body:{included}};
+      const row={pending:true,setId,grantEpoch,key:crypto.randomUUID(),body:{included}};
       view.messages.delete(pointId);
-      scope.uncertainties.delete(pointId);
       operations.set(pointId,row);
       const owns=()=>authorized()&&operations.get(pointId)===row;
       const sameGrant=()=>scope.grantEpoch===grantEpoch&&gcpSessionSignature(state.adminSession)===signature&&!workspaceAuthorizationClearing;
@@ -1623,7 +1659,7 @@ function mountGcpInclusion(controls){
         workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included,readGeneration});
       };
       const guard=()=>{if(!owns()||!sameGrant())throw Error('Include authorization changed');};
-      let startedAtDispatch,appliedAtDispatch;
+      let startedAtDispatch,appliedAtDispatch,finishReceiptSample;
       const patch=async replay=>{
         let sent=false;
         const result=await api(route,{method:'PATCH',headers:{'Idempotency-Key':row.key},body:row.body,beforeDispatch:()=>()=>{
@@ -1634,6 +1670,7 @@ function mountGcpInclusion(controls){
             row.dispatched=true;row.replayUntil=Date.now()+30_000;
             startedAtDispatch=workspace.startedPointReads?.get(setId);
             appliedAtDispatch=workspace.appliedPointReads?.get(setId);
+            finishReceiptSample=beginGcpIncludeSample(workspace,setId);
           }
         }});
         if(!valid(result?.point)||result.point.included!==included)throw Error('Unconfirmed Include change');
@@ -1642,25 +1679,29 @@ function mountGcpInclusion(controls){
       const superseded=error=>error?.serverResponse===true&&error.status===409&&error.code==='gcp_inclusion_superseded';
       const refusal=error=>error?.serverResponse===true&&(superseded(error)||(error.status===404&&error.code==='gcp_point_not_found')||
         (error.status===400&&['invalid_gcp_point','ERR_SQLITE_ERROR'].includes(error.code)));
-      const observe=async generation=>{
+      const observe=async (generation,settled)=>{
         guard();
-        const result=await api(setPath,{beforeDispatch:()=>guard});
-        guard();
-        const point=result?.points?.find(valid);
-        if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
-        if(!newerMarkerRead(generation))adopt(point,generation);
+        const finish=beginGcpIncludeSample(workspace,setId,{fresh:settled,settledRow:settled?row:null});
+        try{
+          const result=await api(setPath,{beforeDispatch:()=>guard});
+          guard();
+          const point=result?.points?.find(valid);
+          if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
+          const adoptable=!newerMarkerRead(generation);
+          if(adoptable)adopt(point,generation);
+          finish([point],adoptable);
+        }finally{finish();}
       };
       const refusalMessage='The Include change was not applied because it was superseded by a newer change.';
-      let uncertainty;
       const finishObservation=async message=>{
         // Receipt settlement (including refusal) does not make an earlier
         // GET current. A replacement view can display uncertainty in this scope.
         const generation=workspace.readGeneration||0;
         row.error=message;
         try{
-          await observe(generation);
+          await observe(generation,true);
         }catch{
-          uncertainty={setId,grantEpoch,generation,error:`${message||'The Include request was confirmed.'} The current setting could not be verified.`};
+          if(owns()&&sameGrant())scope.uncertainties.set(pointId,{setId});
         }
       };
       let definitive=false;
@@ -1669,21 +1710,21 @@ function mountGcpInclusion(controls){
         if(!owns())return;
         definitive=true;
         if(!sameGrant())return;
+        finishReceiptSample?.([point]);
         // A competing read may have sampled either side of the commit. The
         // receipt settles the request, but a new observation owns the value.
         if(workspace.startedPointReads?.get(setId)!==startedAtDispatch||workspace.appliedPointReads?.get(setId)!==appliedAtDispatch)await finishObservation();
         else adopt(point);
       }catch(error){
+        finishReceiptSample?.();
         if(!owns())return;
         if(!row.dispatched){definitive=true;row.error='The Include change was not sent.';return;}
         definitive=Boolean(refusal(error));
         if(superseded(error)){await finishObservation(refusalMessage);return;}
-        if(definitive)row.error='The Include change was refused.';
+        if(definitive){await finishObservation('The Include change was refused.');return;}
         // This GET can show the last observation but cannot settle the write.
-        try{
-          await observe(workspace.readGeneration||0);
-        }catch{if(definitive)row.error+=' The current setting could not be verified.';}
-        if(!owns()||definitive)return;
+        try{await observe(workspace.readGeneration||0,false);}catch{/* Observation is not a receipt. */}
+        if(!owns())return;
         // A GET only observes the current value. Within this short window, the
         // original key and body can recover a receipt without a second effect.
         try{
@@ -1691,25 +1732,20 @@ function mountGcpInclusion(controls){
         }catch(recoveryError){
           definitive=Boolean(refusal(recoveryError));
           if(superseded(recoveryError))await finishObservation(refusalMessage);
-          else if(definitive)row.error='The Include change was refused.';
-          else if(!definitive){
-            row.unknown=true;
-            row.error='The Include change is unconfirmed; further changes to this point are blocked.';
-          }
+          else if(definitive)await finishObservation('The Include change was refused.');
+          else row.unknown=true;
           return;
         }
         if(!owns())return;
         definitive=true;
         await finishObservation('Could not confirm the original Include reply. The original request was recovered.');
       }finally{
+        finishReceiptSample?.();
         row.pending=false;
         if(owns()){
           if(definitive){
             operations.delete(pointId);
-            if(sameGrant()){
-              if(uncertainty)scope.uncertainties.set(pointId,uncertainty);
-              if(row.error&&current())view.messages.set(pointId,row);
-            }
+            if(sameGrant()&&row.error&&current())view.messages.set(pointId,row);
           }
           repaint();
         }

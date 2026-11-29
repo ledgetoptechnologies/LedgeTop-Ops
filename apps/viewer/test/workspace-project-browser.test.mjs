@@ -2156,10 +2156,15 @@ for(const mode of ['direct success','marker before sample','marker after sample'
       await client.evaluate(`${box}.addEventListener('change',e=>window.__baselineTrusted=e.isTrusted,{once:true});window.__baselineTrusted=null;`);
       await pressKey(client,'Space');assert.equal(await client.evaluate('window.__baselineTrusted'),true);
     };
+    let refreshSequence=0;
     const refresh=async()=>{
       const button='.gcp-candidate-form button';await focus(button);
-      await client.evaluate(`window.__baselineSubmit=null;document.querySelector('.gcp-candidate-form').addEventListener('submit',e=>window.__baselineSubmit=e.isTrusted,{once:true});`);
+      const sequence=++refreshSequence;
+      await client.evaluate(`(()=>{const form=document.querySelector('.gcp-candidate-form'),submit=form.onsubmit;
+        window.__baselineSubmit=null;form.addEventListener('submit',e=>window.__baselineSubmit=e.isTrusted,{once:true});
+        form.onsubmit=async e=>{try{await submit(e)}finally{window.__baselineMarkerSettled=${sequence}}};})()`);
       await pressKey(client,'Enter');assert.equal(await client.evaluate('window.__baselineSubmit'),true);
+      return ()=>waitFor(client,`window.__baselineMarkerSettled===${sequence}`,'marker handler completed');
     };
     const visible=async phase=>{
       const dom=await client.evaluate(`(()=>{const c=${box},a=c?.closest('div').querySelector('[role=alert]');
@@ -2253,7 +2258,7 @@ for(const mode of ['direct success','marker before sample','marker after sample'
         assertWrites([[key,false]]);
         assert.ok(unknown.mixed&&unknown.locked==='true'&&unknown.busy==='false'&&!unknown.disabled,'replacement retains unresolved reservation');
         const next=requests.length+1;
-        await refresh();await read(next,false);await painted();
+        const markerDone=await refresh();await read(next,false);await markerDone();await painted();
         await toggle();const final=await visible('trusted toggle after replacement GET');
         assertWrites([[key,false]]);assert.deepEqual(state(),{stored:0,audit:[0]});
         assert.ok(final.focused&&!final.checked&&final.mixed&&final.locked==='true','a valid GET cannot unlock the row');
@@ -2262,7 +2267,7 @@ for(const mode of ['direct success','marker before sample','marker after sample'
         const file=`document.querySelector('.gcp-import-form input[type=file]')`;
         await client.evaluate(`window.__baselineFile=${file};window.__baselineFiles=${file}.files;`);
         const marker=reverse?gate('gcpCapturedSetGate',true):gate('gcpMarkerResponseGate');
-        await refresh();
+        const markerDone=await refresh();
         await seen(2,reverse?'held-after-capture':'held-before-upstream');
         if(reverse)await read(2,true);
         else assert.equal(event(2,'upstream-admitted'),undefined);
@@ -2276,19 +2281,18 @@ for(const mode of ['direct success','marker before sample','marker after sample'
         assert.equal(event(2,'deliver'),undefined);
         if(!reverse){await update(otherKey,true);note('opposite write acknowledged');}
         assert.deepEqual(state(),reverse?{stored:0,audit:[0,1,0]}:{stored:1,audit:[0,1]});
-        marker();await read(2,true);await painted();
+        marker();await read(2,true);await markerDone();await painted();
         const dom=await visible('conflicting marker painted');
         assertWrites([[key,reverse],[otherKey,!reverse]]);
         assert.deepEqual(requests.map(r=>r.method),reverse?['PATCH','GET','PATCH','GET']:['PATCH','GET','GET','PATCH']);
         assert.equal(await client.evaluate(`${file}===window.__baselineFile&&${file}.files===window.__baselineFiles`),true);
         assert.equal(dom.locked,'false');
         if(reverse)assert.ok(!dom.checked||qualified(dom),'after-sample control: late marker delivery must not silently replace the Include observation');
-        else{
-          await refresh();await read(5,true);await painted();
-          const later=await visible('non-overlapping refresh painted');
-          assert.ok(later.checked&&!later.warningVisible,'subsequent non-overlapping read observes the saved value');
-          assert.ok(dom.checked||qualified(dom),'PRODUCT: a later marker sample must not be silently overwritten by an older conflicting Include sample');
-        }
+        else assert.ok(dom.checked||qualified(dom),'PRODUCT: a later marker sample must not be silently overwritten by an older conflicting Include sample');
+        assert.ok(dom.warningVisible&&/current.*could not be verified/i.test(dom.warning),'PRODUCT: conflicting overlapping samples require visible value uncertainty in either delivery schedule');
+        const freshDone=await refresh();await read(5,!reverse);await freshDone();await painted();
+        const later=await visible('non-overlapping refresh painted');
+        assert.ok(later.checked===!reverse&&!later.warningVisible,'subsequent non-overlapping read observes the saved value and clears uncertainty');
       }
     }finally{
       const browser=client.events.slice(browserStart).filter(e=>e.method==='Network.requestWillBeSent').flatMap(({params:{request,requestId,timestamp}})=>{
