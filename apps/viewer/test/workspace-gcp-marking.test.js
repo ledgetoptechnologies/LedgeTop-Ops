@@ -546,7 +546,8 @@ for (const schedule of ['held delivery', 'old reconciliation', 'failed reconcili
       const set=sets.find(s=>url.endsWith(`/gcp-sets/${s.id}`));
       if(set){
         if(schedule==='failed reconciliation'&&!readFailed){readFailed=true;throw Error('read failed');}
-        return {set,points:[{...point(set.id),included:!(schedule==='old reconciliation'&&writes.length===2&&replaySettled)}]};
+        const committed=replaySettled&&(schedule==='held delivery'||(schedule==='old reconciliation'&&writes.length===2));
+        return {set,points:[{...point(set.id),included:set.id!=='A'||!committed}]};
       }
       return {sets,images:[],correspondences:[],sources:[]};
     };
@@ -640,8 +641,8 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
     const locked=['unknown 409','local 409'].includes(mode);
     assert.equal(attrs['aria-disabled'],String(locked));assert.equal(checkbox.indeterminate,locked);
     if(mode==='final read failure')assert.match(alert.textContent,/current.*could not be verified/i);
-    if(mode==='historical')assert.match(alert.textContent,/currently included/i);
-    if(mode==='delayed commit')assert.match(alert.textContent,/currently excluded/i);
+    if(['historical','delayed commit'].includes(mode))assert.match(alert.textContent,/original request was recovered/i);
+    assert.doesNotMatch(alert.textContent||'',/(?:currently|still) (?:included|excluded)/i);
     if(locked){await toggle();assert.equal(writes.length,2);}
     if(mode==='superseded'){
       assert.match(alert.textContent,/not applied.*superseded/i);
@@ -652,8 +653,9 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
   });
 }
 
-for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
-  const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),writes=[],trace=[];
+for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
+  const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),readGate=deferred(),readEntered=deferred(),writes=[],trace=[];
+  const contested=mode.startsWith('direct ');
   loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
   vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
   const ws=f.context.gcpWorkspace('task'),sets=['A','B'].map(id=>({id,datasetId:'dataset'}));
@@ -674,6 +676,12 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     o.beforeDispatch?.()();
     if(o.method==='PATCH'){
       writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body)]);trace.push('PATCH');
+      if(contested){
+        if(mode!=='direct before commit')stored=false;
+        entered.resolve();await gate.promise;
+        if(mode==='direct before commit')stored=false;
+        return {point:point('A',false)};
+      }
       if(mode==='older marker observation'||writes.length===3)return {point:point('A',stored=o.body.included)};
       if(writes.length===1)throw Error('lost original reply');
       if(mode==='replacement failed read'){entered.resolve();await gate.promise;}
@@ -685,6 +693,7 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     if(!set)return {sets,images:[],correspondences:[],sources:[]};
     const captured=set.id==='B'||stored;
     if(o.beforeDispatch){reads++;trace.push(`GET:${captured}`);}
+    if(mode==='direct inflight read'&&!o.beforeDispatch){readEntered.resolve();await readGate.promise;}
     if(mode==='replacement failed read'&&o.beforeDispatch&&reads===2)throw Error('final read unavailable');
     if(mode==='older marker observation'||(mode==='newer marker observation'&&o.beforeDispatch&&reads===2)){
       entered.resolve();await gate.promise;
@@ -702,6 +711,23 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');return;
   }
   const pending=toggle(false);
+  if(contested){
+    await entered.promise;
+    if(mode!=='direct before commit'){assert.equal(stored,false);stored=true;}
+    const read=f.context.refreshGcpWorkspace('task',false);
+    if(mode==='direct inflight read')await readEntered.promise;
+    else assert.equal((await read).status,'applied');
+    assert.equal(live(),true);
+    gate.resolve();await pending;
+    assert.equal(live(),stored,'historical receipt must not own the observed value');
+    assert.equal(ws.pointCache.A[0].included,stored);
+    assert.equal(mounted.checkbox.checked,stored);
+    readGate.resolve();assert.equal((await read).status,'applied');
+    assert.equal(live(),stored);assert.equal(ws.pointCache.A[0].included,stored);
+    assert.deepEqual(trace,['PATCH',`GET:${stored}`]);
+    assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');
+    return;
+  }
   if(mode==='replacement failed read'){
     await entered.promise;
     await f.context.changeGcpSet('task','B');mount();assert.equal(mounted.alert.hidden,true);

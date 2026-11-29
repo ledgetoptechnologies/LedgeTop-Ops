@@ -1460,6 +1460,7 @@ async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
   state.taskDetails[taskId].gcp={...state.taskDetails[taskId].gcp,points:targetPoints,pointsSetId:setId,candidates:[],ranking:null,loading:true,error:null};paint();
   try{
   if(workspace.setId){
+    (workspace.startedPointReads??=new Map()).set(setId,generation);
     const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);if(!targetCurrent())return {status:'superseded',setId};
     points=setPayload.points||[];selectedSet=setPayload.set;
     if(!points.some(point=>point.id===pointId))pointId=points[0]?.id||null;
@@ -1578,8 +1579,10 @@ function mountGcpInclusion(controls){
   const find=pointId=>live()?.pointsSetId===setId&&live().points?.find(p=>p.id===pointId&&p.setId===setId);
   const newerMarkerRead=generation=>(workspace.appliedPointReads?.get(setId)||0)>generation;
   const displayRow=pointId=>{
+    const operation=operations.get(pointId);
+    if(operation)return operation.grantEpoch===scope.grantEpoch?operation:{pending:operation.pending,unknown:operation.unknown};
     const warning=scope.uncertainties.get(pointId);
-    return operations.get(pointId)||(warning?.setId===setId&&warning.grantEpoch===scope.grantEpoch&&!newerMarkerRead(warning.generation)?warning:view.messages.get(pointId));
+    return warning?.setId===setId&&warning.grantEpoch===scope.grantEpoch&&!newerMarkerRead(warning.generation)?warning:view.messages.get(pointId);
   };
   const current=()=>authorized()&&view.authorized()&&workspace.includeView===view&&workspace.setId===setId;
   view.paintPoint=pointId=>{
@@ -1597,8 +1600,8 @@ function mountGcpInclusion(controls){
       checkbox.checked=checkbox.defaultChecked;
       const previous=operations.get(pointId);
       if(!checkbox.isConnected||!current()||!find(pointId)||previous){checkbox.indeterminate=Boolean(previous?.unknown);return;}
-      const row={pending:true,key:crypto.randomUUID(),body:{included}};
       const grantEpoch=scope.grantEpoch;
+      const row={pending:true,grantEpoch,key:crypto.randomUUID(),body:{included}};
       view.messages.delete(pointId);
       scope.uncertainties.delete(pointId);
       operations.set(pointId,row);
@@ -1620,13 +1623,18 @@ function mountGcpInclusion(controls){
         workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included,readGeneration});
       };
       const guard=()=>{if(!owns()||!sameGrant())throw Error('Include authorization changed');};
+      let startedAtDispatch,appliedAtDispatch;
       const patch=async replay=>{
         let sent=false;
         const result=await api(route,{method:'PATCH',headers:{'Idempotency-Key':row.key},body:row.body,beforeDispatch:()=>()=>{
           guard();
           if(!current()||!find(pointId)||sent||(replay&&Date.now()>row.replayUntil))throw Error('Include request cannot be sent');
           sent=true;
-          if(!replay){row.dispatched=true;row.replayUntil=Date.now()+30_000;}
+          if(!replay){
+            row.dispatched=true;row.replayUntil=Date.now()+30_000;
+            startedAtDispatch=workspace.startedPointReads?.get(setId);
+            appliedAtDispatch=workspace.appliedPointReads?.get(setId);
+          }
         }});
         if(!valid(result?.point)||result.point.included!==included)throw Error('Unconfirmed Include change');
         return result.point;
@@ -1640,40 +1648,41 @@ function mountGcpInclusion(controls){
         guard();
         const point=result?.points?.find(valid);
         if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
-        if(newerMarkerRead(generation))return null;
-        adopt(point,generation);
-        return point;
+        if(!newerMarkerRead(generation))adopt(point,generation);
       };
       const refusalMessage='The Include change was not applied because it was superseded by a newer change.';
       let uncertainty;
-      const finishObservation=async refused=>{
+      const finishObservation=async message=>{
         // Receipt settlement (including refusal) does not make an earlier
         // GET current. A replacement view can display uncertainty in this scope.
         const generation=workspace.readGeneration||0;
-        const message=refused?refusalMessage:'Could not confirm the original Include reply. The original request was recovered.';
+        row.error=message;
         try{
-          const point=await observe(generation);
-          row.error=!refused&&point?`Could not confirm the original Include reply. After recovering it, this point was verified as ${point.included?'currently included':'currently excluded'}.`:message;
+          await observe(generation);
         }catch{
-          row.error=message;
-          uncertainty={setId,grantEpoch,generation,error:refused?`${message} The current setting could not be verified.`:'The original Include request was confirmed, but the current setting could not be verified.'};
+          uncertainty={setId,grantEpoch,generation,error:`${message||'The Include request was confirmed.'} The current setting could not be verified.`};
         }
       };
       let definitive=false;
       try{
         const point=await patch(false);
         if(!owns())return;
-        adopt(point);definitive=true;
+        definitive=true;
+        if(!sameGrant())return;
+        // A competing read may have sampled either side of the commit. The
+        // receipt settles the request, but a new observation owns the value.
+        if(workspace.startedPointReads?.get(setId)!==startedAtDispatch||workspace.appliedPointReads?.get(setId)!==appliedAtDispatch)await finishObservation();
+        else adopt(point);
       }catch(error){
         if(!owns())return;
         if(!row.dispatched){definitive=true;row.error='The Include change was not sent.';return;}
         definitive=Boolean(refusal(error));
-        if(superseded(error)){await finishObservation(true);return;}
-        let observed;
+        if(superseded(error)){await finishObservation(refusalMessage);return;}
+        if(definitive)row.error='The Include change was refused.';
+        // This GET can show the last observation but cannot settle the write.
         try{
-          const point=observed=await observe(workspace.readGeneration||0);
-          if(point)row.error=`Could not confirm the Include change. This point is ${point.included?'currently included':included?'still excluded':'currently excluded'}.`;
-        }catch{row.error='Could not verify the saved Include setting.';}
+          await observe(workspace.readGeneration||0);
+        }catch{if(definitive)row.error+=' The current setting could not be verified.';}
         if(!owns()||definitive)return;
         // A GET only observes the current value. Within this short window, the
         // original key and body can recover a receipt without a second effect.
@@ -1681,16 +1690,17 @@ function mountGcpInclusion(controls){
           await patch(true);
         }catch(recoveryError){
           definitive=Boolean(refusal(recoveryError));
-          if(superseded(recoveryError))await finishObservation(true);
+          if(superseded(recoveryError))await finishObservation(refusalMessage);
+          else if(definitive)row.error='The Include change was refused.';
           else if(!definitive){
             row.unknown=true;
-            row.error=`${observed?row.error+' ':''}The Include change is unconfirmed; further changes to this point are blocked.`;
+            row.error='The Include change is unconfirmed; further changes to this point are blocked.';
           }
           return;
         }
         if(!owns())return;
         definitive=true;
-        await finishObservation(false);
+        await finishObservation('Could not confirm the original Include reply. The original request was recovered.');
       }finally{
         row.pending=false;
         if(owns()){
