@@ -2,6 +2,7 @@ import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import denialMigration from "../../client/migrations/0136_portal_v2_identity_denials.sql?raw";
 import grantMigration from "../../client/migrations/0137_authenticated_delivery_grants.sql?raw";
+import { applyFileGrantScope } from "../../client/test/helpers/d1-migrations";
 
 const mocks = vi.hoisted(() => ({ requirePermission: vi.fn(), isAdministrator: vi.fn() }));
 vi.mock("../src/worker/acl", async importOriginal => ({
@@ -53,6 +54,7 @@ describe("bounded staff grant and denial reads", () => {
     `));
     await db.exec(executable(denialMigration));
     await db.exec(executable(grantMigration));
+    await applyFileGrantScope(db);
     await db.exec(executable(`
       INSERT INTO portal_v2_identities(id,issuer,subject,verified_email) VALUES
         ('identity-a','https://access.test','subject-a','person@example.test'),
