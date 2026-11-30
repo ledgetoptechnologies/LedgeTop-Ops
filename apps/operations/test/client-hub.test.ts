@@ -188,7 +188,7 @@ async function fixture() {
     CREATE TABLE client_delivery_grants(account_id TEXT,project_id TEXT,share_id TEXT,granted_at TEXT,expires_at TEXT,revoked_at TEXT);
     CREATE TABLE portal_v2_folder_bindings(id TEXT PRIMARY KEY,workspace_id TEXT,r2_prefix TEXT,owner_scope_type TEXT,owner_public_id TEXT);
     CREATE TABLE portal_v2_authenticated_delivery_grants(id TEXT PRIMARY KEY,workspace_id TEXT,folder_binding_id TEXT,
-      audience_type TEXT,audience_public_id TEXT,status TEXT,expires_at TEXT,created_at TEXT,updated_at TEXT);
+      audience_type TEXT,audience_public_id TEXT,status TEXT,expires_at TEXT,created_at TEXT,updated_at TEXT,object_path TEXT);
     CREATE TABLE viewer_model_associations(id TEXT PRIMARY KEY,model_title TEXT);
     CREATE TABLE viewer_client_grants(id TEXT PRIMARY KEY,account_id TEXT,project_id TEXT,scope_type TEXT,association_id TEXT,
       include_future_published INTEGER,can_measure INTEGER,can_view_cameras INTEGER,can_download INTEGER,
@@ -658,11 +658,11 @@ describe("Client Hub bounded detail collections", () => {
       INSERT INTO shares SELECT id,'Share '||id,'clients/org/'||id||'/','2026-01-01' FROM projects WHERE substr(id,1,5)='bulk-';
       INSERT INTO client_delivery_grants SELECT 'account-org',id,id,'2026-01-01',NULL,NULL FROM projects WHERE substr(id,1,5)='bulk-';
       INSERT INTO portal_v2_folder_bindings SELECT id,'workspace-org','clients/org/'||id||'/','organization','${organizationUuid}' FROM projects WHERE substr(id,1,5)='bulk-';
-      INSERT INTO portal_v2_authenticated_delivery_grants SELECT id,'workspace-org',id,'workspace',NULL,'active',NULL,'2026-01-01','2026-02-01' FROM projects WHERE substr(id,1,5)='bulk-';
+      INSERT INTO portal_v2_authenticated_delivery_grants SELECT id,'workspace-org',id,'workspace',NULL,'active',NULL,'2026-01-01','2026-02-01',NULL FROM projects WHERE substr(id,1,5)='bulk-';
       INSERT INTO viewer_client_grants(id,account_id,project_id,scope_type,status,created_at,updated_at)
         SELECT id,'account-org',id,'project','active','2026-01-01','2026-02-01' FROM projects WHERE substr(id,1,5)='bulk-';
       INSERT INTO portal_v2_folder_bindings VALUES('foreign','other-workspace','clients/private/','organization','private');
-      INSERT INTO portal_v2_authenticated_delivery_grants VALUES('bad-grant','workspace-org','foreign','workspace',NULL,'active',NULL,'9999','9999');`);
+      INSERT INTO portal_v2_authenticated_delivery_grants VALUES('bad-grant','workspace-org','foreign','workspace',NULL,'active',NULL,'9999','9999',NULL);`);
     const response = await app.request(organizationPath, {}, env);
     expect(response.status).toBe(200);
     const initial = await response.json() as Record<string, unknown> & { pages: Record<string, Page> };

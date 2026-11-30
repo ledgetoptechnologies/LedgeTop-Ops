@@ -29,7 +29,7 @@ describe("combined client share recipient route", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "folder-harbor");
-    expect(mocks.search).toHaveBeenCalledWith(env, principal, "folder-harbor", "Jobs/Clients/Harbor/", "Harbor");
+    expect(mocks.search).toHaveBeenCalledWith(env, principal, "folder-harbor", "Jobs/Clients/Harbor/", "Harbor", undefined, false);
   });
 
   it("refuses an invalid folder reference and an unauthorized folder without searching", async () => {

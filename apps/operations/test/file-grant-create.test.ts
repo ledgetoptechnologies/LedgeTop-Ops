@@ -151,7 +151,7 @@ describe('Ops single-file client grants',()=>{
   expect(await status(listAuthenticatedDeliveryGrants(opsEnv,staff,folder,{file:true}))).toBe(404);
   expect(await status(listAuthenticatedDeliveryGrants(opsEnv,staff,folder+'p/a.pdf'))).toBe(404);
   // Moved or deleted: still listed (never silently gone), marked broken; the client sees only the folder.
-  await bucket.delete(folder+'p/a.pdf');
+  await bucket.delete(folder+'p/a.pdf');await db.prepare('DELETE FROM file_index WHERE r2_key=?').bind(folder+'p/a.pdf').run();
   expect((await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants.find(grant=>grant.objectPath==='p/a.pdf')).toMatchObject({status:'active',fileAvailable:false});
   expect((await deliveries()).map(item=>item.kind)).toEqual(['folder']);
  },120_000);

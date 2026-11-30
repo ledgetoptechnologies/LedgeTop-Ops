@@ -255,7 +255,7 @@ async function collectionQuery(env: Env, context: ClientHubCollectionContext, co
       from: "client_delivery_grants delivery JOIN client_accounts account ON account.id=delivery.account_id JOIN shares share ON share.id=delivery.share_id JOIN projects project ON project.id=delivery.project_id",
       order: ["COALESCE(delivery.granted_at,'')", "delivery.account_id", "delivery.share_id"], keys: ["account_id", "share_id"] };
     case "authenticatedDeliveryGrants": return { ...common,
-      select: "grant_record.id,grant_record.audience_type,grant_record.audience_public_id,grant_record.status,grant_record.expires_at,grant_record.created_at,grant_record.updated_at,binding.r2_prefix,binding.owner_scope_type,binding.owner_public_id",
+      select: "grant_record.id,grant_record.audience_type,grant_record.audience_public_id,grant_record.status,grant_record.expires_at,grant_record.created_at,grant_record.updated_at,grant_record.object_path,binding.r2_prefix,binding.owner_scope_type,binding.owner_public_id",
       from: "portal_v2_authenticated_delivery_grants grant_record JOIN portal_v2_folder_bindings binding ON binding.id=grant_record.folder_binding_id AND binding.workspace_id=grant_record.workspace_id",
       where: "grant_record.workspace_id=?", values: [root.workspace_id!],
       order: ["COALESCE(grant_record.created_at,'')", "grant_record.id"], keys: ["id"] };

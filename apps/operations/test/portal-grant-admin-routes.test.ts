@@ -59,7 +59,18 @@ describe("portal grant and deny management read routes", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ folderBindingId: "binding-a", grants: [] });
     expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "folder-acme");
-    expect(mocks.listGrants).toHaveBeenCalledWith(env, principal, "Jobs/Clients/Acme/");
+    expect(mocks.listGrants).toHaveBeenCalledWith(env, principal, "Jobs/Clients/Acme/", { file: false });
+  });
+
+  it("lists a single file's grants by itemRef, and takes exactly one reference", async () => {
+    const response = await worker.fetch(new Request("https://ops.example/api/delivery/authenticated-grants?itemRef=file-acme"), env, context);
+    expect(response.status).toBe(200);
+    expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "file-acme");
+    expect(mocks.listGrants).toHaveBeenCalledWith(env, principal, "Jobs/Clients/Acme/", { file: true });
+    mocks.listGrants.mockClear();
+    for (const query of ["", "?folderRef=folder-acme&itemRef=file-acme", "?itemRef=a%2Fb"])
+      expect((await worker.fetch(new Request(`https://ops.example/api/delivery/authenticated-grants${query}`), env, context)).status, query).toBe(400);
+    expect(mocks.listGrants).not.toHaveBeenCalled();
   });
 
   it("validates and forwards bounded audience and denial scope searches", async () => {

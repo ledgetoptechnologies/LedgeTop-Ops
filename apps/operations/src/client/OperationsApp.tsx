@@ -4916,16 +4916,20 @@ type AuthenticatedGrant = {
   recipientCount: number;
   dynamicAudience: boolean;
   updatedAt: string;
+  /** A single-file grant's path under its folder; null for folder access. */
+  objectPath: string | null;
+  /** File grants in a list: false once the file was moved or deleted. */
+  fileAvailable?: boolean;
 };
 
-function AuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEnabled, embedded = false, onBusyChange }: { folder: { id: string }; canRevoke: boolean; creationEnabled: boolean; embedded?: boolean; onBusyChange?: (busy: boolean) => void }) {
+function AuthenticatedDeliveryGrantPanel({ folder, file = false, canRevoke, creationEnabled, embedded = false, onBusyChange }: { folder: { id: string }; file?: boolean; canRevoke: boolean; creationEnabled: boolean; embedded?: boolean; onBusyChange?: (busy: boolean) => void }) {
   const [expanded, setExpanded] = useState(embedded);
   // One client search; the chosen recipient's source decides the back end.
   const [recipient, setRecipient] = useState<ClientShareRecipient | null>(null);
   const [primaryBusy, setPrimaryBusy] = useState(false), [nativeBusy, setNativeBusy] = useState(false);
   const [linkNeeded, setLinkNeeded] = useState(false), [linkOpen, setLinkOpen] = useState(false), [primaryState, setPrimaryState] = useState<ClientShareBackendState | null>(null);
   const [historyNode, setHistoryNode] = useState<HTMLDivElement | null>(null), [refreshKey, setRefreshKey] = useState(0);
-  const [primaryHistory, setPrimaryHistory] = useState<[ShareHistoryState, number]>(["loading", 0]), [nativeHistory, setNativeHistory] = useState<[ShareHistoryState, number]>(["loading", 0]);
+  const [primaryHistory, setPrimaryHistory] = useState<[ShareHistoryState, number]>(["loading", 0]), [nativeHistory, setNativeHistory] = useState<[ShareHistoryState, number]>([file ? "hidden" : "loading", 0]);
   const primaryHistoryState = useCallback((state: ShareHistoryState, count: number) => setPrimaryHistory([state, count]), []);
   const nativeHistoryState = useCallback((state: ShareHistoryState, count: number) => setNativeHistory([state, count]), []);
   const histories = [primaryHistory, nativeHistory], historyLoading = histories.some(([state]) => state === "loading");
@@ -4942,19 +4946,20 @@ function AuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEnabled, e
   return <section className="client-workspace-grant authenticated-grant-panel">
     {!embedded && <button type="button" className="button-ghost button-small" aria-expanded={expanded} disabled={busy} onClick={() => setExpanded(value => !value)}>{expanded ? "Close authenticated portal grants" : "Grant to Client Portal"}</button>}
     {expanded && <div className="client-workspace-grant-panel">
-      <ClientSharePicker folderId={folder.id} disabled={busy || !creationEnabled} selected={recipient} onSelect={setRecipient} onPrimaryState={setPrimaryState} />
+      <ClientSharePicker folderId={folder.id} file={file} disabled={busy || !creationEnabled} selected={recipient} onSelect={setRecipient} onPrimaryState={setPrimaryState} />
       {!creationEnabled && <div className="notice" role="status">New client access is paused. Existing access can still be reviewed and revoked.</div>}
-      {(linkNeeded || primaryState === "link_required") && creationEnabled && <p className="workspace-search-guidance">Clients appear here after this folder is linked to their client workspace. <button type="button" className="button-ghost button-small" aria-expanded={linkOpen} disabled={busy} onClick={() => setLinkOpen(value => !value)}>Link folder to a client workspace</button></p>}
-      <PrimaryAuthenticatedDeliveryGrantPanel key={`primary:${folder.id}:${refreshKey}`} folder={folder} canRevoke={canRevoke} creationEnabled={creationEnabled} onBusyChange={setPrimaryBusy}
+      {!file && (linkNeeded || primaryState === "link_required") && creationEnabled && <p className="workspace-search-guidance">Clients appear here after this folder is linked to their client workspace. <button type="button" className="button-ghost button-small" aria-expanded={linkOpen} disabled={busy} onClick={() => setLinkOpen(value => !value)}>Link folder to a client workspace</button></p>}
+      <PrimaryAuthenticatedDeliveryGrantPanel key={`primary:${folder.id}:${refreshKey}`} folder={folder} file={file} canRevoke={canRevoke} creationEnabled={creationEnabled} onBusyChange={setPrimaryBusy}
         unified preselected={backend === "primary" ? recipient : null} historyTarget={historyNode} showLinkSetup={linkOpen} onLinkNeeded={linkState} onSelectionReset={clearRecipient}
         otherBackendSelected={backend === "native"} onHistoryState={primaryHistoryState} />
-      <NativeDeliveryGrantPanel key={`native:${folder.id}:${refreshKey}`} folder={folder} creationEnabled={creationEnabled} onBusyChange={setNativeBusy}
-        unified preselected={backend === "native" ? recipient : null} historyTarget={historyNode} onGranted={clearRecipient} onHistoryState={nativeHistoryState} />
+      {/* Connected workspaces have no file grants. */}
+      {!file && <NativeDeliveryGrantPanel key={`native:${folder.id}:${refreshKey}`} folder={folder} creationEnabled={creationEnabled} onBusyChange={setNativeBusy}
+        unified preselected={backend === "native" ? recipient : null} historyTarget={historyNode} onGranted={clearRecipient} onHistoryState={nativeHistoryState} />}
       <section className="client-share-current-access" aria-label="Current client access">
-        <div className="client-share-current-access-heading"><h4>Current client access</h4><button type="button" className="button-ghost button-small" disabled={busy} onClick={() => { setRecipient(null); setLinkOpen(false); setPrimaryState(null); setPrimaryHistory(["loading", 0]); setNativeHistory(["loading", 0]); setRefreshKey(value => value + 1); }}>Refresh access</button></div>
+        <div className="client-share-current-access-heading"><h4>Current client access</h4><button type="button" className="button-ghost button-small" disabled={busy} onClick={() => { setRecipient(null); setLinkOpen(false); setPrimaryState(null); setPrimaryHistory(["loading", 0]); setNativeHistory([file ? "hidden" : "loading", 0]); setRefreshKey(value => value + 1); }}>Refresh access</button></div>
         {historyLoading && <small role="status">Loading client access…</small>}
-        {!historyLoading && historyEmpty && <p className="client-share-empty">No client access is recorded for this folder.</p>}
-        <div ref={setHistoryNode} className="authenticated-grant-list" aria-label="Client access for this folder" />
+        {!historyLoading && historyEmpty && <p className="client-share-empty">No client access is recorded for this {file ? "file" : "folder"}.</p>}
+        <div ref={setHistoryNode} className="authenticated-grant-list" aria-label={`Client access for this ${file ? "file" : "folder"}`} />
       </section>
     </div>}
   </section>;
@@ -5196,16 +5201,17 @@ function PrimaryWorkspaceBindingSetup({folder,onLinked,onBusyChange}:{folder:{id
   </section>;
 }
 
-function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEnabled, onBusyChange, unified = false, preselected = null, historyTarget = null, showLinkSetup = false, onLinkNeeded, onSelectionReset, otherBackendSelected = false, onHistoryState }: { folder: { id: string }; canRevoke: boolean; creationEnabled: boolean; onBusyChange?: (busy: boolean) => void;
+function PrimaryAuthenticatedDeliveryGrantPanel({ folder, file = false, canRevoke, creationEnabled, onBusyChange, unified = false, preselected = null, historyTarget = null, showLinkSetup = false, onLinkNeeded, onSelectionReset, otherBackendSelected = false, onHistoryState }: { folder: { id: string }; /** folder is a single file: grants that file only, no access terms. */ file?: boolean; canRevoke: boolean; creationEnabled: boolean; onBusyChange?: (busy: boolean) => void;
   /** Combined share dialog: the audience comes from the client search and history renders into the shared list. */
   unified?: boolean; preselected?: ClientShareRecipient | null; historyTarget?: HTMLElement | null; showLinkSetup?: boolean; onLinkNeeded?: (needed: boolean) => void; onSelectionReset?: () => void;
   /** A connected-workspace recipient is chosen: this panel shows no form, not even a restore. */
   otherBackendSelected?: boolean; onHistoryState?: (state: ShareHistoryState, count: number) => void }) {
   type Context = { folderBindingId: string; sourceId: string; projectName: string | null; accessTermsSupported: boolean; projectEndSupported: boolean };
-  type Input = {folderBindingId: string; audienceType: AuthenticatedGrantAudienceType; audiencePublicId: string; reasonCode: string; expiresAt: string | null; accessTerms?: PrimaryGrantTerms};
-  type Preview = Context & {operation: Input; contextVersion: string; workspaceId: string; workspaceLabel: string; audienceLabel: string; recipientCount: number; dynamicAudience: boolean; recipientPreview: {mode: "exact" | "dynamic"; currentAuthorizedCount: number | null; truncated: boolean}; accessTerms: PrimaryGrantTerms | null; effectiveAccessExpiresAt: string | null};
+  // A file is sent as itemRef; the server resolves its folder binding and path.
+  type Input = {folderBindingId?: string; itemRef?: string; audienceType: AuthenticatedGrantAudienceType; audiencePublicId: string; reasonCode: string; expiresAt: string | null; accessTerms?: PrimaryGrantTerms};
+  type Preview = Context & {operation: Omit<Input, "itemRef"> & {objectPath?: string}; contextVersion: string; workspaceId: string; workspaceLabel: string; audienceLabel: string; recipientCount: number; dynamicAudience: boolean; recipientPreview: {mode: "exact" | "dynamic"; currentAuthorizedCount: number | null; truncated: boolean}; accessTerms: PrimaryGrantTerms | null; effectiveAccessExpiresAt: string | null};
   type Pending = {path: string; body: string; key: string; action: "create" | "restore" | "revoke"; context: Context; audience: AuthenticatedGrant["audience"]; terms: PrimaryGrantTerms | null; version: number; grantId?: string};
-  const [folderBindingId, setFolderBindingId] = useState("");
+  const [folderBindingId, setFolderBindingId] = useState(""), [objectPath, setObjectPath] = useState<string | null>(null);
   const [context, setContext] = useState<Context | null>(null);
   const [grants, setGrants] = useState<AuthenticatedGrant[]>([]);
   const [query, setQuery] = useState("");
@@ -5230,22 +5236,24 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
   const validTerms = (value: PrimaryGrantTerms | null | undefined) => value === null || !!value && ["customer", "collaborator"].includes(value.kind) && (value.mode === "specific_date" ? value.kind === "collaborator" && dateValue(value.expiresAt) : ["project_end", "until_revoked"].includes(value.mode) && value.expiresAt === null && (value.kind === "collaborator" || value.mode === "until_revoked"));
   const sameTerms = (left: PrimaryGrantTerms | null | undefined, right: PrimaryGrantTerms | null | undefined) => left == null || right == null ? left == null && right == null : validTerms(left) && validTerms(right) && left.kind === right.kind && left.mode === right.mode && left.expiresAt === right.expiresAt;
   const validContext = (value: Context) => !!value && text(value.folderBindingId) && value.sourceId === "project-alpha:primary" && (value.projectName === null || text(value.projectName)) && typeof value.accessTermsSupported === "boolean" && typeof value.projectEndSupported === "boolean";
-  const validGrant = (value: AuthenticatedGrant) => !!value && text(value.id) && text(value.grantId) && Number.isSafeInteger(value.version) && value.version > 0 && !!value.audience && ["organization", "department", "client", "project", "principal"].includes(value.audience.type) && text(value.audience.publicId) && ["active", "revoked", "expired"].includes(value.status) && validTerms(value.accessTerms) && (value.effectiveAccessExpiresAt === null || dateValue(value.effectiveAccessExpiresAt));
+  const validGrant = (value: AuthenticatedGrant) => !!value && text(value.id) && text(value.grantId) && Number.isSafeInteger(value.version) && value.version > 0 && !!value.audience && ["organization", "department", "client", "project", "principal"].includes(value.audience.type) && text(value.audience.publicId) && (value.objectPath === null || text(value.objectPath)) && ["active", "revoked", "expired"].includes(value.status) && validTerms(value.accessTerms) && (value.effectiveAccessExpiresAt === null || dateValue(value.effectiveAccessExpiresAt));
   const invalidResponse = () => new ApiError("The access response could not be verified. Refresh authenticated access before continuing.", 409, {});
   const abortReads = useCallback(() => { readController.current?.abort(); searchController.current?.abort(); previewController.current?.abort(); }, []);
   const clearContext = useCallback(() => { epoch.current++; abortReads(); setContext(null); setFolderBindingId(""); setGrants([]); setTargetType("principal"); setSelected(null); setQuery(""); setOptions([]); setSearchStatus(""); setPreview(null); setRestoreTarget(null); setLoading(false); setBusy(false); }, [abortReads]);
   const handleError = useCallback((caught: unknown) => {
     if (caught instanceof ApiError && [401, 403, 404, 409].includes(caught.status)) {
       clearContext(); pending.current = null; setUncertain(false);
-      setPortalSetupNeeded(caught.status === 404); setHistoryState(caught.status === 404 ? "hidden" : "failed");
-      setError(caught.status === 404
+      // A file's folder is linked from the folder's own Share dialog.
+      const notLinked = caught.status === 404 && !file;
+      setPortalSetupNeeded(notLinked); setHistoryState(notLinked ? "hidden" : "failed");
+      setError(notLinked
         ? "This folder is not linked to a Client Portal workspace yet. Select its exact signed Project Alpha workspace below. Linking grants no access; verified membership is required before recipients can be granted access."
         : caught.message);
       return;
     }
     setPortalSetupNeeded(false); setHistoryState(state => state === "loading" ? "failed" : state);
     setError((caught as Error).message || "Authenticated access could not be loaded.");
-  }, [clearContext]);
+  }, [clearContext, file]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; epoch.current++; abortReads(); mutationController.current?.abort(); }; }, [folder.id, abortReads]);
   useEffect(() => { onBusyChange?.(busy || uncertain || bindingBusy); return () => onBusyChange?.(false); }, [busy, uncertain, bindingBusy, onBusyChange]);
   useEffect(() => { if (preview) reviewTitle.current?.focus(); }, [preview]);
@@ -5276,11 +5284,12 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
   const load = useCallback(async () => {
     readController.current?.abort(); const controller = new AbortController(), generation = epoch.current; readController.current = controller; setLoading(true); setError(""); setPortalSetupNeeded(false); setHistoryState("loading");
     try {
-      const value = await api<Context & {grants: AuthenticatedGrant[]}>(`/api/delivery/authenticated-grants?folderRef=${encodeURIComponent(folder.id)}`, {signal: controller.signal});
+      const value = await api<Context & {objectPath: string | null; grants: AuthenticatedGrant[]}>(`/api/delivery/authenticated-grants?${file ? "itemRef" : "folderRef"}=${encodeURIComponent(folder.id)}`, {signal: controller.signal});
       if (!alive.current || controller.signal.aborted || generation !== epoch.current) return;
-      if (!validContext(value) || !Array.isArray(value.grants) || value.grants.some(grant => !validGrant(grant) || !text(grant.audienceLabel) || !text(grant.workspaceLabel) || typeof grant.dynamicAudience !== "boolean" || !Number.isSafeInteger(grant.recipientCount))) throw invalidResponse();
+      if (!validContext(value) || !Array.isArray(value.grants) || value.grants.some(grant => !validGrant(grant) || !text(grant.audienceLabel) || !text(grant.workspaceLabel) || typeof grant.dynamicAudience !== "boolean" || !Number.isSafeInteger(grant.recipientCount) || (grant.objectPath === null ? grant.fileAvailable !== undefined : typeof grant.fileAvailable !== "boolean" || file && grant.objectPath !== value.objectPath))
+        || (file ? !text(value.objectPath) : value.objectPath !== null)) throw invalidResponse();
       if (pending.current && Object.entries(pending.current.context).some(([key, field]) => ["folderBindingId", "sourceId", "projectName", "accessTermsSupported", "projectEndSupported"].includes(key) && value[key as keyof Context] !== field)) throw new ApiError("The reviewed folder or project context changed. Refresh authenticated access before another operation.", 409, {});
-      setContext(value); setFolderBindingId(value.folderBindingId); setGrants(value.grants); setHistoryState("ready");
+      setContext(value); setFolderBindingId(value.folderBindingId); setObjectPath(value.objectPath); setGrants(value.grants); setHistoryState("ready");
     } catch (caught) {
       if (!alive.current || controller.signal.aborted || generation !== epoch.current) return;
       // In the combined dialog a division this person cannot share in simply contributes no rows.
@@ -5288,7 +5297,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
       handleError(caught);
     }
     finally { if (alive.current && !controller.signal.aborted) setLoading(false); }
-  }, [folder.id, handleError, unified, clearContext]);
+  }, [folder.id, file, handleError, unified, clearContext]);
 
   useEffect(() => {
     void load(); return () => readController.current?.abort();
@@ -5324,7 +5333,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
     if (!selected || !context || busy || uncertain || mutationBusy.current) return;
     if (unified && !restoreTarget && preselected?.folderBindingId !== folderBindingId) { setError("This folder's client workspace changed. Refresh access and choose the client again."); return; }
     const reason = reasonCode.trim(); if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(reason)) { setError("Enter a valid reason code using letters, numbers, dots, underscores, colons, or hyphens."); return; }
-    const project = context.projectName !== null;
+    const project = !file && context.projectName !== null;
     if (project && (!context.accessTermsSupported || !accessKind || !accessMode || accessMode === "project_end" && !context.projectEndSupported)) { setError("Choose available project access terms before reviewing."); return; }
     const needsDate = project ? accessMode === "specific_date" : expiresAt !== "";
     const expiry = needsDate ? new Date(expiresAt) : null;
@@ -5335,13 +5344,13 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
       setError(project ? "Choose a valid future collaborator expiry." : "Choose an expiry between five minutes and one year from now.");
       return;
     }
-    const input: Input = {folderBindingId, audienceType: selected.type, audiencePublicId: selected.publicId, reasonCode: reason, expiresAt: expiry?.toISOString() ?? null, ...(project ? {accessTerms: {kind: accessKind as PrimaryGrantTerms["kind"], mode: accessMode as PrimaryGrantTerms["mode"], expiresAt: expiry?.toISOString() ?? null}} : {})};
+    const input: Input = {...(file ? {itemRef: folder.id} : {folderBindingId}), audienceType: selected.type, audiencePublicId: selected.publicId, reasonCode: reason, expiresAt: expiry?.toISOString() ?? null, ...(project ? {accessTerms: {kind: accessKind as PrimaryGrantTerms["kind"], mode: accessMode as PrimaryGrantTerms["mode"], expiresAt: expiry?.toISOString() ?? null}} : {})};
     const controller = new AbortController(), generation = ++epoch.current; previewController.current?.abort(); previewController.current = controller; setBusy(true); setError(""); setPreview(null);
     try {
       const value = await api<Preview>("/api/delivery/authenticated-grants/preview", {method: "POST", body: JSON.stringify(input), signal: controller.signal});
       if (controller.signal.aborted || !alive.current || generation !== epoch.current) return;
       const exact = selected.type === "principal";
-      if (!validContext(value) || value.folderBindingId !== folderBindingId || value.projectName !== context.projectName || value.accessTermsSupported !== context.accessTermsSupported || value.projectEndSupported !== context.projectEndSupported || !value.operation || Object.entries(input).some(([key, field]) => key !== "accessTerms" && value.operation[key as keyof Input] !== field) || !sameTerms(value.operation.accessTerms, input.accessTerms) || !sameTerms(value.accessTerms, input.accessTerms) || !/^[a-f0-9]{64}$/.test(value.contextVersion) || !text(value.workspaceId) || !text(value.workspaceLabel) || !text(value.audienceLabel) || !Number.isSafeInteger(value.recipientCount) || value.recipientCount < 0 || typeof value.dynamicAudience !== "boolean" || !value.recipientPreview || !["exact", "dynamic"].includes(value.recipientPreview.mode) || typeof value.recipientPreview.truncated !== "boolean" || !(value.recipientPreview.currentAuthorizedCount === null || Number.isSafeInteger(value.recipientPreview.currentAuthorizedCount) && value.recipientPreview.currentAuthorizedCount >= 0) || value.dynamicAudience === exact || value.recipientPreview.mode !== (exact ? "exact" : "dynamic") || exact && (value.recipientCount !== 1 || value.recipientPreview.currentAuthorizedCount !== 1) || !exact && value.recipientPreview.currentAuthorizedCount !== null || !(value.effectiveAccessExpiresAt === null || dateValue(value.effectiveAccessExpiresAt)) || input.accessTerms?.mode === "specific_date" && value.effectiveAccessExpiresAt !== input.accessTerms.expiresAt || input.accessTerms?.mode === "until_revoked" && value.effectiveAccessExpiresAt !== null) throw invalidResponse();
+      if (!validContext(value) || value.folderBindingId !== folderBindingId || value.projectName !== context.projectName || value.accessTermsSupported !== context.accessTermsSupported || value.projectEndSupported !== context.projectEndSupported || !value.operation || value.operation.folderBindingId !== folderBindingId || (value.operation.objectPath ?? null) !== objectPath || Object.entries(input).some(([key, field]) => key !== "accessTerms" && key !== "itemRef" && value.operation[key as keyof Preview["operation"]] !== field) || !sameTerms(value.operation.accessTerms, input.accessTerms) || !sameTerms(value.accessTerms, input.accessTerms) || !/^[a-f0-9]{64}$/.test(value.contextVersion) || !text(value.workspaceId) || !text(value.workspaceLabel) || !text(value.audienceLabel) || !Number.isSafeInteger(value.recipientCount) || value.recipientCount < 0 || typeof value.dynamicAudience !== "boolean" || !value.recipientPreview || !["exact", "dynamic"].includes(value.recipientPreview.mode) || typeof value.recipientPreview.truncated !== "boolean" || !(value.recipientPreview.currentAuthorizedCount === null || Number.isSafeInteger(value.recipientPreview.currentAuthorizedCount) && value.recipientPreview.currentAuthorizedCount >= 0) || value.dynamicAudience === exact || value.recipientPreview.mode !== (exact ? "exact" : "dynamic") || exact && (value.recipientCount !== 1 || value.recipientPreview.currentAuthorizedCount !== 1) || !exact && value.recipientPreview.currentAuthorizedCount !== null || !(value.effectiveAccessExpiresAt === null || dateValue(value.effectiveAccessExpiresAt)) || input.accessTerms?.mode === "specific_date" && value.effectiveAccessExpiresAt !== input.accessTerms.expiresAt || input.accessTerms?.mode === "until_revoked" && value.effectiveAccessExpiresAt !== null) throw invalidResponse();
       setPreview(value);
     } catch (caught) { if (!controller.signal.aborted && alive.current && generation === epoch.current) handleError(caught); }
     finally { if (!controller.signal.aborted && alive.current) setBusy(false); }
@@ -5353,7 +5362,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
     try {
       const value = await api<{grant: AuthenticatedGrant & {folderBindingId: string}; replayed: boolean}>(operation.path, {method: "POST", headers: {"Idempotency-Key": operation.key}, body: operation.body, signal: controller.signal});
       if (controller.signal.aborted || !alive.current || generation !== epoch.current) return;
-      if (!validGrant(value.grant) || value.grant.folderBindingId !== folderBindingId || value.grant.audience.type !== operation.audience.type || value.grant.audience.publicId !== operation.audience.publicId || value.grant.version !== operation.version || value.grant.status !== (operation.action === "revoke" ? "revoked" : "active") || operation.grantId && value.grant.grantId !== operation.grantId || operation.action !== "revoke" && !sameTerms(value.grant.accessTerms, operation.terms) || typeof value.replayed !== "boolean") throw invalidResponse();
+      if (!validGrant(value.grant) || value.grant.folderBindingId !== folderBindingId || value.grant.objectPath !== objectPath || value.grant.audience.type !== operation.audience.type || value.grant.audience.publicId !== operation.audience.publicId || value.grant.version !== operation.version || value.grant.status !== (operation.action === "revoke" ? "revoked" : "active") || operation.grantId && value.grant.grantId !== operation.grantId || operation.action !== "revoke" && !sameTerms(value.grant.accessTerms, operation.terms) || typeof value.replayed !== "boolean") throw invalidResponse();
       pending.current = null; setPreview(null); setRestoreTarget(null); restoring.current = null; setTargetType("principal"); setSelected(null); setQuery(""); resetTerms(); onSelectionReset?.();
       setMessage(operation.action === "create" ? "Authenticated portal access granted. It does not create a public link." : operation.action === "revoke" ? "Authenticated portal access revoked." : "Authenticated portal access restored as a new version with the reviewed terms.");
       await load();
@@ -5363,7 +5372,8 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
   const create = () => {
     if (!preview || !selected || !context || busy || uncertain) return;
     const operation = preview.operation, restoring = restoreTarget !== null;
-    const {accessTerms, ...fields} = operation;
+    // The server takes a file only as itemRef, never a path from the browser.
+    const {accessTerms, objectPath: _path, folderBindingId: _binding, ...rest} = operation, fields = {...rest, ...(file ? {itemRef: folder.id} : {folderBindingId: operation.folderBindingId})};
     const body = restoring ? {expectedVersion: restoreTarget.version, reasonCode: operation.reasonCode, expiresAt: operation.expiresAt, ...(accessTerms ? {accessTerms} : {}), expectedContextVersion: preview.contextVersion} : {...fields, ...(accessTerms ? {accessTerms} : {}), expectedContextVersion: preview.contextVersion};
     void execute({path: restoring ? `/api/delivery/authenticated-grants/${encodeURIComponent(restoreTarget.grantId)}/restore` : "/api/delivery/authenticated-grants", body: JSON.stringify(body), key: crypto.randomUUID(), action: restoring ? "restore" : "create", context, audience: {type: selected.type, publicId: selected.publicId}, terms: preview.accessTerms, version: restoring ? restoreTarget.version + 1 : 1, ...(restoring ? {grantId: restoreTarget.grantId} : {})});
   };
@@ -5382,7 +5392,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
   };
   const termsLabel = (terms: PrimaryGrantTerms | null) => !terms ? "Existing access rules — unclassified" : terms.kind === "customer" ? "Customer — retained project history until revoked" : terms.mode === "project_end" ? "Collaborator — project completion + 7 days" : terms.mode === "specific_date" ? "Collaborator — specific expiry date" : "Collaborator — until revoked";
   const disabled = busy || uncertain || loading || !context;
-  const project = context?.projectName !== null && context?.projectName !== undefined;
+  const project = !file && context?.projectName !== null && context?.projectName !== undefined;
 
   const latestVersions = new Map<string, number>();
   for (const grant of grants) latestVersions.set(grant.grantId, Math.max(latestVersions.get(grant.grantId) ?? 0, grant.version));
@@ -5391,10 +5401,12 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
           const latest = latestVersions.get(grant.grantId) === grant.version;
           return <section key={grant.id} className="authenticated-grant-row">
             <span><strong>{grant.audienceLabel}</strong><small>{grant.workspaceLabel} · {AUTHENTICATED_GRANT_AUDIENCE_LABEL[grant.audience.type]} · {grant.status} · version {grant.version}</small>
-              <small>{termsLabel(grant.accessTerms)}</small><small>{grant.dynamicAudience ? "Dynamic current authorized members" : `${grant.recipientCount} exact verified person`} · {grant.effectiveAccessExpiresAt ? `expires ${date(grant.effectiveAccessExpiresAt)}` : grant.accessTerms?.mode === "project_end" ? "awaiting verified project completion, then 7 days" : grant.expiresAt ? `expires ${date(grant.expiresAt)}` : "no fixed expiry"}</small></span>
+              {grant.objectPath !== null && !file && <small>File: {grant.objectPath}</small>}
+              {grant.fileAvailable === false && <small className="error">File moved or deleted — access paused</small>}
+              {grant.objectPath === null && <small>{termsLabel(grant.accessTerms)}</small>}<small>{grant.dynamicAudience ? "Dynamic current authorized members" : `${grant.recipientCount} exact verified person`} · {grant.effectiveAccessExpiresAt ? `expires ${date(grant.effectiveAccessExpiresAt)}` : grant.accessTerms?.mode === "project_end" ? "awaiting verified project completion, then 7 days" : grant.expiresAt ? `expires ${date(grant.expiresAt)}` : "no fixed expiry"}</small></span>
             {latest && grant.status === "active" && canRevoke && <button type="button" className="button-danger button-small" disabled={disabled} onClick={() => void mutate(grant, "revoke")}>Revoke</button>}
             {latest && grant.status !== "active" && <button type="button" className="button-ghost button-small" disabled={disabled || !creationEnabled} onClick={() => void mutate(grant, "restore")}>Restore as new version</button>}
-            {latest && grant.status === "active" && grant.audience.type === "principal" && !grant.dynamicAudience && grant.recipientCount === 1
+            {latest && grant.status === "active" && grant.objectPath === null && grant.audience.type === "principal" && !grant.dynamicAudience && grant.recipientCount === 1
               && <AuthenticatedDeliveryNoticePolicyEditor physicalGrantId={grant.id} audienceLabel={grant.audienceLabel} />}
           </section>;
         });
@@ -5519,7 +5531,7 @@ function ShareDialog({
   const [recipientOptions, setRecipientOptions] = useState<ShareDirectoryAudience[]>([]);
   const [recipientSearchError, setRecipientSearchError] = useState("");
   const [imageLocationMapEnabled, setImageLocationMapEnabled] = useState(false);
-  const workspaceDefault = !fileTarget && authenticatedGrantsEnabled && canManageAuthenticatedGrants;
+  const workspaceDefault = authenticatedGrantsEnabled && canManageAuthenticatedGrants;
   const [shareMode, setShareMode] = useState<ShareMethod>(() => workspaceDefault ? "workspace" : "public");
   // Until staff pick a tab, the default follows access that loads or changes while the dialog is open.
   const methodChosen = useRef(false);
@@ -5644,17 +5656,17 @@ function ShareDialog({
           <span>{fileTarget ? "File" : "Folder"}</span>
           <code>{fileTarget ? displayName(folder) : folder.prefix}</code>
         </div>
-        {!fileTarget && <ShareMethodTabs mode={shareMode} onChange={chooseShareMode} locked={locked}
-          disabledReason={authenticatedGrantsEnabled ? {} : { workspace: authenticatedGrantReadinessMessage }} />}
-        {!fileTarget && !authenticatedGrantsEnabled && <div className="notice" role="status">{authenticatedGrantReadinessMessage}</div>}
-        {!fileTarget && shareMode === "workspace" ? (
+        <ShareMethodTabs mode={shareMode} onChange={chooseShareMode} locked={locked}
+          disabledReason={authenticatedGrantsEnabled ? {} : { workspace: authenticatedGrantReadinessMessage }} />
+        {!authenticatedGrantsEnabled && <div className="notice" role="status">{authenticatedGrantReadinessMessage}</div>}
+        {shareMode === "workspace" ? (
           <ShareMethodPanel mode="workspace">
             {authenticatedGrantsEnabled
               ? canManageAuthenticatedGrants
-                ? <AuthenticatedDeliveryGrantPanel folder={folder} canRevoke={canRevoke} creationEnabled={authenticatedGrantCreationEnabled} embedded onBusyChange={setGrantBusy} />
+                ? <AuthenticatedDeliveryGrantPanel folder={folder} file={fileTarget} canRevoke={canRevoke} creationEnabled={authenticatedGrantCreationEnabled} embedded onBusyChange={setGrantBusy} />
                 : <div className="notice" role="status">Administrator access is required to manage Client Workspace grants. Existing public-link sharing remains available.</div>
               : <div className="notice" role="status">{authenticatedGrantReadinessMessage}</div>}
-            {canProvisionDelegated && <details className="workspace-sharing-advanced">
+            {canProvisionDelegated && !fileTarget && <details className="workspace-sharing-advanced">
               <summary>Advanced client-created link policy</summary>
               <ClientDelegatedFolderProvisioning folder={folder} />
             </details>}

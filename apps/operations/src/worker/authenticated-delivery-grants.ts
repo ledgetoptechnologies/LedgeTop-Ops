@@ -117,6 +117,8 @@ export interface AuthenticatedDeliveryGrantListItem extends AuthenticatedDeliver
   workspaceLabel: string;
   audienceLabel: string;
   dynamicAudience: boolean;
+  /** File grants only: false once the file is moved or deleted, so access is paused until revoked. */
+  fileAvailable?: boolean;
 }
 
 /** Live file grants per folder. The client delivery list reads one page of grants per 25 folders (cap 200). */
@@ -697,11 +699,12 @@ export async function searchAuthenticatedDeliveryGrantAudiences(env: Env, princi
  * folder's own primary binding, then runs the unchanged audience search with
  * its division-scoped permission check; it never accepts a browser binding. */
 export const SHARE_AUDIENCE_KINDS=['principal','organization','department','client'] as const;
-export async function searchAuthenticatedDeliveryGrantAudiencesForFolder(env:Env,principal:StaffPrincipal,folderKey:string,queryValue:string,perKind=8){
+export async function searchAuthenticatedDeliveryGrantAudiencesForFolder(env:Env,principal:StaffPrincipal,folderKey:string,queryValue:string,perKind=8,file=false){
   requireEnabled(env);
+  const bindingId=file?(await resolveFileGrantTarget(env,folderKey)).folderBindingId:await bindingIdForFolderKey(env,folderKey);
   // One extra row per kind shows that kind has more matches. Project-wide
   // audiences are never queried, as the share dialog never offered them.
-  const result=await searchAuthenticatedDeliveryGrantAudiences(env,principal,await bindingIdForFolderKey(env,folderKey),queryValue,undefined,
+  const result=await searchAuthenticatedDeliveryGrantAudiences(env,principal,bindingId,queryValue,undefined,
     {entityTypes:['organization','department','client'],perType:perKind+1,principals:perKind+1});
   const truncatedKinds:Partial<Record<typeof SHARE_AUDIENCE_KINDS[number],boolean>>={},audiences:typeof result.audiences=[];
   for(const kind of SHARE_AUDIENCE_KINDS){const rows=result.audiences.filter(row=>row.type===kind);
@@ -722,10 +725,13 @@ function grantTermsView(row:GrantTermsRow){return {accessTerms:row.access_terms_
 export async function listAuthenticatedDeliveryGrants(
   env: Env,
   principal: StaffPrincipal,
-  folderKey: string,
-): Promise<{ folderBindingId: string; grants: AuthenticatedDeliveryGrantListItem[];sourceId:'project-alpha:primary';projectName:string|null;accessTermsSupported:boolean;projectEndSupported:boolean }> {
+  key: string,
+  options: { file?: boolean } = {},
+): Promise<{ folderBindingId: string; objectPath: string | null; grants: AuthenticatedDeliveryGrantListItem[];sourceId:'project-alpha:primary';projectName:string|null;accessTermsSupported:boolean;projectEndSupported:boolean }> {
   requireEnabled(env);
-  const folderBindingId = await bindingIdForFolderKey(env, folderKey);
+  // A file's Share panel lists only that file's grants; a folder's lists the folder's and its files'.
+  const { folderBindingId, objectPath } = options.file ? await resolveFileGrantTarget(env, key)
+    : { folderBindingId: await bindingIdForFolderKey(env, key), objectPath: null };
   const context = await bindingContext(env, folderBindingId);
   await requirePermission(env, principal, "delivery.share.create", { divisionId: context.divisionId }, true);
   const ready=await projectAccessTermsReady(deliveryDb(env)),owner=ready?await primaryProjectOwner(env,context):null;
@@ -751,13 +757,13 @@ export async function listAuthenticatedDeliveryGrants(
       AND entity.generation_id=checkpoint.active_generation_id
       AND entity.entity_type=grant_record.audience_type AND entity.public_id=grant_record.audience_public_id
     LEFT JOIN portal_v2_authenticated_delivery_grant_recipients recipient ON recipient.grant_id=grant_record.id
-    WHERE grant_record.folder_binding_id=?
+    WHERE grant_record.folder_binding_id=?1 AND (?2 IS NULL OR grant_record.object_path=?2)
       -- Only live file grants (at most FILE_GRANTS_PER_BINDING); ended ones would otherwise fill the 100-row limit.
       AND (grant_record.object_path IS NULL OR (grant_record.status='active' AND grant_record.revoked_at IS NULL
         AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))))
     GROUP BY grant_record.id
     ORDER BY grant_record.updated_at DESC,grant_record.id DESC LIMIT 101`)
-    .bind(folderBindingId).all<GrantTermsRow & {
+    .bind(folderBindingId, objectPath).all<GrantTermsRow & {
       id: string; logical_grant_id: string; grant_version: number; workspace_id: string;
       folder_binding_id: string; audience_type: AuthenticatedGrantAudienceType; audience_public_id: string;
       status: AuthenticatedDeliveryGrantView["status"]; expires_at: string | null; created_at: string;
@@ -765,7 +771,9 @@ export async function listAuthenticatedDeliveryGrants(
     }>();
   if (rows.results.length > 100)
     throw new HTTPException(409, { message: "This folder has too many grant records to manage safely" });
-  return { folderBindingId,sourceId:'project-alpha:primary',projectName:context.ownerType==='project'?context.ownerName:null,
+  const live = new Map(await Promise.all([...new Set(rows.results.flatMap(row => row.object_path === null ? [] : [row.object_path]))]
+    .map(async path => { const object = await env.DATA_BUCKET.head(context.prefix + path); return [path, !!object && !isMovedSourceMarker(object)] as const; })));
+  return { folderBindingId,objectPath,sourceId:'project-alpha:primary',projectName:context.ownerType==='project'?context.ownerName:null,
     accessTermsSupported:Boolean(owner),projectEndSupported:lifecycle!==null,grants: rows.results.map(row => ({
     id: row.id, grantId: row.logical_grant_id, version: row.grant_version,
     workspaceId: row.workspace_id, folderBindingId: row.folder_binding_id,
@@ -774,6 +782,7 @@ export async function listAuthenticatedDeliveryGrants(
     updatedAt: row.updated_at, workspaceLabel: row.workspace_label, audienceLabel: row.audience_label,
     dynamicAudience: row.audience_type !== "principal",
     ...grantTermsView(row),objectPath:row.object_path,
+    ...(row.object_path === null ? {} : { fileAvailable: live.get(row.object_path)! }),
   })) };
 }
 
