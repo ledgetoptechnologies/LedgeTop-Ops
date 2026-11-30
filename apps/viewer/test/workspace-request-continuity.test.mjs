@@ -43,6 +43,13 @@ test('in-flight401 before same-bearer renewal retries identical photo bytes with
   for(const request of f.requests){assert.equal(request.body,body);assert.equal(request.signal,signal);assert.deepEqual(request.headers,{...init.headers,Authorization:'Bearer same-bearer'});}
 });
 
+test('workspace API reads bypass the HTTP cache so a pending read cannot hold back a newer read of the same URL',async()=>{
+  // Chrome lets only one cache writer per URL: without no-store, a second GET of a held marker set waits for the first.
+  const f=fixture(()=>({status:200}));
+  await f.send('/api/v1/gcp-sets/set',{});await f.send('/image',{cache:'reload'});
+  assert.deepEqual(f.requests.map(request=>request.cache),['no-store','reload'],'callers may still choose a cache mode');
+});
+
 test('expiry pause resumes the same upload request once after fresh authentication',async()=>{
   const f=fixture((_state,count)=>({status:count===1?401:200}),{pauseOnClear:true});
   const body=new Uint8Array([4]).buffer;
