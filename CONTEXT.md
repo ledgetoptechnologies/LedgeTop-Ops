@@ -8,8 +8,8 @@ Read `docs/website-seo-workspace.md` for the bounded feature, reuse decision, ex
 - Main owns this isolated checkout and outcome. No second implementation writer.
 - Work branch only. No PR/merge/deployment or production data change is authorized here.
 - Monthly report scheduling, client email, sender activation, legacy retirement and live crawl/automatic website edits stay OFF.
-- Existing shared monthly-report DTO is provisional, not a wired runtime feature.
-- Next: reconcile the exact UI/auth/report source seams from discovery, then dispatch one bounded native Coding task with actual test commands and independent Review.
+- `apps/client/src/client/WebsiteWorkspace.tsx` implements a read-only staff map/inspector and a separate client-published report presentation with capture-only email. The standalone offline synthetic browser fixture mounts the actual components. Neither is mounted in the Client app; the shared monthly DTO/parser remains unchanged.
+- Next: independent review and rerun, then separately scope a staff route and tenant-authorized source/read integration using existing Ops authority. Establish website scope, membership and entitlement, and bind report reads to the current publication/withdrawal revision. Recipient consent, scheduler, sending and release remain separately gated and off.
 - Source discovery/evidence: `/mnt/Share/Ai_Storage/Hermes/Research/Ops-Website-Workspace-20261130/`.
 
-Status: documented preparation; no implementation worker started and no usable new client map/report runtime yet. Preserve this distinction in updates.
+Status: local component and test fixture implemented. No deployed Client map or report runtime is available from this work.
