@@ -436,13 +436,14 @@ function ClientCollection<T extends CollectionItem>({ collection, label, initial
       }
     }
   };
+  const Heading = level === 3 ? "h3" : "h2";
   if (page?.available === false) return <section className="client-hub-collection" aria-label={label}>
+    {title && <header className="client-hub-collection-header"><Heading>{title}</Heading></header>}
     <p className="muted">{page.reason === "permission_required" ? "Permission is required to view these records."
       : page.reason === "workspace_unavailable" ? "A verified portal workspace is required for these records."
         : "This collection does not apply to this client record."}</p>
   </section>;
   const canContinue = Boolean(page?.hasMore && page.nextCursor && client.source_id && client.root_namespace && contextVersion);
-  const Heading = level === 3 ? "h3" : "h2";
   const status = <p className="client-hub-collection-status" role="status">{items.length.toLocaleString()} shown{busy ? " · Loading more…" : ""}</p>;
   return <section className="client-hub-collection" aria-label={label} aria-busy={busy}>
     {title && <header className="client-hub-collection-header"><Heading>{title}</Heading>{status}</header>}
