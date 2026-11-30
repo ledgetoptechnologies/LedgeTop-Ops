@@ -9,7 +9,7 @@ export const REPROCESSABLE_STATUSES=new Set(['failed','cancelled','published']);
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const compatiblePreset=(preset,provider)=>Boolean(provider&&preset.enabled&&(!preset.providerType||preset.providerType===provider.type)&&(!preset.capabilityFingerprint||preset.capabilityFingerprint===provider.capabilityFingerprint));
 
-export function mountTaskReprocess({container,task,attempt={},submitLabel='Reprocess',providers=[],presets=[],api,onComplete=()=>{},onCancel=()=>{}}){
+export function mountTaskReprocess({container,task,attempt={},submitLabel='Reprocess',beforeSubmit=async()=>{},providers=[],presets=[],api,onComplete=()=>{},onCancel=()=>{}}){
   const controller=new AbortController(),{signal}=controller;let busy=false,currentProviders=providers,currentPresets=presets,firstSync=true;
   container.insertAdjacentHTML('beforeend',`<form class="manage-form new-task-form reprocess-form">
     <label>Processing node<select name="providerId" required></select></label>
@@ -45,7 +45,7 @@ export function mountTaskReprocess({container,task,attempt={},submitLabel='Repro
     if(!taskOptions.validate().valid)return say('Check the highlighted processing options.');
     let options;try{options=taskOptions.getOptions();}catch(error){return say(error.message);}
     busy=true;for(const element of form.querySelectorAll('select,button'))element.disabled=true;taskOptions.setDisabled(true);say('');
-    try{const result=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/attempts`,{method:'POST',body:{providerId,...(presetId?{presetId}:{}),options},signal});if(signal.aborted)return;dispose();await onComplete(result);}
+    try{await beforeSubmit();if(signal.aborted)return;const result=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/attempts`,{method:'POST',body:{providerId,...(presetId?{presetId}:{}),options},signal});if(signal.aborted)return;dispose();await onComplete(result);}
     catch(error){if(!signal.aborted){say(error.message);busy=false;for(const element of form.querySelectorAll('select,button'))element.disabled=false;taskOptions.setDisabled(false);}}
   };
   // Fresh node options, without blocking the form.

@@ -13,7 +13,7 @@ import { createWorkspaceDialogs } from './workspace-dialogs.mjs';
 import { mountPropertyLinesSource } from './workspace-property-lines.mjs';
 import { mountNewTask } from './workspace-new-task.mjs';
 import { mountTaskReprocess, REPROCESSABLE_STATUSES } from './workspace-task-reprocess.mjs';
-import { gcpStartBlock } from './workspace-gcp-start.mjs';
+import { gcpStartBlock, readGcpStartState } from './workspace-gcp-start.mjs';
 import { operationPercent, operationPhaseLabel } from './workspace-operation-progress.mjs';
 import { attemptProviderName, removeProcessingProvider } from './workspace-provider-remove.mjs';
 import { mountTaskOptions } from './workspace-task-options.mjs';
@@ -2554,17 +2554,21 @@ function processModal(projectId,duplicate=null){
 // Reprocess: a new run of this task on its photos already on the server, with options changed first.
 // New-task settings for draft tasks waiting on their GCP step. shortcut: in memory only; after a reload the start form falls back to node defaults.
 const gcpStarts=new Map();
-function startGcpTask(id,skip){
+// Checked on fresh, task-wide state when the form opens and again right before the run is created.
+async function startGcpTask(id,skip){
   const task=state.tasks.find(item=>item.id===id);if(!task||!gcpDraft(task))return;
-  const blocked=gcpStartBlock(state.taskDetails[id]?.gcp,skip),note=content.querySelector('[data-gcp-start-status]');if(note)note.textContent=blocked;if(blocked)return;
-  reprocessTask(id,gcpStarts.get(id)||{});
+  const say=text=>{const note=content.querySelector('[data-gcp-start-status]');if(note)note.textContent=text;};
+  const check=async()=>{const fresh=await readGcpStartState({api,taskId:task.id,datasetId:task.datasetId}),blocked=gcpStartBlock(fresh,skip);if(blocked)throw new Error(blocked);return fresh;};
+  let fresh;try{fresh=await check();}catch(error){return say(error.message);}
+  say(skip&&fresh.manualList?'The source has its own gcp_list.txt; the node will use it.':'');
+  reprocessTask(id,gcpStarts.get(id)||{},check);
 }
-function reprocessTask(id,start=null){
+function reprocessTask(id,start=null,beforeSubmit){
   const task=state.tasks.find(item=>item.id===id),attempt=start||task?.latestAttempt;if(!task||task.status==='archived'||!can('viewer.processing.write')||!start&&(!attempt?.providerId||!REPROCESSABLE_STATUSES.has(attempt.status)))return;
   const title=start?'Start processing':'Reprocess',dialog=document.createElement('dialog');dialog.className='workspace-modal new-task-modal';dialog.setAttribute('aria-label',start?'Start processing':'Reprocess task');
   const content=document.createElement('div');content.innerHTML=`<div class="modal-heading"><div><p class="eyebrow"></p><h2>${title}</h2></div><button type="button" class="icon-button modal-close" aria-label="Close">×</button></div>`;content.querySelector('.eyebrow').textContent=task.displayName;
   dialog.append(content);document.body.append(dialog);
-  const handle=mountTaskReprocess({container:content,task,attempt,submitLabel:title,providers:state.providers,presets:state.presets,api,onCancel:()=>dialog.close(),onComplete:async()=>{dialog.close();gcpStarts.delete(task.id);toast(start?'Processing task submitted':'Reprocessing queued');await load();}});
+  const handle=mountTaskReprocess({container:content,task,attempt,submitLabel:title,beforeSubmit,providers:state.providers,presets:state.presets,api,onCancel:()=>dialog.close(),onComplete:async()=>{dialog.close();gcpStarts.delete(task.id);toast(start?'Processing task submitted':'Reprocessing queued');await load();}});
   content.querySelector('.modal-close').onclick=()=>{if(!handle.busy)dialog.close();};dialog.addEventListener('cancel',event=>{if(handle.busy)event.preventDefault();});dialog.addEventListener('close',()=>{handle.dispose();dialog.remove();},{once:true});dialog.showModal();
 }
 function duplicateTask(id){

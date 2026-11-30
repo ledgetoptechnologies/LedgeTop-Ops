@@ -40,7 +40,7 @@ function browsePhotos(storage, { relativePath = '', offset = 0, limit = 100 } = 
     if (name.startsWith('.') || /[\u0000-\u001f]/.test(name)) continue;
     const stat = fs.lstatSync(path.join(absolute, name));
     if (stat.isSymbolicLink()) continue;
-    const kind = stat.isDirectory() ? 'folder' : stat.isFile() && IMAGE.test(name) ? 'image' : null;
+    const kind = stat.isDirectory() ? 'folder' : stat.isFile() && IMAGE.test(name) ? 'image' : stat.isFile() && CSV.test(name) ? 'source' : null;
     if (kind) entries.push({ name, relativePath: relativePath ? `${relativePath}/${name}` : name, kind, ...(kind === 'image' ? { byteSize: stat.size } : {}) });
   }
   entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
