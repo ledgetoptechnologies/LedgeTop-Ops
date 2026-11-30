@@ -5,6 +5,7 @@
 // are not a measure of horizontal error or absolute survey accuracy.
 import { fromFile } from 'geotiff';
 import { createUtmProjection } from '../utm-conversion.mjs';
+import { isGcpDeclarationAdmissible } from './gcpOdm.js';
 
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 const VERTICAL_FACTORS = { 9001: 1, 9002: 0.3048, 9003: 1200 / 3937 };
@@ -20,6 +21,10 @@ function utmZone(epsg) {
 // WGS84 UTM projection; in particular it is not a NAD83(2011) transform.
 const canProject = (point) => point.outputCrs === undefined && point.frameStatus === undefined ||
   point.outputCrs === 'EPSG:4326' && point.frameStatus === 'declared';
+
+// A horizontal preview does not admit an unsupported or contradictory height
+// declaration. Passing both gates still does not certify the DSM vertical datum.
+const canSample = (point) => canProject(point) && isGcpDeclarationAdmissible(point);
 
 function verticalFactor(keys) {
   const key = keys.VerticalUnitsGeoKey;
@@ -48,7 +53,7 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
   try {
     const image = await tiff.getImage(), keys = image.getGeoKeys() || {};
     const epsg = Number(keys.ProjectedCSTypeGeoKey), utm = utmZone(epsg);
-    const compatible = checkpoints.filter(canProject).length;
+    const compatible = checkpoints.filter(canSample).length;
     if (!utm && compatible === checkpoints.length) fail('checkpoint_report_crs_unsupported');
     let raster = null;
     if (utm && compatible) {
@@ -65,7 +70,7 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
       const { externalId, label, elevationM, coordinateSystem, sourceFormat, outputCrs, frameStatus, verticalDatum, linearUnit, elevationSource } = checkpoint;
       const base = { externalId, label, elevationM, markCount: checkpoint.marks?.length || 0,
         coordinateSystem, sourceFormat, outputCrs, frameStatus, verticalDatum, linearUnit, elevationSource };
-      if (!canProject(checkpoint) || !raster) {
+      if (!canSample(checkpoint) || !raster) {
         points.push({ ...base, status: 'unsupported_frame', dsmZM: null, dzM: null }); continue;
       }
       const { originX, originY, dx, dy, width, height, noData, projection, factor } = raster;

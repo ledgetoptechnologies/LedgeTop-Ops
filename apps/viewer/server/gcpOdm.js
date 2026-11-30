@@ -52,6 +52,10 @@ function gcpOutputFrame(source) {
   return parseDeclaration(source).frame;
 }
 
+function isGcpDeclarationAdmissible(source) {
+  return parseDeclaration(source).admissible;
+}
+
 // Rows are enabled controls only. ODM/GDAL receives longitude, latitude and
 // the selected Elevation in metres as XYZ. A horizontal-only EPSG header does
 // not request vertical/geoid conversion, or prove untouched Z or output datum.
@@ -99,4 +103,4 @@ function buildOdmGcpInput(rows) {
 
 function odmGcpList(rows) { return buildOdmGcpInput(rows)?.content ?? null; }
 
-module.exports = { odmGcpList, buildOdmGcpInput, gcpOutputFrame, labelToken };
+module.exports = { odmGcpList, buildOdmGcpInput, gcpOutputFrame, labelToken, isGcpDeclarationAdmissible };

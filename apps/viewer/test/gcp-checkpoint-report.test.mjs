@@ -1,5 +1,6 @@
 // Checkpoint accuracy against the processed DSM. Synthetic points and rasters only.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,10 @@ import test from 'node:test';
 import { writeArrayBuffer } from 'geotiff';
 import { createUtmProjection } from '../utm-conversion.mjs';
 import { checkpointReport } from '../server/gcpCheckpointReport.mjs';
+import { openDatabase } from '../server/database.js';
+import { parseGcpInterchange } from '../server/gcpImport.js';
+import { GcpRepository } from '../server/gcpRepository.js';
+import { ProcessingRepository } from '../server/processingRepository.js';
 
 const zone16 = createUtmProjection({ zoneLon0Deg: -87, hemisphere: 'N' });
 
@@ -91,4 +96,76 @@ test('an unsupported point stays visible when no checkpoint has a validated tran
   const report = await checkpointReport({ checkpoints: [nad], dsmPath: file });
   assert.deepEqual([report.points[0].status, report.points[0].dsmZM, report.points[0].dzM], ['unsupported_frame', null, null]);
   assert.deepEqual([report.summary.checkpointCount, report.summary.measuredCount, report.summary.rmseZM], [1, 0, null]);
+});
+
+const sourceFormat = 'emlid-all-columns-v1';
+const supported = { id: 'GOOD', cs: 'WGS84 + NAVD88 (m)', elevation: 249, measured: true };
+const compound = { id: 'BAD', cs: 'WGS84 + NGVD29 (m)', elevation: 240 };
+const independent = { id: 'BAD', cs: 'WGS84', verticalDatum: 'NGVD29', elevation: 240 };
+
+for (const [name, specs, includeControl] of [
+  ['supported WGS84 + NAVD88 checkpoint measures 1 m', [supported], false],
+  ['checkpoint-only unsupported compound height is disclosed without measurement', [compound], false],
+  ['checkpoint-only unsupported independent height is disclosed without measurement', [independent], false],
+  ['mixed checkpoints summarize only the supported row, not the unsupported row or solve control', [supported, compound], true],
+]) test(`frozen report: ${name}`, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gcp-checkpoint-snapshot-'));
+  const db = openDatabase(path.join(root, 'viewer.sqlite'));
+  t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const processing = new ProcessingRepository(db), gcp = new GcpRepository(db);
+  const project = processing.createProject({ displayName: 'Synthetic checkpoints' });
+  const dataset = processing.createDataset({ projectId: project.id, displayName: 'Synthetic', storageMode: 'managed', rootKey: 'datasets', relativePath: 'synthetic' });
+  processing.finalizeDataset(dataset.id, [{ id: 'photo', relativePath: 'a.jpg', byteSize: 10, sha256: 'a'.repeat(64),
+    contentType: 'image/jpeg', metadata: { width: 4000, height: 3000, gps: { latitude: 44.5, longitude: -89.5 } } }], 'b'.repeat(64));
+  const task = processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Synthetic report' });
+  const expected = new Map(), setIds = [];
+  for (const { id, cs, verticalDatum, elevation } of specs) {
+    const controlRow = includeControl && id === 'GOOD' ? `CONTROL,GCP,1000,2000,225,-89.5,44.5,200,${cs}\n` : '';
+    const content = `Name,Code,Easting,Northing,Elevation,Longitude,Latitude,Ellipsoidal height,CS name\n${id},CP,1000,2000,${elevation},-89.5,44.5,200,${cs}\n${controlRow}`;
+    const parsed = parseGcpInterchange({ format: sourceFormat, content, declarations: { linearUnit: 'm', verticalDatum } });
+    const set = gcp.importSet({ datasetId: dataset.id, displayName: id, sourceFormat, sourceSha256: parsed.sourceSha256,
+      sourceContent: content, crs: parsed.crs, elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points });
+    setIds.push(set.id);
+    for (const p of set.points) {
+      assert.equal(p.role, p.externalId === 'CONTROL' ? 'control' : 'checkpoint');
+      assert.equal(p.included, true);
+      gcp.createCorrespondence({ taskId: task.id, pointId: p.id, imageFileId: 'photo', pixelX: 5, pixelY: 6 });
+    }
+    expected.set(id, { externalId: id, label: id, elevationM: elevation, markCount: 1, coordinateSystem: cs, sourceFormat,
+      outputCrs: 'EPSG:4326', frameStatus: 'declared', verticalDatum: verticalDatum ?? cs, linearUnit: 'm', elevationSource: 'Elevation' });
+  }
+  // Only local queue metadata is created; nothing runs the synthetic provider.
+  const provider = processing.upsertProvider({ type: 'nodeodm', displayName: 'Uncontacted synthetic provider', endpoint: 'http://127.0.0.1:1', enabled: true });
+  const attempt = processing.createAttempt({ taskId: task.id, providerId: provider.id });
+  assert.equal(processing.getAttemptGcpSnapshot(attempt.id)?.content ?? null,
+    includeControl ? 'EPSG:4326\n-89.5 44.5 225 5 6 a.jpg CONTROL\n' : null);
+  const frozen = processing.getAttemptGcpCheckpoints(attempt.id);
+  const stored = db.prepare('SELECT content_json, sha256 FROM processing_attempt_gcp_checkpoints WHERE attempt_id=?');
+  const original = stored.get(attempt.id);
+  assert.equal(frozen.sha256, createHash('sha256').update(original.content_json).digest('hex'));
+  assert.equal(frozen.sha256, original.sha256);
+  assert.deepEqual(frozen.content.points.map(p => p.externalId).sort(), [...expected.keys()].sort());
+  for (const p of frozen.content.points) {
+    assert.deepEqual([p.longitude, p.latitude, p.ellipsoidalHeightM], [-89.5, 44.5, 200]);
+  }
+  const change = db.prepare('UPDATE gcp_import_provenance SET coordinate_system=?, vertical_datum=? WHERE set_id=?');
+  for (const id of setIds) assert.equal(change.run('changed', 'changed', id).changes, 1);
+  const retained = processing.getAttemptGcpCheckpoints(attempt.id);
+  assert.deepEqual(retained, frozen);
+  const file = dsmAround(t, 44.5, -89.5, new Array(36).fill(250), { VerticalUnitsGeoKey: 9001 });
+  const report = await checkpointReport({ checkpoints: retained.content.points, dsmPath: file });
+  assert.deepEqual(stored.get(attempt.id), original, 'reporting must not change frozen snapshot bytes or digest');
+  assert.deepEqual(report.points.map(row => row.externalId).sort(), [...expected.keys()].sort());
+  for (const row of report.points) {
+    const { status, dsmZM, dzM, ...provenance } = row;
+    assert.deepEqual(provenance, expected.get(row.externalId));
+    const measured = specs.find(spec => spec.id === row.externalId).measured;
+    assert.deepEqual([status, dsmZM, dzM], measured ? ['measured', 250, 1] : ['unsupported_frame', null, null],
+      'Unsupported height must remain visible but unmeasured');
+  }
+  const measuredCount = specs.filter(spec => spec.measured).length;
+  const residual = measuredCount ? 1 : null;
+  assert.deepEqual(report.summary, { checkpointCount: specs.length, measuredCount, horizontal: 'not_measured',
+    meanZM: residual, rmseZM: residual, maxAbsZM: residual });
+  assert.equal(report.dsm.verticalFactor, measuredCount ? 1 : null, 'unsupported-only checkpoints must not make the raster eligible');
 });
