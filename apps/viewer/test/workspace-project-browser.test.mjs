@@ -2067,11 +2067,11 @@ test('GCP stored sources compiled Include grant revoked before dispatch',{timeou
   assert.equal(stored(),1);assert.deepEqual(audit(),[]);
 }));
 
-for(const mode of ['grant replaced while in flight','direct success','marker before sample','marker after sample','cached audit refusal','changed grant lost reply','combined refusal unchanged grant','combined refusal changed grant'])test(`GCP stored sources compiled ${mode.startsWith('grant replaced')?`Include ${mode}`:`baseline: ${mode}`}`,{timeout:45000},async t=>{
+for(const mode of ['grant replaced while in flight','grant replaced while in flight (read-only)','direct success','marker before sample','marker after sample','cached audit refusal','changed grant lost reply','combined refusal unchanged grant','combined refusal changed grant'])test(`GCP stored sources compiled ${mode.startsWith('grant replaced')?`Include ${mode}`:`baseline: ${mode}`}`,{timeout:45000},async t=>{
   assert.ok(browserPath(),'compiled baseline requires Chromium');
-  const mobile=mode==='cached audit refusal';
+  const readOnly=mode.endsWith('(read-only)'),mobile=readOnly||mode==='cached audit refusal';
   const combined=mode.startsWith('combined'),changed=mode==='combined refusal changed grant';
-  const retiredSuccess=mode==='grant replaced while in flight',realGrant=combined||retiredSuccess;
+  const retiredSuccess=mode.startsWith('grant replaced'),realGrant=combined||retiredSuccess;
   const controllerOrigin=realGrant?require('../server/config').config.opsBaseUrl:'https://ops.example.test';
   await withTreeBrowser(t,{name:`gcp-baseline-${mode}`,storedSources:true,mobile,width:mobile?390:1280,sessionControllerOrigin:realGrant?controllerOrigin:undefined},async({client,runtime,origin,database,processing})=>{
     const {set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
@@ -2173,7 +2173,7 @@ for(const mode of ['grant replaced while in flight','direct success','marker bef
     });
     const replaceGrant=async()=>{
       const before=processing.getAdminSessionByHash(sessionHash());
-      const permissions=before.permissions.filter(p=>p!=='viewer.processing.publish');
+      const permissions=before.permissions.filter(p=>p!==(readOnly?'viewer.gcp.write':'viewer.processing.publish'));
       assert.notDeepEqual(permissions,before.permissions);
       const expiresAt=new Date(Date.now()+60_000).toISOString(),authorizationExpiresAt=new Date(Date.now()+3600_000).toISOString();
       const renewal=processing.createAdminGrant({controllerOrigin,targetSessionId:before.id,subject:before.subject,permissions,displayUnits:before.displayUnits,expiresAt,authorizationExpiresAt});
@@ -2186,10 +2186,11 @@ for(const mode of ['grant replaced while in flight','direct success','marker bef
       assert.ok(client.events.slice(start).some(e=>e.method==='Network.responseReceived'&&new URL(e.params.response.url).pathname===redeemPath&&e.params.response.status===200));
       const after=processing.getAdminSessionByHash(sessionHash());
       assert.deepEqual([after.id,after.subject,after.permissions],[before.id,before.subject,permissions]);
-      assert.ok(['viewer.gcp.read','viewer.gcp.write'].every(p=>after.permissions.includes(p)));
+      assert.ok(after.permissions.includes('viewer.gcp.read'));
+      assert.equal(after.permissions.includes('viewer.gcp.write'),!readOnly);
       const replayGrant=await fetch(`${origin}${redeemPath}`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({grant:renewal.token}),signal:AbortSignal.timeout(8000)});
       assert.equal(replayGrant.status,410);assert.equal((await replayGrant.json()).code,'grant_unavailable');
-      await waitFor(client,`${box}&&${box}!==window.__baselineOriginal&&!${box}.disabled&&${box}.getAttribute('aria-busy')==='true'&&!document.querySelector('[data-gcp-read-status]')`,'eligible replacement mounted with unresolved Include');
+      await waitFor(client,`${box}&&${box}!==window.__baselineOriginal&&${box}.disabled===${readOnly}&&${box}.getAttribute('aria-busy')==='true'&&!document.querySelector('[data-gcp-read-status]')`,'eligible replacement mounted with unresolved Include');
     };
     try{
       await client.evaluate(`(()=>{const c=${box},change=c.onchange;window.__baselineOriginal=c;c.onchange=async e=>{try{await change(e)}finally{window.__baselineSettled=true}};})()`);
@@ -2216,6 +2217,35 @@ for(const mode of ['grant replaced while in flight','direct success','marker bef
         const held=await visible('replacement marker sampled while receipt held');
         assert.deepEqual([held.checked,held.locked,held.busy],[false,'true','true']);
         assert.equal(event(1,'sent'),undefined);
+        if(readOnly){
+          assert.equal(held.disabled,true);
+          await client.evaluate(`window.__heldReadonlyInclude=${box}`);
+          // Change only the synthetic durable value, with no additional API write or key.
+          assert.equal(database.prepare('UPDATE gcp_points SET included=1 WHERE id=?').run(point.id).changes,1);
+          assert.deepEqual(state(),{stored:1,audit:[0]});
+          release();await settled();
+          const dom=await visible('retired successful Include settled in read-only replacement');
+          assert.equal(event(1,'sent').status,200);
+          assert.equal(await client.evaluate(`${box}===window.__heldReadonlyInclude`),true,'settlement repaints the existing node');
+          assert.deepEqual(requests.map(r=>[r.method,r.path]),[['PATCH',route],['GET',setPath]],'no retired-grant traffic');
+          assert.deepEqual(state(),{stored:1,audit:[0]});
+          assert.deepEqual(receipt(key),durable);
+          assertWrites([[key,false]]);
+          assert.equal(dom.busy,'false','PRODUCT: settled receipt clears busy on the mounted read-only replacement');
+          assert.deepEqual([dom.checked,dom.disabled,dom.locked,dom.mixed],[false,true,'false',false]);
+          assert.equal(dom.warningVisible,true);
+          assert.equal(dom.warning,'The current Include setting could not be verified.','only the scoped warning is public');
+          const fresh=requests.length+1,freshDone=await refresh();
+          await read(fresh,true);await freshDone();await painted();
+          const later=await visible('fresh read-only marker settled');
+          assert.deepEqual([later.checked,later.disabled,later.locked,later.busy,later.warningVisible,later.warning],[true,true,'false','false',false,'']);
+          assert.deepEqual(requests.map(r=>[r.method,r.path]),[['PATCH',route],['GET',setPath],['GET',setPath]]);
+          assertWrites([[key,false]]);
+          assert.deepEqual(browserWrites(),[[route,key,'{"included":false}']]);
+          assert.deepEqual(state(),{stored:1,audit:[0]});
+          assert.deepEqual(receipt(key),durable);
+          return;
+        }
         const otherKey=crypto.randomUUID();assert.notEqual(otherKey,key);
         await update(otherKey,true);note('intervening Include write acknowledged');
         assert.deepEqual(state(),{stored:1,audit:[0,1]});

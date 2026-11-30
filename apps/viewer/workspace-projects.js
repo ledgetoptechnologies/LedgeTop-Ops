@@ -1053,9 +1053,9 @@ function retireGcpOperations(nextSession){
     for(const workspace of Object.values(state.gcpWorkspaces))if(workspace.includeScope)workspace.includeScope.grantEpoch++;
   }
 }
-function gcpOperationAuthority(entry){
+function gcpOperationAuthority(entry,write=true){
   const token=state.token,signature=gcpSessionSignature(state.adminSession),epoch=entry?.operationEpoch,project=storedGcpContext()?.task.projectId;
-  return()=>storedGcpCurrent(entry,true)&&state.token===token&&gcpSessionSignature(state.adminSession)===signature&&entry.operationEpoch===epoch&&storedGcpContext()?.task.projectId===project;
+  return()=>storedGcpCurrent(entry,write)&&state.token===token&&gcpSessionSignature(state.adminSession)===signature&&entry.operationEpoch===epoch&&storedGcpContext()?.task.projectId===project;
 }
 // Expiry-only renewal keeps the mounted GCP operation owner.
 function preserveMountedGcpSession(session){
@@ -1598,8 +1598,9 @@ function mountGcpInclusion(controls){
   const authorized=()=>workspace.includeScope===scope&&state.gcpWorkspaces[entry.taskId]===workspace&&state.token===token&&storedGcpReceiptScope()===session&&
     state.tasks.some(task=>task.id===entry.taskId&&task.datasetId===entry.datasetId&&task.projectId===projectId);
   const old=workspace.includeView;
+  // A current read-only view can paint shared settlement without owning a write.
   const view=old?.setId===setId&&old.scope===scope&&old.authorized()
-    ?old:(workspace.includeView={setId,scope,authorized:gcpOperationAuthority(entry),messages:new Map()});
+    ?old:(workspace.includeView={setId,scope,authorized:gcpOperationAuthority(entry,false),messages:new Map()});
   const canWrite=can('viewer.gcp.write');
   controls.querySelector('.gcp-candidate-form').insertAdjacentHTML('beforebegin',`<section class="gcp-include-list" aria-label="Include points in processing" data-set-id="${esc(setId)}"><strong>Include points</strong>${points.map(point=>`<div><label><input type="checkbox" class="gcp-include-checkbox" data-point-id="${esc(point.id)}" ${canWrite?'':'disabled'}> Include ${esc(gcpPointName(point))}</label><small role="alert" hidden></small></div>`).join('')}</section>`);
   const paint=(checkbox,point,row)=>{
@@ -1622,6 +1623,7 @@ function mountGcpInclusion(controls){
     return {...row,error:[outcome,warning?.setId===setId?GCP_INCLUDE_UNCERTAIN:null].filter(Boolean).join(' ')};
   };
   const current=()=>authorized()&&view.authorized()&&workspace.includeView===view&&workspace.setId===setId;
+  const writable=()=>current()&&can('viewer.gcp.write');
   view.paintPoint=pointId=>{
     const point=current()&&find(pointId);
     if(!point)return;
@@ -1636,7 +1638,7 @@ function mountGcpInclusion(controls){
       const included=checkbox.checked;
       checkbox.checked=checkbox.defaultChecked;
       const previous=operations.get(pointId);
-      if(!checkbox.isConnected||!current()||!find(pointId)||previous){checkbox.indeterminate=Boolean(previous?.unknown);return;}
+      if(!checkbox.isConnected||!writable()||!find(pointId)||previous){checkbox.indeterminate=Boolean(previous?.unknown);return;}
       const grantEpoch=scope.grantEpoch;
       const row={pending:true,setId,grantEpoch,key:crypto.randomUUID(),body:{included}};
       view.messages.delete(pointId);
@@ -1664,7 +1666,7 @@ function mountGcpInclusion(controls){
         let sent=false;
         const result=await api(route,{method:'PATCH',headers:{'Idempotency-Key':row.key},body:row.body,beforeDispatch:()=>()=>{
           guard();
-          if(!current()||!find(pointId)||sent||(replay&&Date.now()>row.replayUntil))throw Error('Include request cannot be sent');
+          if(!writable()||!find(pointId)||sent||(replay&&Date.now()>row.replayUntil))throw Error('Include request cannot be sent');
           sent=true;
           if(!replay){
             row.dispatched=true;row.replayUntil=Date.now()+30_000;
@@ -1748,7 +1750,7 @@ function mountGcpInclusion(controls){
             // A replacement read started while this row was held cannot clear it.
             if(row.dispatched&&!sameGrant())scope.uncertainties.set(pointId,{setId});
             operations.delete(pointId);
-            if(sameGrant()&&row.error&&current())view.messages.set(pointId,row);
+            if(sameGrant()&&row.error&&writable())view.messages.set(pointId,row);
           }
           repaint();
         }
