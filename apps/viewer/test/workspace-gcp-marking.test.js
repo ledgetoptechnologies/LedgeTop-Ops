@@ -653,9 +653,10 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
   });
 }
 
-for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit','cached refusal','cached refusal after grant change','changed eligible grant','marker samples last'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
+for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit','cached refusal','cached refusal after grant change','retired direct success','retired replay success','changed eligible grant','marker samples last'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
   const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),readGate=deferred(),readEntered=deferred(),writes=[],trace=[];
   const contested=mode.startsWith('direct '),cachedRefusal=mode.startsWith('cached refusal');
+  const retiredSuccess=mode.startsWith('retired '),retiredReplay=mode==='retired replay success';
   loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
   vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
   const ws=f.context.gcpWorkspace('task'),sets=['A','B'].map(id=>({id,datasetId:'dataset'}));
@@ -676,6 +677,15 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     o.beforeDispatch?.()();
     if(o.method==='PATCH'){
       writes.push([o.headers['Idempotency-Key'],JSON.stringify(o.body),url]);trace.push('PATCH');
+      if(retiredSuccess){
+        if(writes.length===1){
+          stored=o.body.included;
+          if(retiredReplay)throw Error('lost original success reply');
+        }
+        const captured=point('A',stored);
+        entered.resolve();await gate.promise;
+        return {point:captured};
+      }
       if(contested){
         if(mode!=='direct before commit')stored=false;
         entered.resolve();await gate.promise;
@@ -697,6 +707,7 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     if(!set)return {sets,images:[],correspondences:[],sources:[]};
     if(mode==='marker samples last'&&!o.beforeDispatch&&reads===0){readEntered.resolve();await readGate.promise;}
     const captured=set.id==='B'||stored;
+    if(retiredSuccess&&!o.beforeDispatch)trace.push(`marker:${captured}`);
     if(o.beforeDispatch){reads++;trace.push(`GET:${captured}`);}
     if(mode==='direct inflight read'&&!o.beforeDispatch){readEntered.resolve();await readGate.promise;}
     if(mode==='replacement failed read'&&o.beforeDispatch&&reads===2)throw Error('final read unavailable');
@@ -716,6 +727,40 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');return;
   }
   const pending=toggle(false);
+  if(retiredSuccess){
+    await entered.promise;
+    assert.equal(stored,false,'successful receipt already captured');
+    const session=f.state.adminSession;
+    f.context.renewSameSession({session:{...session,permissions:[...session.permissions,'viewer.projects.read']}});
+    await tick();
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,false);
+    assert.equal(mounted.attrs['aria-busy'],'true');
+    assert.equal(mounted.attrs['aria-disabled'],'true');
+    const heldTrace=retiredReplay?['PATCH','GET:false','PATCH','marker:false']:['PATCH','marker:false'];
+    assert.deepEqual(trace,heldTrace);
+    stored=true;gate.resolve();await pending;
+    assert.deepEqual(trace,heldTrace,'retired handler must not dispatch a read or write');
+    assert.equal(ws.includeScope.operations.size,0);
+    assert.equal(mounted.attrs['aria-disabled'],'false');
+    assert.equal(mounted.attrs['aria-busy'],'false');
+    assert.equal(mounted.checkbox.indeterminate,false);
+    assert.ok(writes[0][0]);
+    assert.deepEqual(writes[0].slice(1),['{"included":false}','/api/v1/datasets/dataset/gcp-sets/A/points/a/inclusion']);
+    assert.deepEqual(writes,retiredReplay?[writes[0],writes[0]]:[writes[0]]);
+    const assertQualified=()=>{
+      assert.equal(mounted.checkbox.checked,false);
+      assert.equal(mounted.alert.hidden,false,'PRODUCT: retired terminal success visibly qualifies the held sample');
+      assert.equal(mounted.alert.textContent,'The current Include setting could not be verified.','old outcome remains private');
+    };
+    assertQualified();mount();assertQualified();
+    assert.deepEqual(trace,heldTrace,'remount preserves the warning without reading');
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,true);
+    assert.equal(mounted.alert.hidden,true,'fresh sample clears uncertainty');
+    assert.deepEqual(trace,[...heldTrace,'marker:true']);
+    return;
+  }
   if(mode==='cached refusal after grant change'){
     await entered.promise;
     const session=f.state.adminSession;
@@ -730,15 +775,16 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(ws.includeScope.operations.size,0,'definitive refusal settles the reservation');
     assert.equal(mounted.attrs['aria-disabled'],'false');
     const {checked}=mounted.checkbox,{textContent,hidden}=mounted.alert;
+    assert.equal(checked,true,'retired refusal preserves the held marker sample');
+    assert.equal(hidden,false);assert.match(textContent,/current.*could not be verified/i);
+    assert.doesNotMatch(textContent,/refused/i,'old grant outcome remains private');
     mount();
-    const remounted={checked:mounted.checkbox.checked,text:mounted.alert.textContent,hidden:mounted.alert.hidden};
+    assert.equal(mounted.checkbox.checked,true);
+    assert.equal(mounted.alert.hidden,false);assert.match(mounted.alert.textContent,/current.*could not be verified/i);
+    assert.doesNotMatch(mounted.alert.textContent,/refused/i,'repaint does not expose the retired refusal');
     assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
     assert.equal(mounted.checkbox.checked,false);
     assert.equal(mounted.alert.hidden,true,'fresh non-overlapping read clears scoped uncertainty');
-    assert.doesNotMatch(textContent,/refused/i,'old grant outcome remains private');
-    assert.ok(checked===stored||(!hidden&&/current.*could not be verified/i.test(textContent)),'settled stale value requires visible uncertainty');
-    assert.doesNotMatch(remounted.text,/refused/i,'repaint does not expose the retired refusal');
-    assert.ok(remounted.checked===stored||(!remounted.hidden&&/current.*could not be verified/i.test(remounted.text)),'remount alone cannot qualify a stale Include value');
     return;
   }
   if(mode==='cached refusal'){
