@@ -369,7 +369,8 @@ async function workspaceFetch(path,init={},beforeDispatch,publicShareCreate=fals
   let requestToken,requestSession;
   const dispatch=()=>{
     requestToken=state.token;requestSession=state.adminSession;
-    return fetch(path,{...init,headers:{...init.headers,Authorization:`Bearer ${requestToken}`}});
+    // API replies are no-store anyway; bypassing the cache also stops Chrome queueing a read behind a pending one of the same URL.
+    return fetch(path,{cache:'no-store',...init,headers:{...init.headers,Authorization:`Bearer ${requestToken}`}});
   };
   if(beforeDispatch)(await beforeDispatch())();
   let response=await dispatch();
