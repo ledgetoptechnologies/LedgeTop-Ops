@@ -1756,7 +1756,7 @@ tbody tr:last-child td { border: 0; }
 .client-directory-update { display: grid; gap: .1rem; margin: 0; font-size: .75rem; }
 .client-directory-update dt { color: var(--muted); }
 .client-directory-update dd { margin: 0; font-weight: 600; }
-.client-directory-search { display: flex; align-items: center; gap: .4rem; flex: 1 1 16rem; min-width: 0; max-width: 28rem; }
+.client-directory-search { display: flex; align-items: center; gap: .4rem; flex: 3 1 20rem; min-width: 0; max-width: 32rem; }
 .client-directory-search input { flex: 1 1 auto; width: 100%; min-width: 0; }
 .client-directory-status { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 .client-directory-workspace button { min-height: 44px; }
