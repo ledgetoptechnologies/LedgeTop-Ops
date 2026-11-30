@@ -484,7 +484,9 @@ function startFixtureServer() {
           if(runtime.gcpRejectIncludeOnce&&request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){runtime.gcpRejectIncludeOnce=false;response.writeHead(400,{'Content-Type':'application/json'});response.end(JSON.stringify({code:'invalid_gcp_point',error:'synthetic_include_rejected'}));return;}
           if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
           trace?.('upstream-admitted');
-          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})});
+          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})}).catch(()=>null);
+          // Teardown can close the backend under a request still in flight; answer it instead of leaking an unhandled rejection.
+          if(!upstream){if(!response.headersSent)response.writeHead(502);response.end();return;}
           const bytes=Buffer.from(await upstream.arrayBuffer());
           const captured={path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()};
           runtime.gcpReplies.push(captured);
