@@ -38,7 +38,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url.endsWith('/finalize')){datasetStatus='finalizing';return{operation:{id:'assemble',status:'queued'}};}
  if(url.startsWith('/api/v1/operations/')&&window.fixture.nextOperation){const operation=window.fixture.nextOperation;window.fixture.nextOperation=null;return{operation};}
  if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
- if(url==='/api/v1/datasets/dataset/gcp-sets')return{sets:window.fixture.gcpSets||[]};
+ if(url==='/api/v1/datasets/dataset/gcp-sets')return window.fixture.gcpSetsMissing?{}:{sets:window.fixture.gcpSets||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50'){if(window.fixture.failDiscovery)throw new Error('Discovery failed');return{sources:window.fixture.gcpSources||[],nextCursor:window.fixture.gcpSourcesNext?'page-2':null};}
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50&cursor=page-2')return{sources:window.fixture.gcpSourcesNext,nextCursor:null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
@@ -126,6 +126,14 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       const submitSaved=async()=>{await until(()=>client.eval("!!document.querySelector('[data-source=existing]')&&"+ready));await client.eval("document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}fixture.submit()");};
       await delay(80);await client.eval(mountSaved+"fixture.gcpSources=[{fileId:'x',name:'log.csv',format:null,importable:false}];fixture.gcpSourcesNext=[{fileId:'csv',name:'deep/points.csv',format:'emlid-all-columns-v1',importable:true}]");await submitSaved();await drafted();
       await delay(80);await client.eval(mountSaved+"fixture.gcpSources=[];fixture.gcpSourcesNext=null;fixture.gcpSets=[{id:'set'}]");await submitSaved();await drafted();
+      // A survey that is present but invalid still opens the GCP step, where its error is shown.
+      await delay(80);await client.eval(mountSaved+"fixture.gcpSets=[];fixture.gcpSourcesNext=null;fixture.gcpSources=[{fileId:'csv',name:'points.csv',format:'emlid-all-columns-v1',importable:false,errorCode:'invalid_gcp_input'}]");await submitSaved();await drafted();
+      // A CSV that could not be read, or a malformed reply, is uncertain: nothing is submitted.
+      for(const setup of ["fixture.gcpSets=[];fixture.gcpSources=[{fileId:'csv',name:'points.csv',format:null,importable:false,errorCode:'gcp_source_unavailable'}]","fixture.gcpSetsMissing=true"]){
+        await delay(80);await client.eval(mountSaved+setup);await submitSaved();
+        await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('could not be checked')"));
+        assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions'||x.url==='/api/v1/tasks')"),false);}
+      await client.eval("fixture.gcpSets=[];fixture.gcpSetsMissing=false;fixture.gcpSources=[]");
       // A failed discovery read is not 'no GCPs': nothing is submitted.
       await delay(80);await client.eval(mountSaved+"fixture.gcpSets=[];fixture.failDiscovery=true");await submitSaved();
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Discovery failed')"));

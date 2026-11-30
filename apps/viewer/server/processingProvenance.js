@@ -10,10 +10,12 @@ function safe(value,key=''){
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([name,item])=>[name,safe(item,name)]));
   return value;
 }
-function inputInventory(datasetFiles=[],gcpSnapshot=null){
+function inputInventory(datasetFiles=[],gcpSnapshot=null,{gcpSkipped=false}={}){
   const sourceFiles=datasetFiles.map(file=>({relativePath:file.relativePath,byteSize:file.byteSize,sha256:file.sha256,processingRole:file.processingRole||'auto'}));
   const photo=/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i;
   let selected=sourceFiles.filter(file=>!['gcp_source','administrative'].includes(file.processingRole)&&(file.processingRole!=='auto'||photo.test(file.relativePath)));
+  // A skipped GCP step sends no GCP list, not even a manual one from the source.
+  if(gcpSkipped)selected=selected.filter(file=>path.posix.basename(file.relativePath).toLowerCase()!=='gcp_list.txt');
   if(gcpSnapshot){selected=selected.filter(file=>path.posix.basename(file.relativePath).toLowerCase()!=='gcp_list.txt');selected.push({relativePath:'gcp_list.txt',byteSize:Buffer.byteLength(gcpSnapshot.content),sha256:gcpSnapshot.sha256});}
   const inputFiles=[...selected.filter(file=>photo.test(file.relativePath)),...selected.filter(file=>!photo.test(file.relativePath))].map(({relativePath,byteSize,sha256})=>({relativePath,byteSize,sha256}));
   return{sourceFiles,sourceFilesSha256:sha(sourceFiles),inputFiles,inputManifestSha256:crypto.createHash('sha256').update(JSON.stringify(inputFiles)).digest('hex')};
@@ -23,7 +25,7 @@ function acknowledgementEndpoint(provider){
   if(marker?.version!==1||marker.transport!=='https'||marker.pathTemplate!=='/task/{taskId}/viewer-acceptance')return null;
   try{const url=new URL(provider.endpoint);return url.protocol==='https:'&&!url.username&&!url.password&&url.pathname==='/'&&!url.search&&!url.hash&&url.origin===provider.endpoint?provider.endpoint:null;}catch{return null;}
 }
-function submissionProvenance(attempt,provider,createdAt,{dataset,gcpSnapshot}={}){
+function submissionProvenance(attempt,provider,createdAt,{dataset,gcpSnapshot,gcpSkipped=false}={}){
   const caps=provider.capabilities||{},schema=Array.isArray(caps.options)?caps.options.map(option=>Object.fromEntries(['name','type','domain','help','value','rawDefault'].filter(key=>Object.hasOwn(option,key)).map(key=>[key,key==='value'||key==='rawDefault'?safe(option[key],option.name):safe(option[key])]))):[];
   const capabilities=Object.fromEntries(['apiVersion','engine','engineVersion','providerType','detectionMethod','maxImages','maxParallelTasks','viewerAcceptanceAck'].filter(key=>Object.hasOwn(caps,key)).map(key=>[key,safe(caps[key])]));
   const defaults=Object.fromEntries(schema.filter(option=>typeof option.name==='string'&&Object.hasOwn(option,'value')&&option.value!==null).map(option=>[option.name,option.value]));
@@ -34,7 +36,7 @@ function submissionProvenance(attempt,provider,createdAt,{dataset,gcpSnapshot}={
     capabilities,schema,schemaSha256:sha(schema),submittedOptions,submittedOptionsSha256:sha(attempt.options||{}),
     resolvedOptionsFromAdvertisedDefaults:{...defaults,...submittedOptions},
     defaultsAuthority:provider.type==='clusterodm'?'cluster-reference-worker-advertisement':'provider-advertisement',
-    producingEngineVerified:false,...(Array.isArray(dataset?.files)?inputInventory(dataset.files,gcpSnapshot):{})};
+    producingEngineVerified:false,...(gcpSkipped?{gcpSkipped:true}:{}),...(Array.isArray(dataset?.files)?inputInventory(dataset.files,gcpSnapshot,{gcpSkipped}):{})};
   return{...snapshot,snapshotSha256:sha(snapshot)};
 }
 function providerResultEvidence(attempt,status,observedAt){

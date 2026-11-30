@@ -2559,16 +2559,17 @@ async function startGcpTask(id,skip){
   const task=state.tasks.find(item=>item.id===id);if(!task||!gcpDraft(task))return;
   const say=text=>{const note=content.querySelector('[data-gcp-start-status]');if(note)note.textContent=text;};
   const check=async()=>{const fresh=await readGcpStartState({api,taskId:task.id,datasetId:task.datasetId}),blocked=gcpStartBlock(fresh,skip);if(blocked)throw new Error(blocked);return fresh;};
-  let fresh;try{fresh=await check();}catch(error){return say(error.message);}
-  say(skip&&fresh.manualList?'The source has its own gcp_list.txt; the node will use it.':'');
-  reprocessTask(id,gcpStarts.get(id)||{},check);
+  try{await check();}catch(error){return say(error.message);}
+  say('');
+  // The server enforces the same rule for gcpStep and records a Skip, so the node gets no GCP list at all.
+  reprocessTask(id,gcpStarts.get(id)||{},check,skip?'skip':'start');
 }
-function reprocessTask(id,start=null,beforeSubmit){
+function reprocessTask(id,start=null,beforeSubmit,gcpStep){
   const task=state.tasks.find(item=>item.id===id),attempt=start||task?.latestAttempt;if(!task||task.status==='archived'||!can('viewer.processing.write')||!start&&(!attempt?.providerId||!REPROCESSABLE_STATUSES.has(attempt.status)))return;
   const title=start?'Start processing':'Reprocess',dialog=document.createElement('dialog');dialog.className='workspace-modal new-task-modal';dialog.setAttribute('aria-label',start?'Start processing':'Reprocess task');
   const content=document.createElement('div');content.innerHTML=`<div class="modal-heading"><div><p class="eyebrow"></p><h2>${title}</h2></div><button type="button" class="icon-button modal-close" aria-label="Close">×</button></div>`;content.querySelector('.eyebrow').textContent=task.displayName;
   dialog.append(content);document.body.append(dialog);
-  const handle=mountTaskReprocess({container:content,task,attempt,submitLabel:title,beforeSubmit,providers:state.providers,presets:state.presets,api,onCancel:()=>dialog.close(),onComplete:async()=>{dialog.close();gcpStarts.delete(task.id);toast(start?'Processing task submitted':'Reprocessing queued');await load();}});
+  const handle=mountTaskReprocess({container:content,task,attempt,submitLabel:title,beforeSubmit,extraBody:gcpStep?{gcpStep}:{},providers:state.providers,presets:state.presets,api,onCancel:()=>dialog.close(),onComplete:async()=>{dialog.close();gcpStarts.delete(task.id);toast(start?'Processing task submitted':'Reprocessing queued');await load();}});
   content.querySelector('.modal-close').onclick=()=>{if(!handle.busy)dialog.close();};dialog.addEventListener('cancel',event=>{if(handle.busy)event.preventDefault();});dialog.addEventListener('close',()=>{handle.dispose();dialog.remove();},{once:true});dialog.showModal();
 }
 function duplicateTask(id){

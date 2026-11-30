@@ -91,3 +91,41 @@ test('delayed manual-only submission still uploads its original input after subs
   assert.equal(uploads[1][0].absolutePath,manual);
   assert.equal(fs.readFileSync(manual,'utf8'),MANUAL);
 });
+
+// New task GCP step: the first start of a draft task carries gcpStep, enforced where the run is frozen.
+function extraSet(c,draft,role='control'){
+  const source=`point_id,label,latitude,longitude,elevation_m\nB-${role},B,44.5,-88.1,251\n`;
+  return c.gcp.importSet({datasetId:draft.id,displayName:`Second ${role}`,sourceFormat:'generic-csv-v1',sourceSha256:crypto.createHash('sha256').update(source).digest('hex'),sourceContent:source,
+    crs:'EPSG:4326',elevationUnits:'m',points:[{externalId:`B-${role}`,label:'B',latitude:44.5,longitude:-88.1,elevationM:251,description:null,role}]}).points[0];
+}
+test('Skip GCPs on a first start truly omits a manual GCP_LIST.TXT and records the decision',async t=>{
+  const c=fixture(t),{task,provider,manual}=flight(c);
+  const attempt=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'});
+  const submission=c.processing.getAttemptProvenance(attempt.id).submission;
+  assert.equal(submission.gcpSkipped,true);
+  assert.deepEqual(submission.inputFiles.map(file=>file.relativePath),['photo.jpg']);
+  const uploads=await submit(c);
+  assert.deepEqual(uploads.flat().map(file=>file.relativePath),['photo.jpg'],'the node gets no GCP list at all');
+  assert.equal(fs.readFileSync(manual,'utf8'),MANUAL,'the original stays untouched');
+});
+test('Skip GCPs is refused once the task has marks',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'control');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'}),error=>error.code==='gcp_skip_has_marks');
+  assert.equal(c.processing.claimJob('worker-gcp'),null);
+});
+test('Start on a first start needs every included point of every set marked and an included control',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'control');
+  const other=extraSet(c,draft);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_points_untagged','set B is frozen too');
+  c.gcp.setPointInclusion({datasetId:draft.id,setId:other.setId,pointId:other.id,included:false});
+  const attempt=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'});
+  assert.match(c.processing.getAttemptGcpSnapshot(attempt.id).content,/photo\.jpg A/);
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(attempt.id);c.database.prepare("UPDATE processing_tasks SET status='failed' WHERE id=?").run(task.id);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_step_not_first_start');
+  assert.ok(c.processing.createAttempt({taskId:task.id,providerId:provider.id}).id,'Reprocess without gcpStep is unchanged');
+});
+test('Start refuses a checkpoint-only selection; ordinary Reprocess without gcpStep is unchanged',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'checkpoint');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_no_control');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_manual_input_conflict','the existing manual-list rule still applies without gcpStep');
+});

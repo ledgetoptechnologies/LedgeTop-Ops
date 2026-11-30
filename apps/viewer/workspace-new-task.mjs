@@ -107,8 +107,13 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       host.querySelectorAll('[data-open]').forEach(button=>button.onclick=()=>{if(usable())void browse(page.entries[Number(button.dataset.open)].relativePath);});host.querySelectorAll('[data-pick]').forEach(input=>input.onchange=()=>{const path=page.entries[Number(input.dataset.pick)].relativePath;if(!usable()){input.checked=selectedPaths.has(path);return;}if(input.checked)selectedPaths.add(path);else selectedPaths.delete(path);update();});
     }catch(error){if(!signal.aborted&&source==='server'&&generation===browseGeneration)host.textContent=error.message;}}
   // A failed read stops the submission (it is not 'no GCPs'); the error is shown and the box can still be ticked.
-  async function savedSourceHasGcp(id){const base=`/api/v1/datasets/${encodeURIComponent(id)}`;if((await api(`${base}/gcp-sets`,{signal})).sets?.length)return true;
-    for(let cursor=null;;){const page=await api(`${base}/gcp-sources?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`,{signal});if(page.sources?.some(item=>item.importable||item.errorCode==='gcp_units_required'))return true;if(!page.nextCursor)return false;cursor=page.nextCursor;}}
+  // A file that could not be read is uncertain, not 'no survey': the submission stops and says so.
+  async function savedSourceHasGcp(id){const base=`/api/v1/datasets/${encodeURIComponent(id)}`,unsure=()=>{throw new Error('Survey files in this source could not be checked. Tick Ground control points, or try again.');};
+    const {sets}=await api(`${base}/gcp-sets`,{signal});if(!Array.isArray(sets))unsure();if(sets.length)return true;let uncertain=false;
+    for(let cursor=null;;){const page=await api(`${base}/gcp-sources?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`,{signal});if(!Array.isArray(page?.sources))unsure();
+      for(const item of page.sources){if(item.importable||item.format||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return true;if(['gcp_source_unavailable','gcp_source_changed'].includes(item.errorCode))uncertain=true;}
+      if(!page.nextCursor)break;cursor=page.nextCursor;}
+    if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}
   form.querySelector('[data-files]').onchange=event=>selectFiles(event.target.files);form.querySelector('[data-folder]').onchange=event=>selectFiles(event.target.files);node.onchange=()=>{providerNote();refreshOptionsOnOpen();};
