@@ -40,7 +40,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50')return{sources:window.fixture.gcpSources||[],nextCursor:null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
- if(url==='/api/v1/datasets/dataset')return{dataset:{id:'dataset',projectId:'project',status:datasetStatus}};
+ if(url==='/api/v1/datasets/dataset')return{dataset:{id:'dataset',projectId:'project',status:datasetStatus,metadata:window.fixture.datasetMetadata||{}}};
  if(url==='/api/v1/task-submissions'){submitCount++;if(mode==='pc'&&submitCount===1)throw new Error('Temporary submission failure');return{task:{id:'task'}};}
  throw new Error('Unexpected '+url);
 };
@@ -99,23 +99,37 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await delay(80);
       await client.eval("fixture.mount('server');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval('!!fixture.done()'));const calls=await client.eval('fixture.calls');assert.deepEqual(calls.find(x=>x.url.endsWith('/copy')).body.paths,['raw/flight']);assert.ok(calls.findIndex(x=>x.url.startsWith('/api/v1/operations/'))<calls.findIndex(x=>x.url==='/api/v1/task-submissions'));assert.equal(calls.filter(x=>x.chunk).length,0);
     });
-    await t.test('an Emlid CSV found in any source saves a draft task for the GCP step instead of starting processing',async()=>{
-      const emlid=[{fileId:'csv',name:'raw/flight/survey/nested/points.csv',format:'emlid-all-columns-v1',importable:true}];
+    await t.test('a survey CSV in any source saves a draft task for the GCP step instead of starting processing',async()=>{
       const drafted=async()=>{await until(()=>client.eval('!!fixture.done()'));const calls=await client.eval('fixture.calls'),done=await client.eval('fixture.done()');
         assert.equal(calls.some(x=>x.url==='/api/v1/task-submissions'),false,'processing must not start before the GCP step');
         const draft=calls.find(x=>x.url==='/api/v1/tasks');assert.equal(draft.method,'POST');assert.deepEqual(Object.keys(draft.body).sort(),['datasetId','displayName','projectId','submissionId']);assert.equal(draft.headers['Idempotency-Key'],draft.body.submissionId);
+        assert.ok(calls.findLastIndex(x=>x.url==='/api/v1/datasets/dataset')<calls.indexOf(draft),'the draft waits for the finished source');
         assert.equal(done.task.id,'draft-task');assert.equal(done.gcpStart.providerId,'node');assert.ok(done.gcpStart.options);return calls;};
-      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpSources="+JSON.stringify(emlid)+";document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&document.querySelector('[name=providerId]').value==='node'"));
-      await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");const calls=await drafted();
-      assert.ok(calls.findIndex(x=>x.url.startsWith('/api/v1/operations/'))<calls.findIndex(x=>x.url.includes('/gcp-sources')),'detection reads the finished source');
-      await delay(80);await client.eval("fixture.mount('existing',{canGcp:true,datasets:[{id:'dataset',projectId:'project',status:'finalized',displayName:'Saved'}]});fixture.gcpSources="+JSON.stringify([{...emlid[0],importable:false,errorCode:'gcp_units_required'}]));
-      await until(()=>client.eval("!!document.querySelector('[data-source=existing]')&&document.querySelector('[name=providerId]').value==='node'"));await client.eval("document.querySelector('[data-source=existing]').click();const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));fixture.submit()");await drafted();
-      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpSources=[];document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&document.querySelector('[name=providerId]').value==='node'"));
+      const ready="document.querySelector('[name=providerId]').value==='node'";
+      // Server copy: the copy is still running at submit; its CSV count comes back on the dataset.
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.datasetMetadata={gcpSourceCount:1};document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
+      await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");let calls=await drafted();
+      assert.ok(calls.some(x=>x.url.startsWith('/api/v1/operations/')),'waits on the copy operation');assert.equal(calls.some(x=>x.url.includes('/gcp-sources')),false);
+      // Local folder with a nested CSV.
+      await delay(80);await client.eval("fixture.mount('pc',{canGcp:true});fixture.datasetMetadata={}");await until(()=>client.eval(ready));
+      await client.eval("{const dt=new DataTransfer();dt.items.add(new File(['abcdef'],'photo.jpg',{type:'image/jpeg'}));dt.items.add(new File(['Name\\n'],'points.csv',{type:'text/csv'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}");
+      assert.match(await client.eval("document.querySelector('[data-selection]').textContent"),/1 photo and 1 CSV selected/);
+      await client.eval('fixture.submit()');calls=await drafted();
+      assert.deepEqual(calls.find(x=>x.url.endsWith('/uploads')).body.files.map(file=>file.processingRole).sort(),['gcp_source','image']);
+      // Saved source: read exactly through GCP discovery.
+      await delay(80);await client.eval("fixture.mount('existing',{canGcp:true,datasets:[{id:'dataset',projectId:'project',status:'finalized',displayName:'Saved'}]});fixture.gcpSources=[{fileId:'csv',name:'flight/survey/nested/points.csv',format:'emlid-all-columns-v1',importable:false,errorCode:'gcp_units_required'}]");
+      await until(()=>client.eval("!!document.querySelector('[data-source=existing]')&&"+ready));await client.eval("document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}fixture.submit()");await drafted();
+      // The GCP box asks for the step without a CSV.
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.datasetMetadata={};document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
       await client.eval("document.querySelector('[data-pick]').click();document.querySelector('[name=gcp]').click();fixture.submit()");await drafted();
-      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpSources=[{fileId:'x',name:'raw/flight/log.csv',format:null,importable:false}];document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&document.querySelector('[name=providerId]').value==='node'"));
+      // No CSV and no box, or a saved source whose CSVs are not surveys: processing starts as before.
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
       await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval('!!fixture.done()'));
-      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/task-submissions').length"),1,'no survey and no GCP box: processing starts as before');
-      assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/tasks')"),false);
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/task-submissions').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/tasks')"),false);
+      await delay(80);await client.eval("fixture.mount('existing',{canGcp:true,datasets:[{id:'dataset',projectId:'project',status:'finalized',displayName:'Saved'}]});fixture.gcpSources=[{fileId:'x',name:'flight/log.csv',format:null,importable:false}]");
+      await until(()=>client.eval("!!document.querySelector('[data-source=existing]')&&"+ready));await client.eval("document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}fixture.submit()");await until(()=>client.eval('!!fixture.done()'));
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/task-submissions').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/tasks')"),false);
+      await client.eval('fixture.datasetMetadata={};fixture.gcpSources=[]');
     });
     await t.test('node option changes found at submit require review instead of silent submission',async()=>{
       await delay(80);await client.eval("fixture.mount('server');fixture.changeCapabilities=true;document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]') && !!document.querySelector('[aria-label=\"crop\"]')"));
