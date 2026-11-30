@@ -11,7 +11,7 @@ import { PRODUCTION_AUTO_CF_DISPATCH_PERMIT } from "./production-auto-cloudflare
 import { ledgerBytes, validateAssetLedger } from "./production-auto-assets.mjs";
 import { createAssetVerifierSource, registeredHoldCode } from "./production-auto-verify.mjs";
 import { carryProductionAutoFailureMarks as carry, markProductionAutoProviderFailure,
-  productionAutoProviderEndpoint } from "./production-auto-startup-diagnostics.mjs";
+  productionAutoOriginalFailureDetails, productionAutoProviderEndpoint } from "./production-auto-startup-diagnostics.mjs";
 import { isOwnedInactiveAdmission, ownedInactiveProviderParentAllowed } from './production-auto-owned-inactive-admission.mjs';
 import { OWNED_INACTIVE_CLIENT_POLICY } from './production-auto-owned-inactive-policy.mjs';
 import { isOwnedInactiveV5Allowance, ownedInactiveV5ProviderParentAllowed } from './production-auto-owned-inactive-v5.mjs';
@@ -38,6 +38,10 @@ const CANDIDATE_VISIBILITY_BACKOFF_MS = Object.freeze([250, 500, 1000, 2000, 300
 const CANDIDATE_VISIBILITY_MAX_MS = 15_000;
 const VERIFIER_READINESS_ATTEMPTS = 8, VERIFIER_READINESS_MAX_MS = 15_000;
 const VERIFIER_READINESS_BACKOFF_MS = Object.freeze([250, 500, 1000, 2000, 3000, 3000, 3000]);
+// Metadata GETs change nothing and are never journaled, so a provider 5xx, network error or timeout on one is
+// retried a few times inside the run. Writes and every other refusal stay single-shot and held.
+const READ_RETRY_BACKOFF_MS = Object.freeze([1000, 3000, 9000]);
+const transientRead = error => /^GET:[a-z_]+:(?:5[0-9]{2}|none)(?::timeout)?$/u.test(productionAutoOriginalFailureDetails(error).provider ?? '');
 const MAX_RESPONSE = 32 * 1024 * 1024, MAX_MODULE = 32 * 1024 * 1024;
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 /** The generic refusal. It may keep the fixed marks of the error it replaces and the request it was refused on
@@ -293,7 +297,12 @@ export class ProductionCloudflareProvider {
   }
   async get(suffix) {
     need(/^\/workers\/(?:scripts\/(?:ledgetop-ops|ledgetop-clients|ledgetop-ops-sync)(?:\/(?:settings|schedules|subdomain|versions(?:\/[a-f0-9-]+)?|deployments(?:\/[a-f0-9-]+)?))?(?:\?per_page=1)?|workers\/(?:ledgetop-ops|ledgetop-clients|ledgetop-ops-sync)\/versions\/[a-f0-9-]+\?include=modules(?:,sourcemaps)?|subdomain)$/u.test(suffix));
-    return (await this.#request(suffix)).result;
+    for (let attempt = 0; ; attempt++) {
+      try { return (await this.#request(suffix)).result; } catch (error) {
+        if (attempt >= READ_RETRY_BACKOFF_MS.length || !transientRead(error)) throw error;
+        await this.#verifierPause(READ_RETRY_BACKOFF_MS[attempt]);
+      }
+    }
   }
   async getCandidateVersion(workerName, candidateVersionId, { signal } = {}) {
     prod(workerName); version(candidateVersionId);
