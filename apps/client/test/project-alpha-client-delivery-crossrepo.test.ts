@@ -10,7 +10,7 @@ import authenticatedGrantMigration from "../migrations/0137_authenticated_delive
 import eligibilityMigration from "../migrations/0145_portal_identity_eligibility.sql?raw";
 import deliveryIntentMigration from "../migrations/0147_project_alpha_delivery_intents.sql?raw";
 import sourceOwnershipMigration from "../migrations/0158_portal_source_ownership.sql?raw";
-import { splitD1MigrationStatements } from "./helpers/d1-migrations";
+import { applyFileGrantScope, splitD1MigrationStatements } from "./helpers/d1-migrations";
 import portalFixture from "../../../packages/shared/fixtures/project-alpha-portal-v2.json";
 import { createClientPortalRouter } from "../src/worker/client-portal/routes";
 import { resolveCloudflareClientPrincipal } from "../src/worker/client-portal/access-identity";
@@ -111,6 +111,7 @@ describe("Project Alpha to authenticated Client delivery cross-repository contra
     await migrate(db, eligibilityMigration);
     await migrate(db, deliveryIntentMigration);
     await db.batch(splitD1MigrationStatements(sourceOwnershipMigration).map(sql => db.prepare(sql)));
+    await applyFileGrantScope(db);
     await db.prepare(`CREATE TABLE portal_primary_staff_bindings(
       binding_id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,r2_prefix TEXT NOT NULL,state TEXT NOT NULL
     )`).run();

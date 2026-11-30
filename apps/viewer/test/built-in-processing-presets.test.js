@@ -14,35 +14,25 @@ const { ProcessingRepository } = require('../server/processingRepository');
 const { createProcessingApi } = require('../server/processingApi');
 const { NodeOdmProvider } = require('../server/nodeOdmProvider');
 
-// User-provided exports, independent of the server seed. Convert numeric text
-// exactly once, without expanding any omitted setting into a guessed default.
-const requested = [
-  ['quick-preview', 'Quick Preview', [['pc-quality', 'low']]],
-  ['large-3d', 'Large 3D', [
-    ['auto-boundary', true], ['crop', '1'], ['feature-quality', 'medium'],
-    ['matcher-neighbors', '12'], ['use-hybrid-bundle-adjustment', true], ['use-exif', true],
-    ['pc-sample', '.05'], ['mesh-size', '400000'], ['texturing-keep-unseen-faces', true],
-    ['orthophoto-resolution', '2'], ['orthophoto-cutline', true], ['use-3dmesh', true],
-    ['max-concurrency', '16'], ['split', '400'], ['split-overlap', '150'],
-  ]],
-  ['high-res-2d-with-3d', 'High-Res 2D WITH 3D', [
-    ['auto-boundary', true], ['crop', '1'], ['use-hybrid-bundle-adjustment', true], ['use-exif', true],
-    ['pc-filter', '2'], ['pc-classify', true], ['dsm', true], ['dtm', true],
-    ['dem-resolution', '1'], ['orthophoto-resolution', '1'], ['orthophoto-cutline', true],
-    ['rerun-from', 'dataset'],
-  ]],
-  ['high-res-3d', 'High-Res 3D', [
-    ['auto-boundary', true], ['crop', '1'], ['feature-quality', 'ultra'], ['min-num-features', '40000'],
-    ['matcher-neighbors', '16'], ['use-exif', true], ['pc-filter', '2'], ['pc-classify', true],
-    ['mesh-octree-depth', '12'], ['mesh-size', '600000'], ['texturing-keep-unseen-faces', true],
-    ['dsm', true], ['dtm', true], ['dem-resolution', '1'], ['orthophoto-resolution', '1'],
-    // User approved the engine default for the unsupported depthmap flag.
-    ['orthophoto-cutline', true], ['use-3dmesh', true],
-  ]],
+// Beau's presets: his High-Res 2D and High-Res 3D exports, independent of the server seed.
+const highRes2d = { 'auto-boundary': true, crop: 1, 'use-hybrid-bundle-adjustment': true, 'use-exif': true,
+  'pc-filter': 2, 'pc-classify': true, dsm: true, dtm: true, 'dem-resolution': 1, 'orthophoto-resolution': 1, 'orthophoto-cutline': true };
+const highRes3d = { 'auto-boundary': true, crop: 1, 'feature-quality': 'ultra', 'min-num-features': 40000,
+  'matcher-neighbors': 16, 'use-exif': true, 'pc-filter': 2, 'pc-classify': true, 'mesh-octree-depth': 12, 'mesh-size': 600000,
+  'texturing-keep-unseen-faces': true, dsm: true, dtm: true, 'dem-resolution': 1, 'orthophoto-resolution': 1,
+  'orthophoto-cutline': true, 'use-3dmesh': true, '3d-tiles': true };
+const yours = [
+  ['high-res-2d-with-3d', 'High-res 2D + 3D', { ...highRes2d, 'use-3dmesh': true, '3d-tiles': true }],
+  ['high-res-2d-only', 'High-res 2D only', { ...highRes2d, 'skip-3dmodel': true, '3d-tiles': false }],
+  ['high-res-3d', 'High-res 3D', highRes3d],
+  ['large-3d', 'High-res large 3D', { ...highRes3d, split: 400, 'split-overlap': 150 }],
 ];
+const nodeOdx = ['standard', 'high-quality', 'quick-preview', 'orthophoto', 'model-3d', 'custom'];
+const requested = yours.map(([id, name, options]) => [id, name, Object.entries(options)]);
 const expectedOptions = entries => Object.fromEntries(entries.map(([name, value]) =>
   [name, typeof value === 'string' && /^\d*\.?\d+$/.test(value) ? Number(value) : value]));
 const requiredOutputs = { 'pc-ept': true, gltf: true, '3d-tiles': true };
+const noViewer3d = { 'pc-ept': true, gltf: false, '3d-tiles': false };
 const floatOptions = new Set(['crop', 'pc-sample', 'pc-filter', 'dem-resolution', 'orthophoto-resolution']);
 
 async function harness(t) {
@@ -60,7 +50,7 @@ async function harness(t) {
   processing.finalizeDataset(dataset.id, [{ relativePath: 'photo.jpg', byteSize: 0, sha256: empty }], empty);
   const provider = processing.upsertProvider({ type: 'nodeodm', displayName: 'ODM', endpoint: 'http://127.0.0.1:3000', enabled: true });
   const values = Object.assign({}, ...requested.map(([, , entries]) => expectedOptions(entries)), requiredOutputs,
-    { 'fast-orthophoto': false, 'skip-3dmodel': false });
+    { 'fast-orthophoto': false, 'skip-3dmodel': false, 'pc-quality': 'low' });
   const capabilities = { options: Object.entries(values).map(([name, value]) => ({ name,
     type: typeof value === 'boolean' ? 'bool' : typeof value === 'number' ? floatOptions.has(name) ? 'float' : 'int' : 'enum',
     ...(typeof value === 'string' ? { domain: name === 'feature-quality' ? ['low', 'medium', 'high', 'ultra'] : name === 'pc-quality' ? ['low', 'medium', 'high'] : ['dataset'] } : {}),
@@ -80,23 +70,60 @@ async function harness(t) {
   return { processing, provider, capabilities, database, project, dataset, submit };
 }
 
-test('new built-ins seed existing databases idempotently without altering custom presets', async t => {
+test('a new database lists NodeODX built-ins as read-only and your four presets as editable', async t => {
   const { processing, database } = await harness(t);
-  const custom = processing.createPreset({ displayName: 'Saved settings', options: { dsm: false } });
-  const count = processing.listPresets().length;
-  database.prepare("DELETE FROM processing_presets WHERE id IN ('large-3d','high-res-2d-with-3d','high-res-3d')").run();
-  new ProcessingRepository(database);
-  new ProcessingRepository(database);
-  assert.equal(processing.listPresets().length, count);
-  assert.deepEqual(processing.getPreset(custom.id), custom);
-  for (const [id, displayName, entries] of requested) {
+  const presets = processing.listPresets();
+  assert.deepEqual(presets.filter(preset => preset.builtIn).map(preset => preset.id).sort(), [...nodeOdx].sort());
+  assert.deepEqual(presets.slice(0, 4).map(preset => preset.displayName),
+    ['High-res 2D + 3D', 'High-res 2D only', 'High-res 3D', 'High-res large 3D'], 'yours come first');
+  for (const [id, displayName, options] of yours) {
     const preset = processing.getPreset(id);
     assert.equal(preset.displayName, displayName);
-    assert.equal(preset.builtIn, true);
+    assert.equal(preset.builtIn, false);
     assert.equal(preset.enabled, true);
-    assert.deepEqual(preset.options, expectedOptions(entries));
+    assert.deepEqual(preset.options, options);
   }
-  assert.deepEqual(processing.getPreset('quick-preview').options, { 'pc-quality': 'low' });
+  const names = presets.map(preset => preset.displayName.toLowerCase());
+  assert.equal(new Set(names).size, names.length, 'no two presets share a name');
+  assert.ok(processing.updatePreset('high-res-3d', { displayName: 'High-res 3D', options: { ...highRes3d, 'mesh-size': 500000 } }));
+  assert.ok(processing.deletePreset('large-3d'));
+  new ProcessingRepository(database);
+  assert.equal(processing.getPreset('high-res-3d').options['mesh-size'], 500000, 'edits survive restart');
+  assert.equal(processing.getPreset('large-3d'), undefined, 'deletions survive restart');
+});
+
+test('older databases turn the read-only Beau presets into his presets in place and keep task references', async t => {
+  const { processing, provider, project, dataset, database } = await harness(t);
+  database.prepare("DELETE FROM processing_presets WHERE id='high-res-2d-only'").run();
+  for (const [id, name] of [['large-3d', 'Large 3D'], ['high-res-2d-with-3d', 'High-Res 2D WITH 3D'], ['high-res-3d', 'High-Res 3D']])
+    database.prepare('UPDATE processing_presets SET built_in=1,display_name=?,options_json=? WHERE id=?').run(name, '{"pc-quality":"low"}', id);
+  const clash = processing.createPreset({ displayName: 'High-res 2D only', options: { dsm: false } });
+  const task = processing.createTask({ projectId: project.id, datasetId: dataset.id, displayName: 'Old task' });
+  const attempt = processing.createAttempt({ taskId: task.id, providerId: provider.id, presetId: 'large-3d', options: { 'pc-quality': 'low' } });
+  new ProcessingRepository(database);
+  for (const [id, name, options] of yours) {
+    const preset = processing.getPreset(id);
+    assert.equal(preset.builtIn, false);
+    assert.equal(preset.displayName, id === 'high-res-2d-only' ? 'High-res 2D only 2' : name);
+    assert.deepEqual(preset.options, options);
+  }
+  assert.deepEqual(processing.getPreset(clash.id), clash);
+  assert.equal(processing.getAttempt(attempt.id).presetId, 'large-3d');
+  assert.deepEqual(processing.getAttempt(attempt.id).options, { 'pc-quality': 'low' });
+  const before = processing.listPresets();
+  new ProcessingRepository(database);
+  assert.deepEqual(processing.listPresets(), before, 'migration is idempotent');
+});
+
+test('preset names never collide with built-ins or each other', async t => {
+  const { processing } = await harness(t);
+  for (const name of ['standard', 'HIGH-RES 3D'])
+    assert.throws(() => processing.createPreset({ displayName: name, options: {} }), { code: 'preset_name_taken' });
+  assert.throws(() => processing.updatePreset('high-res-3d', { displayName: 'Quick preview' }), { code: 'preset_name_taken' });
+  assert.equal(processing.updatePreset('high-res-3d', { displayName: 'high-res 3d' }).displayName, 'high-res 3d', 'renaming in place is fine');
+  // Older databases may already hold duplicate names; those presets stay editable without a rename.
+  processing.database.prepare("UPDATE processing_presets SET display_name='Standard' WHERE id='large-3d'").run();
+  assert.equal(processing.updatePreset('large-3d', { enabled: false }).enabled, false);
 });
 
 test('legacy Quick Preview seed drops only fast-orthophoto and keeps disabled state and attempt snapshots', async t => {
@@ -125,9 +152,9 @@ test('each preset submits exact overrides and serializes typed NodeODM options w
     const response = await submit(id);
     assert.equal(response.status, 201, await response.clone().text());
     const { attempt } = await response.json();
-    const expected = { ...expectedOptions(entries), ...requiredOutputs };
+    const expected = { ...expectedOptions(entries), ...(id === 'high-res-2d-only' ? noViewer3d : requiredOutputs) };
     assert.deepEqual(attempt.options, expected);
-    assert.equal(Object.hasOwn(attempt.options, 'pc-quality'), id === 'quick-preview');
+    assert.equal(Object.hasOwn(attempt.options, 'pc-quality'), false);
     let received;
     const node = new NodeOdmProvider({ endpoint: 'http://node.test', fetchImpl: async (_url, init) => {
       received = JSON.parse(init.body.get('options'));
@@ -140,12 +167,28 @@ test('each preset submits exact overrides and serializes typed NodeODM options w
   assert.equal(overridden.status, 201);
   assert.equal((await overridden.json()).attempt.options['mesh-size'], 500000);
 
-  for (const option of ['fast-orthophoto', 'skip-3dmodel']) {
-    const response = await submit('quick-preview', { [option]: true });
-    assert.equal(response.status, 400);
-    assert.equal((await response.json()).code, 'viewer_3d_outputs_required');
-  }
   assert.equal(database.prepare('SELECT COUNT(*) n FROM processing_attempts').get().n, requested.length + 1);
+});
+
+test('turning 3D off turns 3D tiles off instead of rejecting the task', async t => {
+  const { submit } = await harness(t);
+  for (const options of [{ 'skip-3dmodel': true }, { 'skip-3dmodel': true, '3d-tiles': true }, { 'skip-3dmodel': true, '3d-tiles': false, gltf: false },
+    { 'fast-orthophoto': true }, { 'fast-orthophoto': true, '3d-tiles': true, 'pc-ept': true }]) {
+    for (const presetId of ['quick-preview', 'high-res-3d']) {
+      const response = await submit(presetId, options);
+      assert.equal(response.status, 201, `${presetId} ${JSON.stringify(options)}: ${await response.clone().text()}`);
+      const { attempt } = await response.json();
+      assert.deepEqual({ 'pc-ept': attempt.options['pc-ept'], gltf: attempt.options.gltf, '3d-tiles': attempt.options['3d-tiles'] }, noViewer3d);
+    }
+  }
+  const twoD = await submit('high-res-2d-only', { 'skip-3dmodel': false });
+  assert.equal(twoD.status, 201);
+  assert.equal((await twoD.json()).attempt.options['3d-tiles'], true, 'turning 3D back on restores 3D outputs');
+  const off = await submit('high-res-3d', { '3d-tiles': false });
+  assert.equal(off.status, 400, 'a 3D task still needs 3D tiles');
+  assert.equal((await off.json()).code, 'required_output_cannot_be_disabled');
+  const noEpt = await submit('high-res-2d-only', { 'pc-ept': false });
+  assert.equal(noEpt.status, 400, 'EPT stays on: NodeODM builds it for every task');
 });
 
 test('High-Res 3D uses node defaults for depthmap and pc-quality; explicit unsupported overrides still fail', async t => {
@@ -163,45 +206,4 @@ test('High-Res 3D uses node defaults for depthmap and pc-quality; explicit unsup
   const { attempt } = await supported.json();
   assert.equal(Object.hasOwn(attempt.options, 'depthmap-resolution'), false);
   assert.equal(Object.hasOwn(attempt.options, 'pc-quality'), false);
-});
-
-test('startup upgrades only the exact old High-Res 3D seed and preserves disabled state, custom copies and attempts', async t => {
-  const { processing, database, submit } = await harness(t);
-  const current = processing.getPreset('high-res-3d');
-  const legacy = { ...current.options, 'depthmap-resolution': 1280 };
-  const custom = processing.createPreset({ displayName: current.displayName, options: legacy });
-  const response = await submit('high-res-3d');
-  assert.equal(response.status, 201);
-  const { attempt } = await response.json();
-  // Existing history retains the old options exactly, even when its seed updates.
-  database.prepare('UPDATE processing_attempts SET options_json=? WHERE id=?').run(JSON.stringify(legacy), attempt.id);
-  database.prepare("UPDATE processing_presets SET options_json=?,enabled=0,updated_at='2000-01-01T00:00:00.000Z' WHERE id='high-res-3d'")
-    .run(JSON.stringify(Object.fromEntries(Object.entries(legacy).reverse())));
-  new ProcessingRepository(database);
-  const upgraded = processing.getPreset('high-res-3d');
-  assert.deepEqual(upgraded.options, current.options);
-  assert.equal(upgraded.enabled, false);
-  assert.deepEqual(processing.getPreset(custom.id), custom);
-  assert.deepEqual(processing.getAttempt(attempt.id).options, legacy);
-  new ProcessingRepository(database);
-  assert.deepEqual(processing.getPreset('high-res-3d'), upgraded, 'migration is idempotent');
-});
-
-test('startup leaves changed legacy seeds and custom records with the built-in identifier untouched', async t => {
-  const { processing, database } = await harness(t);
-  const current = processing.getPreset('high-res-3d');
-  const legacy = { ...current.options, 'depthmap-resolution': 1280 };
-  for (const change of [
-    { options: { ...legacy, 'mesh-size': 700000 } },
-    { options: { ...legacy, 'depthmap-resolution': '1280' } },
-    { options: { ...legacy, additional: true } },
-    { builtIn: false }, { name: 'Locally adjusted preset' }, { providerType: 'nodeodm' }, { fingerprint: 'custom-fingerprint' },
-  ]) {
-    database.prepare("UPDATE processing_presets SET options_json=?,built_in=?,display_name=?,provider_type=?,capability_fingerprint=? WHERE id='high-res-3d'")
-      .run(JSON.stringify(change.options || legacy), change.builtIn === false ? 0 : 1, change.name || current.displayName,
-        change.providerType || null, change.fingerprint || null);
-    const before = processing.getPreset('high-res-3d');
-    new ProcessingRepository(database);
-    assert.deepEqual(processing.getPreset('high-res-3d'), before);
-  }
 });

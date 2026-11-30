@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "purpose": "installed-schema-preservation-base",
   "status": "review-candidate-not-release-authority",
-  "observedAt": "2026-11-27T20:09:53.090Z",
+  "observedAt": "2026-11-29T05:23:41.000Z",
   "accountId": "846c924bf17bf4f3dd15c97a4c5d1d51",
   "provenance": "read-only production D1 metadata read (ledger names/ids and application-schema summary only)",
   "controls": {
@@ -975,12 +975,12 @@
     },
     "client": {
       "databaseId": "7f40a7b7-c3ec-470e-a626-e798867f71f8",
-      "ledgerCount": 164,
-      "highestInstalledName": "0243_viewer_direct_grant_model_report.sql",
-      "orderedLedgerSha256": "5dbcf86ded8599cfb6e5199b8673c42e21dd84681a1464fceed0518f63f68d7e",
+      "ledgerCount": 166,
+      "highestInstalledName": "0245_open_file_grants.sql",
+      "orderedLedgerSha256": "aa9d0d85b64326936b78b560b77fc9940e57c39e60c5b398076aac3b7568b68d",
       "schema": {
-        "objectCount": 1210,
-        "objectsSha256": "ebfa0d346537eb9452410ea0f02a3e4bb61a1dbcf3ac02cd5448ea0a933895ce"
+        "objectCount": 1214,
+        "objectsSha256": "bb1657da1603312b849046e726d13d256d0a8988a450ab58e4e36011e4cfad3c"
       },
       "orderedLedger": [
         {
@@ -1638,6 +1638,14 @@
         {
           "name": "0243_viewer_direct_grant_model_report.sql",
           "id": 164
+        },
+        {
+          "name": "0244_file_grant_scope.sql",
+          "id": 165
+        },
+        {
+          "name": "0245_open_file_grants.sql",
+          "id": 166
         }
       ]
     }

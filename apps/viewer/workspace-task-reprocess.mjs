@@ -1,5 +1,6 @@
 import {providerSubmissionState,selectSubmissionProvider} from './server/providerSelection.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
+import {presetOptionGroups} from './workspace-preset-request.mjs';
 
 // Reprocess: a new run of an existing task on the photos already on the server, with the node, preset and options
 // changed here. The task's published model stays published until a new run is published.
@@ -22,7 +23,7 @@ export function mountTaskReprocess({container,task,attempt={},providers=[],prese
   const say=message=>{if(!signal.aborted)status.textContent=message;};
   function sync(){
     const provider=currentProviders.find(item=>item.id===node.value),selected=preset.value;
-    preset.innerHTML='<option value="">Node defaults</option>'+currentPresets.filter(item=>compatiblePreset(item,provider)).map(item=>`<option value="${escape(item.id)}">${escape(item.displayName)}</option>`).join('');
+    preset.innerHTML='<option value="">Node defaults</option>'+presetOptionGroups(currentPresets.filter(item=>compatiblePreset(item,provider)),escape);
     preset.value=currentPresets.some(item=>item.id===selected&&compatiblePreset(item,provider))?selected:'';
     taskOptions.update({provider,presetOptions:currentPresets.find(item=>item.id===preset.value)?.options||{},preserveOverrides:!firstSync});firstSync=false;
   }

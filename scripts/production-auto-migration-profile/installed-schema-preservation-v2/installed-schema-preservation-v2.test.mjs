@@ -27,17 +27,17 @@ const names = (changes = {}) => ({ operations: installedNames('operations'), cli
 const check = (input = {}) => validateInstalledSchemaPreservationV2({ evidence: evidence(), sourceCommit: SOURCE_COMMIT,
   sourceNames: names(), now: NOW, ...input });
 
-test('the v2 base pins the ordered ledgers and schema digests of the 2026-11-27 read', () => {
+test('the v2 base pins the ordered ledgers and schema digests of the 2026-11-29 read', () => {
   assert.equal(BASE_SHA256, hash(Buffer.from(fs.readFileSync(new URL('./base.json', import.meta.url), 'utf8').replace(/\r\n/gu, '\n'))));
-  assert.equal(BASE.observedAt, '2026-11-27T20:09:53.090Z');
+  assert.equal(BASE.observedAt, '2026-11-29T05:23:41.000Z');
   assert.deepEqual({ ...PINS.operations }, { databaseId: '6ebf7514-d306-4615-ae56-ad869c874dbd', ledgerCount: 238,
     highestInstalledName: '0248_client_onboarding_invite_mail_outbox.sql',
     orderedLedgerSha256: 'bddff2b1eb5ad46da2ae449e4b07ce899e1082668a5e78a5716112d5f5489b91',
     objectCount: 2616, objectsSha256: '701c5294031095d53daf0a90608a46ee82eeb25877c729b6c564906ef6ccf56f' });
-  assert.deepEqual({ ...PINS.client }, { databaseId: '7f40a7b7-c3ec-470e-a626-e798867f71f8', ledgerCount: 164,
-    highestInstalledName: '0243_viewer_direct_grant_model_report.sql',
-    orderedLedgerSha256: '5dbcf86ded8599cfb6e5199b8673c42e21dd84681a1464fceed0518f63f68d7e',
-    objectCount: 1210, objectsSha256: 'ebfa0d346537eb9452410ea0f02a3e4bb61a1dbcf3ac02cd5448ea0a933895ce' });
+  assert.deepEqual({ ...PINS.client }, { databaseId: '7f40a7b7-c3ec-470e-a626-e798867f71f8', ledgerCount: 166,
+    highestInstalledName: '0245_open_file_grants.sql',
+    orderedLedgerSha256: 'aa9d0d85b64326936b78b560b77fc9940e57c39e60c5b398076aac3b7568b68d',
+    objectCount: 1214, objectsSha256: 'bb1657da1603312b849046e726d13d256d0a8988a450ab58e4e36011e4cfad3c' });
   for (const app of ['operations', 'client']) {
     const db = BASE.databases[app];
     assert.equal(hash(Buffer.from(JSON.stringify(db.orderedLedger))), PINS[app].orderedLedgerSha256);
@@ -66,7 +66,7 @@ test('v2 admits the exact base with no pending source migration', () => {
 test('v2 holds every pending source migration and names an out-of-order one separately', () => {
   assert.throws(() => check({ sourceNames: names({ operations: [...installedNames('operations'), '0249_next.sql'] }) }),
     { code: 'migration_required_pending' });
-  assert.throws(() => check({ sourceNames: names({ client: [...installedNames('client'), '0244_next.sql'] }) }),
+  assert.throws(() => check({ sourceNames: names({ client: [...installedNames('client'), '0246_next.sql'] }) }),
     { code: 'migration_required_pending' });
   for (const sourceNames of [names({ operations: [...installedNames('operations'), '0247_late.sql'] }),
     names({ client: [...installedNames('client'), '0243_a_late.sql'] }),

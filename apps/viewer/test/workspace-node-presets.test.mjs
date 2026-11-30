@@ -20,7 +20,7 @@ test('node detail exposes preset management, stale presets and no raw option lis
   ctx.state.presets=[{id:'old',providerType:'nodeodm',capabilityFingerprint:'old',displayName:'Old preset'},{id:'builtin',providerType:'nodeodm',capabilityFingerprint:'new',displayName:'Built in',builtIn:true}];
   const html=ctx.subject.providerDetail(provider);
   for(const action of ['view-preset','new-preset','import-preset','duplicate-preset','edit-preset','delete-preset'])assert.ok(html.includes(action));
-  assert.ok(html.includes('capabilities changed'));assert.ok(html.includes('Built in · read-only'));
+  assert.ok(html.includes('capabilities changed'));assert.ok(html.includes('Built-in (NodeODX)'));assert.ok(html.indexOf('Your presets')<html.indexOf('Built-in (NodeODX)'));
   assert.ok(!html.includes('raw-option-secret-label'));assert.ok(!html.includes('Detected processing options'));
   assert.equal((html.match(/data-action="edit-preset"/g)||[]).length,1);
 });

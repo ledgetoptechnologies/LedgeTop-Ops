@@ -30,17 +30,17 @@ const MAX_RELEASE_EVIDENCE_AGE_MS = 60_000;
 const MAX_SAME_RUN_BASELINE_AGE_MS = 45 * 60_000;
 /** The reviewed base. base.json must match these exactly (and its bytes are pinned below). */
 export const INSTALLED_SCHEMA_PRESERVATION_V2_BASE_PINS = Object.freeze({
-  observedAt: '2026-11-27T20:09:53.090Z',
+  observedAt: '2026-11-29T05:23:41.000Z',
   operations: Object.freeze({ databaseId: PRODUCTION_DATABASES.operations, ledgerCount: 238,
     highestInstalledName: '0248_client_onboarding_invite_mail_outbox.sql',
     orderedLedgerSha256: 'bddff2b1eb5ad46da2ae449e4b07ce899e1082668a5e78a5716112d5f5489b91',
     objectCount: 2616, objectsSha256: '701c5294031095d53daf0a90608a46ee82eeb25877c729b6c564906ef6ccf56f' }),
-  client: Object.freeze({ databaseId: PRODUCTION_DATABASES.client, ledgerCount: 164,
-    highestInstalledName: '0243_viewer_direct_grant_model_report.sql',
-    orderedLedgerSha256: '5dbcf86ded8599cfb6e5199b8673c42e21dd84681a1464fceed0518f63f68d7e',
-    objectCount: 1210, objectsSha256: 'ebfa0d346537eb9452410ea0f02a3e4bb61a1dbcf3ac02cd5448ea0a933895ce' }),
+  client: Object.freeze({ databaseId: PRODUCTION_DATABASES.client, ledgerCount: 166,
+    highestInstalledName: '0245_open_file_grants.sql',
+    orderedLedgerSha256: 'aa9d0d85b64326936b78b560b77fc9940e57c39e60c5b398076aac3b7568b68d',
+    objectCount: 1214, objectsSha256: 'bb1657da1603312b849046e726d13d256d0a8988a450ab58e4e36011e4cfad3c' }),
 });
-const PINNED_BASE_BYTES_SHA256 = 'e8e5b65e96909935739c280f66d88b3593337f7374988833a6b455e84b965ef4';
+const PINNED_BASE_BYTES_SHA256 = 'e174b12163f599773ecbe2ca984723911967692f54b2091d0b6c0ab4327b2a7f';
 const PRODUCTION_SESSIONS = new WeakSet(), TEST_SESSIONS = new WeakSet();
 const PRODUCTION_ADMISSIONS = new WeakSet(), TEST_ADMISSIONS = new WeakSet();
 const PRODUCTION_ADMISSION_BASELINES = new WeakMap();

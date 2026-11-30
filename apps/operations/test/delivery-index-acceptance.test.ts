@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
+import { applyFileGrantScope, splitD1MigrationStatements } from "../../client/test/helpers/d1-migrations";
 import { acceptAuthenticatedDeliveryChangeReceipt } from "../src/worker/delivery-change-receipts";
 import {
   prepareDeliveryIndexCreateAcceptance,
@@ -25,6 +25,7 @@ describe("delivery index provider-identity acceptance — migrated real D1", { t
       await db.batch(splitD1MigrationStatements(readFileSync(new URL(name, directory), "utf8")).map(sql => db.prepare(sql)));
     for (const name of ["0170_authenticated_delivery_change_notifications.sql", "0189_primary_staff_folder_bindings.sql", "0204_delivery_change_receipts.sql", "0206_delivery_index_provider_identity.sql", "0209_authenticated_delivery_change_recipient_events.sql"])
       await db.batch(splitD1MigrationStatements(readFileSync(new URL(`../../client/migrations/${name}`, import.meta.url), "utf8")).map(sql => db.prepare(sql)));
+    await applyFileGrantScope(db);
     env = { DELIVERY_DB: db, AUTHENTICATED_DELIVERY_NOTIFICATIONS_ENABLED: "true" } as Env;
   }, 180_000);
 

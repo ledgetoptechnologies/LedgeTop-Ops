@@ -1,3 +1,4 @@
+import { applyFileGrantScope } from "./helpers/d1-migrations";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import denialMigration from "../migrations/0136_portal_v2_identity_denials.sql?raw";
@@ -58,6 +59,7 @@ describe("authenticated delivery grant live authorization", () => {
     `));
     await db.exec(executable(denialMigration));
     await db.exec(executable(grantMigration));
+    await applyFileGrantScope(db);
     await db.exec(executable(`
       INSERT INTO portal_v2_identities(id,issuer,subject,verified_email) VALUES
         ('identity-a','https://access.test','subject-a','person@example.test'),
@@ -238,5 +240,28 @@ describe("authenticated delivery grant live authorization", () => {
     await expect(db.prepare(`INSERT INTO portal_v2_authenticated_delivery_grants(id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,
       audience_type,audience_public_id,audience_source_version,reason_code,expires_at,created_by_staff_id)
       VALUES ('bad-date','bad-date',1,'workspace-a','binding-a','binding-v1','project','project-a','project-v1','test','not-a-date','staff-a')`).run()).rejects.toThrow();
+  });
+
+  // Hub 2496ea83: a grant can't change scope, and a file grant is never folder access to any of these readers.
+  it("refuses to change a grant's scope and never treats a file grant as folder access", async () => {
+    const grant = (id: string, binding: string, version: string, objectPath: string | null) => db.prepare(`INSERT INTO portal_v2_authenticated_delivery_grants(id,logical_grant_id,grant_version,workspace_id,folder_binding_id,binding_source_version,
+      audience_type,audience_public_id,audience_source_version,reason_code,created_by_staff_id,object_path)
+      VALUES (?,?,1,'workspace-a',?,?,'department','department-a','department-v1','client_delivery','staff-a',?)`).bind(id, id, binding, version, objectPath);
+    const binding = (id: string, prefix: string) => db.prepare(`INSERT INTO portal_v2_folder_bindings(id,workspace_id,owner_scope_type,owner_public_id,r2_prefix,source_version)
+      VALUES (?,'workspace-a','project','project-department',?,?)`).bind(id, prefix, `${id}-v1`).run();
+    // Control: the same department audience on a sibling folder of the same project, granted as a folder, is visible.
+    await binding("binding-control", "clients/control/");
+    await grant("control-grant-v1", "binding-control", "binding-control-v1", null).run();
+    expect(await authorizeAuthenticatedDeliveryGrant(env, principal, "workspace-a", "binding-control")).toBe(true);
+    expect([...await listAuthorizedAuthenticatedDeliveryPrefixes(env, principal, "workspace-a")]).toContain("clients/control/");
+    await binding("binding-file", "clients/file-only/");
+    await expect(db.prepare("UPDATE portal_v2_authenticated_delivery_grants SET object_path='report.pdf' WHERE id='control-grant-v1'").run()).rejects.toThrow(/object_path is immutable/);
+    expect(await authorizeAuthenticatedDeliveryGrant(env, principal, "workspace-a", "binding-file")).toBe(false);
+    // A file grant on a folder no folder grant covers: no reader here may treat it as folder access.
+    await grant("file-grant-v1", "binding-file", "binding-file-v1", "report.pdf").run();
+    expect(await db.prepare("SELECT count(*) n FROM portal_v2_authenticated_delivery_grants WHERE id='file-grant-v1'").first("n")).toBe(1);
+    expect(await db.prepare("SELECT count(*) n FROM portal_v2_folder_delivery_grants WHERE id='file-grant-v1'").first("n")).toBe(0);
+    expect(await authorizeAuthenticatedDeliveryGrant(env, principal, "workspace-a", "binding-file")).toBe(false);
+    expect([...await listAuthorizedAuthenticatedDeliveryPrefixes(env, principal, "workspace-a")]).not.toContain("clients/file-only/");
   });
 });

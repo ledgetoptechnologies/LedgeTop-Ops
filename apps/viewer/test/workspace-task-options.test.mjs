@@ -147,3 +147,14 @@ test('option help never shows a raw argparse placeholder',async()=>{
   assert.equal(optionHelpText({help:'Threads. Defaults to %(default)s'}),'Threads.');
   for(const spec of odmChoiceSpecs)assert.doesNotMatch(optionHelpText(spec),/%\(/);
 });
+test('turning 3D off turns 3D tiles off and disables it with a reason; turning 3D back on restores it',()=>{
+  const outputs=[{name:'skip-3dmodel',type:'bool',value:false},{name:'fast-orthophoto',type:'bool',value:false},{name:'3d-tiles',type:'bool',value:false},{name:'gltf',type:'bool',value:false},{name:'pc-ept',type:'bool',value:false}];
+  const node={id:'n',capabilityFingerprint:'f',capabilities:{options:outputs}},tiles=model=>model.entries().find(entry=>entry.spec.name==='3d-tiles');
+  const model=createTaskOptionsModel({provider:node,presetOptions:{'skip-3dmodel':true,'3d-tiles':true}});
+  assert.equal(tiles(model).inherited,false);assert.match(tiles(model).restriction,/no 3D model/i);
+  assert.equal(model.entries().find(entry=>entry.spec.name==='pc-ept').inherited,true,'EPT stays on for 2D-only');
+  assert.deepEqual(model.getOptions(),{},'tiles are not sent as a task change; the server sets them');
+  model.setOverride('skip-3dmodel',false);assert.equal(tiles(model).inherited,true);assert.match(tiles(model).restriction,/enabled automatically/);
+  model.setOverride('fast-orthophoto','true');assert.equal(tiles(model).inherited,false);
+  model.update({provider:node,presetOptions:{}});assert.equal(tiles(model).inherited,true,'3D jobs keep tiles on');
+});

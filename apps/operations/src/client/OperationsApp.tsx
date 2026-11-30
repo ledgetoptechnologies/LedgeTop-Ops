@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { OPERATIONS_APP_API, type DeliveryLocationCollection, type Permission, type SessionUser, type ViewerAdminSessionGrant, type ViewerPlatformOverview } from "@ltds/shared";
-import { AccountMenu, Brand, Card, EmptyState, Loading, LoadError, LtMark, loadFailureText, Skeleton, StatusPill, openViewerShell, requestChoice, requestText, type TextRequest } from "@ltds/ui";
+import { AccountMenu, Brand, Card, Dialog, EmptyState, Loading, LoadError, LtMark, loadFailureText, Skeleton, StatusPill, openViewerShell, requestChoice, requestText, type TextRequest } from "@ltds/ui";
 import { FinanceSummaryPanel } from "./FinanceSummaryPanel";
 import { SessionExpiry } from "./SessionExpiry";
 import { ApiError, api, setCsrf, setSessionActor } from "./api";
@@ -959,7 +959,6 @@ function ClientHubSurface({ session }: { session: Session }) {
   return <>
     {selected === "directory" && <ClientHubWorkspaceRouter mapToken={session.mapboxPublicToken} permissions={session.user.permissions}
       feedbackEnabled={session.capabilities?.clientFeedback?.enabled === true} invitationAccess={session.invitationAdministration}
-      canManagePortalSetup={session.user.isAdministrator && allowed(session.user, "operations.manage")}
       nativeDirectoryProfileWrites={session.capabilities?.nativeDirectoryProfileWrites?.enabled === true}
       nativeDirectorySharedProfiles={session.capabilities?.nativeDirectorySharedProfiles?.enabled === true}
       reviewedImportEnrollment={session.capabilities?.reviewedImportEnrollment?.enabled === true}
@@ -5458,7 +5457,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, canRevoke, creationEna
         {!preview && <button type="button" className="button-orange button-small" disabled={disabled || !creationEnabled || !selected || !reasonCode || project && (!context.accessTermsSupported || !accessKind || !accessMode)} onClick={() => void review()}>Review authenticated access</button>}
         {preview && <section className="primary-authenticated-grant-review" aria-label="Review authenticated portal access"><h4 ref={reviewTitle} tabIndex={-1}>Confirm authenticated access</h4><dl>{[["Workspace", preview.workspaceLabel], ["Project", preview.projectName ?? "No project-specific access terms"], ["Recipient", preview.audienceLabel], ["Target type", selected ? AUTHENTICATED_GRANT_AUDIENCE_LABEL[selected.type] : "Unknown"], ["Recipient rule", selected?.type === "principal" ? "This exact verified person only" : "Current authorized members; membership is rechecked"], ["Recipient preview", selected?.type === "principal" ? `${preview.recipientCount} exact verified person` : preview.recipientCount > 0 ? `${preview.recipientPreview?.truncated ? "At least " : "Up to "}${preview.recipientCount} currently eligible people; final membership is checked when opened` : "Dynamic membership; final recipients are checked when opened"], ["Access terms", termsLabel(preview.accessTerms)], ["Access ends", preview.effectiveAccessExpiresAt ? date(preview.effectiveAccessExpiresAt) : preview.accessTerms?.mode === "project_end" ? "Awaiting verified project completion, then 7 days" : "When revoked"]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>{preview.accessTerms?.mode === "project_end" && <p>Reopening does not renew expired access.</p>}<p>Confirm this recipient and scope. This grants only the reviewed folder access; it never widens an individual to their organization and creates no public link.</p><div className="actions"><button type="button" className="button-orange" disabled={disabled || !creationEnabled} onClick={create}>{restoreTarget ? "Restore authenticated access" : "Grant authenticated access"}</button><button type="button" className="button-ghost" disabled={busy || uncertain} onClick={() => setPreview(null)}>Cancel review</button></div></section>}
       </>}
-      {error && (!unified || !portalSetupNeeded || showLinkSetup) && <small className="error" role="alert">{error}{portalSetupNeeded && <> <a href="/clients#client-portal-setup">Open Client Hub portal setup</a> to review the exact client account, workspace, and verified membership.</>}</small>}
+      {error && (!unified || !portalSetupNeeded || showLinkSetup) && <small className="error" role="alert">{error}</small>}
       {portalSetupNeeded&&creationEnabled&&(!unified||showLinkSetup)&&<PrimaryWorkspaceBindingSetup folder={folder} onBusyChange={setBindingBusy} onLinked={()=>{setPortalSetupNeeded(false);setError("");void load();}}/>}
       {message && <small role="status">{message}</small>}
       {uncertain && pending.current && <button type="button" className="button-orange" disabled={busy || loading || !context || (pending.current.action === "revoke" ? !canRevoke : !creationEnabled)} onClick={() => void execute(pending.current!)}>Retry same access operation</button>}
@@ -5527,43 +5526,8 @@ function ShareDialog({
   const methodChosen = useRef(false);
   useEffect(() => { if (!methodChosen.current) setShareMode(workspaceDefault ? "workspace" : "public"); }, [workspaceDefault]);
   const chooseShareMode = (mode: ShareMethod) => { methodChosen.current = true; setShareMode(mode); };
-  const dialog = useRef<HTMLDivElement>(null);
-  const closeButton = useRef<HTMLButtonElement>(null);
-  const opener = useRef<HTMLElement | null>(null);
-  const closeRef = useRef(close);
   const [grantBusy, setGrantBusy] = useState(false);
   const locked = busy || grantBusy;
-  const busyRef = useRef(locked);
-  closeRef.current = close;
-  busyRef.current = locked;
-
-  useEffect(() => {
-    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    queueMicrotask(() => closeButton.current?.focus());
-    return () => {
-      const target = opener.current;
-      queueMicrotask(() => { if (target?.isConnected) target.focus(); });
-    };
-  }, []);
-
-  const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape" && !busyRef.current) {
-      event.preventDefault();
-      closeRef.current();
-      return;
-    }
-    if (event.key !== "Tab") return;
-    const focusable = [...(dialog.current?.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-    ) ?? [])].filter(element => element.getClientRects().length > 0);
-    if (!focusable.length) return;
-    const first = focusable[0]!, last = focusable[focusable.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault(); last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault(); first.focus();
-    }
-  };
 
   useEffect(() => {
     let mounted = true;
@@ -5676,35 +5640,21 @@ function ShareDialog({
   }
 
   return (
-    <div className="modal-backdrop">
-      <div ref={dialog} className="share-dialog" role="dialog" aria-modal="true" aria-label={`Share ${targetLabel}`} onKeyDown={handleDialogKeyDown}>
-        <Card
-        title={`Share ${targetLabel}`}
-        action={
-          <button
-            ref={closeButton}
-            className="button-ghost button-small"
-            onClick={close}
-            disabled={locked}
-          >
-            Close
-          </button>
-        }
-      >
+    <Dialog open onClose={close} dismissible={!locked} size="lg" title={`Share ${targetLabel}`}>
         <div className="share-folder-path">
           <span>{fileTarget ? "File" : "Folder"}</span>
           <code>{fileTarget ? displayName(folder) : folder.prefix}</code>
         </div>
         {!fileTarget && <ShareMethodTabs mode={shareMode} onChange={chooseShareMode} locked={locked}
           disabledReason={authenticatedGrantsEnabled ? {} : { workspace: authenticatedGrantReadinessMessage }} />}
-        {!fileTarget && !authenticatedGrantsEnabled && <div className="notice" role="status">{authenticatedGrantReadinessMessage} <a href="/clients#client-portal-setup">Open Client Hub portal setup</a> to check readiness.</div>}
+        {!fileTarget && !authenticatedGrantsEnabled && <div className="notice" role="status">{authenticatedGrantReadinessMessage}</div>}
         {!fileTarget && shareMode === "workspace" ? (
           <ShareMethodPanel mode="workspace">
             {authenticatedGrantsEnabled
               ? canManageAuthenticatedGrants
                 ? <AuthenticatedDeliveryGrantPanel folder={folder} canRevoke={canRevoke} creationEnabled={authenticatedGrantCreationEnabled} embedded onBusyChange={setGrantBusy} />
                 : <div className="notice" role="status">Administrator access is required to manage Client Workspace grants. Existing public-link sharing remains available.</div>
-              : <div className="notice" role="status">{authenticatedGrantReadinessMessage} <a href="/clients#client-portal-setup">Open Client Hub portal setup</a> to check readiness.</div>}
+              : <div className="notice" role="status">{authenticatedGrantReadinessMessage}</div>}
             {canProvisionDelegated && <details className="workspace-sharing-advanced">
               <summary>Advanced client-created link policy</summary>
               <ClientDelegatedFolderProvisioning folder={folder} />
@@ -6029,9 +5979,7 @@ function ShareDialog({
         }
           </ShareMethodPanel>
         )}
-        </Card>
-      </div>
-    </div>
+    </Dialog>
   );
 }
 function FilePreview({

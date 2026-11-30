@@ -123,8 +123,8 @@ export function NativeWorkspaceContent({ context, page, projectId, feedbackId, o
     setTargets([]); setCursor(null); void fetchDeliveries(null);
     return () => { deliverySequence.current++; deliveryController.current?.abort(); deliveryController.current = null; };
   }, [relevantDeliveries, context.capabilities.deliveryView, fetchDeliveries, deliveryRetry]);
-  const navigateFolder = (id: string | null) => {
-    const url = new URL("/portal/deliveries", location.origin); url.searchParams.set("workspace", context.workspace.id); if (id) url.searchParams.set("folder", id);
+  const navigateFolder = (id: string | null, param: "folder" | "file" = "folder") => {
+    const url = new URL("/portal/deliveries", location.origin); url.searchParams.set("workspace", context.workspace.id); if (id) url.searchParams.set(param, id);
     history.pushState(null, "", `${url.pathname}${url.search}`); setLocationSearch(url.search);
   };
   const syncLinkedFile = useCallback(() => setLocationSearch(location.search), []);
@@ -178,7 +178,7 @@ export function NativeWorkspaceContent({ context, page, projectId, feedbackId, o
       {!folderId && !linkedFile && <Card title="Shared delivery folders">
         <p>Folders explicitly shared with you for this client.</p>
         {deliveryError && <div role="alert"><p>{deliveryError}</p><button className="button-ghost" onClick={() => cursor ? void fetchDeliveries(cursor) : setDeliveryRetry(value => value + 1)}>Retry delivery folders</button></div>}
-        {targets.length > 0 && <ul className="native-workspace-list">{targets.map(target => <li key={target.id}><div><strong>{target.displayName}</strong><small>{target.owner.type.replaceAll("_", " ")}</small></div><div><button className="button-orange" onClick={() => navigateFolder(target.id)}>Open folder<span className="visually-hidden">: {target.displayName}</span></button>{context.capabilities.feedback && <LeaveFeedback target={{kind:'folder',projectId:target.owner.type==='project'?target.owner.publicId:null,folderId:target.id}} label={target.displayName} compact nativeWorkspaceId={context.workspace.id} />}</div></li>)}</ul>}
+        {targets.length > 0 && <ul className="native-workspace-list">{targets.map(target => <li key={target.id}><div><strong>{target.displayName}</strong><small>{target.owner.type.replaceAll("_", " ")}</small></div><div>{target.kind === "file" ? <button className="button-orange" onClick={() => navigateFolder(target.id, "file")}>Open file<span className="visually-hidden">: {target.displayName}</span></button> : <button className="button-orange" onClick={() => navigateFolder(target.id)}>Open folder<span className="visually-hidden">: {target.displayName}</span></button>}{context.capabilities.feedback && target.kind !== "file" && <LeaveFeedback target={{kind:'folder',projectId:target.owner.type==='project'?target.owner.publicId:null,folderId:target.id}} label={target.displayName} compact nativeWorkspaceId={context.workspace.id} />}</div></li>)}</ul>}
         {deliveryLoading && <Loading />}
         {!deliveryLoading && !deliveryError && targets.length === 0 && <p>{cursor ? "No folders on this page. Continue to check the remaining shared folders." : "No delivery folders are currently shared with you."}</p>}
         {cursor && <button className="button-ghost" disabled={deliveryLoading} onClick={() => void fetchDeliveries(cursor)}>Load more delivery folders</button>}

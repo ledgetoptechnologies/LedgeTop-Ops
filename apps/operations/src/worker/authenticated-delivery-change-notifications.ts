@@ -208,7 +208,7 @@ export async function saveAuthenticatedDeliveryNotificationPolicy(
       AND binding.workspace_id=grant_record.workspace_id AND binding.source_version=grant_record.binding_source_version
       AND binding.status='active' AND binding.revoked_at IS NULL
     WHERE grant_record.id=? AND grant_record.audience_type='principal' AND grant_record.status='active'
-      AND grant_record.revoked_at IS NULL AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))
+      AND grant_record.object_path IS NULL AND grant_record.revoked_at IS NULL AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))
       AND workspace.status='active' AND workspace.project_alpha_source_id='project-alpha:primary' LIMIT 1`)
     .bind(input.identityId,input.grantId).first<PolicyAuthority>();
   if (!authority) throw new Error("authenticated-delivery-notification-policy-grant-unavailable");
@@ -272,7 +272,7 @@ export function authenticatedDeliveryChangeCandidatesSql(): string {
       AND grant_record.workspace_id=policy.workspace_id AND grant_record.audience_type='principal'
       AND grant_record.audience_public_id=policy.principal_public_id
       AND grant_record.audience_source_version=policy.principal_source_version
-      AND grant_record.status='active' AND grant_record.revoked_at IS NULL
+      AND grant_record.status='active' AND grant_record.revoked_at IS NULL AND grant_record.object_path IS NULL
       AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))
     JOIN portal_v2_authenticated_delivery_grant_recipients recipient ON recipient.grant_id=grant_record.id
       AND recipient.workspace_id=policy.workspace_id AND recipient.identity_id=policy.identity_id
@@ -298,7 +298,7 @@ function stagingAuthoritySql(): string {
       AND grant_record.workspace_id=policy.workspace_id AND grant_record.audience_type='principal'
       AND grant_record.audience_public_id=policy.principal_public_id
       AND grant_record.audience_source_version=policy.principal_source_version
-      AND grant_record.status='active' AND grant_record.revoked_at IS NULL
+      AND grant_record.status='active' AND grant_record.revoked_at IS NULL AND grant_record.object_path IS NULL
       AND (grant_record.expires_at IS NULL OR datetime(grant_record.expires_at)>datetime('now'))
     JOIN portal_v2_authenticated_delivery_grant_recipients recipient ON recipient.grant_id=grant_record.id
       AND recipient.workspace_id=policy.workspace_id AND recipient.identity_id=policy.identity_id
