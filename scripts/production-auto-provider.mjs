@@ -39,7 +39,8 @@ const CANDIDATE_VISIBILITY_MAX_MS = 15_000;
 const VERIFIER_READINESS_ATTEMPTS = 8, VERIFIER_READINESS_MAX_MS = 15_000;
 const VERIFIER_READINESS_BACKOFF_MS = Object.freeze([250, 500, 1000, 2000, 3000, 3000, 3000]);
 // Metadata GETs change nothing and are never journaled, so a provider 5xx, network error or timeout on one is
-// retried a few times inside the run. Writes and every other refusal stay single-shot and held.
+// retried a few times inside the run. Writes and every other refusal stay single-shot and held; 429 is not retried:
+// rate limits hold, as before. Each retry logs only its fixed provider text (e.g. GET:schedules:500).
 const READ_RETRY_BACKOFF_MS = Object.freeze([1000, 3000, 9000]);
 const transientRead = error => /^GET:[a-z_]+:(?:5[0-9]{2}|none)(?::timeout)?$/u.test(productionAutoOriginalFailureDetails(error).provider ?? '');
 const MAX_RESPONSE = 32 * 1024 * 1024, MAX_MODULE = 32 * 1024 * 1024;
@@ -300,6 +301,7 @@ export class ProductionCloudflareProvider {
     for (let attempt = 0; ; attempt++) {
       try { return (await this.#request(suffix)).result; } catch (error) {
         if (attempt >= READ_RETRY_BACKOFF_MS.length || !transientRead(error)) throw error;
+        console.error(`provider read retried ${productionAutoOriginalFailureDetails(error).provider}`);
         await this.#verifierPause(READ_RETRY_BACKOFF_MS[attempt]);
       }
     }
