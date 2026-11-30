@@ -730,11 +730,15 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(ws.includeScope.operations.size,0,'definitive refusal settles the reservation');
     assert.equal(mounted.attrs['aria-disabled'],'false');
     const {checked}=mounted.checkbox,{textContent,hidden}=mounted.alert;
+    mount();
+    const remounted={checked:mounted.checkbox.checked,text:mounted.alert.textContent,hidden:mounted.alert.hidden};
     assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
     assert.equal(mounted.checkbox.checked,false);
     assert.equal(mounted.alert.hidden,true,'fresh non-overlapping read clears scoped uncertainty');
     assert.doesNotMatch(textContent,/refused/i,'old grant outcome remains private');
     assert.ok(checked===stored||(!hidden&&/current.*could not be verified/i.test(textContent)),'settled stale value requires visible uncertainty');
+    assert.doesNotMatch(remounted.text,/refused/i,'repaint does not expose the retired refusal');
+    assert.ok(remounted.checked===stored||(!remounted.hidden&&/current.*could not be verified/i.test(remounted.text)),'remount alone cannot qualify a stale Include value');
     return;
   }
   if(mode==='cached refusal'){

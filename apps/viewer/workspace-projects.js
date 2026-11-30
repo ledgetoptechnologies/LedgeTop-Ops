@@ -1704,7 +1704,7 @@ function mountGcpInclusion(controls){
           if(owns()&&sameGrant())scope.uncertainties.set(pointId,{setId});
         }
       };
-      let definitive=false;
+      let definitive=false,terminalRefusal=false;
       try{
         const point=await patch(false);
         if(!owns())return;
@@ -1719,7 +1719,7 @@ function mountGcpInclusion(controls){
         finishReceiptSample?.();
         if(!owns())return;
         if(!row.dispatched){definitive=true;row.error='The Include change was not sent.';return;}
-        definitive=Boolean(refusal(error));
+        definitive=terminalRefusal=Boolean(refusal(error));
         if(superseded(error)){await finishObservation(refusalMessage);return;}
         if(definitive){await finishObservation('The Include change was refused.');return;}
         // This GET can show the last observation but cannot settle the write.
@@ -1730,7 +1730,7 @@ function mountGcpInclusion(controls){
         try{
           await patch(true);
         }catch(recoveryError){
-          definitive=Boolean(refusal(recoveryError));
+          definitive=terminalRefusal=Boolean(refusal(recoveryError));
           if(superseded(recoveryError))await finishObservation(refusalMessage);
           else if(definitive)await finishObservation('The Include change was refused.');
           else row.unknown=true;
@@ -1744,6 +1744,9 @@ function mountGcpInclusion(controls){
         row.pending=false;
         if(owns()){
           if(definitive){
+            // A retired refusal releases ownership, not value uncertainty.
+            // A replacement read started while this row was held cannot clear it.
+            if(terminalRefusal&&!sameGrant())scope.uncertainties.set(pointId,{setId});
             operations.delete(pointId);
             if(sameGrant()&&row.error&&current())view.messages.set(pointId,row);
           }

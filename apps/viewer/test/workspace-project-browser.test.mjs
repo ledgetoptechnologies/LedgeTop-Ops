@@ -2241,7 +2241,9 @@ for(const mode of ['direct success','marker before sample','marker after sample'
           const replayGrant=await fetch(`${origin}${redeemPath}`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({grant:renewal.token}),signal:AbortSignal.timeout(8000)});
           assert.equal(replayGrant.status,410);assert.equal((await replayGrant.json()).code,'grant_unavailable');
           await waitFor(client,`${box}&&${box}!==window.__baselineOriginal&&!${box}.disabled&&${box}.getAttribute('aria-busy')==='true'&&!document.querySelector('[data-gcp-read-status]')`,'eligible replacement mounted with unresolved replay');
+          const markerDone=await refresh();
           await read(4,true);
+          await markerDone();await painted();
         }
         const beforeWrite=await visible('combined pre-settlement true');
         assert.deepEqual([beforeWrite.checked,beforeWrite.locked,beforeWrite.busy],[true,'true','true']);
