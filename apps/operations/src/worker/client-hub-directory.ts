@@ -526,10 +526,9 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
           AND display.project_alpha_public_id=root.pa_public_id)))`);
     values.push(reviewState.idsJson);
   } else clauses.push("root.root_namespace<>'review'");
-  if (kind) { clauses.push("root.kind=?"); values.push(kind); }
   if (source) { clauses.push("root.source_id=?"); values.push(source); }
-  const contactSearchValues: unknown[] = [];
-  let contactSearchCte = "", contactSearchJoin = "";
+  const contactSearchValues: unknown[] = [], matchedContactValues: unknown[] = [];
+  let contactSearchCte = "", contactSearchJoin = "", matchedContactSql = "NULL";
   if (q) {
     const phone = /^[\d\s()+.\-]+$/.test(q) ? normalizeClientHubPhone(q) : "";
     // D1 limits LIKE/GLOB patterns to 50 bytes. Literal instr supports the full
@@ -538,29 +537,10 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
     // Keep the deep current-observation view out of nested search predicates.
     // Collapse matches before joining so multiple matching contacts/fields do
     // not duplicate customer rows or alter pagination.
-    contactSearchCte = `classic_contact_search_roots AS MATERIALIZED (
-      SELECT DISTINCT search.source_id,search.root_namespace,search.kind,search.root_public_id,
-        COALESCE(contact.organization_id,contact.id) current_root_id,
-        CASE WHEN contact.organization_id IS NULL THEN 'standalone_client' ELSE 'organization' END current_root_kind
-      FROM client_hub_search_values search JOIN ${activeMappings ? "classic_read_clients" : "pa_clients"} contact
-        ON contact.id=search.record_id AND contact.projection_source_id=search.source_id
-      WHERE search.root_namespace='business' AND search.record_type='pa_client' AND search.project_id IS NULL AND contact.active=1
-        AND (instr(search.normalized_value,?)>0${phone.length >= 3 ? " OR (search.field='phone' AND instr(search.normalized_value,?)>0)" : ""})),`;
-    contactSearchJoin = `LEFT JOIN classic_contact_search_roots classic_search
-      ON classic_search.source_id=root.source_id AND classic_search.root_namespace=root.root_namespace
-        AND classic_search.kind=root.kind AND classic_search.root_public_id=root.public_id
-        AND classic_search.current_root_kind=root.kind AND classic_search.current_root_id=${currentExternalId}`;
-    contactSearchValues.push(q);
-    if (phone.length >= 3) contactSearchValues.push(phone);
-
-    clauses.push(`(classic_search.current_root_id IS NOT NULL OR instr(root.sort_name,?)>0 OR instr(party.sort_name,?)>0 OR EXISTS (
-      SELECT 1 FROM client_hub_search_values search WHERE search.source_id=root.source_id
-        AND search.root_namespace=root.root_namespace AND search.kind=root.kind AND search.root_public_id=root.public_id
-        AND ((search.root_namespace='business'
-          AND (instr(search.normalized_value,?)>0${phone.length >= 3 ? " OR (search.field='phone' AND instr(search.normalized_value,?)>0)" : ""})
-          AND (0=1
-          ${activeMappings ? `OR (search.record_type='operations_directory_client' AND search.project_id IS NULL AND EXISTS (
-            SELECT 1 FROM operations_directory_records contact_record
+    const matches = `(instr(search.normalized_value,?)>0${phone.length >= 3 ? " OR (search.field='phone' AND instr(search.normalized_value,?)>0)" : ""})`;
+    const matchValues = phone.length >= 3 ? [q, phone] : [q];
+    // A current native contact record of this root; the caller binds `search`.
+    const operationsContact = (select: string) => `SELECT ${select} FROM operations_directory_records contact_record
             JOIN operations_directory_revisions contact_revision
               ON contact_revision.record_id=contact_record.record_id AND contact_revision.version=contact_record.current_version
             JOIN project_alpha_active_directory_mappings mapped_contact
@@ -577,7 +557,38 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
               AND ${activeTupleUnique("mapped_contact")}
               AND ((root.kind='organization' AND contact_relationship.organization_record_id=root.public_id)
                 OR (root.kind='standalone_client' AND contact_relationship.organization_record_id IS NULL
-                  AND contact_record.record_id=root.public_id))))` : ""}
+                  AND contact_record.record_id=root.public_id))`;
+    contactSearchCte = `classic_contact_search_roots AS MATERIALIZED (
+      SELECT search.source_id,search.root_namespace,search.kind,search.root_public_id,
+        COALESCE(contact.organization_id,contact.id) current_root_id,
+        CASE WHEN contact.organization_id IS NULL THEN 'standalone_client' ELSE 'organization' END current_root_kind,
+        min(contact.name) contact_name
+      FROM client_hub_search_values search JOIN ${activeMappings ? "classic_read_clients" : "pa_clients"} contact
+        ON contact.id=search.record_id AND contact.projection_source_id=search.source_id
+      WHERE search.root_namespace='business' AND search.record_type='pa_client' AND search.project_id IS NULL AND contact.active=1
+        AND ${matches}
+      GROUP BY 1,2,3,4,5,6),`;
+    // The business contact that matched, so the result can name the person.
+    matchedContactSql = activeMappings ? `COALESCE(classic_search.contact_name,(SELECT min((${operationsContact("trim(json_extract(contact_revision.profile_json,'$.name'))")} LIMIT 1))
+      FROM client_hub_search_values search WHERE search.source_id=root.source_id AND search.root_namespace='business'
+        AND search.kind=root.kind AND search.root_public_id=root.public_id
+        AND search.record_type='operations_directory_client' AND search.project_id IS NULL AND ${matches}))` : "classic_search.contact_name";
+    if (activeMappings) matchedContactValues.push(...matchValues);
+    contactSearchJoin = `LEFT JOIN classic_contact_search_roots classic_search
+      ON classic_search.source_id=root.source_id AND classic_search.root_namespace=root.root_namespace
+        AND classic_search.kind=root.kind AND classic_search.root_public_id=root.public_id
+        AND classic_search.current_root_kind=root.kind AND classic_search.current_root_id=${currentExternalId}`;
+    contactSearchValues.push(q);
+    if (phone.length >= 3) contactSearchValues.push(phone);
+
+    clauses.push(`(classic_search.current_root_id IS NOT NULL OR instr(root.sort_name,?)>0 OR instr(party.sort_name,?)>0 OR EXISTS (
+      SELECT 1 FROM client_hub_search_values search WHERE search.source_id=root.source_id
+        AND search.root_namespace=root.root_namespace AND search.kind=root.kind AND search.root_public_id=root.public_id
+        AND ((search.root_namespace='business'
+          AND (instr(search.normalized_value,?)>0${phone.length >= 3 ? " OR (search.field='phone' AND instr(search.normalized_value,?)>0)" : ""})
+          AND (0=1
+          ${activeMappings ? `OR (search.record_type='operations_directory_client' AND search.project_id IS NULL AND EXISTS (
+            ${operationsContact("1")}))` : ""}
           OR (search.record_type='pa_project' AND search.record_id=search.project_id AND EXISTS (
             SELECT 1 FROM pa_projects p LEFT JOIN pa_clients owner ON owner.id=p.client_id AND owner.projection_source_id=p.projection_source_id AND owner.active=1
             WHERE p.id=search.project_id AND p.projection_source_id=root.source_id AND ${filter.sql} AND
@@ -604,6 +615,11 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
     if (phone.length >= 3) values.push(phone);
     values.push(portalRoots);
   }
+  // An organization contact is a person: the Individual Clients tab still finds
+  // the organization they belong to when a search matches their contact record.
+  const kindFilter = !kind ? "1=1" : kind === "standalone_client" && q
+    ? "(kind=? OR (kind='organization' AND matched_contact IS NOT NULL))" : "kind=?";
+  const kindValues = kind ? [kind] : [];
   // Match and authorize individual records first, then collapse the matching
   // records into customers before LIMIT/cursor application. Browser-only
   // deduplication would skip customers or repeat a party across pages.
@@ -611,7 +627,7 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
   const pageAfter = !cursor ? "" : sort === "name" ? `AND ${afterName}`
     : `AND (COALESCE(root.live_activity_at,'')<? OR (COALESCE(root.live_activity_at,'')=? AND ${afterName}))`;
   const activity = businessActivityRecencyCte(filter, asOf);
-  const pageValues = [...activity.values, ...contactSearchValues, ...values,
+  const pageValues = [...activity.values, ...contactSearchValues, ...matchedContactValues, ...values, ...kindValues,
     ...(cursor ? [...(sort === "recent" ? [cursor.after[0], cursor.after[0]] : []), ...cursor.after.slice(1)] : []), limit + 1];
   const db = env.OPS_DB.withSession("first-primary");
   // State and page share one transaction. The writer advances revision only
@@ -619,7 +635,7 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
   type Snapshot = Pick<ClientHubDirectoryState, "revision" | "ready" | "last_success_at"> & { source_read_revision: number | null; activity_revision: number | null };
   type LiveRoot = ClientHubRoot & { live_pa_public_id: string | null; native_mapping_kind: string | null;
     native_provenance_id: string | null; native_external_id: string | null; native_record_version: number | null; business_party_id: string | null;
-    business_party_name: string | null; business_party_member_count: number | null; display_sort_name: string; party_rank: number; live_activity_at: string | null };
+    business_party_name: string | null; business_party_member_count: number | null; display_sort_name: string; party_rank: number; live_activity_at: string | null; matched_contact: string | null };
   type SourceSummary = { source_id: ClientHubSource; display_name: string };
   const results = await db.batch<LiveRoot | Snapshot | SourceSummary>([
     db.prepare(`SELECT revision,ready,last_success_at,
@@ -627,7 +643,7 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
       (SELECT read_revision FROM pa_connector_directory_state WHERE id='directory') source_read_revision
       FROM client_hub_directory_state WHERE id='directory'`),
     db.prepare(`WITH ${clientHubClassicReadCtes(classicIdentities)}, ${liveIdentities}, ${activity.sql}, ${liveReviewedDisplays}, ${contactSearchCte} matching AS (
-      SELECT root.*,${currentMapping} live_pa_public_id,
+      SELECT root.*,${currentMapping} live_pa_public_id,${matchedContactSql} matched_contact,
         ${activeMappings ? activeBusinessProof(currentIdentity, "mapping_kind") : "NULL"} native_mapping_kind,
         ${activeMappings ? activeBusinessProof(currentIdentity, "provenance_id") : "NULL"} native_provenance_id,
         ${activeMappings ? activeBusinessProof(currentIdentity, "external_id") : "NULL"} native_external_id,
@@ -660,7 +676,7 @@ export async function listClientHubRoots(env: Env, principal: StaffPrincipal, op
         PARTITION BY CASE WHEN ${grouping === "customers" ? "business_party_id IS NOT NULL" : "0=1"} THEN json_array('party',business_party_id)
           ELSE json_array('record',source_id,root_namespace,kind,public_id) END
         ORDER BY sort_name,source_id,root_namespace,kind,public_id
-      ) party_rank FROM matching
+      ) party_rank FROM matching WHERE ${kindFilter}
     ) SELECT root.* FROM ranked root WHERE party_rank=1 ${pageAfter}
       ORDER BY ${sort === "recent" ? "COALESCE(root.live_activity_at,'') DESC," : ""}root.display_sort_name,root.source_id,root.root_namespace,root.kind,root.public_id LIMIT ?`).bind(...pageValues),
     db.prepare(`SELECT source_id,display_name FROM pa_connectors WHERE read_visible=1

@@ -243,7 +243,8 @@ export function ClientRequestWorkflow({
         changed={load}
       />
     );
-  if (!requests && !error) return <Loading />;
+  // Hidden-when-empty queues load quietly instead of holding a large placeholder above the page.
+  if (!requests && !error) return hideWhenEmpty ? null : <Loading />;
   if (!requests)
     return (
       <Card title="Client request queue">

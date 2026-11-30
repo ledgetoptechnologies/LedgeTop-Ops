@@ -86,7 +86,6 @@ export function ClientInquiryQueue({ hideWhenEmpty = false }: { hideWhenEmpty?: 
   if (hideWhenEmpty && !linked && !items.length && !error && !notice) return null;
   return <section ref={section} id="general-requests" className="client-inquiry-queue" aria-label="General requests">
     <Card title="General requests">
-      <p className="client-inquiry-intro">Website, drone and other work clients asked about without a listed service. Reviewing one doesn’t create a client, project or access.</p>
       {notice && <p className="notice" role="status">{notice}</p>}
       {error && <div className="notice error" role="alert">{error} <button type="button" className="button-ghost button-small" disabled={busy} onClick={() => void load()}>Try again</button></div>}
       {items.length ? <div className="client-request-review-list">{items.map(item => <article key={item.id}>
