@@ -141,7 +141,7 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       const result = processing.transaction(() => {
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, originalsPreserved: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
-        const payload = { rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, byteSize: selected.byteSize };
+        const payload = { rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
         processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt',?,?,?,?,'queued',?,?,?)").run(id, req.actorId, req.adminPrincipal?.id || null, datasetId, JSON.stringify(payload), timestamp, timestamp, timestamp);
         processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
         processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_enqueued', entityType: 'dataset_operation', entityId: id, details: { datasetId, fileCount: selected.files.length } });
