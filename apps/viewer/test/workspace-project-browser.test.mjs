@@ -506,6 +506,9 @@ function startFixtureServer() {
           trace?.('deliver',{status:upstream.status,body:captured.body});
           result={status:upstream.status,type:upstream.headers.get('content-type')||'application/json',body:bytes};
           if(runtime.gcpCandidateForPoint&&url.pathname.endsWith('/gcp-images'))result=json({images:[{id:runtime.gcpCandidateForPoint(url.searchParams.get('pointId')),relativePath:'Synthetic target image'}]});
+        }else if(runtime.realGcpSession&&['/api/v1/admin-sessions/current','/api/v1/admin-sessions/redeem'].includes(url.pathname)){
+          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':'application/json'},...(raw?{body:raw}:{})});
+          result={status:upstream.status,type:'application/json',body:Buffer.from(await upstream.arrayBuffer())};
         }else if(runtime.folderBackend&&(/^\/api\/v1\/projects\/[^/]+\/folders(?:\/[^/]+)?$/.test(url.pathname)||/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))){
           if(runtime.taskMoveResponseGate&&/^\/api\/v1\/tasks\/[^/]+\/(?:folder|project)$/.test(url.pathname))await runtime.taskMoveResponseGate;
           const upstream=await fetch(`${runtime.folderBackend}${url.pathname}`,{method:request.method,headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':request.headers['idempotency-key']||'folder-browser-fixture-key'},...(raw?{body:raw}:{})});
@@ -1178,14 +1181,14 @@ async function treeScreenshot(client,name){
 }
 // Two projects on the real processing API; task-johnson (published in the fixture outputs) in
 // Johnson Road Survey, task-quarry in Alpha Quarry unless the test puts it beside task-johnson.
-async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false,retainedUnits=false,storedSourceCs},run){
+async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!mobile,quarryInJohnson=false,seed,configure,storedSources=false,retainedUnits=false,storedSourceCs,sessionControllerOrigin},run){
   const executable=browserPath();if(!executable)return t.skip('Chromium-family browser required');
   const release=await acquireBrowserHarnessLock({root});let server,runtime,origin,profile,browser,client,folderServer,folderDb,folderRoot;
   try{
     const express=require('express'),auth=require('../server/auth'),{openDatabase}=require('../server/database'),{ViewerRepository}=require('../server/repository'),{ProcessingRepository}=require('../server/processingRepository'),{createProcessingApi}=require('../server/processingApi');
     folderRoot=mkdtempSync(path.join(tmpdir(),`viewer-${name}-api-`));folderDb=openDatabase(path.join(folderRoot,'viewer.sqlite'));
     const repository=new ViewerRepository(folderDb),processing=new ProcessingRepository(folderDb);
-    processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:storedSources?[...TREE_PERMISSIONS,'viewer.gcp.read','viewer.gcp.write']:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+180000).toISOString()});
+    processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:browser-audit',permissions:storedSources?[...TREE_PERMISSIONS,'viewer.gcp.read','viewer.gcp.write']:TREE_PERMISSIONS,displayUnits:'imperial',expiresAt:new Date(Date.now()+(sessionControllerOrigin?3600_000:180000)).toISOString(),controllerOrigin:sessionControllerOrigin});
     processing.createProject({id:'project-johnson',displayName:'Johnson Road Survey'});processing.createProject({id:'project-quarry',displayName:'Alpha Quarry'});
     const johnson=processing.createDataset({id:'dataset-johnson',projectId:'project-johnson',displayName:'Source',rootKey:'datasets',relativePath:'synthetic',storageMode:'managed'});
     processing.finalizeDataset(johnson.id,storedSources?storedSourceBrowserFiles(folderRoot,retainedUnits,storedSourceCs):[],'a'.repeat(64));
@@ -2081,10 +2084,12 @@ for(const beforeDispatch of [true,false])test(`GCP stored sources compiled Inclu
   }finally{release?.();}
 }));
 
-for(const mode of ['direct success','marker before sample','marker after sample','cached audit refusal','changed grant lost reply'])test(`GCP stored sources compiled baseline: ${mode}`,{timeout:45000},async t=>{
+for(const mode of ['direct success','marker before sample','marker after sample','cached audit refusal','changed grant lost reply','combined refusal unchanged grant','combined refusal changed grant'])test(`GCP stored sources compiled baseline: ${mode}`,{timeout:45000},async t=>{
   assert.ok(browserPath(),'compiled baseline requires Chromium');
   const mobile=mode==='cached audit refusal';
-  await withTreeBrowser(t,{name:`gcp-baseline-${mode}`,storedSources:true,mobile,width:mobile?390:1280},async({client,runtime,origin,database})=>{
+  const combined=mode.startsWith('combined'),changed=mode==='combined refusal changed grant';
+  const controllerOrigin=combined?require('../server/config').config.opsBaseUrl:'https://ops.example.test';
+  await withTreeBrowser(t,{name:`gcp-baseline-${mode}`,storedSources:true,mobile,width:mobile?390:1280,sessionControllerOrigin:combined?controllerOrigin:undefined},async({client,runtime,origin,database,processing})=>{
     const {set,points:[point]}=await createBrowserGcpSet(origin,'Synthetic point');
     const selector=`.gcp-include-checkbox[data-point-id="${point.id}"]`,box=`document.querySelector(${JSON.stringify(selector)})`;
     const setPath=`/api/v1/gcp-sets/${set.id}`,route=`/api/v1/datasets/dataset-johnson/gcp-sets/${set.id}/points/${point.id}/inclusion`;
@@ -2096,12 +2101,14 @@ for(const mode of ['direct success','marker before sample','marker after sample'
       const response=await fetch(`${origin}${route}`,{method:'PATCH',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','idempotency-key':key},body:JSON.stringify({included}),signal:AbortSignal.timeout(8000)});
       assert.equal(response.status,200);assert.equal((await response.json()).point.included,included);
     };
-    const reverse=mode==='marker after sample',grant=mode==='changed grant lost reply',refusal=mode==='cached audit refusal';
+    const reverse=mode==='marker after sample',grant=mode==='changed grant lost reply',refusal=combined||mode==='cached audit refusal';
     if(reverse)await update(crypto.randomUUID(),false);
-    if(grant){
-      runtime.gcpRenewal=1;
+    const sessionHash=()=>require('../server/auth').hashToken(token);
+    if(combined)runtime.realGcpSession=true;
+    if(grant||changed){
+      if(grant)runtime.gcpRenewal=1;
       await client.command('Page.addScriptToEvaluateOnNewDocument',{source:`(()=>{
-        const now=Date.now,origin='https://ops.example.test';
+        const now=Date.now,origin=${JSON.stringify(controllerOrigin)};
         const controller={closed:false,postMessage(message,target){
           if(target!==origin)return;
           if(message.type==='ltds-viewer:workspace-session-expiring'){Date.now=now;window.__baselineGrantRequest=message.requestId;}
@@ -2112,7 +2119,7 @@ for(const mode of ['direct success','marker before sample','marker after sample'
           const expiry=Date.parse(JSON.parse(sessionStorage.getItem('ltds-viewer-workspace-session')).expiresAt);
           Date.now=()=>expiry-60000;document.dispatchEvent(new Event('resume'));
         };
-        window.__baselineDeliverGrant=()=>window.dispatchEvent(Object.assign(new Event('message'),{source:controller,origin,data:{version:1,type:'ltds-viewer:renew-workspace-session',requestId:window.__baselineGrantRequest,grant:'synthetic_browser_renewal_grant_01'}}));
+        window.__baselineDeliverGrant=(grant='synthetic_browser_renewal_grant_01')=>window.dispatchEvent(Object.assign(new Event('message'),{source:controller,origin,data:{version:1,type:'ltds-viewer:renew-workspace-session',requestId:window.__baselineGrantRequest,grant}}));
       })()`});
     }
     await client.command('Network.enable');
@@ -2176,6 +2183,10 @@ for(const mode of ['direct success','marker before sample','marker after sample'
     const qualified=dom=>dom.warningVisible&&/current.*could not be verified|uncertain|last observed|unconfirmed/i.test(dom.warning);
     const settled=()=>waitFor(client,'window.__baselineSettled===true','original Include handler completed');
     const painted=()=>waitFor(client,`Boolean(${box})&&!document.querySelector('[data-gcp-read-status]')`,'marker DOM applied');
+    const browserWrites=()=>client.events.slice(browserStart).filter(e=>e.method==='Network.requestWillBeSent').flatMap(({params:{request}})=>{
+      const url=new URL(request.url);
+      return request.method==='PATCH'&&url.pathname===route?[[url.pathname+url.search,Object.entries(request.headers).find(([name])=>name.toLowerCase()==='idempotency-key')?.[1],request.postData]]:[];
+    });
     try{
       await client.evaluate(`(()=>{const c=${box},change=c.onchange;window.__baselineOriginal=c;c.onchange=async e=>{try{await change(e)}finally{window.__baselineSettled=true}};})()`);
       if(refusal)database.exec(`CREATE TEMP TRIGGER browser_baseline_audit_fault BEFORE INSERT ON main.audit_events
@@ -2199,6 +2210,64 @@ for(const mode of ['direct success','marker before sample','marker after sample'
         assert.deepEqual(requests.map(r=>r.method),['PATCH']);
         assert.deepEqual(state(),{stored:0,audit:[0]});
         assert.deepEqual(dom,{checked:false,mixed:false,disabled:false,locked:'false',busy:'false',focused:true,warning:'',warningVisible:false});
+      }else if(combined){
+        assert.equal(JSON.parse(original.body).code,'ERR_SQLITE_ERROR');
+        database.exec('DROP TRIGGER temp.browser_baseline_audit_fault');
+        const replay=gate('gcpIncludeReplyGate');
+        runtime.gcpLoseIncludeOnce=true;release();
+        await seen(3,'held-after-capture');await read(2,true);
+        const cached=event(3,'upstream-captured');
+        assert.deepEqual([cached.status,cached.replayed,cached.body],[400,'true',original.body]);
+        assert.equal(event(1,'reply-lost').body,'{"point":');
+        assert.equal(event(3,'sent'),undefined);
+        assertWrites([[key,false],[key,false]]);
+        assert.deepEqual(state(),{stored:1,audit:[]});
+        if(changed){
+          const before=processing.getAdminSessionByHash(sessionHash());
+          const permissions=before.permissions.filter(p=>p!=='viewer.processing.publish');
+          assert.notDeepEqual(permissions,before.permissions);
+          const expiresAt=new Date(Date.now()+60_000).toISOString(),authorizationExpiresAt=new Date(Date.now()+3600_000).toISOString();
+          const renewal=processing.createAdminGrant({controllerOrigin,targetSessionId:before.id,subject:before.subject,permissions,displayUnits:before.displayUnits,expiresAt,authorizationExpiresAt});
+          await client.evaluate('window.__baselineRenew()');
+          await waitFor(client,'Boolean(window.__baselineGrantRequest)','real grant requested');
+          const start=client.events.length;
+          await client.evaluate(`window.__baselineDeliverGrant(${JSON.stringify(renewal.token)})`);
+          await waitFor(client,'window.__baselineGrantRenewed===true','real replacement grant installed');
+          const redeemPath='/api/v1/admin-sessions/redeem';
+          assert.ok(client.events.slice(start).some(e=>e.method==='Network.responseReceived'&&new URL(e.params.response.url).pathname===redeemPath&&e.params.response.status===200));
+          const after=processing.getAdminSessionByHash(sessionHash());
+          assert.deepEqual([after.id,after.subject,after.permissions],[before.id,before.subject,permissions]);
+          assert.ok(['viewer.gcp.read','viewer.gcp.write'].every(p=>after.permissions.includes(p)));
+          const replayGrant=await fetch(`${origin}${redeemPath}`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({grant:renewal.token}),signal:AbortSignal.timeout(8000)});
+          assert.equal(replayGrant.status,410);assert.equal((await replayGrant.json()).code,'grant_unavailable');
+          await waitFor(client,`${box}&&${box}!==window.__baselineOriginal&&!${box}.disabled&&${box}.getAttribute('aria-busy')==='true'&&!document.querySelector('[data-gcp-read-status]')`,'eligible replacement mounted with unresolved replay');
+          await read(4,true);
+        }
+        const beforeWrite=await visible('combined pre-settlement true');
+        assert.deepEqual([beforeWrite.checked,beforeWrite.locked,beforeWrite.busy],[true,'true','true']);
+        const otherKey=crypto.randomUUID();assert.notEqual(otherKey,key);
+        await update(otherKey,false);note('intervening Include write acknowledged');
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        const beforeSettlement=requests.length;
+        replay();await settled();
+        const dom=await visible('combined cached refusal settled');
+        assert.equal(event(3,'sent').status,400);
+        assert.deepEqual(receipt(key),durable);
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        assert.deepEqual([dom.disabled,dom.locked,dom.busy,dom.mixed],[false,'false','false',false]);
+        if(changed)assert.equal(requests.length,beforeSettlement,'old grant must not dispatch recovery after settlement');
+        else{
+          await read(beforeSettlement+1,false);
+          assert.ok(!dom.checked&&dom.warningVisible&&/refused/i.test(dom.warning),'unchanged grant observes the intervening value and reports the refusal');
+        }
+        const fresh=requests.length+1,freshDone=await refresh();
+        await read(fresh,false);await freshDone();await painted();
+        const later=await visible('combined fresh observation');
+        assert.ok(!later.checked&&!qualified(later)&&later.locked==='false','fresh marker observes the stored value and clears uncertainty');
+        assertWrites([[key,false],[key,false],[otherKey,false]]);
+        assert.deepEqual(browserWrites(),[[route,key,'{"included":false}'],[route,key,'{"included":false}']],'only two exact browser PATCHes; the intervening write comes from the independent actor');
+        assert.deepEqual(state(),{stored:0,audit:[0]});
+        assert.ok(!dom.checked||qualified(dom),'PRODUCT: settled cached refusal across eligible grant change must not expose stale Include without visible uncertainty');
       }else if(refusal){
         assert.equal(JSON.parse(original.body).code,'ERR_SQLITE_ERROR');
         database.exec('DROP TRIGGER temp.browser_baseline_audit_fault');

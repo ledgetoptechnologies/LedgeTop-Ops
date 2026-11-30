@@ -653,9 +653,9 @@ for (const mode of ['direct', 'historical', 'delayed commit', 'final read failur
   });
 }
 
-for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit','cached refusal','changed eligible grant','marker samples last'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
+for(const mode of ['late supersession','replacement failed read','newer marker observation','older marker observation','direct applied read','direct inflight read','direct before commit','cached refusal','cached refusal after grant change','changed eligible grant','marker samples last'])test(`GCP stored sources Include ordering (VM): ${mode}`,async()=>{
   const f=await readyStoredFixture(),gate=deferred(),entered=deferred(),readGate=deferred(),readEntered=deferred(),writes=[],trace=[];
-  const contested=mode.startsWith('direct ');
+  const contested=mode.startsWith('direct '),cachedRefusal=mode.startsWith('cached refusal');
   loadMarkerHandlers(f);review8Refresh(f);review8Renew(f);
   vm.runInContext(source.match(/^function gcpPointName\(.+$/m)[0],f.context);
   const ws=f.context.gcpWorkspace('task'),sets=['A','B'].map(id=>({id,datasetId:'dataset'}));
@@ -687,8 +687,8 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
         if(mode==='changed eligible grant'||mode==='marker samples last'){entered.resolve();await gate.promise;}
         throw Error('lost original reply');
       }
-      if(mode==='replacement failed read'||mode==='cached refusal'){entered.resolve();await gate.promise;}
-      if(mode==='cached refusal')throw Object.assign(Error('refused'),{status:400,code:'ERR_SQLITE_ERROR',serverResponse:true});
+      if(mode==='replacement failed read'||cachedRefusal){entered.resolve();await gate.promise;}
+      if(cachedRefusal)throw Object.assign(Error('refused'),{status:400,code:'ERR_SQLITE_ERROR',serverResponse:true});
       stored=false;
       if(mode==='late supersession')throw Object.assign(Error('refused'),{status:409,code:'gcp_inclusion_superseded',serverResponse:true});
       return {point:point('A',false)};
@@ -716,6 +716,27 @@ for(const mode of ['late supersession','replacement failed read','newer marker o
     assert.equal(writes.length,1);assert.ok(writes[0][0]);assert.equal(writes[0][1],'{"included":false}');return;
   }
   const pending=toggle(false);
+  if(mode==='cached refusal after grant change'){
+    await entered.promise;
+    const session=f.state.adminSession;
+    f.context.renewSameSession({session:{...session,permissions:[...session.permissions,'viewer.projects.read']}});
+    await tick();
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,true);
+    assert.equal(mounted.attrs['aria-disabled'],'true');
+    stored=false;gate.resolve();await pending;
+    assert.deepEqual(writes,[writes[0],writes[0]],'same route, key and raw body, with no replacement write');
+    assert.deepEqual(trace,['PATCH','GET:true','PATCH'],'retired handler does not dispatch a settlement GET');
+    assert.equal(ws.includeScope.operations.size,0,'definitive refusal settles the reservation');
+    assert.equal(mounted.attrs['aria-disabled'],'false');
+    const {checked}=mounted.checkbox,{textContent,hidden}=mounted.alert;
+    assert.equal((await f.context.refreshGcpWorkspace('task',false)).status,'applied');mount();
+    assert.equal(mounted.checkbox.checked,false);
+    assert.equal(mounted.alert.hidden,true,'fresh non-overlapping read clears scoped uncertainty');
+    assert.doesNotMatch(textContent,/refused/i,'old grant outcome remains private');
+    assert.ok(checked===stored||(!hidden&&/current.*could not be verified/i.test(textContent)),'settled stale value requires visible uncertainty');
+    return;
+  }
   if(mode==='cached refusal'){
     await entered.promise;stored=false;gate.resolve();await pending;
     assert.deepEqual(writes,[writes[0],writes[0]],'same route, key and raw body');
