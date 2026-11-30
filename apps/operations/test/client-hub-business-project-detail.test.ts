@@ -1,5 +1,8 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Miniflare } from "miniflare";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SqlScope } from "../src/worker/acl";
@@ -17,7 +20,7 @@ import { listClientHubBusinessProjects } from "../src/worker/client-hub-business
 import { recheckCanonicalClientHubProjects } from "../src/worker/client-hub-canonical-projects";
 import { readClientHubBusinessProjectPolicy } from "../src/worker/client-hub-project-policy";
 
-const active: Miniflare[] = [];
+const active: { directory: string; runtime?: Miniflare }[] = [];
 const staff = { id: "staff-a", projectAlphaUserId: "user-a" } as StaffPrincipal;
 function context(kind: "organization" | "standalone_client" = "organization", id = "org-a"): ClientHubCollectionContext {
   return { root: { source_id: "project-alpha:primary", root_namespace: "business", kind, public_id: id, pa_internal_id: id,
@@ -35,10 +38,12 @@ function table(migration: string, name: string): string {
   return source.slice(start, source.indexOf("\n);", start) + 3);
 }
 async function fixture() {
+  const owned: (typeof active)[number] = { directory: mkdtempSync(join(tmpdir(), "ltds-business-project-detail-")) };
+  active.push(owned);
   const mf = new Miniflare({ compatibilityDate: "2026-08-06", modules: true,
     script: "export default { fetch(){return new Response('ok')} }",
-    d1Databases: { OPS_DB: `business-project-detail-${randomUUID()}` }, d1Persist: "./.tmp-checks/portal-d1" });
-  active.push(mf);
+    d1Databases: { OPS_DB: `business-project-detail-${randomUUID()}` }, d1Persist: owned.directory });
+  owned.runtime = mf;
   const db = await mf.getD1Database("OPS_DB") as unknown as D1Database;
   await applyConnectorSchema(db);
   for (const name of ["pa_organizations", "pa_clients", "pa_projects", "pa_users", "pa_project_assignments"])
@@ -69,7 +74,10 @@ afterEach(async () => {
   vi.resetAllMocks();
   acl.hasPermission.mockResolvedValue(true); acl.sqlScope.mockResolvedValue(fullScope);
   acl.isAdministrator.mockResolvedValue(true); acl.hasLocalGlobalAllow.mockResolvedValue(false);
-  await Promise.all(active.splice(0).map(mf => mf.dispose()));
+  await Promise.all(active.splice(0).map(async ({ directory, runtime }) => {
+    await runtime?.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }));
 });
 
 describe("read-only source-qualified business project detail", () => {

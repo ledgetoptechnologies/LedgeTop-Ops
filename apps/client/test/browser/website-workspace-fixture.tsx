@@ -45,13 +45,16 @@ const report = {
 
 const mode = (window as Window & { websiteMode?: string }).websiteMode;
 const data = mode === "empty" ? { ...snapshot, pages: [], edges: [] }
-  : mode === "large" ? {
-    ...snapshot, sourceRevision: "synthetic-same-depth-120",
+  : mode === "large" || mode === "focused-large" ? {
+    ...snapshot, sourceRevision: mode === "large" ? "synthetic-same-depth-120" : "synthetic-focus-expansion-120",
     pages: Array.from({ length: 120 }, (_, index) => {
       const number = String(index + 1).padStart(3, "0");
       return { id: `page-${number}`, title: `Catalog page ${number}`, url: `${root}/catalog-${number}`, http: { status: 200, checkedAt } };
     }),
-    edges: [{ kind: "hyperlink", source: "page-120", target: "page-119", checkedAt }],
+    // Page 002 connects to every other page; page 001 has only one neighbor.
+    edges: mode === "focused-large" ? Array.from({ length: 119 }, (_, index) => ({
+      kind: "hyperlink", source: "page-002", target: `page-${String(index === 0 ? 1 : index + 2).padStart(3, "0")}`, checkedAt,
+    })) : [{ kind: "hyperlink", source: "page-120", target: "page-119", checkedAt }],
   }
   : mode === "invalid" ? { ...snapshot, pages: [{ ...snapshot.pages[0], url: "javascript:alert(1)" }] } : snapshot;
 const publication = mode === "empty" ? null : mode === "invalid" ? { ...report, state: "withdrawn" } : report;

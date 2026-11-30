@@ -155,15 +155,29 @@ function SnapshotExplorer({ snapshot }: { snapshot: ParsedSnapshot }) {
   const [showGlobal, setShowGlobal] = useState(false);
   const [kinds, setKinds] = useState<readonly WebsiteEdgeKind[]>(websiteEdgeKinds);
   const inspector = useRef<HTMLElement>(null);
+  const listFocusRequest = useRef<string | null>(null);
   const select = useCallback((id: string) => setSelectedId(id), []);
+  const revealInspector = useCallback(() => {
+    const element = inspector.current;
+    if (!element) return;
+    element.focus({ preventScroll: true });
+    element.scrollIntoView({ block: "start" });
+  }, []);
   const inspectFromList = (id: string) => {
-    select(id);
-    if (largeSnapshot && inspector.current) {
-      inspector.current.focus({ preventScroll: true });
-      inspector.current.scrollIntoView({ block: "start" });
+    if (largeSnapshot) {
+      // Reselecting the current row does not cause a new selection commit.
+      if (id === selectedId) revealInspector();
+      else listFocusRequest.current = id;
     }
+    select(id);
   };
   const graph = useMemo(() => projectWebsiteGraph(snapshot, { selectedId, focused, kinds, showGlobal, query }), [snapshot, selectedId, focused, kinds, showGlobal, query]);
+  useLayoutEffect(() => {
+    const id = listFocusRequest.current;
+    listFocusRequest.current = null;
+    // A focused list can expand on selection. Reveal against the committed layout.
+    if (id !== null && id === selectedId) revealInspector();
+  }, [selectedId, revealInspector]);
   const page = snapshot.pages.find(item => item.id === selectedId);
   return <>
     <header className="ww-site">

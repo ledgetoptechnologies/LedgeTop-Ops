@@ -271,3 +271,33 @@ test("reaches the inspector from an unfiltered 120-page list without scrolling t
   const heading = page.getByRole("region", { name: "Page inspector" }).getByRole("heading", { name: "Catalog page 001" });
   await expect(heading).toBeInViewport({ timeout: 1500 });
 });
+
+test("reveals the focused inspector after a neighbor selection expands the list from 2 to 120 rows", async ({ page, viewport }) => {
+  await render(page, "focused-large");
+  const list = page.getByRole("region", { name: "Page list" });
+  const peripheral = list.getByRole("button", { name: "Inspect Catalog page 001", exact: true });
+  const central = list.getByRole("button", { name: "Inspect Catalog page 002", exact: true });
+  await peripheral.click();
+  await page.getByRole("checkbox", { name: "Focus on selected page" }).check();
+  await expect(list.getByRole("button")).toHaveCount(2);
+  const inspector = page.getByRole("region", { name: "Page inspector" });
+  // The browser must focus the new evidence, even if scroll anchoring would
+  // make the eventual heading visible after focusing the previous evidence.
+  await inspector.evaluate(element => element.addEventListener("focus", () => {
+    element.setAttribute("data-heading-at-focus", element.querySelector("h2")?.textContent ?? "");
+  }, { once: true }));
+  await central.click();
+  await expect(list.getByRole("button")).toHaveCount(120);
+  await expect(central).toHaveAttribute("aria-pressed", "true");
+  const heading = inspector.getByRole("heading", { name: "Catalog page 002", exact: true });
+  await expect(inspector).toBeFocused();
+  await expect(heading).toBeInViewport({ timeout: 1500 });
+  await expect(inspector).toHaveAttribute("data-heading-at-focus", "Catalog page 002", { timeout: 1500 });
+
+  // Activating an already-selected row must still return to its inspector.
+  await central.press("Enter");
+  await expect(inspector).toBeFocused();
+  await expect(heading).toBeInViewport({ timeout: 1500 });
+  await expectFits(page, viewport!.width);
+  if (process.env.CI_SHOTS) await page.screenshot({ path: join(process.env.CI_SHOTS, `worker-website-focus-expansion-${test.info().project.name}.png`) });
+});
