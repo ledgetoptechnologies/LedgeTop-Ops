@@ -300,6 +300,10 @@ async function pickerRows(env:Env,database:Pick<D1Database,'prepare'>,q:z.infer<
  .bind(search,search,search,...(email?[search,search]:[]),after?.[0]??null,after?.[0]??null,after?.[0]??null,after?.[1]??'',q.limit+1)
  .all<PickerRecipient>();
 }
+/** The list as the Viewer's signed bridge sends it: the Viewer refuses any client key it does not know, so signInReady (Ops Quick share only) stays here. */
+export function viewerWorkspaceClientList<T extends {clients:Array<{signInReady?:boolean}>}>(list:T):T{
+ return {...list,clients:list.clients.map(({signInReady:_signInReady,...client})=>client)};
+}
 export async function listDirectViewerClientGrantWorkspace(env:Env,principal:StaffPrincipal,query:unknown={}){
  await requireDirectViewerClientManage(env,principal);const parsed=directViewerClientGrantListQuerySchema.safeParse(query);
  if(!parsed.success)fail(400,'invalid_request','Invalid client picker query');const q=parsed.data,database=db(env);
