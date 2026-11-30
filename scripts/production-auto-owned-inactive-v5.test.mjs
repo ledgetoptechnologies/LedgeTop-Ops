@@ -156,6 +156,40 @@ test('custody refuses anything the journal and the held run do not prove', () =>
     assert.throws(() => verifyJournalOwnedInactiveCustody(input(mutate)), REFUSED, why);
 });
 
+// The held run's bind step failed, so its journal entry has no artifact; the run's own artifact is found by exact name.
+const unbound = mutate => input(v => {
+  held(v).artifact = null; v.jobs.jobs[0].steps[3].conclusion = 'failure';
+  v.artifact = { id: ARTIFACT + 5, name: `production-auto-${held(v).releaseId}`, expired: false,
+    size_in_bytes: 43085, digest: `sha256:${'6'.repeat(64)}`, workflow_run: { id: RUN, head_branch: 'main', head_sha: OLD } };
+  mutate?.(v);
+});
+
+test('a held run whose artifact bind failed still yields custody from its own artifact', () => {
+  const custody = verifyJournalOwnedInactiveCustody(unbound());
+  assert.ok(isOwnedInactiveV5Custody(custody));
+  assert.equal(custody.candidateVersionId, CANDIDATE); assert.equal(custody.parentVersionId, PARENT);
+  assert.equal(custody.artifactDigestSHA256, '6'.repeat(64));
+});
+
+test('an unbound held run refuses anything its own artifact does not prove', () => {
+  const cases = {
+    'a bind step that succeeded': v => { v.jobs.jobs[0].steps[3].conclusion = 'success'; },
+    'a bind step that never ran': v => { v.jobs.jobs[0].steps.pop(); },
+    'an artifact with another name': v => { v.artifact.name = `production-auto-${'0'.repeat(64)}`; },
+    'an expired artifact': v => { v.artifact.expired = true; },
+    'an empty artifact': v => { v.artifact.size_in_bytes = 0; },
+    'a malformed digest': v => { v.artifact.digest = 'sha256:xyz'; },
+    'a digest of another algorithm': v => { v.artifact.digest = `md5:${'6'.repeat(32)}`; },
+    'an artifact from another run': v => { v.artifact.workflow_run.id = RUN + 1; },
+    'an artifact from another commit': v => { v.artifact.workflow_run.head_sha = NEW; },
+    'an artifact from another branch': v => { v.artifact.workflow_run.head_branch = 'feature'; },
+    'no artifact at all': v => { v.artifact = undefined; },
+    'a run that succeeded': v => { v.run.conclusion = 'success'; },
+  };
+  for (const [why, mutate] of Object.entries(cases))
+    assert.throws(() => verifyJournalOwnedInactiveCustody(unbound(mutate)), REFUSED, why);
+});
+
 function liveSnapshot(mutate = () => {}) {
   const resources = { bindings: [{ name: 'ASSETS', type: 'assets' }, { name: 'DB', type: 'd1', id: 'x' }],
     script: { etag: 'parent-etag', last_deployed_from: 'wrangler', handlers: ['fetch'] },
