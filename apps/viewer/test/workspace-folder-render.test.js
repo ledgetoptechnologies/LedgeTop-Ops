@@ -109,6 +109,7 @@ test('URLs name the project and task only; an old folder link and the open task 
     state: { section: 'dashboard', selectedProjectId: 'p', expandedTaskId: null, taskPage: null, tasks: [{ id: 'task', projectId: 'p', folderId: 'f' }] },
     treeState: { projects: new Set(), folders: new Set() }, treeReveals: new Map(), saveTreeState: () => saved.push(1),
     touchOpenProject: id => { context.treeState.projects.delete(id); context.treeState.projects.add(id); },
+    retireStoredGcpEntry: () => {},
     folderCache: new Map([['p', { folders: [{ id: 'top', projectId: 'p', parentId: null }, { id: 'f', projectId: 'p', parentId: 'top' }] }]]),
   };
   vm.createContext(context);

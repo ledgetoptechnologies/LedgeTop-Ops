@@ -1745,7 +1745,8 @@ for(const inflight of [false,true])test(`GCP stored sources delayed direct Inclu
   await waitFor(client,`${box}?.checked===true`,'initial point');
   const start=runtime.requests.length,replyStart=runtime.gcpReplies.length;
   const requests=()=>runtime.requests.slice(start).filter(r=>r.path===route||r.path===setPath);
-  const replies=()=>runtime.gcpReplies.slice(replyStart);
+  // The page's own source-list read can land after replyStart; count only this point's Include and set replies.
+  const replies=()=>runtime.gcpReplies.slice(replyStart).filter(r=>r.path===route||r.path===setPath);
   let release,releaseRead;
   runtime.gcpIncludeReplyGate=new Promise(resolve=>{release=resolve});
   try{

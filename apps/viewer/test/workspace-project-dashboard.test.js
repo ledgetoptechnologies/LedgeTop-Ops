@@ -130,7 +130,8 @@ test('task details render authoritative metrics and bounded sanitized API log ta
   assert.match(source,/Processing node is running; live output refreshes every five seconds/);
   assert.match(source,/setInterval\(\(\)=>refreshTaskDetails\(task\.id,true\),5000\)/);
   assert.match(source,/Latest 100 recorded lines/);
-  assert.match(source,/taskDetailRefreshes\.has\(taskId\)/);
+  assert.match(source,/const pending=taskDetailRefreshes\.get\(taskId\)/);
+  assert.match(source,/if\(!task\|\|\(pending&&pending\.current\(\)\)\)return;/);
   assert.match(source,/download-logs/);
   assert.match(source,/fullscreen-logs/);
   assert.match(source,/artifactActions\(output,/);
