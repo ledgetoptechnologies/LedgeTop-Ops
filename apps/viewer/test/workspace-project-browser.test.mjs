@@ -484,7 +484,9 @@ function startFixtureServer() {
           if(runtime.gcpRejectIncludeOnce&&request.method==='PATCH'&&url.pathname.endsWith('/inclusion')){runtime.gcpRejectIncludeOnce=false;response.writeHead(400,{'Content-Type':'application/json'});response.end(JSON.stringify({code:'invalid_gcp_point',error:'synthetic_include_rejected'}));return;}
           if(runtime.gcpFailMarkerReadOnce&&request.method==='GET'&&/^\/api\/v1\/gcp-sets\/[^/]+$/.test(url.pathname)){runtime.gcpFailMarkerReadOnce=false;response.writeHead(503,{'Content-Type':'application/json'});response.end(JSON.stringify({error:'synthetic_marker_read_failed'}));return;}
           trace?.('upstream-admitted');
-          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})});
+          const upstream=await fetch(`${runtime.gcpBackend}${url.pathname}${url.search}`,{method:request.method,headers:{authorization:request.headers.authorization,'content-type':request.headers['content-type']||'application/json',...(request.headers['idempotency-key']?{'idempotency-key':request.headers['idempotency-key']}:{}),...(request.headers['x-viewer-gcp-frame']!==undefined?{'x-viewer-gcp-frame':request.headers['x-viewer-gcp-frame']}:{})},...(raw?{body:raw}:{})}).catch(()=>null);
+          // Teardown can close the backend under a request still in flight; answer it instead of leaking an unhandled rejection.
+          if(!upstream){runtime.gcpProxyErrors.push(url.pathname);if(!response.headersSent)response.writeHead(502);response.end();return;}
           const bytes=Buffer.from(await upstream.arrayBuffer());
           const captured={path:url.pathname,status:upstream.status,replayed:upstream.headers.get('Idempotency-Replayed'),body:bytes.toString()};
           runtime.gcpReplies.push(captured);
@@ -1200,7 +1202,7 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     const storage=storedSources?{resolve:require('../server/storageManager').StorageManager.prototype.resolve,roots:{datasets:path.join(folderRoot,'datasets')}}:{};
     const app=express();app.use(express.json({verify:(req,_res,bytes)=>{req.rawBody=Buffer.from(bytes);}}));app.use(createProcessingApi({repository,processing,storage}));folderServer=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
     ({server,runtime,origin}=await startFixtureServer());runtime.folderProcessing=processing;runtime.folderBackend=`http://127.0.0.1:${folderServer.address().port}`;
-    if(storedSources){runtime.gcpBackend=runtime.folderBackend;runtime.gcpReplies=[];runtime.taskOverrides={'task-johnson':{status:'draft',latestAttempt:null}};}
+    if(storedSources){runtime.gcpBackend=runtime.folderBackend;runtime.gcpReplies=[];runtime.gcpProxyErrors=[];runtime.taskOverrides={'task-johnson':{status:'draft',latestAttempt:null}};}
     configure?.(runtime);
     profile=mkdtempSync(path.join(tmpdir(),'ltds-viewer-browser-'));
     browser=spawnBrowser(executable,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--no-sandbox',...(fine?[FINE_POINTER_SWITCH]:[]),'--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
@@ -1210,6 +1212,7 @@ async function withTreeBrowser(t,{name,width=1280,height=860,mobile=false,fine=!
     if(mobile)await client.command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
     if(fine)await assertFinePointer(expression=>client.evaluate(expression),name);
     await run({client,runtime,origin,processing,database:folderDb,...seeded});
+    assert.deepEqual(runtime.gcpProxyErrors??[],[],'no GCP proxy request failed before teardown');
     assert.deepEqual(client.events.filter(event=>event.method==='Runtime.exceptionThrown').map(event=>event.params?.exceptionDetails?.exception?.description),[]);
   }finally{
     if(client)client.close();
@@ -1745,7 +1748,8 @@ for(const inflight of [false,true])test(`GCP stored sources delayed direct Inclu
   await waitFor(client,`${box}?.checked===true`,'initial point');
   const start=runtime.requests.length,replyStart=runtime.gcpReplies.length;
   const requests=()=>runtime.requests.slice(start).filter(r=>r.path===route||r.path===setPath);
-  const replies=()=>runtime.gcpReplies.slice(replyStart);
+  // The page's own source-list read can land after replyStart; count only this point's Include and set replies.
+  const replies=()=>runtime.gcpReplies.slice(replyStart).filter(r=>r.path===route||r.path===setPath);
   let release,releaseRead;
   runtime.gcpIncludeReplyGate=new Promise(resolve=>{release=resolve});
   try{

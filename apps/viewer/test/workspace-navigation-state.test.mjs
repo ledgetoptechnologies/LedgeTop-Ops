@@ -21,19 +21,21 @@ test('saved GCP seeds and reverted edits are clean; actual changed or new marks 
   assert.equal(hasUnsavedGcpMark({task:{...workspace,draftPixel:{pixelX:NaN,pixelY:20}}},details),false);
 });
 test('actual GCP save handler exposes pending only during request, including rejected request finally',async()=>{
-  const handler=source.split('\n').find(line=>line.startsWith('async function saveGcpMark('));
+  // The handler spans several lines since #845: take it whole, up to its closing brace.
+  const start=source.indexOf('\nasync function saveGcpMark('),handler=source.slice(start,source.indexOf('\n}\n',start)+2);
   for(const fail of [false,true]){
-    const work=createWorkspaceNavigationWork(),wait=deferred(),state={busy:false,taskDetails:structuredClone(details)};
     const w=structuredClone(workspace);w.draftPixel.pixelX=11;
-    const save=new Function('navigationWork','state','gcpWorkspace','api','toast','refreshGcpWorkspace',handler+';return saveGcpMark;')(
-      work,state,()=>w,()=>wait.promise,()=>{},async()=>{throw Error("Refresh unavailable");});
+    const work=createWorkspaceNavigationWork(),wait=deferred(),state={busy:false,taskDetails:structuredClone(details),gcpWorkspaces:{task:w}};
+    // Stored-source authority is current; no mark form or list is mounted, so no repaint runs.
+    const save=new Function('navigationWork','state','gcpWorkspace','api','toast','storedGcpEntry','gcpOperationAuthority','content',handler+';return saveGcpMark;')(
+      work,state,()=>w,()=>wait.promise,()=>{},{taskId:'task'},()=>()=>true,{querySelector:()=>null});
     const pending=save({preventDefault(){},currentTarget:{dataset:{taskId:'task'},elements:{pixelX:{value:'11'},pixelY:{value:'20'},imageFileId:{value:'image'}}}});
     assert.equal(work.snapshot().pendingGcpSave,true);assert.equal(state.busy,true);
     if(fail)wait.reject(new Error('denied'));else wait.resolve({correspondence:{...mark,pixelX:11}});
     await pending;
     assert.equal(work.snapshot().pendingGcpSave,false);assert.equal(state.busy,false);
     if(fail)assert.equal(w.draftPixel.pixelX,11);
-    assert.equal(hasUnsavedGcpMark({task:w},state.taskDetails),fail,'acknowledged save is clean even if subsequent refresh fails');
+    assert.equal(hasUnsavedGcpMark({task:w},state.taskDetails),fail,'acknowledged save is clean; a rejected save stays unsaved');
   }
 });
 test('unrelated generic busy is not reported as GCP save; concurrent tracker completions are independent',async()=>{

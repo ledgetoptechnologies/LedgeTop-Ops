@@ -17,8 +17,8 @@ async function listen(t, app) {
 }
 
 test('real processing router permits the exact GCP preview header only from the configured origin', async t => {
-  const chrome = process.env.CHROME_PATH;
-  assert.ok(chrome && fs.existsSync(chrome), 'set CHROME_PATH to an installed Chromium executable');
+  const chrome = [process.env.CHROME_PATH, process.env.EDGE_PATH, 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome', '/usr/bin/chromium'].filter(Boolean).find(fs.existsSync);
+  assert.ok(chrome && fs.existsSync(chrome), 'set CHROME_PATH or EDGE_PATH to an installed Chromium executable');
   const page = express();
   page.get('/', (_req, res) => res.send('<!doctype html><title>Local CORS test</title>'));
   const allowed = await listen(t, page), denied = await listen(t, page);
