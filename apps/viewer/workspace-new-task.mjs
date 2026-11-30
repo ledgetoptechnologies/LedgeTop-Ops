@@ -112,7 +112,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     const {sets}=await api(`${base}/gcp-sets`,{signal});if(!Array.isArray(sets))unsure();if(sets.length)return true;let uncertain=false;
     for(let cursor=null;;){const page=await api(`${base}/gcp-sources?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`,{signal});if(!Array.isArray(page?.sources))unsure();
       for(const item of page.sources){if(item.importable||item.format||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return true;if(['gcp_source_unavailable','gcp_source_changed'].includes(item.errorCode))uncertain=true;}
-      if(!page.nextCursor)break;cursor=page.nextCursor;}
+      if(page.nextCursor===null)break;if(typeof page.nextCursor!=='string'||!page.nextCursor)unsure();cursor=page.nextCursor;}
     if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}
@@ -169,7 +169,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       if(canGcp&&!duplicate&&(form.elements.gcp?.checked||carriesCsv||source==='existing'&&await savedSourceHasGcp(datasetId))){
         // Marking needs the finished source, so this path waits for the copy or upload instead of handing it to the server.
         while(dataset?.status!=='finalized'){say('Preparing source photos…');await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}
-        if(signal.aborted)return;say('Saving task…');const draft=await api('/api/v1/tasks',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,displayName:name},signal});
+        if(signal.aborted)return;say('Saving task…');const draft=await api('/api/v1/tasks',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,displayName:name,gcpDecision:true},signal});
         if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete({...draft,gcpStart:{providerId,...(presetId?{presetId}:{}),options}});}return;}
       say('Submitting processing task…');const result=await api('/api/v1/task-submissions',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,taskDisplayName:name,providerId,...(presetId?{presetId}:{}),options,...(duplicate?.folderId?{folderId:duplicate.folderId}:{}),...(duplicate?{duplicateOfTaskId:duplicate.sourceTaskId}:{})},signal});if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete(result);}
     }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};

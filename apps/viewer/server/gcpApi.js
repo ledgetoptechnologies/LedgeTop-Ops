@@ -80,7 +80,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       handle = await fs.promises.open(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
       const stat = await handle.stat();
       if (!stat.isFile() || !Number.isSafeInteger(stat.size)) throw sourceError({ code: 'gcp_source_unavailable' });
-      if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      // The manifest size is within the cap (checked above), so a larger file changed after upload.
+      if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_source_changed' });
       if (stat.size !== file.byte_size) throw sourceError({ code: 'gcp_source_changed' });
       // Fixed allocation and a hard read budget, independent of manifest size.
       const buffer = Buffer.alloc(MAX_SOURCE_BYTES + 1);
@@ -90,7 +91,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         if (!bytesRead) break;
         count += bytesRead;
       }
-      if (count > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      if (count > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_source_changed' });
       const bytes = buffer.subarray(0, count);
       if (count !== file.byte_size || (await handle.stat()).size !== file.byte_size ||
           crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256)

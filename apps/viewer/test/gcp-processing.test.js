@@ -129,3 +129,24 @@ test('Start refuses a checkpoint-only selection; ordinary Reprocess without gcpS
   assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_no_control');
   assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_manual_input_conflict','the existing manual-list rule still applies without gcpStep');
 });
+
+test('a GCP draft needs a decision at its first start; plain tasks are unchanged',t=>{
+  const c=fixture(t),{draft,provider}=flight(c);
+  const {task}=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h',projectId:draft.projectId,datasetId:draft.id,displayName:'GCP draft',gcpDecision:true});
+  assert.equal(task.metadata.gcpDecisionRequired,true);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_decision_required','no bypass by leaving gcpStep out');
+  assert.ok(c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'}).id);
+  const plain=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h2',projectId:draft.projectId,datasetId:draft.id,displayName:'Plain draft'}).task;
+  assert.equal(plain.metadata.gcpDecisionRequired,undefined);
+});
+test('Retry keeps a Skip decision, and refuses once marks were added after it',async t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);
+  const skipped=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'});
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(skipped.id);c.database.prepare("UPDATE processing_tasks SET status='failed' WHERE id=?").run(task.id);
+  const retried=c.processing.retryAttempt(skipped.id,'ops:1');
+  const submission=c.processing.getAttemptProvenance(retried.id).submission;
+  assert.equal(submission.gcpSkipped,true);assert.deepEqual(submission.inputFiles.map(file=>file.relativePath),['photo.jpg']);
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(retried.id);
+  mark(c,draft,task,'control');
+  assert.throws(()=>c.processing.retryAttempt(retried.id,'ops:1'),error=>error.code==='gcp_decision_changed');
+});

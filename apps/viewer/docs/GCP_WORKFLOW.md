@@ -21,16 +21,21 @@ Ground control is part of the default-off processing platform. It is available o
 
 Choose files, the server-storage browser and folders of either kind carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
 
-When the selection carries a CSV, the saved source has a GCP source (`GET /api/v1/datasets/:id/gcp-sources`), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task (`POST /api/v1/tasks`), and opens that task's GCP page. Duplicates skip this step.
+When the selection carries a CSV, the saved source has a GCP set or a GCP source (`GET /api/v1/datasets/:id/gcp-sources`, read to the last page), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task with `gcpDecision: true` (`POST /api/v1/tasks`; stored as `metadata.gcpDecisionRequired`) and opens that task's GCP page. Duplicates skip this step. A saved-source CSV that could not be read, or a discovery reply without its collections, stops the submission instead of counting as no survey.
 
-On a draft task's GCP page:
+On a draft task's GCP page, Start processing and Skip GCPs open the run form pre-filled with the New task node, preset and options. They create the first attempt (`POST /api/v1/tasks/:id/attempts`) with `gcpStep`, which the server checks in the same transaction that freezes the run's inputs:
 
-- **Start processing** is allowed when the dataset's sets have an included control and every included point in every set has at least one mark: a run freezes included marks from all sets.
-- **Skip GCPs** is allowed only while the task has no marks. If the source carries its own provider `gcp_list.txt`, the page says the node will use it.
+- `start`: the dataset's sets must have an included control, and every included point in every set must have at least one mark. Control marks become `gcp_list.txt` as described below.
+- `skip`: the task must have no marks. The run sends no GCP list at all: a provider `gcp_list.txt` in the source is left out of the submitted inventory and the upload, and the original file is untouched. The decision is kept in the attempt's submission provenance (`gcpSkipped`).
+- A first start of a GCP draft without `gcpStep` is refused (`gcp_decision_required`).
 
-Both checks read the current sets, points and marks from the server when the form opens and again right before the run is created; a failed read blocks the start.
+The page also checks the same rule from fresh server reads when the form opens and again just before submitting; a failed read blocks the start.
 
-Both open the run form pre-filled with the New task node, preset and options, and create the first attempt (`POST /api/v1/tasks/:id/attempts`), which writes `gcp_list.txt` as described below.
+Later runs:
+
+- A replay of the same attempt reuses its frozen inputs.
+- **Retry** of a skipped run stays skipped, and is refused (`gcp_decision_changed`) once marks were added. Use Reprocess to run with them.
+- **Reprocess** creates an ordinary run without `gcpStep`: control marks become `gcp_list.txt`; with no marks, a provider `gcp_list.txt` in the source is used as before.
 
 ## Control points and checkpoints
 

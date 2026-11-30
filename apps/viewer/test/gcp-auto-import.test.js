@@ -350,7 +350,7 @@ test('descriptor reads stop at the cap if a regular file grows after stat and al
   });
   const source = (await c.sources())[0];
   assert.equal(source.importable, false);
-  assert.equal(source.errorCode, 'gcp_input_too_large');
+  assert.equal(source.errorCode, 'gcp_source_changed', 'a file that grew past its upload size changed; it is not a known oversize survey');
   assert.equal(records.length, 1);
   assert.ok(records.every((r) => r.closed && r.bytes <= MAX_SOURCE_BYTES + 1));
   assert.equal(records[0].bytes, MAX_SOURCE_BYTES + 1);
