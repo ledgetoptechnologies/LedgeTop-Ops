@@ -378,11 +378,13 @@ function ProjectManagementRouting({ client, contextVersion, contextSignal, onInv
 }
 
 function ClientCollection<T extends CollectionItem>({ collection, label, initial, page: initialPage, client, contextVersion,
-  contextSignal, onInvalidated, emptyTitle, emptyDetail, children, requestParams }: {
+  contextSignal, onInvalidated, emptyTitle, children, requestParams, title, level = 2 }: {
   collection: ClientCollectionName; label: string; initial: T[]; page?: ClientCollectionPage; client: ClientSummary;
-  contextVersion?: string; contextSignal: AbortSignal; onInvalidated: (message: string) => void; emptyTitle: string; emptyDetail: string;
+  contextVersion?: string; contextSignal: AbortSignal; onInvalidated: (message: string) => void; emptyTitle: string;
   children: (items: T[]) => ReactNode;
   requestParams?: Record<string, string>;
+  /** Heading shown with the count beside it. */
+  title?: string; level?: 2 | 3;
 }) {
   const [items, setItems] = useState(initial);
   const [page, setPage] = useState(initialPage);
@@ -440,9 +442,12 @@ function ClientCollection<T extends CollectionItem>({ collection, label, initial
         : "This collection does not apply to this client record."}</p>
   </section>;
   const canContinue = Boolean(page?.hasMore && page.nextCursor && client.source_id && client.root_namespace && contextVersion);
+  const Heading = level === 3 ? "h3" : "h2";
+  const status = <p className="client-hub-collection-status" role="status">{items.length.toLocaleString()} shown{busy ? " · Loading more…" : ""}</p>;
   return <section className="client-hub-collection" aria-label={label} aria-busy={busy}>
-    {items.length ? children(items) : <EmptyState title={emptyTitle} detail={emptyDetail} />}
-    <p className="client-hub-collection-status" role="status">{items.length.toLocaleString()} shown{busy ? " · Loading more…" : ""}</p>
+    {title && <header className="client-hub-collection-header"><Heading>{title}</Heading>{status}</header>}
+    {items.length ? children(items) : <p className="client-hub-empty">{emptyTitle}</p>}
+    {!title && status}
     {error && <div className="client-hub-collection-error" role="alert"><p>{error}</p></div>}
     {(error || canContinue || continued) && <button type="button" className="button-ghost" aria-disabled={busy || !canContinue} onClick={() => { if (!busy && canContinue) void load(); }}>
       {busy ? `Loading ${label.toLowerCase()}…` : error ? `Retry ${label.toLowerCase()}` : canContinue ? `Load more ${label.toLowerCase()}` : `All ${label.toLowerCase()} loaded`}</button>}
@@ -451,7 +456,7 @@ function ClientCollection<T extends CollectionItem>({ collection, label, initial
 }
 
 function ContactList({ contacts }: { contacts: ClientContact[] }) {
-  if (!contacts.length) return <EmptyState title="No business contacts" detail="Business contact records will appear here after synchronization." />;
+  if (!contacts.length) return <p className="client-hub-empty">No business contacts</p>;
   return <div className="client-hub-contact-list">{contacts.map(contact => {
     return <article key={collectionKey("businessContacts", contact)}>
       <div>
@@ -527,7 +532,6 @@ function BusinessProjects({ initial, page, client, contextVersion, contextSignal
   };
   const calendarDate = (value: string | null) => value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : value ? date(value) : "Not set";
   return <Card title="Business projects">
-    <p>Projects recorded for this client in Project Alpha. This list does not grant portal or delivery access.</p>
     {projectAdoptionAvailable===true&&client.source_id&&client.root_namespace==="business"&&contextVersion&&<ProjectAlphaOperationalProjectAdoption
       root={{sourceId:client.source_id,rootNamespace:"business",kind:client.kind,publicId:client.public_id}}
       contextVersion={contextVersion} contextSignal={contextSignal} disabled={state.busy}
@@ -540,7 +544,7 @@ function BusinessProjects({ initial, page, client, contextVersion, contextSignal
     {state.busy || (page?.available !== false && state.filter !== filter) ? <Skeleton variant="list" rows={3} label="Loading business projects…" /> : state.error ? <div role="alert"><p>{state.error}</p><button className="button-ghost" type="button" onClick={() => void load(filter)}>Retry business projects</button></div>
       : <ClientCollection key={`${state.filter}:${state.revision}`} collection="businessProjects" label="Business projects" initial={state.items} page={state.page}
         client={client} contextVersion={contextVersion} contextSignal={contextSignal} onInvalidated={onInvalidated} requestParams={{ filter }}
-        emptyTitle="No matching business projects" emptyDetail="Try another status. Shared work and portal access are listed separately.">
+        emptyTitle="No matching business projects">
         {items => <div className="simple-rows">{items.map(project => {
           const href = businessProjectHref(client, project.id, project.origin);
           return <div key={collectionKey("businessProjects", project)}><div>
@@ -616,7 +620,6 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
     {nativeDirectoryBindingRefresh && data.nativeDirectoryProfile && data.client.source_id
       && <NativeDirectoryBindingRefresh enabled recoveryEnabled={nativeDirectoryBindingRefreshRecovery} recordId={data.nativeDirectoryProfile.recordId} sourceId={data.client.source_id} />}
     {(nativeDirectoryProfileWrites || reviewedImportEnrollment) && data.client.kind === "organization" && (data.nativeDirectoryLinkedClients?.length ?? 0) > 0 && <Card title={nativeDirectoryProfileWrites ? "Edit linked client profile" : "Enroll linked clients"}>
-      <p>Select a currently linked client. Client Hub verifies its exact Project Alpha mapping and organization relationship on every refresh.</p>
       <label htmlFor="native-directory-linked-client">Linked client<select id="native-directory-linked-client" value={linkedClientRecordId}
         onChange={event => setLinkedClientRecordId(event.target.value)}>
         <option value="">Choose a linked client</option>
@@ -633,13 +636,12 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
     </Card>}
     <SourceBusinessParty key={revision} client={data.client} party={data.businessParty} canManage={data.canManageBusinessParties}
       contextSignal={collectionProps.contextSignal} onInvalidated={invalidate} onRefresh={refresh} />
-    <p className="client-hub-inventory-note">{data.businessProjects ? "Business projects are separate from the work shared with this client and their portal access." : "These sections show work shared with this client. Full business project history is separate."}</p>
     <div className="client-hub-detail-stack" key={revision}>
       <div className="dashboard-grid client-hub-detail-grid client-hub-overview-band" aria-label="Client overview">
       <div id="client-business-contacts" className="client-hub-primary-panel">
-      <Card title="Business contacts">
-        <ClientCollection {...collectionProps} collection="businessContacts" label="Business contacts" initial={data.contacts.filter(contact => contact.record_type === "business_contact")} page={data.pages?.businessContacts}
-          emptyTitle="No business contacts" emptyDetail="Synchronized business contact records will appear here. They do not grant login access.">
+      <Card>
+        <ClientCollection {...collectionProps} collection="businessContacts" label="Business contacts" title="Business contacts" initial={data.contacts.filter(contact => contact.record_type === "business_contact")} page={data.pages?.businessContacts}
+          emptyTitle="No business contacts">
           {items => <ContactList contacts={items} />}
         </ClientCollection>
       </Card>
@@ -656,33 +658,31 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
         onWorkspaceRefresh={refresh} projectManagementAvailable={data.projectManagementAvailable} projectAdoptionAvailable={data.projectAdoptionAvailable} /></div>}
       </div>
       <div className="dashboard-grid client-hub-detail-grid client-hub-work-band" aria-label="Client work and delivery">
-      <Card title="Shared projects" className="client-hub-primary-panel"><ClientCollection {...collectionProps} collection="projects" label="Shared projects" initial={data.projects} page={data.pages?.projects}
-        emptyTitle="No project access" emptyDetail="Projects remain unavailable until explicitly granted.">
+      <Card className="client-hub-primary-panel"><ClientCollection {...collectionProps} collection="projects" label="Shared projects" title="Shared projects" initial={data.projects} page={data.pages?.projects}
+        emptyTitle="No project access">
         {items => <div className="simple-rows">{items.map(project => <div key={collectionKey("projects", project)}><div><strong>{project.project_name}</strong><small>{project.client_name} · {project.can_request_service ? "Requests allowed" : "View access only"}</small></div><StatusPill tone={project.active ? "success" : "neutral"}>{project.active ? "active" : "inactive"}</StatusPill></div>)}</div>}
       </ClientCollection></Card>
-      {data.capabilities.requests && <Card title="Request history" className="client-hub-primary-panel"><ClientCollection {...collectionProps} collection="requests" label="Requests" initial={data.requests} page={data.pages?.requests}
-        emptyTitle="No requests" emptyDetail="This client has not submitted a service request.">
+      {data.capabilities.requests && <Card className="client-hub-primary-panel"><ClientCollection {...collectionProps} collection="requests" label="Requests" title="Request history" initial={data.requests} page={data.pages?.requests}
+        emptyTitle="No requests">
         {items => <div className="simple-rows">{items.map(request => <a key={collectionKey("requests", request)} href={`/clients/requests/${encodeURIComponent(request.id)}`}><div><strong>{request.title}</strong><small>{request.project_name || "Account request"} · {date(request.created_at)}</small></div><StatusPill tone={tone(request.status)}>{request.status.replaceAll("_", " ")}</StatusPill></a>)}</div>}
       </ClientCollection></Card>}
       {data.capabilities.delivery && <div id="client-delivery-access" className="client-hub-primary-panel"><Card title="Delivery access">
-        <h3 className="client-hub-subheading">Delivery links</h3>
-        <ClientCollection {...collectionProps} collection="deliveryGrants" label="Delivery links" initial={data.deliveryGrants} page={data.pages?.deliveryGrants}
-          emptyTitle="No delivery links" emptyDetail="Folders and files remain unavailable until explicitly shared.">
+        <ClientCollection {...collectionProps} collection="deliveryGrants" label="Delivery links" title="Delivery links" level={3} initial={data.deliveryGrants} page={data.pages?.deliveryGrants}
+          emptyTitle="No delivery links">
           {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("deliveryGrants", grant)}><div><strong>{grant.label || grant.project_name}</strong><small>{grant.r2_prefix} · {date(grant.expires_at)}</small></div><GrantStatus status={grant.revoked_at ? "revoked" : "active"} expiresAt={grant.expires_at} /></div>)}</div>}
         </ClientCollection>
-        <h3 className="client-hub-subheading">Client portal deliveries</h3>
-        <ClientCollection {...collectionProps} collection="authenticatedDeliveryGrants" label="Client portal deliveries" initial={data.authenticatedDeliveryGrants} page={data.pages?.authenticatedDeliveryGrants}
-          emptyTitle="No client portal deliveries" emptyDetail="No delivery content has been shared through this client's portal.">
+        <ClientCollection {...collectionProps} collection="authenticatedDeliveryGrants" label="Client portal deliveries" title="Client portal deliveries" level={3} initial={data.authenticatedDeliveryGrants} page={data.pages?.authenticatedDeliveryGrants}
+          emptyTitle="No client portal deliveries">
           {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("authenticatedDeliveryGrants", grant)}><div><strong>{grant.r2_prefix}</strong><small>{grant.audience_type} audience · {date(grant.expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.expires_at} /></div>)}</div>}
         </ClientCollection>
       </Card></div>}
       {data.nativeDirectoryProfile?.kind === "client" && <OpsServiceManagement customerRecordId={data.nativeDirectoryProfile.recordId} />}
-      {data.capabilities.viewer && <Card title="Shared models"><ClientCollection {...collectionProps} collection="viewerGrants" label="Shared models" initial={data.viewerGrants} page={data.pages?.viewerGrants}
-        emptyTitle="No Viewer access" emptyDetail="Models remain unavailable until explicitly granted.">
+      {data.capabilities.viewer && <Card><ClientCollection {...collectionProps} collection="viewerGrants" label="Shared models" title="Shared models" initial={data.viewerGrants} page={data.pages?.viewerGrants}
+        emptyTitle="No Viewer access">
         {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("viewerGrants", grant)}><div><strong>{grant.model_title || grant.project_name}</strong><small>{grant.scope_type} access · {date(grant.authorization_expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.authorization_expires_at} /></div>)}</div>}
       </ClientCollection></Card>}
-      <Card title="Accounts"><ClientCollection {...collectionProps} collection="accounts" label="Accounts" initial={data.accounts} page={data.pages?.accounts}
-        emptyTitle="No accounts" emptyDetail="No linked portal account is active.">
+      <Card><ClientCollection {...collectionProps} collection="accounts" label="Accounts" title="Accounts" initial={data.accounts} page={data.pages?.accounts}
+        emptyTitle="No accounts">
         {items => <div className="simple-rows">{items.map(account => <div key={collectionKey("accounts", account)}><div><strong>{account.display_name}</strong><small>Explicit account record</small>{canReviewFeedback && <a href={`/clients/feedback?accountId=${encodeURIComponent(account.id)}`}>View client feedback</a>}</div><StatusPill tone={tone(account.status)}>{account.status}</StatusPill></div>)}</div>}
       </ClientCollection></Card>
       {data.internalNotesAvailable === true && data.client.source_id && data.client.root_namespace && data.contextVersion && <div className="client-hub-wide-panel">

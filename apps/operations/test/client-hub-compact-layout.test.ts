@@ -89,4 +89,12 @@ describe("Client Hub compact directory toolbar", () => {
     // The onboarding entry button stays where it is; this change does not alter it.
     expect(hubSource).toContain("<OnboardClientButton /></div>");
   });
+
+  it("keeps the detail page dense: counts in card headers, one-line empty states, no blurbs or loading cards", () => {
+    expect(hubSource).not.toContain("client-hub-inventory-note");
+    expect(hubSource).not.toContain("emptyDetail");
+    expect(hubSource).toContain('{title && <header className="client-hub-collection-header"><Heading>{title}</Heading>{status}</header>}');
+    expect(source("../src/client/ClientRequestWorkflow.tsx")).toContain("return hideWhenEmpty ? null : <Loading />;");
+    expect(source("../src/client/SharedDirectoryProfileEdit.tsx")).not.toContain('"Loading profile…"');
+  });
 });

@@ -211,7 +211,9 @@ test("detail pages each non-identity collection independently using the canonica
   await expect(page.getByRole("heading", { name: "Business contacts", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Portal logins", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Block portal sign-in" })).toHaveCount(1);
-  await expect(page.getByText("Business projects are separate from the work shared with this client and their portal access.")).toBeVisible();
+  await expect(page.getByText("Business projects are separate", { exact: false })).toHaveCount(0);
+  // Each collection counts its rows in its own card header.
+  await expect(region(page, "projects").locator(".client-hub-collection-header").getByRole("status")).toHaveText("1 shown");
   for (const collection of collections) {
     await loadButton(page, collection).click();
     await expect(region(page, collection).getByRole("status")).toHaveText("2 shown");

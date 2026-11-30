@@ -219,7 +219,8 @@ function SharedDirectoryProfileEditBound({ kind, recordId, allowPreparedAttempt 
       else setError(`${errorText(caught)} Retry keeps the same turn-off request.`);}
     finally{setBusy(false);}
   };
-  if (!response) return <Card title="Client profile"><p role={error ? "alert" : "status"}>{error || "Loading profile…"}</p>
+  if (!response && !error) return <p className="visually-hidden" role="status">Loading client profile…</p>;
+  if (!response) return <Card title="Client profile"><p role="alert">{error}</p>
     {error && <button type="button" disabled={busy} onClick={() => void refresh()}>Refresh profile</button>}</Card>;
   const shared = response.sharedProfile;
   const field = (key: keyof ProfileForm, label: string, maxLength: number, required = false) => <label htmlFor={`${id}-${key}`}>{label}

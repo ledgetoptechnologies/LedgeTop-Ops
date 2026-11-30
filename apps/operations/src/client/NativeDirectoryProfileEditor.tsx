@@ -351,7 +351,7 @@ function NativeDirectoryProfileEditBound({ kind, recordId, allowPreparedAttempt 
     finally { setRelationshipBusy(false); }
   };
   if (missing) return null;
-  if (loading) return <Card title="Client profile"><Skeleton variant="form" rows={6} label="Loading client profile…" /></Card>;
+  if (loading) return <p className="visually-hidden" role="status">Loading client profile…</p>;
   if (error && !snapshot) return <Card title="Client profile"><p role="alert">{error}</p><button type="button" className="button-ghost" onClick={() => void load()}>Retry profile</button></Card>;
   if (!snapshot) return null;
   const recovery = kind === "client" && usableRelationshipRecoveryCapability(snapshot.relationship?.recovery)
