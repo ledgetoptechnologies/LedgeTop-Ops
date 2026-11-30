@@ -9,10 +9,10 @@ export const SUITES = ['core', 'viewer', 'thumbnail', 'pickup'];
 const ALL = Object.freeze(Object.fromEntries(SUITES.map(name => [name, true])));
 // Shared code, lockfiles, tooling and this selector itself: everything runs.
 const GLOBAL = /^(?:\.github\/|packages\/|scripts\/ci-changed-suites\.|package\.json$|package-lock\.json$|pnpm-lock\.yaml$|tsconfig\.base\.json$)/u;
-// Viewer files the Operations suite imports directly (joined sharing contract tests).
-const VIEWER_USED_BY_CORE = new Set(['apps/viewer/package.json', 'apps/viewer/package-lock.json',
-  'apps/viewer/server/directClientGrantContract.js', 'apps/viewer/server/processingApi.js']);
-const NOTE = /^(?:docs\/.+|[^/]+\.md)$/u;
+// Viewer files the Operations suite loads (joined sharing contract tests require server modules and their siblings).
+const VIEWER_USED_BY_CORE = /^apps\/viewer\/(?:server\/|package\.json$|package-lock\.json$)/u;
+// Only root notes: tests scan docs/ as a folder, so docs/ changes always run core.
+const NOTE = /^[^/]+\.md$/u;
 
 /** files: changed paths. referenced(path): whether any other tracked file names this note, so a test may read it. */
 export function classify(files, referenced = () => true) {
@@ -22,7 +22,7 @@ export function classify(files, referenced = () => true) {
     if (typeof file !== 'string' || !file || GLOBAL.test(file)) return { ...ALL };
     if (file.startsWith('apps/viewer/')) {
       out.viewer = true;
-      if (VIEWER_USED_BY_CORE.has(file)) out.core = true;
+      if (VIEWER_USED_BY_CORE.test(file)) out.core = true;
     } else if (NOTE.test(file)) {
       if (referenced(file)) out.core = true;
     } else {
@@ -55,7 +55,7 @@ async function main() {
     const head = git('rev-parse', 'HEAD').trim();
     base = await greenBase(head);
     git('fetch', '--no-tags', '--depth=1', 'origin', base);
-    const files = git('diff', '--name-only', '--no-renames', base, head).split('\n').filter(Boolean);
+    const files = git('diff', '-z', '--name-only', '--no-renames', base, head).split('\0').filter(Boolean);
     const referenced = file => {
       const name = file.split('/').pop();
       try { return git('grep', '-l', '-F', '-e', name, '--', '.', `:(exclude)${file}`).trim() !== ''; }

@@ -19,7 +19,7 @@ test('bad input fails closed to everything', () => {
 
 test('a Viewer-only change skips the Client/Operations/Sync suites unless it touches a file they import', () => {
   assert.deepEqual(classify(['apps/viewer/src/app.js', 'apps/viewer/test/a.test.mjs']), { ...none, viewer: true });
-  for (const file of ['apps/viewer/server/directClientGrantContract.js', 'apps/viewer/server/processingApi.js', 'apps/viewer/package.json'])
+  for (const file of ['apps/viewer/server/directClientGrantContract.js', 'apps/viewer/server/serviceAuth.js', 'apps/viewer/package.json'])
     assert.deepEqual(classify([file]), { ...none, viewer: true, core: true }, file);
 });
 
@@ -31,8 +31,9 @@ test('app and script changes run the core suites; renderer and pickup only for t
 });
 
 test('notes skip CI only when nothing else names them', () => {
-  assert.deepEqual(classify(['docs/notes/a.md', 'README.md'], () => false), none);
-  assert.deepEqual(classify(['docs/operations/client-portal-rollout-manifest.md'], () => true), { ...none, core: true });
-  assert.deepEqual(classify(['docs/x.md']), { ...none, core: true }, 'default assumes referenced');
+  assert.deepEqual(classify(['README.md', 'staging-integration-status.md'], () => false), none);
+  assert.deepEqual(classify(['README.md'], () => true), { ...none, core: true });
+  assert.deepEqual(classify(['README.md']), { ...none, core: true }, 'default assumes referenced');
+  assert.deepEqual(classify(['docs/notes/a.md', 'docs/x.json.example'], () => false), { ...none, core: true }, 'tests scan docs/');
   assert.deepEqual(classify(['apps/operations/docs/a.md'], () => false), { ...none, core: true }, 'app-local notes are app files');
 });
