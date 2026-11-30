@@ -5,6 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 const built = buildSync({
   entryPoints: [fileURLToPath(new URL("./website-workspace-fixture.tsx", import.meta.url))], bundle: true, write: false,
+  preserveSymlinks: true,
   outdir: "out", format: "iife", platform: "browser", jsx: "automatic", loader: { ".svg": "dataurl" },
   nodePaths: [fileURLToPath(new URL("../../node_modules", import.meta.url))],
   define: { "process.env.NODE_ENV": '"production"' },
@@ -240,4 +241,33 @@ test("explains that search excluding the selected page suspends neighbor focus",
   await expect(inspector).toContainText("HTTP 301");
   await expect(inspector.getByText("HTTP redirect target", { exact: true }).locator("xpath=following-sibling::dd[1]"))
     .toHaveText("https://studio.example/services/gallery");
+});
+
+test("keeps keyboard focus on the selected graph node when neighbor IDs change", async ({ page }) => {
+  await render(page);
+  const map = page.getByRole("region", { name: "Site graph" });
+  const home = map.getByRole("button", { name: "Inspect Home" });
+  await home.focus();
+  await page.keyboard.press("Enter");
+  await expect(home).toBeFocused(); // Non-focused graph control.
+  await page.getByRole("checkbox", { name: "Focus on selected page" }).check();
+  const gallery = map.getByRole("button", { name: "Inspect Project gallery" });
+  await expect(gallery).toHaveCount(0);
+  const services = map.getByRole("button", { name: "Inspect Services" });
+  await services.focus();
+  await page.keyboard.press("Enter");
+  await expect(gallery).toBeVisible();
+  await expect(services).toHaveAttribute("aria-pressed", "true");
+  await expect(services).toBeFocused({ timeout: 1500 });
+});
+
+test("reaches the inspector from an unfiltered 120-page list without scrolling through the rows", async ({ page }) => {
+  await render(page, "large");
+  const list = page.getByRole("region", { name: "Page list" });
+  await expect(list.getByRole("button")).toHaveCount(120);
+  const first = list.getByRole("button", { name: "Inspect Catalog page 001" });
+  await first.focus();
+  await page.keyboard.press("Enter");
+  const heading = page.getByRole("region", { name: "Page inspector" }).getByRole("heading", { name: "Catalog page 001" });
+  await expect(heading).toBeInViewport({ timeout: 1500 });
 });

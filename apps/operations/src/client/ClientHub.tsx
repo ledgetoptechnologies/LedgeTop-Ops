@@ -26,6 +26,7 @@ import { OpsServiceManagement } from "./OpsServiceManagement";
 import { ProjectAlphaOperationalProjectAdoption } from "./ProjectAlphaOperationalProjectAdoption";
 import { sourceDisplayName } from "./source-label";
 import { OnboardClientButton } from "./OnboardClientButton";
+import { ClientWebsitePreview, websitePreviewScope } from "./ClientWebsitePreview";
 
 interface CollectionItem { row_key?: string }
 interface ClientContact extends CollectionItem {
@@ -556,7 +557,7 @@ function BusinessProjects({ initial, page, client, contextVersion, contextSignal
   </Card>;
 }
 
-function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDirectoryProfileWrites, nativeDirectorySharedProfiles, reviewedImportEnrollment, nativeDirectoryBindingRefresh,nativeDirectoryBindingRefreshRecovery }: { route: ClientRoute; canReviewFeedback: boolean; invitationAccess?: InvitationAdministrationAccess; nativeDirectoryProfileWrites: boolean; nativeDirectorySharedProfiles: boolean; reviewedImportEnrollment: boolean; nativeDirectoryBindingRefresh: boolean;nativeDirectoryBindingRefreshRecovery:boolean }) {
+function ClientWorkspace({ route, canReviewFeedback, canPreviewWebsite, invitationAccess, nativeDirectoryProfileWrites, nativeDirectorySharedProfiles, reviewedImportEnrollment, nativeDirectoryBindingRefresh,nativeDirectoryBindingRefreshRecovery }: { route: ClientRoute; canReviewFeedback: boolean; canPreviewWebsite: boolean; invitationAccess?: InvitationAdministrationAccess; nativeDirectoryProfileWrites: boolean; nativeDirectorySharedProfiles: boolean; reviewedImportEnrollment: boolean; nativeDirectoryBindingRefresh: boolean;nativeDirectoryBindingRefreshRecovery:boolean }) {
   const [revision, setRevision] = useState(0);
   const [invalidated, setInvalidated] = useState("");
   const [portalFeedback, setPortalFeedback] = useState("");
@@ -596,6 +597,8 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
   const portalStatus = clientPortalStatus({ ...data.client,
     portal_access_state: data.portalRootAccess?.state === "revoked" ? "revoked" : data.client.portal_access_state });
   const collectionProps = { client: data.client, contextVersion: data.contextVersion, contextSignal: contextController.current.signal, onInvalidated: invalidate };
+  const websiteScope = canPreviewWebsite && data.capabilities.directory === true
+    ? websitePreviewScope(route, data.client, data.contextVersion) : null;
   const portalBasePath = data.client.source_id && data.client.root_namespace
     ? `/api/client-hub/sources/${encodeURIComponent(data.client.source_id)}/${data.client.root_namespace}/${data.client.route_kind}/${encodeURIComponent(data.client.public_id)}` : null;
   return <>
@@ -635,6 +638,7 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
       contextSignal={collectionProps.contextSignal} onInvalidated={invalidate} onRefresh={refresh} />
     <p className="client-hub-inventory-note">{data.businessProjects ? "Business projects are separate from the work shared with this client and their portal access." : "These sections show work shared with this client. Full business project history is separate."}</p>
     <div className="client-hub-detail-stack" key={revision}>
+      {websiteScope && <ClientWebsitePreview key={websiteScope} contextSignal={collectionProps.contextSignal} onRefresh={refresh} />}
       <div className="dashboard-grid client-hub-detail-grid client-hub-overview-band" aria-label="Client overview">
       <div id="client-business-contacts" className="client-hub-primary-panel">
       <Card title="Business contacts">
@@ -750,7 +754,7 @@ export function ClientHub({ mapToken, permissions, feedbackEnabled=false, invita
   if (selectedRequest)
     return canReview ? <ClientRequestWorkflow mapToken={mapToken} basePath="/clients/requests" /> : <Card><EmptyState title="Request unavailable" detail="Request-review access is required." /></Card>;
   if (route && "invalid" in route) return <Card><EmptyState title="Client workspace unavailable" detail="This client link is invalid." /><a href={clientDirectoryReturnPath()}>Back to Client Hub</a></Card>;
-  if (route) return canViewDirectory ? <ClientWorkspace key={JSON.stringify([route.sourceId || "", route.rootNamespace || "", route.kind, route.publicId])} route={route} canReviewFeedback={feedbackEnabled} invitationAccess={invitationAccess} nativeDirectoryProfileWrites={nativeDirectoryProfileWrites} nativeDirectorySharedProfiles={nativeDirectorySharedProfiles} reviewedImportEnrollment={reviewedImportEnrollment} nativeDirectoryBindingRefresh={nativeDirectoryBindingRefresh} nativeDirectoryBindingRefreshRecovery={nativeDirectoryBindingRefreshRecovery} /> : <Card><EmptyState title="Client unavailable" detail="Client-directory access is required." /></Card>;
+  if (route) return canViewDirectory ? <ClientWorkspace key={JSON.stringify([route.sourceId || "", route.rootNamespace || "", route.kind, route.publicId])} route={route} canReviewFeedback={feedbackEnabled} canPreviewWebsite={canReview} invitationAccess={invitationAccess} nativeDirectoryProfileWrites={nativeDirectoryProfileWrites} nativeDirectorySharedProfiles={nativeDirectorySharedProfiles} reviewedImportEnrollment={reviewedImportEnrollment} nativeDirectoryBindingRefresh={nativeDirectoryBindingRefresh} nativeDirectoryBindingRefreshRecovery={nativeDirectoryBindingRefreshRecovery} /> : <Card><EmptyState title="Client unavailable" detail="Client-directory access is required." /></Card>;
   return <>
     {canReview && <section className="client-hub-queue"><ClientRequestWorkflow mapToken={mapToken} basePath="/clients/requests" pendingOnly hideWhenEmpty={canViewDirectory} /></section>}
     {canReview && <ClientInquiryQueue hideWhenEmpty={canViewDirectory} />}

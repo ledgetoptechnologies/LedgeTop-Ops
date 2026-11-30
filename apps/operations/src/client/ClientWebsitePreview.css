@@ -1,0 +1,11 @@
+.client-website-preview { min-width: 0; }
+.client-website-preview__files {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: .75rem 1rem;
+  margin-block: 1rem;
+}
+.client-website-preview__files > div { min-width: 0; }
+.client-website-preview__files label { display: block; font-weight: 650; }
+.client-website-preview__files input { display: block; width: 100%; min-width: 0; margin-block: .35rem; }
+.client-website-preview__files [role='alert'] { color: var(--danger, #9f3838); overflow-wrap: anywhere; }

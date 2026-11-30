@@ -29,17 +29,19 @@ References:
 One selected website, with a node per observed page/alias/external source. Show:
 - Page/subpage hierarchy, clearly labeled as inferred URL structure.
 - Observed internal hyperlinks separately from hierarchy.
-- HTTP redirects and canonical relationships with different edge types. A redirect edge is one recorded hop: the source needs a redirect status, a matching observation timestamp and an explicit safe `http.redirectTarget` that normalizes to the endpoint URL. A final destination does not stand in for intermediate hops.
+- HTTP redirects and canonical relationships with different edge types. A redirect edge is one recorded hop: the source needs a redirect status, a matching observation timestamp and an explicit safe `http.redirectTarget` that normalizes to the endpoint URL. A final destination does not stand in for intermediate hops. Redirect and canonical edge timestamps must match the exact observation string; equivalent timestamp spellings fail closed.
 - External references only where captured; indexed/blocked candidates remain unverified.
 - A selected-page inspector: URL, response/index/canonical observation, evidence date, incoming/outgoing links, prioritized recommendations, owner information required and proposed/approved/completed state.
 - Filters and focused neighbors rather than an unreadable web of repeated global navigation links. If search excludes the selected page, focus temporarily pauses and the retained inspector selection is explained by the visible status.
-- A keyboard-operable page list. Graph actions inspect only; node dragging, connections and deletion are disabled.
+- A keyboard-operable page list that takes the user directly to the inspector for large snapshots. Keyboard focus stays on the selected graph node when its neighborhood changes. Graph actions inspect only; node dragging, connections and deletion are disabled.
 
 Keep public audit evidence distinct from internal research and client-approved publication. Do not invent live metrics, projects, tenant identities, completed work or backend endpoints to make a demo look integrated.
 
 ## Reporting foundation, disabled
 
 `WebsiteMonthlyReportPreview` uses the unchanged shared client-published DTO parser. It renders a printable calendar-month report and a capture-only subject, plain text and escaped HTML source. Missing metrics are unavailable. Provider IDs, revisions and staff fields are not projected. The publication producer remains responsible for reviewing narrative and metric content; shape validation does not authorize delivery. No sender, SMTP/API call, recipient activation, cron, scheduler, automatic publish or backfill was added.
+
+Narrative and string metrics are rendered as escaped publication text without auto-linking. This is not semantic secret filtering, editorial review, confirmation of current publication or proof of recipient rights.
 
 Report and email previews work without a link and refuse all supplied `portalUrl` values, including configured-origin URLs. A separate reviewed route policy must bind any future report link to the current publication and its authorized audience. No report URL is constructed or verified here.
 
@@ -55,11 +57,20 @@ Future runtime acceptance must prove current tenant membership, website scope an
 
 ## Current status and evidence
 
-The standalone offline synthetic fixture mounts the actual map and report components. The graph uses one supplied site snapshot with dated observations, not a live crawl. It accepts up to 120 pages, 1,200 supplied relationships and 12 recommendations per page. Duplicate observations are condensed by type and direction; global-only links are hidden by default. The inspector counts captured hyperlinks regardless of filters. Graph URLs are shown as text and limited to HTTP(S) paths without credentials, queries or fragments. The browser regression checks node geometry after Fit at the 120-page cap on desktop and mobile, then narrows the map and inspects a page using search and focus.
+In this branch, Operations Client Hub offers **Local website preview** only with current `team.view` and `operations.manage`, a loaded root matching the selected source, namespace, kind and ID, and a current context version. It starts empty. The files are never uploaded, stored or used to authorize a client's access. A route, principal, permission or context change clears the preview. Refresh calls the existing Client Hub read and discards local files and in-flight results. No service-assignment or hostname inference is used. The Ops panel and Client's offline fixture consume the same graph and report from the narrow `@ltds/ui/website-workspace` subpaths. Each consumer owns its pinned React Flow install; unrelated UI imports do not require it.
 
-Run `npm --prefix apps/client run test:website:unit` and `npm --prefix apps/client run test:website:browser`. The browser suite uses an in-memory bundle with no server, supports `PLAYWRIGHT_CHROMIUM_EXECUTABLE`, and captures desktop/mobile screenshots when `CI_SHOTS` names an external evidence directory.
+Supported local inputs, at most 1 MiB each:
 
-Neither component is mounted in the production app. Main owns scope and source custody. Independent review and rerun precede source publication. Tenant-authorized runtime mounting, snapshot provenance and entitlement, publication/withdrawal checks, and any future opt-in or delivery are separate gates.
+- **Dated snapshot JSON:** `{ site: { name, origin }, sourceRevision, checkedAt, pages, edges }`. A page has `id`, `title`, `url` and optional `kind`, dated `http`, `index`, `canonical` and `recommendations`. Edges use `source`, `target`, `kind` and `checkedAt`; observed kinds are `hyperlink`, `redirect` and `canonical`. Limits are 120 pages, 1,200 supplied relationships and 12 recommendations per page. Use UTC timestamps. The map shows captured evidence, not live scan health. Supply only reviewed, recorded public observations: URL checks reject unsafe lexical forms but do not establish that opaque paths are public or that the website belongs to the selected client.
+- **Optional monthly report JSON:** the unchanged `WebsiteMonthlyReportClientPublishedV1` publication DTO with a full calendar month in its declared timezone, publication and source revisions, and dated metrics. Staff drafts, withdrawn publications and invalid periods are refused. Shape acceptance is not approval to send, link to or make a report available to a client.
+
+Verification commands, with `NODE_OPTIONS=--max-old-space-size=4096` scoped to each command:
+
+- Client: `npm --prefix apps/client run test:website:unit`, `npm --prefix apps/client run test:website:browser`, `npm --prefix apps/client run check`, `npm --prefix apps/client run build`. The build also production-bundles the shared preview without emitting it into the Client app's deployment assets. The unit script includes the unchanged monthly contract; browser checks retain the original 120-node Fit geometry and search-focus announcement.
+- Operations: `npm --prefix apps/operations run test:website:unit`, `npm --prefix apps/operations run test:website:browser`, `npm --prefix apps/operations run check`, `npm --prefix apps/operations run build`. The unit script also runs the unchanged `client-hub-workspace.test.ts`, `client-hub-business-project-detail.test.ts` and `client-hub-source-error-route.test.ts` suites.
+- Both browser suites use offline in-memory bundles, support `PLAYWRIGHT_CHROMIUM_EXECUTABLE` and write desktop/mobile screenshots outside the repo when `CI_SHOTS` points there. The Operations suite mounts the real Client Hub with mocked initial and refresh reads, audits transport/write attempts and exercises deferred `File.text()` through actual file inputs. The actor-remount test mirrors the existing actor-keyed provider and the unit suite checks its source; this is not a production sign-in or deployment acceptance.
+
+Main owns scope and source custody. Independent review and rerun precede source publication. The Client tenant app does not mount the preview. Tenant runtime requires a reviewed site/source binding and current membership and entitlement; authorized publication/withdrawal and any link policy are separate gates. Collector and legacy sender parity, opt-in, scheduling and any delivery or retirement still require separate review and approval.
 
 Full audit, original and owner checklist are on SMB:
 `Ai_Storage/Hermes/Research/PD-Organic-Deep-Dive-20261129/`.

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs && vite build --mode website-workspace-check",
     "check": "tsc --noEmit",
     "dev": "vite dev",
     "deploy:preflight": "node scripts/project-alpha-portal-receiver-preflight.mjs",
