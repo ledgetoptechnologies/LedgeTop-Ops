@@ -10,9 +10,10 @@ const date = value => value === null || typeof value === 'string' && value.lengt
 const cursor = value => value === null || id(value);
 // Name-ordered client picker cursor from Operations: "v1." + base64url.
 const clientCursor = value => cursor(value) || typeof value === 'string' && value.length <= 1500 && /^v1\.[A-Za-z0-9_-]+$/.test(value);
-const directClient = client => exact(client, ['sourceId', 'workspaceId', 'displayName', 'businessName', 'organizationName', 'rootType'])
+const directClient = client => exact(client, ['sourceId', 'workspaceId', 'displayName', 'businessName', 'organizationName', 'rootType', 'signInReady'])
   && source(client.sourceId) && id(client.workspaceId) && text(client.displayName) && text(client.businessName)
   && (client.organizationName === undefined || client.organizationName === null || text(client.organizationName))
+  && (client.signInReady === undefined || typeof client.signInReady === 'boolean')
   && (client.rootType === undefined || ['organization', 'standalone_client'].includes(client.rootType));
 const exact = (value, fields) => object(value) && Object.keys(value).every(key => fields.includes(key));
 // `report` (model report download) is optional: a share made before it existed, or by an Operations that cannot store it, has none.
