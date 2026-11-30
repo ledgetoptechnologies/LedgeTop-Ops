@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { attemptProviderName } from '../workspace-provider-remove.mjs';
 import { REPROCESSABLE_STATUSES } from '../workspace-task-reprocess.mjs';
+import * as searchPolicy from '../server/gcpSearchPolicy.mjs';
 
 const source=readFileSync(new URL('../workspace-projects.js',import.meta.url),'utf8');
 const lines=source.split(/\r?\n/);
@@ -22,8 +23,9 @@ const context=vm.createContext({state,projectDataGeneration:0,draggedFolderTask:
   // this task-navigation harness. Capability refresh has its own focused tests.
   context.refreshProviderCapabilities=()=>{throw new Error('Task navigation must not refresh node capabilities');};
   context.attemptProviderName=attemptProviderName;context.REPROCESSABLE_STATUSES=REPROCESSABLE_STATUSES;
+  vm.runInContext(sourceBetween('// Stored GCP sources:', '// End stored GCP sources'),context);
   vm.runInContext(`let lastProviderEntry=null;\n${source.slice(source.indexOf('function refreshOpenedProvider('),source.indexOf('function providerDetail('))}`,context);
-  vm.runInContext([...names,'taskOutputStage','logPanel'].map(declaration).concat(
+  vm.runInContext([...names,'gcpPointOptionName','gcpHeight','gcpCheckpointSection','taskOutputStage','logPanel'].map(declaration).concat(
     sourceBetween('function applyWorkspaceView(', '\nfunction validateWorkspaceView('),
     sourceBetween('function folderPath(', '\nconst content='),
     sourceBetween('const TREE_ICONS={', '\nfunction treeIcon('),
@@ -243,12 +245,51 @@ test('route parsing and validation reject invalid panels, cross-project tasks an
   f.state.tasks.push({...f.task,id:'other',projectId:'different'});f.context.applyWorkspaceView({section:'dashboard',selectedProjectId:'project',expandedTaskId:'other',taskPage:'gcp'});f.context.validateWorkspaceView();assert.equal(f.state.expandedTaskId,null);
 });
 
-test('direct task page hydration renders loading before asynchronous details, once only',()=>{
+test('direct task page hydration renders loading before asynchronous details, once only',async()=>{
   const f=fixture();delete f.state.taskDetails.task;
+  let release;const gate=new Promise(resolve=>{release=resolve;});
+  Object.assign(f.context,searchPolicy,{workspaceAuthorizationClearing:false,storedGcpEntry:null,CSS:{escape:String},toast(){}});f.state.gcpWorkspaces={};
+  f.content.querySelector=()=>null;f.content.querySelectorAll=()=>[];
+  vm.runInContext(declaration('gcpWorkspace')+'\n'+declaration('releaseGcpImage')+'\n'+sourceBetween('async function refreshGcpWorkspace(','async function refreshGcpCandidates('),f.context);
+  f.context.api=async path=>{
+    if(path==='/api/v1/tasks/task'){f.events.push(['hydrate','task']);await gate;return {task:f.task};}
+    if(path.endsWith('/gcp-sets')){await gate;return {sets:[{id:'set',datasetId:'dataset'}]};}
+    if(path.endsWith('/set'))return {set:{id:'set',datasetId:'dataset'},points:[{id:'point',role:'checkpoint'}]};
+    if(path.endsWith('/gcp-checkpoints'))return {reportStatus:'no_checkpoints',checkpoints:[]};
+    return {storage:[],attempts:[],correspondences:[],images:[]};
+  };
+  vm.runInContext(sourceBetween('const taskDetailRefreshes=', '\nfunction releaseGcpImage('),f.context);
   f.context.taskAction('task-gcp','task');
   assert.match(f.content.innerHTML,/Loading authoritative task details/);assert.doesNotMatch(f.content.innerHTML,/gcp-import-form/);
   assert.equal(f.events.filter(event=>event[0]==='hydrate').length,1);
   f.context.hydrateExpandedTask();assert.equal(f.events.filter(event=>event[0]==='hydrate').length,1);
+  release();await new Promise(resolve=>setImmediate(resolve));
+  assert.notEqual(f.state.taskDetails.task.loading,true,'real detail transport reaches terminal publication');
+  assert.equal(f.state.taskDetails.task.gcp.loading,false);assert.equal(f.state.taskDetails.task.gcp.points[0].id,'point');
+  assert.equal(f.state.taskDetails.task.gcp.points[0].role,'checkpoint');
+  assert.equal(vm.runInContext('taskDetailRefreshes.size',f.context),0,'completed owner releases the lane');
+  assert.match(f.content.innerHTML,/gcp-point-select/);assert.doesNotMatch(f.content.innerHTML,/Loading authoritative task details/);
+});
+
+for(const phase of ['before-list','after-list'])test(`GCP cold Back handoff ${phase} settles the shipped layout reader`,async()=>{
+ const f=fixture(),tick=()=>new Promise(resolve=>setImmediate(resolve));let release;const gate=new Promise(resolve=>{release=resolve;});let taskReads=0,markerReads=0;
+ Object.assign(f.state,{token:'synthetic',adminSession:{id:'session',subject:'staff',displayUnits:'imperial'},gcpWorkspaces:{}});Object.assign(f.task,{status:'draft',latestAttempt:null});f.dataset.projectId='project';delete f.state.taskDetails.task;
+ Object.assign(f.context,searchPolicy,{workspaceAuthorizationClearing:false,AbortController,crypto:globalThis.crypto,CSS:{escape:String},toast(){}});f.content.querySelector=()=>null;f.content.querySelectorAll=()=>[];
+ vm.runInContext(declaration('gcpWorkspace')+'\n'+declaration('releaseGcpImage')+'\n'+sourceBetween('async function refreshGcpWorkspace(','async function refreshGcpCandidates(')+'\n'+sourceBetween('const taskDetailRefreshes=','\nfunction releaseGcpImage('),f.context);
+ f.context.api=async path=>{
+  if(path==='/api/v1/tasks/task'){taskReads++;if(phase==='before-list')await gate;return {task:f.task};}
+  if(path.endsWith('/gcp-sets')){if(phase==='before-list')await gate;return {sets:[{id:'set',datasetId:'dataset'}]};}
+  if(path.endsWith('/set')){markerReads++;await gate;return {set:{id:'set',datasetId:'dataset'},points:[{id:'point',role:'checkpoint'}]};}
+  return {sources:[],nextCursor:null,storage:[],attempts:[],correspondences:[],images:[]};
+ };
+ f.context.taskAction('task-gcp','task');const gcpUrl=f.location.href;await tick();
+ assert.equal(taskReads,1);assert.equal(markerReads,phase==='before-list'?0:1);
+ f.context.taskAction('task-settings','task');f.location.href=gcpUrl;f.listeners.popstate();await tick();
+ release();await tick();await tick();
+ assert.notEqual(f.state.taskDetails.task.loading,true);assert.equal(f.state.taskDetails.task.gcp.loading,false);
+ assert.equal(f.state.taskDetails.task.gcp.points[0].id,'point');assert.equal(f.state.taskDetails.task.gcp.points[0].role,'checkpoint');
+ assert.equal(taskReads,phase==='before-list'?2:1);assert.equal(markerReads,phase==='before-list'?1:2);
+ assert.equal(vm.runInContext('taskDetailRefreshes.size',f.context),0);assert.match(f.content.innerHTML,/gcp-point-select/);
 });
 
 test('GCP route denies missing read permission and archived task/project without showing editing forms',()=>{
@@ -264,12 +305,39 @@ test('GCP route denies missing read permission and archived task/project without
 test('read-only GCP route keeps coordinates/images readable but removes every mutation form/action',()=>{
   const f=fixture(['viewer.gcp.read']);
   f.context.gcpWorkspace=()=>({setId:'set',pointId:'point',activeImage:{id:'image'},imageUrl:'blob:fixture',draftPixel:{pixelX:10,pixelY:20}});
-  f.state.taskDetails.task.gcp={sets:[{id:'set',displayName:'Survey',pointCount:1}],points:[{id:'point',latitude:44,longitude:-89,elevationM:240}],candidates:[{id:'image'}],correspondences:[{id:'mark',pointId:'point',imageFileId:'image',pixelX:10,pixelY:20}]};
+  f.state.taskDetails.task.gcp={sets:[{id:'set',displayName:'Survey',pointCount:1}],points:[{id:'point',role:'checkpoint',latitude:44,longitude:-89,elevationM:240}],candidates:[{id:'image'}],correspondences:[{id:'mark',pointId:'point',imageFileId:'image',pixelX:10,pixelY:20}]};
   f.context.taskAction('task-gcp','task');
   assert.match(f.content.innerHTML,/gcp-set-select|gcp-point-select/);assert.match(f.content.innerHTML,/blob:fixture/);assert.match(f.content.innerHTML,/Saved correspondences/);
   assert.doesNotMatch(f.content.innerHTML,/gcp-import-form|gcp-mark-form|data-action="gcp-(?:edit|delete)-mark"/);
+  assert.match(f.content.innerHTML,/<option value="point" selected>point · checkpoint<\/option>/);
+  assert.match(f.content.innerHTML,/<dt>Role<\/dt><dd>Checkpoint<\/dd>/);
+  assert.doesNotMatch(f.content.innerHTML,/gcp-role-select/);
   vm.runInContext(declaration('markGcpImage'),f.context);
   assert.doesNotThrow(()=>f.context.markGcpImage({get currentTarget(){throw Error('read-only clicks must stop before coordinate mutation');}}));
+});
+
+test('read-only GCP route renders checkpoint accuracy from report data without mutation controls',()=>{
+  const f=fixture(['viewer.gcp.read']);
+  f.context.gcpWorkspace=()=>({setId:'set',pointId:'point',activeImage:{id:'image'},imageUrl:'blob:fixture',draftPixel:{pixelX:10,pixelY:20}});
+  f.state.taskDetails.task.gcp={
+    sets:[{id:'set',displayName:'Synthetic survey',pointCount:1}],
+    points:[{id:'point',role:'checkpoint',latitude:44,longitude:-89,elevationM:100}],
+    candidates:[{id:'image'}],
+    correspondences:[{id:'mark',pointId:'point',imageFileId:'image',pixelX:10,pixelY:20}],
+    checkpointReport:{reportStatus:'ready',checkpoints:[],report:{
+      summary:{rmseZM:0.03048,meanZM:0.03048,measuredCount:1,checkpointCount:1},
+      points:[{externalId:'CHK1',label:'Synthetic <checkpoint>',elevationM:100,dsmZM:100.03048,dzM:0.03048,status:'measured'}],
+    }},
+  };
+  assert.doesNotThrow(()=>f.context.taskAction('task-gcp','task'),'read-only navigation must render the shipped checkpoint report');
+  const html=f.content.innerHTML;
+  assert.equal(f.title.textContent,'Ground control points');
+  assert.match(html,/<section class="gcp-checkpoint-report"><h4>Checkpoint accuracy<\/h4>/);
+  assert.match(html,/<strong>RMSE 0\.10 ft<\/strong> · mean \+0\.10 ft · 1 of 1 measured · vertical only/);
+  assert.match(html,/<td>Synthetic &lt;checkpoint&gt;<\/td><td>328\.08 ft<\/td><td>328\.18 ft<\/td><td>\+0\.10 ft<\/td>/);
+  assert.match(html,/Read-only ground-control access/);
+  assert.match(html,/Saved correspondences/);
+  assert.doesNotMatch(html,/gcp-import-form|gcp-mark-form|gcp-role-select|data-action="gcp-(?:edit|delete)-mark"/);
 });
 
 test('GCP page fails closed when linked dataset is missing or belongs to another task',()=>{

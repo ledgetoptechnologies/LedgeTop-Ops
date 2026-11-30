@@ -65,7 +65,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
   };
   const workspaceTask=(task)=>{const activeAttempt=task.activeAttemptId?processing.getAttempt(task.activeAttemptId):null,attempt=activeAttempt?.taskId===task.id?activeAttempt:processing.latestAttempt(task.id),storageSummary=processing.taskStorage(task.id,{limit:1}),outputPage=processing.listModelOutputsPage({taskId:task.id,limit:100}),version=attempt?.resultModelId&&attempt?.resultModelVersionId?repository.getModelVersion(attempt.resultModelId,attempt.resultModelVersionId)?.activeVersion:null,imageInventory=taskImageInventory(processing.database,task.id,version?.id),georef=version?.georef||{},storedMetrics=version?.metadata?.processingMetrics||{},georeferencingCrs=typeof georef.crs==='string'?georef.crs:typeof georef.epsg==='string'||typeof georef.epsg==='number'?`EPSG:${georef.epsg}`:null;return{...task,latestAttempt:attemptWithProviderName(attempt),metrics:{averageGsdM:Number.isFinite(storedMetrics.averageGsdM)?storedMetrics.averageGsdM:null,surveyedAreaM2:Number.isFinite(storedMetrics.surveyedAreaM2)?storedMetrics.surveyedAreaM2:null,...imageInventory,reconstructedPointCount:version?.pointCount??storedMetrics.reconstructedPointCount??null,georeferencingCrs,...engineTimingMetrics(attempt,engineTimings([attempt])),processingStatus:attempt?.status||task.status,outputCount:outputPage.totalCount,outputAvailable:outputPage.totalCount>0,taskDiskUsageBytes:storageSummary?.task?.totalBytes??null},outputs:outputPage.items.map(workspaceOutput)};};
   const serviceIdempotency=idempotent(repository);
-  router.use((req,res,next)=>{res.setHeader('Cache-Control','no-store');if(req.path===CLIENT_GRANTS_PATH&&req.method==='OPTIONS')return res.sendStatus(403);const origin=req.get('origin');if(req.path!==CLIENT_GRANTS_PATH&&controllerOriginAllowed(origin,config.opsControllerOrigins,!config.production)){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','Location, Retry-After');res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Headers','Authorization,Content-Type,Idempotency-Key,X-Upload-Token,X-Chunk-SHA256');res.setHeader('Access-Control-Allow-Methods','GET,POST,PATCH,PUT,DELETE,OPTIONS');}if(req.method==='OPTIONS')return controllerOriginAllowed(origin,config.opsControllerOrigins,!config.production)?res.sendStatus(204):res.sendStatus(403);next();});
+  router.use((req,res,next)=>{res.setHeader('Cache-Control','no-store');if(req.path===CLIENT_GRANTS_PATH&&req.method==='OPTIONS')return res.sendStatus(403);const origin=req.get('origin');if(req.path!==CLIENT_GRANTS_PATH&&controllerOriginAllowed(origin,config.opsControllerOrigins,!config.production)){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Access-Control-Expose-Headers','Location, Retry-After');res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Headers','Authorization,Content-Type,Idempotency-Key,X-Upload-Token,X-Chunk-SHA256,X-Viewer-GCP-Frame');res.setHeader('Access-Control-Allow-Methods','GET,POST,PATCH,PUT,DELETE,OPTIONS');}if(req.method==='OPTIONS')return controllerOriginAllowed(origin,config.opsControllerOrigins,!config.production)?res.sendStatus(204):res.sendStatus(403);next();});
 
   function service(req) { const checked=verifyServiceRequest({headers:req.headers,method:req.method,path:req.originalUrl,rawBody:req.rawBody||Buffer.alloc(0),repository});if(!checked.ok)return null;req.servicePrincipal={keyId:checked.keyId};return req.servicePrincipal; }
   function presentedAdmin(req) { const token=String(req.get('authorization')||'').match(/^Bearer\s+([A-Za-z0-9_-]{32,128})$/i)?.[1];if(!token)return null;const session=processing.getAdminSessionByHash(auth.hashToken(token));if(!session||session.revokedAt)return null;return{token,session}; }
@@ -637,7 +637,16 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       return next(e);
     }
   });
-  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res)=>{const a=processing.retryAttempt(req.params.id,req.actorId);return a?res.status(202).json({attempt:a}):error(res,409,'attempt_not_retryable');});
+  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res,next)=>{
+    let attempt;
+    try{
+      attempt=processing.retryAttempt(req.params.id,req.actorId);
+    }catch(e){
+      if(['gcp_dataset_mismatch','gcp_unsupported_frame','gcp_incompatible_frames'].includes(e?.code))return error(res,409,e.code);
+      return next(e);
+    }
+    return attempt?res.status(202).json({attempt}):error(res,409,'attempt_not_retryable');
+  });
   router.post('/api/v1/attempts/:id/review-sessions',authorize('viewer.processing.publish'),mutate,(req,res)=>{
     if(!onlyKeys(req.body,[]))return error(res,400,'invalid_request');
     const attempt=processing.getAttempt(req.params.id);

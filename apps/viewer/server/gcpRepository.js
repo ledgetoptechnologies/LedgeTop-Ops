@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { gcpOutputFrame } = require('./gcpOdm');
 
 const now = () => new Date().toISOString();
 const finite = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -36,6 +37,7 @@ class GcpRepository {
       sourceFormat: row.adapter || row.source_format, sourceFileId: row.source_file_id,
       sourceFilename: row.source_filename, sourceSha256: row.source_sha256,
       crs: row.crs, elevationUnits: row.elevation_units,
+      ...gcpOutputFrame({ sourceFormat: row.adapter, coordinateSystem: row.coordinate_system }),
       provenance: row.adapter ? { adapter: row.adapter, coordinateSystem: row.coordinate_system,
         verticalDatum: row.vertical_datum, linearUnit: row.linear_unit,
         elevationSource: row.elevation_source, geographicCrossCheck: row.geographic_cross_check } : null,
@@ -51,6 +53,7 @@ class GcpRepository {
       elevationM: Number(row.elevation_m), description: row.description,
       easting: row.easting == null ? null : Number(row.easting), northing: row.northing == null ? null : Number(row.northing),
       ellipsoidalHeightM: row.ellipsoidal_height_m == null ? null : Number(row.ellipsoidal_height_m),
+      role: row.role || 'control', included: row.included !== 0,
       createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
@@ -91,35 +94,62 @@ class GcpRepository {
 
   getPoint(id) { return this.point(this.database.prepare('SELECT * FROM gcp_points WHERE id=?').get(id)) || null; }
 
-  importSet({ datasetId, displayName, sourceFormat, sourceFileId = null, sourceFilename = null, sourceSha256, sourceContent, crs, elevationUnits, provenance, points, createdBy }) {
+  importSet(input) { return this.importSetResult(input).set; }
+
+  importSetResult({ datasetId, displayName, sourceFormat, sourceFileId = null, sourceFilename = null, sourceSha256, sourceContent, crs, elevationUnits, provenance, points, createdBy },
+    { allowArchivedSourceReuse = false, auditImport, observedSourceLocation } = {}) {
     provenance ||= { adapter: sourceFormat, coordinateSystem: crs, verticalDatum: 'unspecified', linearUnit: elevationUnits };
-    const dataset = this.dataset(datasetId);
-    if (!dataset || dataset.status !== 'finalized')
-      throw Object.assign(new Error('dataset is not available for GCP import'), { code: 'dataset_not_available' });
-    if (sourceFileId) {
-      const source = this.database.prepare('SELECT id,relative_path,sha256 FROM dataset_files WHERE id=? AND dataset_id=?').get(sourceFileId, datasetId);
-      if (!source || source.sha256 !== sourceSha256 || (sourceFilename&&pathBasename(source.relative_path).toLocaleLowerCase('en-US')!==pathBasename(sourceFilename).toLocaleLowerCase('en-US')))
-        throw Object.assign(new Error('GCP source file does not match this dataset and input'), { code: 'invalid_source_file' });
-    }
     const sourceByteSize=Buffer.byteLength(String(sourceContent||''),'utf8');
     if(!sourceContent||sourceByteSize>2*1024*1024)throw Object.assign(new Error('GCP source content is invalid'),{code:'invalid_gcp_input'});
-    if(crypto.createHash('sha256').update(sourceContent,'utf8').digest('hex')!==sourceSha256)
-      throw Object.assign(new Error('GCP source checksum does not match its content'),{code:'invalid_gcp_input'});
-    const id = crypto.randomUUID(), timestamp = now();
+    const storedFormat = sourceFormat === 'emlid-all-columns-v1' ? 'generic-csv-v1' : sourceFormat;
     return this.transaction(() => {
+      const dataset = this.dataset(datasetId);
+      if (!dataset || (dataset.status !== 'finalized' && !(allowArchivedSourceReuse && sourceFileId && dataset.status === 'archived')))
+        throw Object.assign(new Error('dataset is not available for GCP import'), { code: 'dataset_not_available' });
+      if (sourceFileId) {
+        const source = this.database.prepare('SELECT id,relative_path,sha256,byte_size FROM dataset_files WHERE id=? AND dataset_id=?').get(sourceFileId, datasetId);
+        if (!source || source.sha256 !== sourceSha256 || source.byte_size !== sourceByteSize ||
+            (observedSourceLocation && (dataset.root_key !== observedSourceLocation.rootKey ||
+              dataset.relative_path !== observedSourceLocation.datasetRelativePath || source.relative_path !== observedSourceLocation.fileRelativePath)) ||
+            (sourceFilename && pathBasename(source.relative_path).toLocaleLowerCase('en-US') !== pathBasename(sourceFilename).toLocaleLowerCase('en-US')))
+          throw Object.assign(new Error('GCP source file does not match this dataset and input'), { code: 'invalid_source_file' });
+      }
+      if (crypto.createHash('sha256').update(sourceContent, 'utf8').digest('hex') !== sourceSha256)
+        throw Object.assign(new Error('GCP source checksum does not match its content'), { code: 'invalid_gcp_input' });
+      if (sourceFileId) {
+        const matches = this.database.prepare('SELECT * FROM gcp_sets WHERE dataset_id=? AND source_file_id=? LIMIT 2').all(datasetId, sourceFileId);
+        const conflict = () => { throw Object.assign(new Error('gcp_source_conflict'), { code: 'gcp_source_conflict' }); };
+        if (matches.length > 1) conflict();
+        if (matches.length === 1) {
+          const existing = matches[0];
+          const retained = this.database.prepare('SELECT * FROM gcp_import_provenance WHERE set_id=?').get(existing.id);
+          if (existing.source_content !== sourceContent || existing.source_sha256 !== sourceSha256 || existing.source_byte_size !== sourceByteSize ||
+              existing.source_format !== storedFormat || existing.crs !== crs || existing.elevation_units !== elevationUnits || !retained ||
+              retained.adapter !== provenance.adapter || retained.coordinate_system !== provenance.coordinateSystem ||
+              retained.vertical_datum !== provenance.verticalDatum || retained.linear_unit !== provenance.linearUnit ||
+              retained.elevation_source !== (provenance.elevationSource || null) ||
+              retained.geographic_cross_check !== (provenance.geographicCrossCheck || null) || retained.source_sha256 !== sourceSha256) conflict();
+          return { set: this.getSet(existing.id, true), reused: true };
+        }
+      }
+      if (dataset.status !== 'finalized')
+        throw Object.assign(new Error('dataset is not available for GCP import'), { code: 'dataset_not_available' });
+      const id = crypto.randomUUID(), timestamp = now();
       this.database.prepare(`INSERT INTO gcp_sets(id,dataset_id,display_name,source_format,source_file_id,source_filename,
         source_sha256,source_content,source_byte_size,crs,elevation_units,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(id, datasetId, bounded(displayName, 160), sourceFormat === 'emlid-all-columns-v1' ? 'generic-csv-v1' : sourceFormat, sourceFileId,
+        .run(id, datasetId, bounded(displayName, 160), storedFormat, sourceFileId,
           bounded(sourceFilename, 240) || null, sourceSha256,sourceContent,sourceByteSize,crs, elevationUnits, createdBy || null, timestamp, timestamp);
       this.database.prepare(`INSERT INTO gcp_import_provenance(set_id,adapter,coordinate_system,vertical_datum,linear_unit,elevation_source,geographic_cross_check,source_sha256,confirmed_by,confirmed_at)
         VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id,provenance.adapter,provenance.coordinateSystem,provenance.verticalDatum,provenance.linearUnit,
           provenance.elevationSource||null,provenance.geographicCrossCheck||null,sourceSha256,createdBy||null,timestamp);
       const insert = this.database.prepare(`INSERT INTO gcp_points(id,set_id,external_id,label,latitude,longitude,elevation_m,
-        description,created_at,updated_at,easting,northing,ellipsoidal_height_m) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+        description,created_at,updated_at,easting,northing,ellipsoidal_height_m,role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
       for (const point of points)
         insert.run(pointId(id, point.externalId), id, point.externalId, point.label, point.latitude, point.longitude,
-          point.elevationM, point.description, timestamp, timestamp, point.easting ?? null, point.northing ?? null, point.ellipsoidalHeightM ?? null);
-      return this.getSet(id, true);
+          point.elevationM, point.description, timestamp, timestamp, point.easting ?? null, point.northing ?? null, point.ellipsoidalHeightM ?? null, point.role || 'control');
+      const set = this.getSet(id, true);
+      if (auditImport) auditImport(set);
+      return { set, reused: false };
     });
   }
 
@@ -132,14 +162,24 @@ class GcpRepository {
       longitude: patch.longitude === undefined ? current.longitude : patch.longitude,
       elevationM: patch.elevationM === undefined ? current.elevationM : patch.elevationM,
       description: patch.description === undefined ? current.description : bounded(patch.description, 2000) || null,
+      role: patch.role === undefined ? current.role : patch.role,
     };
     if (!next.label || !finite(next.latitude) || next.latitude < -90 || next.latitude > 90 ||
       !finite(next.longitude) || next.longitude < -180 || next.longitude > 180 ||
-      !finite(next.elevationM) || next.elevationM < -12000 || next.elevationM > 100000)
+      !finite(next.elevationM) || next.elevationM < -12000 || next.elevationM > 100000 ||
+      !['control', 'checkpoint'].includes(next.role))
       throw Object.assign(new Error('invalid GCP point'), { code: 'invalid_gcp_point' });
-    this.database.prepare(`UPDATE gcp_points SET label=?,latitude=?,longitude=?,elevation_m=?,description=?,updated_at=? WHERE id=?`)
-      .run(next.label, next.latitude, next.longitude, next.elevationM, next.description, now(), id);
+    this.database.prepare(`UPDATE gcp_points SET label=?,latitude=?,longitude=?,elevation_m=?,description=?,role=?,updated_at=? WHERE id=?`)
+      .run(next.label, next.latitude, next.longitude, next.elevationM, next.description, next.role, now(), id);
     return this.getPoint(id);
+  }
+
+  setPointInclusion({ datasetId, setId, pointId, included }) {
+    if (typeof included !== 'boolean') throw Object.assign(new Error('Include must be a boolean'), { code: 'invalid_gcp_point' });
+    const row = this.database.prepare(`UPDATE gcp_points SET included=?,updated_at=? WHERE id=? AND set_id=?
+      AND EXISTS (SELECT 1 FROM gcp_sets WHERE id=gcp_points.set_id AND dataset_id=?) RETURNING *`)
+      .get(Number(included), now(), pointId, setId, datasetId);
+    return this.point(row) || null;
   }
 
   deletePoint(id) { return this.database.prepare('DELETE FROM gcp_points WHERE id=?').run(id).changes === 1; }

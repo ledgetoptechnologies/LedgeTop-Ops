@@ -3,6 +3,7 @@ import { ReviewSessionController } from './review-session-controller.mjs';
 import { createMeasurementCalculationBroker } from './measurement-calculation-broker.mjs';
 import { beginIsolatedViewerLaunch } from './isolated-viewer-launch.mjs';
 import { formatArea, formatGsd } from './unit-formatters.mjs';
+import { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M, gcpRadiusValue, gcpRadiusMeters, gcpRadiusLabel, formatGcpDistance } from './server/gcpSearchPolicy.mjs';
 import { fromUrl as openGeoTiff, Pool as GeoTiffPool } from './geotiff-browser.mjs';
 import { isRgbNoData, parseFiniteGdalNoData } from './orthophoto-mask.mjs';
 import { synchronizeOrthophotoPreviews } from './workspace-orthophoto-preview-state.mjs';
@@ -320,6 +321,7 @@ function workspaceView(){return{section:state.section,selectedProjectId:state.se
 // Folders are expanded in place (saved per user), so the URL names the project and task only.
 function workspaceUrl(view=workspaceView()){const params=new URLSearchParams({section:WORKSPACE_SECTIONS.has(view.section)?view.section:'dashboard'});if(view.section==='dashboard'&&view.selectedProjectId)params.set('project',view.selectedProjectId);if(view.section==='dashboard'&&view.selectedProjectId&&view.expandedTaskId)params.set('task',view.expandedTaskId);if(view.section==='dashboard'&&view.selectedProjectId&&view.expandedTaskId&&['gcp','settings','files'].includes(view.taskPage))params.set('panel',view.taskPage);return`/workspace?${params}`}
 function applyWorkspaceView(view){
+  retireStoredGcpEntry();
   const nextSection=WORKSPACE_SECTIONS.has(view?.section)?view.section:'dashboard',nextProject=nextSection==='dashboard'&&view?.selectedProjectId?view.selectedProjectId:null;
   if(state.section!==nextSection||state.selectedProjectId!==nextProject)projectDataGeneration++;
   state.section=nextSection;state.selectedProjectId=nextProject;
@@ -337,7 +339,7 @@ function applyWorkspaceView(view){
 function validateWorkspaceView(){if(state.section!=='dashboard'){state.selectedProjectId=null;state.expandedTaskId=null;state.taskPage=null;return}const project=state.projects.find(item=>item.id===state.selectedProjectId);if(!project){state.selectedProjectId=null;state.expandedTaskId=null;state.taskPage=null;return}if(!state.tasks.some(task=>task.id===state.expandedTaskId&&task.projectId===project.id)){state.expandedTaskId=null;state.taskPage=null}}
 function syncWorkspaceView(mode='replace'){history[mode==='push'?'pushState':'replaceState'](null,'',workspaceUrl())}
 function navigateWorkspace(view,mode='push'){releaseAllGcpImages();applyWorkspaceView(view);validateWorkspaceView();syncWorkspaceView(mode);shell.classList.remove('nav-open');document.querySelector('#nav-toggle')?.setAttribute('aria-expanded','false');render();hydrateExpandedTask()}
-function hydrateExpandedTask(){const taskId=state.expandedTaskId;if(!taskId||state.taskDetails[taskId])return;state.taskDetails[taskId]={loading:true};render();void refreshTaskDetails(taskId)}
+function hydrateExpandedTask(){syncStoredGcpEntry();const taskId=state.expandedTaskId,detail=state.taskDetails[taskId];if(!taskId)return;if(detail&&!detail.loading&&!detail.error){hydrateStoredGcpMarkers(taskId,detail);return;}if(!detail){state.taskDetails[taskId]={loading:true};render();}void refreshTaskDetails(taskId)}
 function responseError(message,status){const error=Error(message);error.status=status;return error}
 function clientAccessDiagnostic(error){
   const codes=['authentication_required','permission_denied','invalid_workspace_subject','operations_request_failed','operations_unavailable'];
@@ -440,8 +442,10 @@ async function api(path,{method='GET',body,headers={},signal,recoveryGuard,befor
   }
   if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}
   if(response.status===403)throw responseError('Your current Viewer grant does not permit this action',403);
+  if(!response.ok&&payload?.code==='gcp_manual_input_conflict')
+    throw responseError('The uploaded gcp_list.txt conflicts with the Viewer point selection. Include and mark a control, or use source files without the manual list.',response.status);
   if(!response.ok)throw Object.assign(responseError(payload?.message||payload?.error||`Request failed (${response.status})`,response.status),
-    payload?.code?{code:payload.code,grantId:payload.grantId}:{});
+    {serverResponse:true,...(payload?.code?{code:payload.code,grantId:payload.grantId}:{})});
   if(publicShareCreate&&response.status!==201)throw new Error('The link request outcome could not be read. Retry to check it.');
   return receiptReplayed?{...payload,receiptReplayed:true}:payload;
 }
@@ -450,7 +454,7 @@ async function mutate(path,options,message,onFailure){if(state.busy)return;state
 async function confirmedMutation(promptText,path,options,message){if(!await dialogs.confirm(promptText))return;return mutate(path,options,message)}
 async function trashMutation(promptText,path,message){if(state.busy||!await dialogs.confirm(promptText,{title:'Move to Recycle Bin',submitLabel:'Move to Recycle Bin',destructive:true})||state.busy)return;state.busy=true;shell.setAttribute('aria-busy','true');try{const result=await api(path,{method:'DELETE',body:{}});await load();toast(message,false,{label:'View Recycle Bin',run:()=>navigateWorkspace({section:'trash'},'push')});return result}catch(error){toast(error.message,true)}finally{state.busy=false;shell.removeAttribute('aria-busy')}}
 function consumeReauthorizationState(){const value=new URLSearchParams(location.hash.slice(1)).get('reauthorize');if(!value)return true;let pending=null;try{pending=JSON.parse(sessionStorage.getItem(REAUTH_STATE_KEY)||'null')}catch{}sessionStorage.removeItem(REAUTH_STATE_KEY);const valid=/^[A-Za-z0-9_-]{32,128}$/.test(value)&&pending?.nonce===value&&Number.isFinite(pending?.createdAt)&&Date.now()-pending.createdAt>=0&&Date.now()-pending.createdAt<=5*60*1000;if(valid&&pending?.view)applyWorkspaceView(pending.view);return valid}
-function installWorkspaceSession(envelope,{allowExpired=false}={}){invalidatePublicationAuthority();const checked=validateWorkspaceSessionEnvelope({...envelope,accessToken:envelope.accessToken||state.token},{allowExpired});rememberWorkspaceSession(checked.session);if(envelope.accessToken){state.token=envelope.accessToken;sessionStorage.setItem(TOKEN_KEY,state.token)}sessionStorage.setItem(OPS_ORIGIN_KEY,checked.controllerOrigin);workspaceAuthorizationClearing=false;invalidateFolderAuthorization();state.adminSession=checked.session;reviewSessionController.setAuthenticatedSubject(checked.session.subject);workspaceRenewal?.dispose();workspaceRenewal=new WorkspaceSessionRenewal({controllerWindow:workspaceController,envelope,accessToken:state.token,allowExpired,onSession:value=>{invalidateFolderAuthorization();state.adminSession=value.session;rememberWorkspaceSession(value.session);if(!can('viewer.client_grants.manage'))invalidatePublicationAuthority();repaintFolderAuthorization()},onExpired:()=>clearWorkspaceAuthorization('expired'),onPaused:()=>{invalidatePublicationAuthority();reviewSessionController.suspend({preserve:true});storageUsagePoll.stop();clearInterval(state.logTimer);clearTimeout(state.operationTimer);},onResumed:()=>{reviewSessionController.setAuthenticatedSubject(state.adminSession.subject);storageUsagePoll.sync();scheduleOperationRefresh();if(state.expandedTaskId){const task=state.tasks.find(item=>item.id===state.expandedTaskId);if(LIVE_ATTEMPT_STATUSES.has(task?.latestAttempt?.status))state.logTimer=setInterval(()=>refreshTaskDetails(task.id,true),5000);}}});workspaceRenewal.start()}
+function installWorkspaceSession(envelope,{allowExpired=false}={}){invalidatePublicationAuthority();const checked=validateWorkspaceSessionEnvelope({...envelope,accessToken:envelope.accessToken||state.token},{allowExpired});retireGcpOperations();rememberWorkspaceSession(checked.session);if(envelope.accessToken){state.token=envelope.accessToken;sessionStorage.setItem(TOKEN_KEY,state.token)}sessionStorage.setItem(OPS_ORIGIN_KEY,checked.controllerOrigin);workspaceAuthorizationClearing=false;invalidateFolderAuthorization();state.adminSession=checked.session;syncStoredGcpEntry();reviewSessionController.setAuthenticatedSubject(checked.session.subject);workspaceRenewal?.dispose();workspaceRenewal=new WorkspaceSessionRenewal({controllerWindow:workspaceController,envelope,accessToken:state.token,allowExpired,onSession:value=>{const preserve=preserveMountedGcpSession(value.session),hydrate=preserveGcpDetailRenewal(value.session);if(!preserve)retireGcpOperations(value.session);invalidateFolderAuthorization();state.adminSession=value.session;hydrate?.();if(!preserve)syncStoredGcpEntry();rememberWorkspaceSession(value.session);if(!can('viewer.client_grants.manage'))invalidatePublicationAuthority();if(!preserve)repaintFolderAuthorization()},onExpired:()=>clearWorkspaceAuthorization('expired'),onPaused:()=>{invalidatePublicationAuthority();retireStoredGcpEntry();paintStoredGcpSources();reviewSessionController.suspend({preserve:true});storageUsagePoll.stop();clearInterval(state.logTimer);clearTimeout(state.operationTimer);},onResumed:()=>{syncStoredGcpEntry();reviewSessionController.setAuthenticatedSubject(state.adminSession.subject);storageUsagePoll.sync();scheduleOperationRefresh();if(state.expandedTaskId){const task=state.tasks.find(item=>item.id===state.expandedTaskId);if(LIVE_ATTEMPT_STATUSES.has(task?.latestAttempt?.status))state.logTimer=setInterval(()=>refreshTaskDetails(task.id,true),5000);}}});workspaceRenewal.start()}
 async function redeemGrant(){const parts=location.pathname.split('/').filter(Boolean),grant=parts[0]==='workspace'&&parts[1]&&parts[1]!=='active'?decodeURIComponent(parts[1]):null;if(!grant)return false;if(!consumeReauthorizationState())throw responseError('invalid reauthorization state',400);const response=await fetch('/api/v1/admin-sessions/redeem',{method:'POST',headers:{'Content-Type':'application/json',...(state.token?{Authorization:`Bearer ${state.token}`}:{})},body:JSON.stringify({grant})});let body;try{body=await response.json()}catch{body={}}if(response.status===401){clearWorkspaceAuthorization('unauthorized');throw responseError('authorization_required',401)}if(!response.ok)throw responseError(body.error||`Grant redemption failed (${response.status})`,response.status);installWorkspaceSession(body);syncWorkspaceView('replace');return true}
 // Session id, subject and expiry are routing hints, never credentials: they
 // let a reloaded tab ask Operations for a fresh grant for its own session.
@@ -928,11 +932,275 @@ function attemptDiagnosticPanel(diagnostic,item,panelId,retryAction,retryAttribu
 function attemptHistory(taskId,attempts,currentId,allowRetry=true){const detail=state.taskDetails[taskId]||{},more=Boolean(detail.nextAttemptCursor);return`<details class="task-subsection task-disclosure attempt-history" ${disclosureAttributes(taskId,'history')}><summary><span>Processing history (${attempts.length}${more?'+':''})</span><small>Every recorded run</small></summary><div class="task-disclosure-body data-list">${attempts.map(item=>{const selected=detail.selectedAttemptId===item.id,panelId=`attempt-diagnostic-${item.id}`,providerRetry=Boolean(item.providerId);return`<article class="attempt-run ${selected?'selected':''}" data-attempt-id="${esc(item.id)}"><div class="attempt-run-heading"><div><strong>${attemptLabel(item,currentId)}</strong><small>${dateTime(item.createdAt)} · ${duration(item)}${item.providerTaskId?` · Provider task ${esc(item.providerTaskId)}`:''}</small>${item.errorMessage?`<small class="attempt-error-summary">${esc(item.errorCode||'processing_failed')}: ${esc(item.errorMessage)}</small>`:''}${!providerRetry&&['failed','cancelled'].includes(item.status)?'<small>Imported runs are retried from their owning import or required-derivative operation.</small>':''}</div>${badge(item.status)}<div class="row-actions">${button('open-attempt-diagnostics',item.id,selected?'Hide details':'View diagnostics',false,`data-task-id="${esc(taskId)}" aria-expanded="${selected}" aria-controls="${esc(panelId)}"`)}${allowRetry&&providerRetry&&can('viewer.processing.write')&&['failed','cancelled'].includes(item.status)?button('retry-attempt',item.id,'Retry provider run'):''}</div></div>${selected?attemptDiagnosticPanel(detail.attemptDiagnostics?.[item.id],item,panelId,'retry-attempt-diagnostics',`data-task-id="${esc(taskId)}"`):''}</article>`}).join('')||empty('No processing attempts have been recorded.')}${more?`<div class="history-load-more">${button('load-more-attempts',taskId,'Load older runs')}</div>`:''}</div></details>`}
 function durationFromMs(value){if(!Number.isSafeInteger(value)||value<0)return'Unavailable';const total=Math.round(value/1000),hours=Math.floor(total/3600),minutes=Math.floor(total%3600/60);return hours?`${hours}h ${minutes}m`:`${minutes}m ${total%60}s`}
 function activeTaskAction(task,attempt){if(!can('viewer.processing.write')||task.status==='archived')return'';if(LIVE_ATTEMPT_STATUSES.has(attempt.status))return button('cancel-attempt',attempt.id,'Cancel');if(attempt.providerId&&['failed','cancelled'].includes(attempt.status))return button('retry-attempt',attempt.id,'Restart provider run',true);if(attempt.providerId&&attempt.status!=='ready_for_review')return button('restart-task',task.id,'Restart',false);return''}
-function gcpWorkspace(taskId){return state.gcpWorkspaces[taskId]||(state.gcpWorkspaces[taskId]={setId:null,pointId:null,mode:'auto',radiusM:100,activeImage:null,imageUrl:null,draftPixel:null,editingId:null,pointCache:{}})}
+function gcpWorkspace(taskId){return state.gcpWorkspaces[taskId]||(state.gcpWorkspaces[taskId]={setId:null,pointId:null,mode:DEFAULT_GCP_SEARCH_MODE,radiusM:DEFAULT_GCP_RADIUS_M,activeImage:null,imageUrl:null,draftPixel:null,editingId:null,pointCache:{}})}
+// Stored GCP sources: entry-owned state, never detail.gcp or render-owned I/O.
+let storedGcpEntry=null;
+const storedGcpAttempts=new Map();
+// Only the task/dataset slot publishes an attempt to a view. Receipts are an
+// acknowledgement archive keyed by request identity, never a source of authority.
+const storedGcpReceipts=new Map();
+function storedGcpSlot(entry){return JSON.stringify([entry.taskId,entry.datasetId]);}
+function releaseStoredGcpAttempt(entry,attempt){if(storedGcpAttempts.get(storedGcpSlot(entry))===attempt)storedGcpAttempts.delete(storedGcpSlot(entry));}
+function storedGcpContext(){
+  const task=state.tasks.find(item=>item.id===state.expandedTaskId&&item.projectId===state.selectedProjectId);
+  const project=state.projects.find(item=>item.id===task?.projectId),dataset=state.datasets.find(item=>item.id===task?.datasetId&&item.projectId===task?.projectId);
+  return state.section==='dashboard'&&state.taskPage==='gcp'&&state.token&&state.adminSession&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&project?.status==='active'&&task?.status!=='archived'&&dataset?.status==='finalized'?{task,dataset}:null;
+}
+function storedGcpCurrent(entry,write=false){const context=storedGcpContext();return Boolean(entry&&storedGcpEntry===entry&&entry.scope===storedGcpReceiptScope()&&context?.task.id===entry.taskId&&context?.dataset.id===entry.datasetId&&(!write||can('viewer.gcp.write')));}
+function retireStoredGcpEntry(){if(storedGcpEntry){cancelStoredGcpReview(storedGcpEntry);storedGcpEntry.controller.abort();storedGcpEntry=null;}}
+function syncStoredGcpEntry(){
+  const context=storedGcpContext();
+  if(!context){retireStoredGcpEntry();return;}
+  if(storedGcpCurrent(storedGcpEntry)){if(!can('viewer.gcp.write'))cancelStoredGcpReview(storedGcpEntry);paintStoredGcpSources();return;}
+  retireStoredGcpEntry();
+  const entry={taskId:context.task.id,datasetId:context.dataset.id,scope:storedGcpReceiptScope(),controller:new AbortController(),rows:[],sets:[],cursor:null,loading:false,error:null};
+  Object.defineProperty(entry,'attempt',{get:()=>storedGcpAttempts.get(storedGcpSlot(entry))||null});
+  storedGcpEntry=entry;void loadStoredGcpSources(entry);
+  // Authority replacement need not navigate or poll. Incomplete cold work
+  // receives a successor, rather than inheriting a retired loading sentinel.
+  if(typeof taskDetailRefreshes!=='undefined'){const owner=taskDetailRefreshes.get(entry.taskId);if(owner?.cold&&state.taskDetails[entry.taskId]?.loading&&!owner.current())void refreshTaskDetails(entry.taskId);}
+}
+async function loadStoredGcpSources(entry,restart=false){
+  if(!storedGcpCurrent(entry)||entry.loading)return;
+  if(restart){entry.rows=[];entry.cursor=null;}
+  const publicationGeneration=entry.publicationGeneration||0;
+  entry.loading=true;entry.error=null;entry.invalidCursor=false;paintStoredGcpSources(entry,true);
+  try{
+    const query=new URLSearchParams({limit:'20'});if(entry.cursor!==null)query.set('cursor',entry.cursor);
+    const beforeDispatch=()=>()=>{if(!storedGcpCurrent(entry))throw Error('Stored source discovery superseded.');};
+    const [page,sets]=await Promise.all([api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sources?${query}`,{signal:entry.controller.signal,beforeDispatch}),api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets`,{signal:entry.controller.signal,beforeDispatch})]);
+    if(!storedGcpCurrent(entry))return;
+    const rows=new Map(entry.rows.map(row=>[row.fileId,row]));for(const row of page.sources)rows.set(row.fileId,row);
+    entry.rows=[...rows.values()];entry.cursor=page.nextCursor;entry.sets=sets.sets;
+    // Only acknowledgements published after this read began can outrank it.
+    // A later discovery remains authoritative, including removal and metadata.
+    for(const publication of entry.publications?.values()||[]){
+      if(publication.generation<=publicationGeneration)continue;
+      if(!entry.sets.some(set=>set.id===publication.set.id))entry.sets.push(publication.set);
+      const row=entry.rows.find(row=>row.fileId===publication.fileId);if(row)row.importedSetId=publication.set.id;
+    }
+  }catch(error){if(storedGcpCurrent(entry)){entry.error=error.message;entry.invalidCursor=error.code==='invalid_cursor';}}
+  finally{entry.loading=false;if(storedGcpCurrent(entry))paintStoredGcpSources(entry,true);}
+}
+function storedGcpSourcesMarkup(entry){
+  if(!storedGcpCurrent(entry))return '<p class="form-note">Stored sources unavailable for this task or grant.</p>';
+  return `<div data-stored-gcp-list>${storedGcpListMarkup(entry)}</div><div data-stored-gcp-detail>${storedGcpReviewMarkup(entry)}</div>`;
+}
+function storedGcpListMarkup(entry){
+  if(!storedGcpCurrent(entry))return '<p class="form-note">Stored sources unavailable for this task or grant.</p>';
+  const controls=(action,id,label)=>button(action,id,label,false);
+  return `<h4>Stored survey sources</h4><p class="form-note">Review a stored survey or upload a file manually below.</p>${entry.loading?'<p role="status">Loading stored sources…</p>':''}${entry.error?`<p role="alert">${esc(entry.error)}</p>${controls('stored-gcp-more','','Retry source page')}${entry.invalidCursor?controls('stored-gcp-restart','','Restart source list'):''}`:''}${!entry.loading&&!entry.error&&!entry.rows.length?'<p>No stored survey sources found.</p>':''}<div class="data-list">${entry.rows.map(row=>{
+    const imported=entry.sets.some(set=>set.id===row.importedSetId&&set.datasetId===entry.datasetId),units=row.errorCode==='gcp_units_required';
+    const status=row.importedSetId?'Imported':units?'Units required':row.importable?'Available':row.error?'Unavailable':'Unsupported';
+    return `<div class="manage-row"><div><strong>${esc(row.name)}</strong><small>${esc(status)} · ${esc(row.format||'Unknown format')}</small>${row.error?`<small>${esc(row.error)}</small>`:''}</div><div class="row-actions">${imported?controls('stored-gcp-select',row.fileId,'Select existing set'):''}${can('viewer.gcp.write')&&(row.importable||units)&&(!entry.attempt||entry.attempt.result)?controls('stored-gcp-review',row.fileId,'Review source'):''}</div></div>`;
+  }).join('')}</div>${entry.cursor!==null&&!entry.loading&&!entry.error?controls('stored-gcp-more','','Load more sources'):''}`;
+}
+function gcpOutputFrameLabel(data){if(data.frameStatus==='unsupported')return 'Unsupported horizontal frame';if(data.outputCrs&&data.frameStatus==='declared')return data.outputCrs;return `${data.outputCrs||'EPSG:4326'} (unverified fallback)`}
+function storedGcpReviewMarkup(entry){
+  const attempt=entry.attempt;
+  if(attempt&&attempt.entry!==entry)return '<p role="status">An earlier import occupies this task’s request slot.</p>';
+  const target=attempt?.readTarget||attempt?.result?.set.id;
+  const targetAvailable=state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target);
+  if(attempt)return `<div role="status"><p>${attempt.result?'Import acknowledged. The set and its point roles are retained.':attempt.pending?'Import request pending. Leaving this page does not roll back a dispatched import.':'Import outcome unresolved. Retry only the same request in its original session.'}</p>${attempt.error?`<p>${esc(attempt.error)}</p>`:''}${attempt.pending?button('stored-gcp-cancel','','Cancel'):''}${!attempt.pending&&!attempt.result&&storedGcpCurrent(entry,true)&&attempt.scope===storedGcpReceiptScope()?button('stored-gcp-retry','','Retry same import'):''}${attempt.result?`<button type="button" class="secondary-button" data-action="stored-gcp-read"${!targetAvailable?' disabled title="The acknowledged set is unavailable in the current set list."':gcpWorkspace(entry.taskId).setId!==target?' disabled title="Select the acknowledged set to refresh its marker data."':''}>Refresh set list</button>`:''}</div>`;
+  if(!entry.sourceId)return '';
+  const cancel=button('stored-gcp-cancel','','Cancel');
+  if(!storedGcpCurrent(entry,true))return `<p>Import permission is no longer available.</p>${cancel}`;
+  if(entry.previewLoading)return `<p role="status">Reviewing stored source…</p>${cancel}`;
+  if(entry.unitsRequired&&!entry.review)return `${entry.reviewError?`<p role="alert">${esc(entry.reviewError)}</p>`:''}<form class="manage-form" data-stored-gcp-units><label><span>Survey coordinate units</span><select name="linearUnit" required><option value="">Choose units…</option><option value="m"${entry.linearUnit==='m'?' selected':''}>Meters (m)</option><option value="ftUS"${entry.linearUnit==='ftUS'?' selected':''}>US survey feet (ftUS)</option></select></label><button class="secondary-button">Review with chosen units</button>${cancel}</form>`;
+  const review=entry.review;
+  if(!review)return `${entry.reviewError?`<p role="alert">${esc(entry.reviewError)}</p>`:''}${cancel}`;
+  const p=review.preview;
+  return `<section class="gcp-preview" aria-label="Review stored survey"><h4>Review stored survey</h4><p>${esc(p.name)} · ${esc(p.format)}</p><p>${esc(p.pointCount)} total · ${esc(p.controlCount)} controls · ${esc(p.checkpointCount)} checkpoints</p><p>Source CS: ${esc(p.provenance?.coordinateSystem||'Unavailable')}</p><p>Output frame: ${esc(gcpOutputFrameLabel(p))}</p><p>Source height: ${esc(p.provenance?.verticalDatum||'Unavailable')} · ${esc(p.provenance?.linearUnit||'units unavailable')}. This is unverified source metadata, not proof of the output vertical datum.</p><div class="data-list">${(p.sample||[]).slice(0,5).map(point=>`<p>${esc(point.label||point.externalId)} · ${esc(point.latitude)}, ${esc(point.longitude)} · ${esc(point.elevationM)} m · ${esc(point.role)}</p>`).join('')}</div><div class="row-actions">${cancel}${button('stored-gcp-confirm','','Confirm stored import',true)}</div></section>`;
+}
+function cancelStoredGcpReview(entry){entry.cancelGeneration=(entry.cancelGeneration||0)+1;const attempt=entry.attempt;if(attempt){attempt.selectionCancelled=true;if(!attempt.dispatched&&!attempt.result)releaseStoredGcpAttempt(entry,attempt);}entry.previewController?.abort();entry.previewController=null;entry.review=null;entry.sourceId=null;entry.previewLoading=false;entry.reviewError=null;if(storedGcpEntry===entry)paintStoredGcpSources(entry);}
+async function reviewStoredGcpSource(entry,fileId){
+  if(!storedGcpCurrent(entry,true)||(entry.attempt&&!entry.attempt.result))return;
+  const row=entry.rows.find(row=>row.fileId===fileId);if(!row||(!row.importable&&row.errorCode!=='gcp_units_required'))return;
+  if(entry.attempt?.result)releaseStoredGcpAttempt(entry,entry.attempt);
+  cancelStoredGcpReview(entry);entry.sourceId=fileId;entry.linearUnit=null;entry.unitsRequired=row.errorCode==='gcp_units_required';
+  if(entry.unitsRequired){paintStoredGcpSources(entry);return;}
+  return previewStoredGcpSource(entry);
+}
+async function previewStoredGcpSource(entry,linearUnit){
+  if(!storedGcpCurrent(entry,true)||!entry.sourceId||entry.attempt)return;
+  if(entry.unitsRequired&&!['m','ftUS'].includes(linearUnit))return;
+  if(entry.unitsRequired)entry.linearUnit=linearUnit;
+  entry.previewController?.abort();const controller=new AbortController();entry.previewController=controller;
+  entry.review=null;entry.previewLoading=true;entry.reviewError=null;
+  const fileId=entry.sourceId,scope=storedGcpReceiptScope(),body={fileId,...(entry.unitsRequired?{declarations:{linearUnit}}:{})};
+  const current=()=>storedGcpCurrent(entry,true)&&storedGcpReceiptScope()===scope&&entry.previewController===controller&&!controller.signal.aborted&&entry.sourceId===fileId;
+  paintStoredGcpSources(entry);
+  try{
+    const preview=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source-preview`,{method:'POST',body,headers:{'X-Viewer-GCP-Frame':'1'},signal:controller.signal,beforeDispatch:()=>()=>{if(!current())throw Error('Stored source review cancelled.');}});
+    if(current()&&preview.fileId===fileId&&preview.confirmationToken)entry.review={preview,body,scope};
+  }catch(error){if(current()){entry.reviewError=error.message;if(error.code==='gcp_units_required')entry.unitsRequired=true;}}
+  finally{if(entry.previewController===controller){entry.previewLoading=false;if(storedGcpCurrent(entry))paintStoredGcpSources(entry);}}
+}
+function storedGcpReceiptScope(){return JSON.stringify([state.adminSession?.id,state.adminSession?.subject]);}
+function preserveGcpDetailRenewal(session){
+  if(typeof taskDetailRefreshes==='undefined'||typeof projectDataGeneration==='undefined')return;
+  const owner=taskDetailRefreshes.get(state.expandedTaskId),signature=value=>JSON.stringify([value?.id,value?.subject,[...new Set(value?.permissions||[])].sort()]);
+  if(!owner||!owner.cold||!owner.current()||!storedGcpCurrent(storedGcpEntry)||signature(session)!==signature(state.adminSession))return;
+  const generation=projectDataGeneration;
+  return()=>{if(projectDataGeneration===generation+1){owner.session=session;owner.generation=projectDataGeneration;}};
+}
+const gcpSessionSignature=value=>JSON.stringify([value?.id,value?.subject,[...new Set(value?.permissions||[])].sort(),value?.displayUnits||'imperial']);
+function retireGcpOperations(nextSession){
+  if(storedGcpEntry)storedGcpEntry.operationEpoch=(storedGcpEntry.operationEpoch||0)+1;
+  if(!nextSession||gcpSessionSignature(nextSession)!==gcpSessionSignature(state.adminSession)){
+    // A grant replacement retires response adoption, but the same session
+    // cannot forget a write it already dispatched under the previous grant.
+    for(const workspace of Object.values(state.gcpWorkspaces))if(workspace.includeScope)workspace.includeScope.grantEpoch++;
+  }
+}
+function gcpOperationAuthority(entry,write=true){
+  const token=state.token,signature=gcpSessionSignature(state.adminSession),epoch=entry?.operationEpoch,project=storedGcpContext()?.task.projectId;
+  return()=>storedGcpCurrent(entry,write)&&state.token===token&&gcpSessionSignature(state.adminSession)===signature&&entry.operationEpoch===epoch&&storedGcpContext()?.task.projectId===project;
+}
+// Expiry-only renewal keeps the mounted GCP operation owner.
+function preserveMountedGcpSession(session){
+  return storedGcpCurrent(storedGcpEntry)&&Boolean(content.querySelector('[data-stored-gcp-sources]'))&&gcpSessionSignature(state.adminSession)===gcpSessionSignature(session);
+}
+function hydrateStoredGcpMarkers(taskId,detail){
+  const entry=storedGcpEntry;
+  // A set list is published before compact hydration's marker read settles.
+  // The new entry owns a replacement read, never the retired entry's response.
+  if(!storedGcpCurrent(entry)||entry.taskId!==taskId||detail.loading||(Array.isArray(detail.gcp?.points)&&!detail.gcp.loading&&!detail.gcp.error)||entry.markerDetail===detail)return;
+  entry.markerDetail=detail;
+  void refreshGcpWorkspace(taskId).catch(error=>{if(storedGcpCurrent(entry)&&state.taskDetails[taskId]===detail)toast(error.message,true);});
+}
+async function confirmStoredGcpSource(entry,retry=false){
+  if(!storedGcpCurrent(entry,true))return;
+  let attempt=entry.attempt;
+  if(attempt){if(!retry||attempt.entry!==entry||attempt.pending||attempt.result)return;}
+  else{
+    const review=entry.review;if(!review||entry.sourceId!==review.body.fileId||review.scope!==storedGcpReceiptScope()){cancelStoredGcpReview(entry);return;}
+    const workspace=gcpWorkspace(entry.taskId);
+    attempt={body:JSON.stringify({...review.body,confirmationToken:review.preview.confirmationToken}),key:crypto.randomUUID(),scope:review.scope,
+      review,entry,selectionGeneration:workspace.selectionGeneration||0,selectedSet:workspace.setId,selectedPoint:workspace.pointId,draft:workspace.draftPixel,image:workspace.activeImage,pending:false,dispatched:false,uncertain:false};
+    storedGcpAttempts.set(storedGcpSlot(entry),attempt);
+  }
+  const current=()=>storedGcpCurrent(entry,true)&&entry.attempt===attempt&&storedGcpReceiptScope()===attempt.scope;
+  if(!current()){attempt.error='Authenticated session changed. The unresolved request cannot be replayed by this session.';paintStoredGcpSources(entry);return;}
+  const cancelGeneration=entry.cancelGeneration;
+  const priorUncertainty=attempt.uncertain;
+  const selectionCurrent=()=>current()&&attempt.entry===entry&&!attempt.selectionCancelled&&entry.cancelGeneration===cancelGeneration&&(gcpWorkspace(entry.taskId).selectionGeneration||0)===attempt.selectionGeneration;
+  attempt.pending=true;attempt.error=null;paintStoredGcpSources(entry);
+  try{
+    const result=await api(`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/import-source`,{method:'POST',body:JSON.parse(attempt.body),headers:{'Idempotency-Key':attempt.key},beforeDispatch:()=>()=>{
+      if(!current()||entry.cancelGeneration!==cancelGeneration||(!retry&&(entry.review!==attempt.review||entry.sourceId!==attempt.review.body.fileId)))throw Object.assign(Error('Import cancelled before dispatch or authenticated session changed.'),{code:'stored_gcp_cancelled'});
+      if(attempt.dispatched)attempt.uncertain=true;
+      attempt.dispatched=true;
+    }});
+    if(!result?.set?.id||result.set.datasetId!==entry.datasetId||!Array.isArray(result.points))throw Error('The import acknowledgement could not be read. Retry the same request.');
+    attempt.result=result; // Archive acknowledgement without publishing or reacquiring a slot.
+    storedGcpReceipts.set(attempt.key,attempt);
+    if(!current()||attempt.entry!==entry)return;
+    const detail=state.taskDetails[entry.taskId],workspace=gcpWorkspace(entry.taskId);
+    if(detail){if(!detail.gcp?.sets?.some(set=>set.id===result.set.id))detail.gcp={...(detail.gcp||{}),sets:[...(detail.gcp?.sets||[]),result.set]};if(!workspace.pointCache[result.set.id])workspace.pointCache[result.set.id]=result.points;}
+    if(!storedGcpEntry.sets.some(set=>set.id===result.set.id))storedGcpEntry.sets.push(result.set);
+    const row=entry.rows.find(row=>row.fileId===JSON.parse(attempt.body).fileId);if(row)row.importedSetId=result.set.id;
+    const publicationGeneration=entry.publicationGeneration=(entry.publicationGeneration||0)+1;
+    if(!entry.publications)entry.publications=new Map();
+    entry.publications.set(JSON.parse(attempt.body).fileId,{generation:publicationGeneration,fileId:JSON.parse(attempt.body).fileId,set:result.set});
+    if(selectionCurrent()&&workspace.setId===attempt.selectedSet&&workspace.pointId===attempt.selectedPoint&&workspace.draftPixel===attempt.draft&&workspace.activeImage===attempt.image){
+      attempt.readTarget=result.set.id;
+      await changeGcpSet(entry.taskId,result.set.id,selectionCurrent,()=>{
+        // Transfer selection admission into a post-selection read lifetime.
+        // The pre-selection generation is intentionally not reused here.
+        const generation=workspace.selectionGeneration;
+        return {target:result.set.id,current:()=>storedGcpCurrent(entry)&&workspace.selectionGeneration===generation&&state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===result.set.id)};
+      });
+    }
+  }catch(error){
+    attempt.error=error.message;
+    const definitive=!priorUncertainty&&!attempt.uncertain&&error.serverResponse===true&&error.status===409&&['gcp_preview_confirmation_required','gcp_source_changed'].includes(error.code);
+    if(!attempt.dispatched||definitive){
+      const ownedDisplay=storedGcpCurrent(entry)&&entry.attempt===attempt&&!entry.review;
+      releaseStoredGcpAttempt(entry,attempt);
+      // Reservation settlement is private work ownership, not reply adoption.
+      // A replacement may regain controls but receives no old error or receipt.
+      const destination=storedGcpEntry;
+      if(destination!==entry&&storedGcpCurrent(destination)&&storedGcpSlot(destination)===storedGcpSlot(entry)&&!destination.attempt){
+        paintStoredGcpSources(destination,true);
+        const status=content.querySelector('[data-stored-gcp-detail]');
+        if(status&&!destination.sourceId){status.innerHTML=storedGcpReviewMarkup(destination);bindStoredGcpSources(content.querySelector('[data-stored-gcp-sources]'));}
+      }
+      if(ownedDisplay&&!entry.attempt&&!entry.review)paintStoredGcpSources(entry);
+      if(entry.review===attempt.review){entry.review=null;entry.reviewError=error.message;if(storedGcpCurrent(entry))paintStoredGcpSources(entry);}
+      // A stale preview is never retried as a write. The user must review and confirm again.
+    }else if(!attempt.result)attempt.uncertain=true;
+  }finally{
+    const paint=storedGcpCurrent(storedGcpEntry)&&(storedGcpEntry.attempt===attempt||(storedGcpEntry===entry&&entry.review===attempt.review));
+    attempt.pending=false;if(entry.review===attempt.review)entry.review=null;
+    if(!attempt.dispatched&&!attempt.result)releaseStoredGcpAttempt(entry,attempt);
+    if(paint)paintStoredGcpSources();
+  }
+}
+async function selectStoredGcpSet(entry,fileId){
+  if(!storedGcpCurrent(entry))return;
+  const row=entry.rows.find(row=>row.fileId===fileId),set=entry.sets.find(set=>set.id===row?.importedSetId&&set.datasetId===entry.datasetId);
+  if(!set)return;
+  if(!state.taskDetails[entry.taskId])return;
+  return changeGcpSet(entry.taskId,set.id,()=>{
+    if(!storedGcpCurrent(entry))return false;
+    const detail=state.taskDetails[entry.taskId];
+    const liveRow=entry.rows.find(row=>row.fileId===fileId);
+    if(!detail||liveRow?.importedSetId!==set.id||!entry.sets.some(item=>item.id===set.id&&item.datasetId===entry.datasetId))return false;
+    // Discovery verifies ownership, not freshness. Add a missing set only after
+    // the unsaved-mark/authorization guard; never replace newer marker metadata.
+    if(!detail.gcp?.sets?.some(item=>item.id===set.id))detail.gcp={...(detail.gcp||{}),sets:[...(detail.gcp?.sets||[]),set]};
+    return true;
+  });
+}
+function paintStoredGcpSources(entry=storedGcpEntry,listOnly=false){
+  const region=content.querySelector('[data-stored-gcp-sources]');if(!region)return;
+  // Pagination owns rows/cursor/status, not a newer mounted native review.
+  const list=region.querySelector('[data-stored-gcp-list]');
+  if(listOnly&&list&&storedGcpCurrent(entry,true)){list.innerHTML=storedGcpListMarkup(entry);bindStoredGcpSources(region);return;}
+  region.innerHTML=storedGcpSourcesMarkup(entry);bindStoredGcpSources(region);
+}
+function bindStoredGcpSources(region){
+  region.onkeydown=event=>{if(event.key==='Escape'&&storedGcpEntry){event.preventDefault();cancelStoredGcpReview(storedGcpEntry);}};
+  const units=region.querySelector('[data-stored-gcp-units]');
+  if(units){units.elements.linearUnit.onchange=()=>{if(storedGcpCurrent(storedGcpEntry,true))storedGcpEntry.linearUnit=units.elements.linearUnit.value;};units.onsubmit=event=>{event.preventDefault();return previewStoredGcpSource(storedGcpEntry,units.elements.linearUnit.value);};}
+  region.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>{
+    const entry=storedGcpEntry;if(!storedGcpCurrent(entry))return;
+    if(element.dataset.action==='stored-gcp-more')return loadStoredGcpSources(entry);
+    if(element.dataset.action==='stored-gcp-restart')return loadStoredGcpSources(entry,true);
+    if(element.dataset.action==='stored-gcp-review')return reviewStoredGcpSource(entry,element.dataset.id);
+    if(element.dataset.action==='stored-gcp-cancel')return cancelStoredGcpReview(entry);
+    if(element.dataset.action==='stored-gcp-confirm')return confirmStoredGcpSource(entry);
+    if(element.dataset.action==='stored-gcp-retry')return confirmStoredGcpSource(entry,true);
+    if(element.dataset.action==='stored-gcp-select')return selectStoredGcpSet(entry,element.dataset.id);
+    if(element.dataset.action==='stored-gcp-read')return retryStoredGcpRead(entry);
+  });
+}
+async function retryStoredGcpRead(entry){
+  if(!storedGcpCurrent(entry))return;
+  const attempt=entry.attempt,target=attempt?.readTarget||attempt?.result?.set.id;
+  if(!attempt?.result||attempt.entry!==entry||gcpWorkspace(entry.taskId).setId!==target||!state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target))return;
+  attempt.readTarget=target;
+  // Admission is receipt-specific; the dispatched read belongs to the exact
+  // marker target, not to subsequent source reviews.
+  const current=()=>storedGcpCurrent(entry)&&state.taskDetails[entry.taskId]?.gcp?.sets?.some(set=>set.id===target);
+  return refreshGcpWorkspace(entry.taskId,false,{target,current});
+}
+function mountStoredGcpSources(){
+  if(state.section!=='dashboard'||state.taskPage!=='gcp')return;
+  const section=content.querySelector('.task-subsection');if(!section)return;
+  let region=section.querySelector('[data-stored-gcp-sources]');
+  if(!region){region=document.createElement('section');region.className='task-subsection';region.setAttribute('data-stored-gcp-sources','');region.setAttribute('aria-label','Stored survey sources');section.prepend(region);}
+  paintStoredGcpSources();const markers=section.querySelector('.gcp-marker-workspace');if(markers)bindGcpMarkers(markers);
+}
+// End stored GCP sources
 function gcpImageName(image){return String(image?.relativePath||image?.id||'Image').split('/').at(-1)}
 function gcpPointName(point){return point?.label||point?.externalId||point?.id||'Unknown point'}
+function gcpPointOptionName(point){return `${gcpPointName(point)}${point?.role==='checkpoint'?' · checkpoint':''}`}
 function gcpMarkerStyle(workspace){const image=workspace.activeImage,pixel=workspace.draftPixel;if(!image||!pixel||!Number(image.width)||!Number(image.height))return'';return`left:${Math.max(0,Math.min(100,pixel.pixelX/image.width*100))}%;top:${Math.max(0,Math.min(100,pixel.pixelY/image.height*100))}%`}
-function gcpPanel(task,dataset,gcp){if(!dataset||dataset.id!==task.datasetId)return empty('The linked source dataset is unavailable.');const canWrite=can('viewer.gcp.write')&&task.status!=='archived';const sets=gcp.sets||[],points=gcp.points||[],candidates=gcp.candidates||[],correspondences=gcp.correspondences||[],ranking=gcp.ranking,workspace=gcpWorkspace(task.id),selectedSet=sets.find(set=>set.id===workspace.setId),selectedPoint=points.find(point=>point.id===workspace.pointId),active=workspace.activeImage,activeMark=correspondences.find(mark=>mark.pointId===workspace.pointId&&mark.imageFileId===active?.id),pointById=new Map(points.map(point=>[point.id,point])),imageById=new Map(candidates.map(image=>[image.id,image]));const correspondenceRows=correspondences.slice(0,100).map(mark=>{const point=pointById.get(mark.pointId),image=imageById.get(mark.imageFileId);return`<div class="gcp-mark-row"><div><strong>${esc(gcpPointName(point))}</strong><small>${esc(gcpImageName(image||{id:mark.imageFileId}))} · x ${esc(mark.pixelX)}, y ${esc(mark.pixelY)}</small></div>${canWrite?`<div class="row-actions">${button('gcp-edit-mark',mark.id,'Edit',false,`data-task-id="${esc(task.id)}"`)}${button('gcp-delete-mark',mark.id,'Delete',false,`data-task-id="${esc(task.id)}"`)}</div>`:''}</div>`}).join('');const candidateRows=candidates.map(image=>{const marked=correspondences.some(mark=>mark.pointId===workspace.pointId&&mark.imageFileId===image.id),distance=Number.isFinite(image.distanceM)?`${image.distanceM.toFixed(image.distanceM<100?1:0)} m away`:'Capture-time order';return`<button class="gcp-candidate ${active?.id===image.id?'active':''}" data-action="gcp-open-image" data-id="${esc(image.id)}" data-task-id="${esc(task.id)}" aria-pressed="${active?.id===image.id}"><span><strong>${esc(gcpImageName(image))}</strong><small>${esc(distance)}${image.width&&image.height?` · ${image.width}×${image.height}`:''}</small></span>${marked?badge('marked'):''}</button>`}).join('');return`<section class="task-subsection"><div class="subsection-heading"><div><h3>Ground control points</h3><p>Import authoritative survey points, rank nearby camera positions, and mark the visible point in each source image.</p></div><span>${sets.reduce((sum,set)=>sum+(Number(set.pointCount)||0),0)} points · ${correspondences.length} marks</span></div>${canWrite?`<details class="gcp-import-disclosure"><summary>Import another control-point set</summary><form class="manage-form gcp-import-form" data-dataset-id="${esc(dataset?.id||'')}" data-task-id="${esc(task.id)}">${field('Set name','displayName','required maxlength="160"')}<label><span>Survey file</span><input name="file" type="file" accept=".csv,.geojson,.json" required></label><label><span>Format</span><select name="format" required><option value="emlid-all-columns-v1">Emlid all-columns CSV</option><option value="generic-csv-v1">Generic CSV v1</option><option value="generic-geojson-v1">Generic GeoJSON v1</option></select></label><button class="secondary-button">Preview GCP import</button><p class="form-note">For Emlid exports, the server derives the exact coordinate system and units from CS name. Review that provenance before import; ambiguous files are rejected instead of guessed.</p></form></details>`:'<p class="form-note">Read-only ground-control access. Importing and editing require additional permission.</p>'}${gcp.error?`<p class="gcp-warning" role="alert">${esc(gcp.error)}</p>`:''}${sets.length?`<div class="gcp-marker-workspace"><aside class="gcp-controls"><label><span>Control-point set</span><select class="gcp-set-select" data-task-id="${esc(task.id)}">${sets.map(set=>`<option value="${esc(set.id)}" ${set.id===workspace.setId?'selected':''}>${esc(set.displayName)} (${set.pointCount})</option>`).join('')}</select></label>${selectedSet?`<p class="gcp-provenance"><strong>${esc(selectedSet.crs||'CRS unavailable')}</strong><span>${esc(selectedSet.provenance?.coordinateSystem||selectedSet.crs||'Coordinate system unavailable')}</span><span>${esc(selectedSet.provenance?.verticalDatum||'Vertical datum unavailable')} · ${esc(selectedSet.provenance?.linearUnit||selectedSet.elevationUnits||'units unavailable')}</span></p>`:''}<label><span>Control point</span><select class="gcp-point-select" data-task-id="${esc(task.id)}">${points.map(point=>`<option value="${esc(point.id)}" ${point.id===workspace.pointId?'selected':''}>${esc(gcpPointName(point))}</option>`).join('')}</select></label>${selectedPoint?`<dl class="gcp-point-detail"><div><dt>Latitude</dt><dd>${esc(selectedPoint.latitude)}</dd></div><div><dt>Longitude</dt><dd>${esc(selectedPoint.longitude)}</dd></div><div><dt>Elevation</dt><dd>${esc(selectedPoint.elevationM)} m</dd></div></dl>`:''}<form class="gcp-candidate-form" data-task-id="${esc(task.id)}"><label><span>Image suggestions</span><select name="mode"><option value="auto" ${workspace.mode==='auto'?'selected':''}>Auto radius</option><option value="radius" ${workspace.mode==='radius'?'selected':''}>Fixed radius</option><option value="nearest" ${workspace.mode==='nearest'?'selected':''}>Nearest images</option></select></label>${workspace.mode==='radius'?field('Radius (metres)','radiusM',`type="number" min="0.1" max="100000" step="0.1" required value="${esc(workspace.radiusM)}"`):''}<button class="secondary-button">Refresh suggestions</button></form>${ranking?`<div class="gcp-ranking"><p>${esc(ranking.notice)}</p><small>${esc(ranking.mode)}${Number.isFinite(ranking.radiusM)?` · ${ranking.radiusM.toFixed(1)} m`:''} · visibility not confirmed</small>${(ranking.warnings||[]).map(warning=>`<span class="gcp-warning">${esc(warning)}</span>`).join('')}</div>`:''}<div class="gcp-candidates" aria-label="Suggested source images">${candidateRows||empty(selectedPoint?'No candidate images were found.':'Select a control point.')}</div></aside><div class="gcp-image-column">${active&&workspace.imageUrl?`<figure class="gcp-image-figure"><div class="gcp-image-stage"><img class="gcp-mark-image" src="${esc(workspace.imageUrl)}" alt="${esc(gcpImageName(active))}" data-task-id="${esc(task.id)}" draggable="false"><span class="gcp-marker" style="${gcpMarkerStyle(workspace)}" ${workspace.draftPixel?'':'hidden'} aria-hidden="true"></span></div><figcaption>${canWrite?'Click the visible control point in the image, or enter exact pixel coordinates below.':'Source image preview — read only.'}</figcaption></figure>${canWrite?`<form class="manage-form gcp-mark-form" data-task-id="${esc(task.id)}"><input type="hidden" name="imageFileId" value="${esc(active.id)}"><div class="gcp-pixel-fields">${field('Pixel X','pixelX',`type="number" min="0" step="any" required value="${esc(workspace.draftPixel?.pixelX??'')}"`)}${field('Pixel Y','pixelY',`type="number" min="0" step="any" required value="${esc(workspace.draftPixel?.pixelY??'')}"`)}</div><button class="primary-button">${workspace.editingId||activeMark?'Update mark':'Save mark'}</button></form>`:''}`:workspace.imageLoading?empty('Loading the private source image…'):empty(selectedPoint?'Select a suggested image to mark.':'Select a control point first.')}<section class="gcp-mark-list"><h4>Saved correspondences</h4>${correspondenceRows||empty('No image marks saved for this task.')}${correspondences.length>100?'<p class="form-note">Showing the first 100 saved marks.</p>':''}</section></div></div>`:empty('Import a GCP set to begin marking source images.')}</section>`}
+function gcpHeight(valueM,units,signed=false){if(!Number.isFinite(valueM))return'—';const value=units==='metric'?valueM:valueM/0.3048,text=value.toFixed(units==='metric'?3:2);return`${signed&&value>0?'+':''}${text} ${units==='metric'?'m':'ft'}`}
+function gcpCheckpointSection(result,units){if(!result||result.reportStatus==='no_checkpoints')return'';const GCP_CHECKPOINT_STATUS={awaiting_output:'Waiting for this run to finish.',no_dsm:'This run has no DSM to check against.',dsm_unavailable:'The DSM file is unavailable.',checkpoint_report_crs_unsupported:'The DSM is not in a supported WGS84 UTM projection.',checkpoint_report_vertical_units_unsupported:'The DSM height units are not recognised.'},GCP_POINT_STATUS={outside_dsm:'Outside DSM',no_dsm_value:'No DSM value',unsupported_frame:'Unmeasured: no validated transform to the DSM frame'};const report=result.report,summary=report?.summary;const rows=(report?.points||result.checkpoints.map(point=>({...point,status:null}))).map(point=>`<tr><td>${esc(point.label||point.externalId)}</td><td>${esc(gcpHeight(point.elevationM,units))}</td><td>${esc(gcpHeight(point.dsmZM,units))}</td><td>${point.status&&point.status!=='measured'?esc(GCP_POINT_STATUS[point.status]||point.status):esc(gcpHeight(point.dzM,units,true))}</td></tr>`).join('');return`<section class="gcp-checkpoint-report"><h4>Checkpoint accuracy</h4>${summary?`<p><strong>RMSE ${esc(gcpHeight(summary.rmseZM,units))}</strong> · mean ${esc(gcpHeight(summary.meanZM,units,true))} · ${esc(summary.measuredCount)} of ${esc(summary.checkpointCount)} measured · vertical only</p><p>The DSM vertical datum is not verified. These differences do not establish absolute survey accuracy.</p>`:`<p>${esc(GCP_CHECKPOINT_STATUS[result.reportStatus]||result.reportStatus)}</p>`}<table class="gcp-checkpoint-table"><thead><tr><th>Checkpoint</th><th>Surveyed</th><th>DSM</th><th>DSM − surveyed</th></tr></thead><tbody>${rows}</tbody></table></section>`}
+function gcpPanel(task,dataset,gcp){if(!dataset||dataset.id!==task.datasetId)return empty('The linked source dataset is unavailable.');const canWrite=can('viewer.gcp.write')&&task.status!=='archived',distanceUnits=state.adminSession?.displayUnits||'imperial';const sets=gcp.sets||[],points=gcp.points||[],candidates=gcp.candidates||[],correspondences=gcp.correspondences||[],ranking=gcp.ranking,workspace=gcpWorkspace(task.id),selectedSet=sets.find(set=>set.id===workspace.setId),selectedPoint=points.find(point=>point.id===workspace.pointId),active=workspace.activeImage,activeMark=correspondences.find(mark=>mark.pointId===workspace.pointId&&mark.imageFileId===active?.id),pointById=new Map(points.map(point=>[point.id,point])),imageById=new Map(candidates.map(image=>[image.id,image]));const correspondenceRows=correspondences.slice(0,100).map(mark=>{const point=pointById.get(mark.pointId),image=imageById.get(mark.imageFileId);return`<div class="gcp-mark-row"><div><strong>${esc(gcpPointName(point))}</strong><small>${esc(gcpImageName(image||{id:mark.imageFileId}))} · x ${esc(mark.pixelX)}, y ${esc(mark.pixelY)}</small></div>${canWrite?`<div class="row-actions">${button('gcp-edit-mark',mark.id,'Edit',false,`data-task-id="${esc(task.id)}"`)}${button('gcp-delete-mark',mark.id,'Delete',false,`data-task-id="${esc(task.id)}"`)}</div>`:''}</div>`}).join('');const candidateRows=candidates.map(image=>{const marked=correspondences.some(mark=>mark.pointId===workspace.pointId&&mark.imageFileId===image.id),distance=Number.isFinite(image.distanceM)?`${formatGcpDistance(image.distanceM,distanceUnits)} away`:'Capture-time order';return`<button class="gcp-candidate ${active?.id===image.id?'active':''}" data-action="gcp-open-image" data-id="${esc(image.id)}" data-task-id="${esc(task.id)}" aria-pressed="${active?.id===image.id}"><span><strong>${esc(gcpImageName(image))}</strong><small>${esc(distance)}${image.width&&image.height?` · ${image.width}×${image.height}`:''}</small></span>${marked?badge('marked'):''}</button>`}).join('');return`<section class="task-subsection"><div class="subsection-heading"><div><h3>Ground control points</h3><p>Import authoritative survey points, rank nearby camera positions, and mark the visible point in each source image.</p></div><span>${sets.reduce((sum,set)=>sum+(Number(set.pointCount)||0),0)} points · ${correspondences.length} marks</span></div>${canWrite?`<details class="gcp-import-disclosure"><summary>Import another control-point set</summary><form class="manage-form gcp-import-form" data-dataset-id="${esc(dataset?.id||'')}" data-task-id="${esc(task.id)}">${field('Set name','displayName','required maxlength="160"')}<label><span>Survey file</span><input name="file" type="file" accept=".csv,.geojson,.json" required></label><label><span>Format</span><select name="format" required><option value="emlid-all-columns-v1">Emlid all-columns CSV</option><option value="generic-csv-v1">Generic CSV v1</option><option value="generic-geojson-v1">Generic GeoJSON v1</option></select></label><button class="secondary-button">Preview GCP import</button><p class="form-note">For Emlid exports, the server uses the declared CS name and units. Review the original source and the frame used for generated control input.</p></form></details>`:'<p class="form-note">Read-only ground-control access. Importing and editing require additional permission.</p>'}${gcp.error?`<p class="gcp-warning" role="alert">${esc(gcp.error)}</p>`:''}${sets.length?`<div class="gcp-marker-workspace"><aside class="gcp-controls"><label><span>Control-point set</span><select class="gcp-set-select" data-task-id="${esc(task.id)}">${sets.map(set=>`<option value="${esc(set.id)}" ${set.id===workspace.setId?'selected':''}>${esc(set.displayName)} (${set.pointCount})</option>`).join('')}</select></label>${selectedSet?`<p class="gcp-provenance"><strong>Output frame: ${esc(gcpOutputFrameLabel(selectedSet))}</strong><span>Source CS: ${esc(selectedSet.provenance?.coordinateSystem||'Unavailable')}</span><span>${esc(selectedSet.provenance?.verticalDatum||'Vertical datum unavailable')} · ${esc(selectedSet.provenance?.linearUnit||selectedSet.elevationUnits||'units unavailable')}</span></p>`:''}<label><span>Control point</span><select class="gcp-point-select" data-task-id="${esc(task.id)}">${points.map(point=>`<option value="${esc(point.id)}" ${point.id===workspace.pointId?'selected':''}>${esc(gcpPointOptionName(point))}</option>`).join('')}</select></label>${selectedPoint?`<dl class="gcp-point-detail"><div><dt>Latitude</dt><dd>${esc(selectedPoint.latitude)}</dd></div><div><dt>Longitude</dt><dd>${esc(selectedPoint.longitude)}</dd></div><div><dt>Elevation</dt><dd>${esc(selectedPoint.elevationM)} m</dd></div><div><dt>Role</dt><dd>${canWrite?`<select class="gcp-role-select" data-task-id="${esc(task.id)}" data-point-id="${esc(selectedPoint.id)}" aria-label="Role"><option value="control" ${selectedPoint.role!=='checkpoint'?'selected':''}>Control</option><option value="checkpoint" ${selectedPoint.role==='checkpoint'?'selected':''}>Checkpoint</option></select>`:esc(selectedPoint.role==='checkpoint'?'Checkpoint':'Control')}</dd></div></dl>`:''}<form class="gcp-candidate-form" data-task-id="${esc(task.id)}" data-radius-units="${esc(distanceUnits)}"><label><span>Image suggestions</span><select name="mode"><option value="auto" ${workspace.mode==='auto'?'selected':''}>Auto radius</option><option value="radius" ${workspace.mode==='radius'?'selected':''}>Fixed radius</option><option value="nearest" ${workspace.mode==='nearest'?'selected':''}>Nearest images</option></select></label>${workspace.mode==='radius'?field(gcpRadiusLabel(distanceUnits),'radius',`type="number" min="0" max="${gcpRadiusValue(MAX_GCP_RADIUS_M,distanceUnits)}" step="any" required value="${esc(gcpRadiusValue(workspace.radiusM,distanceUnits))}"`):''}<button class="secondary-button">Refresh suggestions</button></form>${ranking?`<div class="gcp-ranking"><p>${esc(ranking.notice)}</p><small>${esc(ranking.mode)}${Number.isFinite(ranking.radiusM)?` · ${formatGcpDistance(ranking.radiusM,distanceUnits)}`:''} · visibility not confirmed</small>${(ranking.warnings||[]).map(warning=>`<span class="gcp-warning">${esc(warning)}</span>`).join('')}</div>`:''}<div class="gcp-candidates" aria-label="Suggested source images">${candidateRows||empty(selectedPoint?'No candidate images were found.':'Select a control point.')}</div></aside><div class="gcp-image-column">${active&&workspace.imageUrl?`<figure class="gcp-image-figure"><div class="gcp-image-stage"><img class="gcp-mark-image" src="${esc(workspace.imageUrl)}" alt="${esc(gcpImageName(active))}" data-task-id="${esc(task.id)}" draggable="false"><span class="gcp-marker" style="${gcpMarkerStyle(workspace)}" ${workspace.draftPixel?'':'hidden'} aria-hidden="true"></span></div><figcaption>${canWrite?'Click the visible control point in the image, or enter exact pixel coordinates below.':'Source image preview — read only.'}</figcaption></figure>${canWrite?`<form class="manage-form gcp-mark-form" data-task-id="${esc(task.id)}"><input type="hidden" name="imageFileId" value="${esc(active.id)}"><div class="gcp-pixel-fields">${field('Pixel X','pixelX',`type="number" min="0" step="any" required value="${esc(workspace.draftPixel?.pixelX??'')}"`)}${field('Pixel Y','pixelY',`type="number" min="0" step="any" required value="${esc(workspace.draftPixel?.pixelY??'')}"`)}</div><button class="primary-button">${workspace.editingId||activeMark?'Update mark':'Save mark'}</button></form>`:''}`:workspace.imageLoading?empty('Loading the private source image…'):empty(selectedPoint?'Select a suggested image to mark.':'Select a control point first.')}${gcpCheckpointSection(gcp.checkpointReport,distanceUnits==="metric"?"metric":"imperial")}<section class="gcp-mark-list"><h4>Saved correspondences</h4>${correspondenceRows||empty('No image marks saved for this task.')}${correspondences.length>100?'<p class="form-note">Showing the first 100 saved marks.</p>':''}</section></div></div>`:empty('Import a GCP set to begin marking source images.')}</section>`}
 function outputPanel(task,attempt,outputs,allowMutations=true){return`<section class="task-subsection"><div class="subsection-heading"><div><h3>Model files</h3><p>Actions appear only when the API reports the corresponding integrity-checked artifact.</p></div></div><div class="data-list">${outputs.map(output=>`<div class="manage-row output-row"><div><strong>${esc(output.displayName||task.displayName)}</strong><small>${bytes(output.byteSize)} · ${output.assetCount??0} assets</small></div>${badge(output.status)}<div class="row-actions">${artifactActions(output,allowMutations)}${allowMutations&&canShareOutput(output)?button('share-output',output.id,'Share'):''}</div></div>`).join('')||empty('No output is available yet.')}</div></section>`}
 function artifactActions(output,allowMutations=true){const kinds=new Set(Array.isArray(output.assetKinds)?output.assetKinds:[]),items=[];if(output.status==='published'&&output.viewSessionUrl)items.push(button('view-output',output.id,kinds.has('tiles')||kinds.has('ept')||kinds.has('glb')?'Open 3D model':'Open map',true));else if(allowMutations&&output.status==='ready'&&output.attemptId&&can('viewer.processing.publish'))items.push(button('open-review',output.attemptId,'View'));if(allowMutations){const lod=lodAction(output);if(lod)items.push(lod)}if(output.downloadProducts?.length||output.downloadUrl&&kinds.size)items.push(button('download-output',output.id,'Download',false,`data-url="${esc(output.downloadUrl)}"`));if(output.reportUrl&&kinds.has('report'))items.push(button('download-report',output.id,'Model report',false,`data-url="${esc(output.reportUrl)}"`));if(allowMutations&&['ready','published','failed','archived'].includes(output.status)&&can('viewer.processing.publish'))items.push(dangerButton('trash-output',output.id,'Delete'));return items.join('')}
 function taskOutputStage(attempt,logs){const labels={odm_load_dataset:'Loading photos',dataset:'Loading photos',split:'Splitting dataset',merge:'Merging submodels',opensfm:'Camera reconstruction',openmvs:'Dense reconstruction',odm_filterpoints:'Filtering point cloud',odm_meshing:'Building mesh',odm_texturing:'Texturing model',odm_georeferencing:'Georeferencing',odm_dem:'Elevation models',odm_orthophoto:'Orthophoto',odm_report:'Quality report',odm_postprocess:'Finalizing outputs'},viewerStages={ingesting:'Viewer is ingesting completed results',derivatives:'Viewer is preparing derived outputs'};if(viewerStages[attempt.status])return viewerStages[attempt.status];if(!['running','queued_upstream'].includes(attempt.status))return String(attempt.status||'unknown').replaceAll('_',' ');for(const log of [...logs].reverse()){const match=String(log.message||'').replace(/\x1b\[[0-9;]*m/g,'').match(/\b(?:running|starting)\s+(?:(?:stage|step)\s*[:=]?\s*)?[\x22\x27]?(odm_[a-z]+|opensfm|openmvs|dataset|split|merge)\b/i);if(match&&labels[match[1].toLowerCase()])return labels[match[1].toLowerCase()]}return attempt.status==='queued_upstream'?'Waiting for processing node':'Processing — stage not reported in recent output'}
@@ -1047,8 +1315,8 @@ function globalDiagnosticHistory(){if(state.diagnosticRunsError&&!state.diagnost
 function diagnostics(){const lifecycle=state.ready?.lifecycle||[],failed=state.failedMutations||[];const failedRows=failed.map(item=>`<div class="manage-row"><div><strong>${esc(item.type)} ${esc(item.entityType)}</strong><small>${esc(item.entityId)}</small><small>${esc(item.errorCode||'lifecycle_failed')}: ${esc(item.errorMessage||'The storage operation requires operator repair.')}</small></div>${badge(item.status)}<div class="row-actions">${can('viewer.storage.purge')?button('retry-storage-mutation',item.id,'Retry'):''}</div></div>`).join('')||empty('No failed storage mutations.');const trashCount=state.storage?.trash?.items?.length||0;return`<div class="metric-grid"><div id="storage-usage-cards" style="display:contents">${storageUsageCards(state.storage?.usage)}</div>${metric('Processing worker',state.ready?.worker?.live?'Live':'Unavailable','Queue and worker health')}${metric('Platform',state.ready?.ok?'Ready':'Attention needed','Aggregated readiness')}</div><div class="diagnostic-grid top-gap">${card('Queue & provider health',`<div class="data-list">${state.providers.map(provider=>`<div class="manage-row"><div><strong>${esc(provider.displayName)}</strong><small>${esc(provider.endpoint)}</small></div>${badge(provider.runtimeHealth||provider.lastHealth||'unknown')}<div></div></div>`).join('')||empty('No providers configured.')} ${lifecycle.map(item=>`<div class="manage-row"><div><strong>${esc(item.status)}</strong><small>Storage lifecycle operations</small></div><strong>${item.count}</strong><div></div></div>`).join('')}</div>`)}${card('Failed storage mutations',`<div class="data-list">${failedRows}</div><p class="form-note">Repair the reported storage conflict before retrying. A failed row keeps processing readiness blocked.</p>`)}${card('Storage trash & recovery',`${state.trashLoadError?`<p class="load-error" role="alert">Recycle Bin load failed: ${esc(state.trashLoadError)}</p>`:`<p class="card-copy">${trashCount} deleted item${trashCount===1?'':'s'} currently remain recoverable.</p>`}${button('open-trash','trash','Open Recycle Bin',true)}`)}</div><div class="top-gap">${globalDiagnosticHistory()}</div>`}
 
 function render(){if(draggedFolderTask)clearTaskDrag();loadTreeState();const treeFocus=treeFocusKey();clearInterval(state.logTimer);renderNav();updateActivityIndicator();document.querySelector('#page-title').textContent=NAV.find(item=>item[0]===state.section)?.[2]||'Dashboard';if(state.taskPage)document.querySelector('#page-title').textContent={gcp:'Ground control points',settings:'Task settings',files:'Task files'}[state.taskPage];content.innerHTML=`<div id="workspace-section">${(state.section==='dashboard'&&state.taskPage?taskWorkspacePage:({dashboard,background,providers,trash,diagnostics}[state.section]||dashboard))()}</div>`;bind();syncTreeTabStop();restoreTreeFocus(treeFocus);if(state.section==='providers')bindModalActions(content.querySelector('.provider-workspace'));refreshOpenedProvider();bindTaskDisclosures();hydrateOrthophotoPreviews();storageUsagePoll.sync();scheduleProjectRefresh();if(state.expandedTaskId){const task=state.tasks.find(item=>item.id===state.expandedTaskId);if(LIVE_ATTEMPT_STATUSES.has(task?.latestAttempt?.status))state.logTimer=setInterval(()=>refreshTaskDetails(task.id,true),5000)}}
-function bindProjectActions(root){root.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));}
-function bind(){content.querySelectorAll('[data-section]').forEach(element=>element.onclick=()=>navigateWorkspace({section:element.dataset.section},'push'));bindProjectActions(content);const filter=content.querySelector('#project-filter');if(filter)filter.oninput=()=>{state.projectQuery=filter.value;const query=state.projectQuery.trim().toLocaleLowerCase('en-US');content.querySelectorAll('[data-project-name]').forEach(row=>row.hidden=Boolean(query&&!row.dataset.projectName.includes(query)))};const backgroundSearch=content.querySelector('#background-search-form');if(backgroundSearch)backgroundSearch.onsubmit=event=>{event.preventDefault();state.backgroundQuery=backgroundSearch.elements.query.value.trim();state.backgroundImportLimit=3;state.backgroundDerivativeLimit=3;render()};content.querySelectorAll('.gcp-import-form').forEach(form=>form.onsubmit=importGcp);content.querySelectorAll('.gcp-set-select').forEach(select=>select.onchange=()=>changeGcpSet(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-point-select').forEach(select=>select.onchange=()=>changeGcpPoint(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>{gcpWorkspace(form.dataset.taskId).mode=form.elements.mode.value;render()};form.onsubmit=event=>refreshGcpCandidates(event)});content.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});content.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)})}
+function bindProjectActions(root){root.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));mountStoredGcpSources();}
+function bind(){content.querySelectorAll('[data-section]').forEach(element=>element.onclick=()=>navigateWorkspace({section:element.dataset.section},'push'));bindProjectActions(content);const filter=content.querySelector('#project-filter');if(filter)filter.oninput=()=>{state.projectQuery=filter.value;const query=state.projectQuery.trim().toLocaleLowerCase('en-US');content.querySelectorAll('[data-project-name]').forEach(row=>row.hidden=Boolean(query&&!row.dataset.projectName.includes(query)))};const backgroundSearch=content.querySelector('#background-search-form');if(backgroundSearch)backgroundSearch.onsubmit=event=>{event.preventDefault();state.backgroundQuery=backgroundSearch.elements.query.value.trim();state.backgroundImportLimit=3;state.backgroundDerivativeLimit=3;render()};content.querySelectorAll('.gcp-import-form').forEach(form=>form.onsubmit=importGcp);content.querySelectorAll('.gcp-set-select').forEach(select=>select.onchange=()=>changeGcpSet(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-point-select').forEach(select=>select.onchange=()=>changeGcpPoint(select.dataset.taskId,select.value));content.querySelectorAll('.gcp-role-select').forEach(select=>select.onchange=()=>changeGcpRole(select.dataset.taskId,select.dataset.pointId,select.value));content.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>changeGcpMode(form);form.onsubmit=event=>refreshGcpCandidates(event)});content.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});content.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)})}
 function expandTask(id){if(state.expandedTaskId)releaseGcpImage(gcpWorkspace(state.expandedTaskId));const opened=state.tasks.find(item=>item.id===id);if(opened&&opened.projectId!==state.selectedProjectId){state.selectedProjectId=opened.projectId;touchOpenProject(opened.projectId);saveTreeState();}state.expandedTaskId=id;state.taskDetails[id]={loading:true};syncWorkspaceView('push');render();animateOpenedTask(id);return refreshTaskDetails(id)}
 async function action(element){
   const action=element.dataset.action,id=element.dataset.id,taskId=element.dataset.taskId;
@@ -1129,14 +1397,17 @@ async function loadGlobalAttemptDiagnostics(attemptId){const pending={loading:tr
 async function toggleGlobalAttemptDiagnostics(attemptId){if(state.selectedDiagnosticRunId===attemptId){state.selectedDiagnosticRunId=null;render();return}return loadGlobalAttemptDiagnostics(attemptId)}
 async function loadDiagnosticRuns(reset=false){if(state.diagnosticRunsLoading)return;state.diagnosticRunsLoading=true;state.diagnosticRunsError=null;if(reset){state.diagnosticRuns=[];state.diagnosticRunsCursor=null;state.selectedDiagnosticRunId=null}render();try{const cursor=reset?null:state.diagnosticRunsCursor,result=await api(`/api/v1/diagnostics/runs?limit=20${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`),known=new Set(state.diagnosticRuns.map(item=>item.attemptId));state.diagnosticRuns.push(...(result.runs||[]).filter(item=>!known.has(item.attemptId)));state.diagnosticRunsCursor=result.nextCursor||null}catch(error){state.diagnosticRunsError=error.message}finally{state.diagnosticRunsLoading=false;if(state.section==='diagnostics')render()}}
 async function loadMoreAttempts(taskId){const detail=state.taskDetails[taskId],cursor=detail?.nextAttemptCursor;if(!cursor||detail.loadingMoreAttempts)return;detail.loadingMoreAttempts=true;render();try{const result=await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/attempts?limit=20&timing=engine&cursor=${encodeURIComponent(cursor)}`),known=new Set(detail.attempts.map(item=>item.id));detail.attempts.push(...(result.attempts||[]).filter(item=>!known.has(item.id)));detail.nextAttemptCursor=result.nextCursor||null}catch(error){toast(`Older runs could not be loaded: ${error.message}`,true)}finally{detail.loadingMoreAttempts=false;if(state.expandedTaskId===taskId)render()}}
-const taskDetailRefreshes=new Set();
+const taskDetailRefreshes=new Map();
 async function refreshTaskDetails(taskId,quiet=false){
   const task=state.tasks.find(item=>item.id===taskId),attemptId=task?.latestAttempt?.id,previous=state.taskDetails[taskId],authorization=state.token,session=state.adminSession;
-  let generation=projectDataGeneration;
-  const current=()=>state.token===authorization&&state.adminSession===session&&projectDataGeneration===generation&&state.tasks.some(item=>item.id===taskId);
+  const owner={task,session,entry:state.taskPage==='gcp'?storedGcpEntry:null,generation:projectDataGeneration,cold:!previous||previous.loading===true};
+  const current=owner.current=()=>state.token===authorization&&state.adminSession===owner.session&&projectDataGeneration===owner.generation&&state.tasks.includes(owner.task)&&(!owner.entry||storedGcpCurrent(owner.entry));
   const options=quiet?{recoveryGuard:current}:undefined;
-  if(!task||taskDetailRefreshes.has(taskId))return;
-  taskDetailRefreshes.add(taskId);
+  const pending=taskDetailRefreshes.get(taskId);
+  // Join only a reader that can still publish. A retired owner cannot own the
+  // destination's cold placeholder, and its cleanup cannot delete a successor.
+  if(!task||(pending&&pending.current()))return;
+  taskDetailRefreshes.set(taskId,owner);
   try{
     const requests=[api(`/api/v1/tasks/${encodeURIComponent(taskId)}`,options),api(`/api/v1/tasks/${encodeURIComponent(taskId)}/storage?limit=100`,options),api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-sets`,options),api(`/api/v1/tasks/${encodeURIComponent(taskId)}/attempts?limit=20&timing=engine`,options)];
     if(attemptId)requests.push(api(`/api/v1/attempts/${encodeURIComponent(attemptId)}?logLimit=100`,options));
@@ -1144,42 +1415,478 @@ async function refreshTaskDetails(taskId,quiet=false){
     if(!current())return;
     const returnedTask=results[0].value?.task;
     const refreshedTask=returnedTask&&((returnedTask.folderRevision??0)>=(task.folderRevision??0))?returnedTask:task,freshAttemptId=refreshedTask.latestAttempt?.id;
+    if(refreshedTask.projectId!==task.projectId||refreshedTask.datasetId!==task.datasetId)return;
     let attemptResult=attemptId&&freshAttemptId===attemptId?results[4]?.value:null,logsError=Boolean(attemptId&&results[4]?.status==='rejected');
     if(freshAttemptId&&freshAttemptId!==attemptId){
       try{attemptResult=await api(`/api/v1/attempts/${encodeURIComponent(freshAttemptId)}?logLimit=100`,options);logsError=false}catch{logsError=true}
       if(!current())return;
     }
     const attemptPage=results[3].value||{},freshAttempts=attemptPage.attempts||previous?.attempts||[],attempts=quiet&&previous?.attempts?.length>freshAttempts.length?[...freshAttempts,...previous.attempts.filter(item=>!freshAttempts.some(fresh=>fresh.id===item.id))]:freshAttempts,sameAttempt=previous?.attempt?.id===freshAttemptId;
-    if(JSON.stringify(task)!==JSON.stringify(refreshedTask))generation=++projectDataGeneration;
+    if(JSON.stringify(task)!==JSON.stringify(refreshedTask))owner.generation=++projectDataGeneration;
     state.tasks=state.tasks.map(item=>item.id===taskId?refreshedTask:item);
-    state.taskDetails[taskId]={task:refreshedTask,storage:results[1].value||previous?.storage||null,gcp:quiet&&previous?.gcp?previous.gcp:(results[2].value||{sets:[]}),attempts,nextAttemptCursor:quiet&&previous?.attempts?.length>freshAttempts.length?previous.nextAttemptCursor:(attemptPage.nextCursor||null),attemptDiagnostics:previous?.attemptDiagnostics||{},selectedAttemptId:previous?.selectedAttemptId||null,attempt:attemptResult?.attempt||refreshedTask.latestAttempt,logs:(attemptResult?.logs||(sameAttempt?previous?.logs:[])||[]).slice(-100),logsError};
+    owner.task=refreshedTask;
+    state.taskDetails[taskId]={task:refreshedTask,storage:results[1].value||previous?.storage||null,gcp:quiet&&state.taskDetails[taskId]?.gcp?state.taskDetails[taskId].gcp:(results[2].value||{sets:[]}),attempts,nextAttemptCursor:quiet&&previous?.attempts?.length>freshAttempts.length?previous.nextAttemptCursor:(attemptPage.nextCursor||null),attemptDiagnostics:previous?.attemptDiagnostics||{},selectedAttemptId:previous?.selectedAttemptId||null,attempt:attemptResult?.attempt||refreshedTask.latestAttempt,logs:(attemptResult?.logs||(sameAttempt?previous?.logs:[])||[]).slice(-100),logsError};
     if(refreshedTask.folderId!==task.folderId&&Array.isArray(folderCache.get(task.projectId)?.folders)&&
         state.selectedProjectId===task.projectId)syncSelectedTaskFolder(task.projectId);
-    if(!quiet){try{await refreshGcpWorkspace(taskId,false)}catch(error){state.taskDetails[taskId].gcp={...(state.taskDetails[taskId].gcp||{sets:[]}),error:error.message}}}
+    let markerRead;
+    if(!quiet){try{markerRead=await refreshGcpWorkspace(taskId,false)}catch(error){state.taskDetails[taskId].gcp={...(state.taskDetails[taskId].gcp||{sets:[]}),error:error.message}}}
     if(!current())return;
     if(state.expandedTaskId===taskId){
       const panel=quiet?content.querySelector(`[data-task-output="${CSS.escape(taskId)}"]`):null;
       if(panel)patchTaskOutput(panel,refreshedTask,state.taskDetails[taskId].attempt,state.taskDetails[taskId].logs);
       if(quiet){projectPaintPending=patchProjectTree(refreshedTask.projectId);}
+      else if(state.taskPage==='gcp'&&storedGcpCurrent(storedGcpEntry)&&content.querySelector('[data-stored-gcp-sources]')){if(markerRead?.status==='applied')paintRecoveredGcpMarkers(refreshedTask,state.taskDetails[taskId]);}
       else{render();document.querySelector(`[data-action="toggle-task"][data-id="${CSS.escape(taskId)}"]`)?.focus()}
     }
-  }finally{taskDetailRefreshes.delete(taskId)}
+  }finally{if(taskDetailRefreshes.get(taskId)===owner){taskDetailRefreshes.delete(taskId);if(owner.cold&&!current()&&state.taskDetails[taskId]?.loading)state.taskDetails[taskId]={loading:false,error:'Task details are unavailable. Re-enter to retry.'};}}
 }
 
-function releaseGcpImage(workspace){if(workspace?.imageUrl){URL.revokeObjectURL(workspace.imageUrl);workspace.imageUrl=null}if(workspace){workspace.activeImage=null;workspace.imageLoading=false;workspace.draftPixel=null;workspace.editingId=null}}
+function releaseGcpImage(workspace){if(workspace?.imageUrl){URL.revokeObjectURL(workspace.imageUrl);workspace.imageUrl=null}if(workspace){workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.activeImage=null;workspace.imageLoading=false;workspace.draftPixel=null;workspace.editingId=null}}
 function releaseAllGcpImages(){Object.values(state.gcpWorkspaces).forEach(releaseGcpImage)}
-async function refreshGcpWorkspace(taskId,shouldRender=true){const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;let sets=detail.gcp?.sets||[];if(!sets.some(set=>set.id===workspace.setId)){workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace)}let points=[];if(workspace.setId){const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);points=setPayload.points||[];workspace.pointCache[workspace.setId]=points;sets=sets.map(set=>set.id===workspace.setId?{...set,...setPayload.set}:set);if(!points.some(point=>point.id===workspace.pointId)){workspace.pointId=points[0]?.id||null;releaseGcpImage(workspace)}}const correspondences=(await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`)).correspondences||[];let candidates=[],ranking=null;if(workspace.pointId){const query=new URLSearchParams({pointId:workspace.pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);candidates=response.images||[];ranking=response.ranking||null}detail.gcp={sets,points,correspondences,candidates,ranking,error:null};if(shouldRender&&state.expandedTaskId===taskId)render()}
-async function changeGcpSet(taskId,setId){const workspace=gcpWorkspace(taskId);workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
-async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
-async function refreshGcpCandidates(event){event.preventDefault();const form=event.currentTarget,workspace=gcpWorkspace(form.dataset.taskId);workspace.mode=form.elements.mode.value;if(workspace.mode==='radius')workspace.radiusM=Number(form.elements.radiusM.value);try{await refreshGcpWorkspace(form.dataset.taskId)}catch(error){toast(error.message,true)}}
+async function refreshGcpWorkspace(taskId,shouldRender=true,recovery=null){
+  const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail)return;
+  const generation=workspace.readGeneration=(workspace.readGeneration||0)+1,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope();
+  const authorized=()=>Boolean(state.taskDetails[taskId])&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&state.token===token&&storedGcpReceiptScope()===scope&&storedGcpEntry===entry&&(!entry||storedGcpCurrent(entry))&&state.tasks.some(item=>item.id===taskId&&item.projectId===task.projectId&&item.datasetId===task.datasetId)&&(!recovery||recovery.current());
+  const current=()=>workspace.readGeneration===generation&&authorized();
+  let sets=detail.gcp?.sets||[],selectedSet=null;
+  if(recovery&&(!current()||workspace.setId!==recovery.target||!sets.some(set=>set.id===recovery.target)))return {status:'superseded',setId:recovery.target};
+  if(!sets.some(set=>set.id===workspace.setId)){workspace.includeView=null;workspace.setId=sets[0]?.id||null;workspace.pointId=null;releaseGcpImage(workspace);}
+  const setId=workspace.setId,setAtRead=sets.find(set=>set.id===setId),oldPointId=workspace.pointId,draft=workspace.draftPixel,image=workspace.activeImage;let pointId=oldPointId,points=[];
+  const inclusionAtRead=workspace.inclusionUpdates,marksAtRead=workspace.markUpdates;
+  const attempt=entry?.attempt,selection=workspace.selectionGeneration,mode=workspace.mode,radius=workspace.radiusM,intent=workspace.suggestionIntent||0,cancelGeneration=entry?.cancelGeneration;
+  const targetAuthorized=()=>authorized()&&(workspace.suggestionIntent||0)===intent&&workspace.selectionGeneration===selection&&workspace.setId===setId&&workspace.pointId===oldPointId&&workspace.mode===mode&&workspace.radiusM===radius&&workspace.draftPixel===draft&&workspace.activeImage===image&&(!setId||state.taskDetails[taskId]?.gcp?.sets?.some(set=>set.id===setId));
+  const targetCurrent=()=>workspace.readGeneration===generation&&targetAuthorized();
+  const paint=()=>{if(state.expandedTaskId===taskId&&storedGcpCurrent(entry))paintRecoveredGcpMarkers(task,state.taskDetails[taskId]);};
+  // Pending target data is not actionable data for the newly selected point.
+  const targetPoints=workspace.pointCache[setId]||(detail.gcp?.pointsSetId===setId?detail.gcp.points:[])||[];
+  state.taskDetails[taskId].gcp={...state.taskDetails[taskId].gcp,points:targetPoints,pointsSetId:setId,candidates:[],ranking:null,loading:true,error:null};paint();
+  let finishIncludeSample,includeSample;
+  try{
+  if(workspace.setId){
+    (workspace.startedPointReads??=new Map()).set(setId,generation);
+    const includeScope=workspace.includeScope;
+    if(includeScope?.session===scope&&includeScope.token===token&&includeScope.datasetId===task.datasetId&&includeScope.projectId===task.projectId)finishIncludeSample=beginGcpIncludeSample(workspace,setId,{fresh:true});
+    const setPayload=await api(`/api/v1/gcp-sets/${encodeURIComponent(workspace.setId)}`);
+    if(setPayload.set?.id===setId&&setPayload.set.datasetId===task.datasetId)includeSample=setPayload.points;
+    if(!targetCurrent())return {status:'superseded',setId};
+    points=setPayload.points||[];selectedSet=setPayload.set;
+    if(!points.some(point=>point.id===pointId))pointId=points[0]?.id||null;
+  }
+  const correspondences=(await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`)).correspondences||[];if(!targetCurrent())return {status:'superseded',setId};
+  let candidates=[],ranking=null;
+  if(pointId){const query=new URLSearchParams({pointId,mode:workspace.mode,limit:'24'});if(workspace.mode==='radius')query.set('radiusM',String(workspace.radiusM));const response=await api(`/api/v1/datasets/${encodeURIComponent(task.datasetId)}/gcp-images?${query}`);if(!targetCurrent())return {status:'superseded',setId};candidates=response.images||[];ranking=response.ranking||null;}
+  let checkpointReport=null;const latestAttemptId=task.latestAttempt?.id;if(latestAttemptId){try{checkpointReport=await api(`/api/v1/attempts/${encodeURIComponent(latestAttemptId)}/gcp-checkpoints`);}catch{checkpointReport=null;}}
+  if(!targetCurrent())return {status:'superseded',setId};
+  finishIncludeSample?.(includeSample,true);
+  // Keep an already-painted fallback when reads overlap. The sample
+  // comparison qualifies conflicting values; start order does not rank them.
+  if(workspace.inclusionUpdates!==inclusionAtRead)points=points.map(point=>{
+    const update=workspace.inclusionUpdates?.get(point.id);
+    return update&&update!==inclusionAtRead?.get(point.id)&&(update.readGeneration==null||update.readGeneration>=generation)?{...point,included:update.included}:point;
+  });
+  if(setId){
+    workspace.pointCache[setId]=points;
+    (workspace.appliedPointReads??=new Map()).set(setId,generation);
+  }
+  if(workspace.pointId!==pointId){workspace.pointId=pointId;releaseGcpImage(workspace);}
+  const live=state.taskDetails[taskId];
+  for(const [id,mark] of workspace.markUpdates||[]){
+    if(mark===marksAtRead?.get(id))continue;
+    const index=correspondences.findIndex(item=>item.id===id);
+    if(index<0)correspondences.push(mark);else correspondences[index]=mark;
+  }
+  sets=(live.gcp?.sets||sets).map(set=>set.id===setId?(set===setAtRead?{...set,...selectedSet}:{...selectedSet,...set}):set);
+  live.gcp={sets,points,pointsSetId:setId,correspondences,candidates,ranking,checkpointReport:state.tasks.find(item=>item.id===taskId)?.latestAttempt?.id===latestAttemptId?checkpointReport:null,error:null,loading:false};
+  if(entry?.attempt===attempt&&entry?.cancelGeneration===cancelGeneration&&attempt?.result&&attempt.readTarget===setId){attempt.error=null;paintStoredGcpSources(entry);}
+  // Read validity is independent of source review lifetime. Every valid read
+  // on a mounted GCP entry paints markers only, preserving native inputs.
+  if((shouldRender||recovery)&&state.expandedTaskId===taskId){
+    if(storedGcpCurrent(entry))paint();else if(shouldRender)render();
+  }
+  return {status:'applied',setId};
+  }catch(error){
+    if(!targetCurrent())return {status:'superseded',setId};
+    state.taskDetails[taskId].gcp={...state.taskDetails[taskId].gcp,loading:false,candidates:[],error:error.message};paint();
+    if(entry?.attempt===attempt&&entry?.cancelGeneration===cancelGeneration&&attempt?.result&&attempt.readTarget===setId){attempt.error=error.message;paintStoredGcpSources(entry);return {status:'failed',setId};}
+    if(recovery)return {status:'failed',setId};
+    throw error;
+  }finally{
+    finishIncludeSample?.(targetAuthorized()?includeSample:null);
+    // Busy ownership is independent of reply adoption and detail wrapper identity.
+    // Superseded work settles only its lane, never a successor's placeholder.
+    const live=state.taskDetails[taskId];
+    if(workspace.readGeneration===generation&&live?.gcp?.loading){live.gcp={...live.gcp,loading:false};if(storedGcpCurrent(entry)&&state.expandedTaskId===taskId)content.querySelector('[data-gcp-read-status]')?.remove();}
+  }
+}
+const GCP_INCLUDE_UNCERTAIN='The current Include setting could not be verified.';
+function beginGcpIncludeSample(workspace,setId,{fresh=false,settledRow}={}){
+  const scope=workspace.includeScope,epoch=scope.grantEpoch;
+  const active=(scope.samples??=new Set());
+  const peers=()=>[...active].filter(sample=>sample.setId===setId&&sample.epoch===epoch);
+  const overlapping=peers();
+  const sample={setId,epoch,clean:fresh&&!overlapping.length,seen:new Map(),blocked:new Set()};
+  for(const [id,row] of scope.operations)if(row.setId===setId&&row!==settledRow)sample.blocked.add(id);
+  for(const peer of overlapping)peer.clean=false;
+  active.add(sample);
+  return (points,adopted=false)=>{
+    if(!active.delete(sample)||workspace.includeScope!==scope||scope.grantEpoch!==epoch||!Array.isArray(points))return;
+    const pending=peers(),view=workspace.includeView;
+    for(const point of points){
+      if(point?.setId!==setId||typeof point.included!=='boolean')continue;
+      const id=point.id,bit=point.included?2:1;
+      if((sample.seen.get(id)||0)&(3^bit)){
+        scope.uncertainties.set(id,{setId});
+      }else if(adopted&&sample.clean&&!sample.blocked.has(id)&&scope.uncertainties.get(id)?.setId===setId){
+        scope.uncertainties.delete(id);
+      }
+      for(const peer of pending)peer.seen.set(id,(peer.seen.get(id)||0)|bit);
+      if(view?.scope===scope&&view.setId===setId)view.paintPoint(id);
+    }
+  };
+}
+function paintRecoveredGcpMarkers(task,detail){
+  // The mounted source region is itself a task-subsection. Marker controls
+  // belong to its containing GCP panel, never inside the repaintable region.
+  const panel=content.querySelector('[data-stored-gcp-sources]')?.parentElement?.closest?.('.task-subsection');if(!panel)return;
+  const template=document.createElement('template');
+  template.innerHTML=gcpPanel(task,state.datasets.find(dataset=>dataset.id===task.datasetId),detail.gcp.loading?{...detail.gcp,points:[],correspondences:[]}:detail.gcp);
+  const next=template.content.querySelector('.gcp-marker-workspace')||document.createElement('div');
+  if(!next.classList.contains('gcp-marker-workspace')){next.className='gcp-marker-workspace';next.textContent=detail.gcp.error||'No control-point set is available.';}
+  if(detail.gcp.loading||detail.gcp.error){const status=document.createElement('p');status.setAttribute('data-gcp-read-status','');status.setAttribute('role',detail.gcp.error?'alert':'status');status.textContent=detail.gcp.error||'Loading current control point…';next.prepend(status);}
+  const previous=panel.querySelector('.gcp-marker-workspace');
+  // The source region and manual upload form are deliberately outside this
+  // replacement. In particular a selected FileList cannot be reconstructed.
+  if(previous)previous.replaceWith(next);else{panel.querySelector(':scope > .empty-state')?.remove();panel.append(next);}
+  bindGcpMarkers(next);
+}
+function changeGcpMode(form){
+  const workspace=gcpWorkspace(form.dataset.taskId),detail=state.taskDetails[form.dataset.taskId];
+  workspace.mode=form.elements.mode.value;workspace.suggestionIntent=(workspace.suggestionIntent||0)+1;
+  workspace.readGeneration=(workspace.readGeneration||0)+1;
+  if(detail?.gcp)detail.gcp={...detail.gcp,loading:false,candidates:[],ranking:null};
+  // Keep the native mode select, image, pixel form and manual FileList mounted.
+  const panel=form.closest?.('.gcp-marker-workspace');
+  panel?.querySelector('[data-gcp-read-status]')?.remove();panel?.querySelector('.gcp-ranking')?.remove();
+  const candidates=panel?.querySelector('.gcp-candidates');if(candidates)candidates.innerHTML=empty('Refresh suggestions for the selected mode.');
+  form.querySelector('[name="radius"]')?.closest('label')?.remove();
+  if(workspace.mode==='radius'&&form.insertAdjacentHTML){const units=form.dataset.radiusUnits;form.querySelector('button')?.insertAdjacentHTML('beforebegin',field(gcpRadiusLabel(units),'radius',`type="number" min="0" max="${gcpRadiusValue(MAX_GCP_RADIUS_M,units)}" step="any" required value="${esc(gcpRadiusValue(workspace.radiusM,units))}"`));}
+}
+function bindGcpMarkers(next){
+  next.querySelectorAll('[data-action]').forEach(element=>element.onclick=()=>action(element));
+  next.querySelectorAll('.gcp-set-select').forEach(select=>select.onchange=()=>changeGcpSet(select.dataset.taskId,select.value));
+  next.querySelectorAll('.gcp-point-select').forEach(select=>select.onchange=()=>changeGcpPoint(select.dataset.taskId,select.value));
+  next.querySelectorAll('.gcp-role-select').forEach(select=>select.onchange=()=>changeGcpRole(select.dataset.taskId,select.dataset.pointId,select.value));
+  next.querySelectorAll('.gcp-candidate-form').forEach(form=>{form.elements.mode.onchange=()=>changeGcpMode(form);form.onsubmit=event=>refreshGcpCandidates(event)});
+  next.querySelectorAll('.gcp-mark-form').forEach(form=>{form.onsubmit=saveGcpMark;form.oninput=()=>setGcpDraft(form.dataset.taskId,Number(form.elements.pixelX.value),Number(form.elements.pixelY.value))});
+  next.querySelectorAll('.gcp-mark-image').forEach(image=>{image.onload=()=>configureGcpImage(image);image.onclick=event=>markGcpImage(event)});
+  const controls=next.querySelector?.('.gcp-controls');if(controls)mountGcpInclusion(controls);
+}
+function mountGcpInclusion(controls){
+  const entry=storedGcpEntry;
+  if(!storedGcpCurrent(entry))return;
+  const workspace=gcpWorkspace(entry.taskId),setId=workspace.setId,gcp=state.taskDetails[entry.taskId]?.gcp;
+  const points=gcp?.pointsSetId===setId&&!gcp.loading?gcp.points||[]:[];
+  if(!points.length||controls.querySelector('.gcp-include-list'))return;
+  // A selection or render owns pixels, not requests. The task's authorization
+  // scope keeps per-point reservations even if no Include control is mounted.
+  const signature=gcpSessionSignature(state.adminSession),session=storedGcpReceiptScope(),token=state.token;
+  const projectId=storedGcpContext().task.projectId;
+  let scope=workspace.includeScope;
+  if(!scope||scope.session!==session||scope.token!==token||scope.datasetId!==entry.datasetId||scope.projectId!==projectId)
+    scope=workspace.includeScope={session,token,datasetId:entry.datasetId,projectId,grantEpoch:0,operations:new Map(),uncertainties:new Map()};
+  const operations=scope.operations;
+  const authorized=()=>workspace.includeScope===scope&&state.gcpWorkspaces[entry.taskId]===workspace&&state.token===token&&storedGcpReceiptScope()===session&&
+    state.tasks.some(task=>task.id===entry.taskId&&task.datasetId===entry.datasetId&&task.projectId===projectId);
+  const old=workspace.includeView;
+  // A current read-only view can paint shared settlement without owning a write.
+  const view=old?.setId===setId&&old.scope===scope&&old.authorized()
+    ?old:(workspace.includeView={setId,scope,authorized:gcpOperationAuthority(entry,false),messages:new Map()});
+  const canWrite=can('viewer.gcp.write');
+  controls.querySelector('.gcp-candidate-form').insertAdjacentHTML('beforebegin',`<section class="gcp-include-list" aria-label="Include points in processing" data-set-id="${esc(setId)}"><strong>Include points</strong>${points.map(point=>`<div><label><input type="checkbox" class="gcp-include-checkbox" data-point-id="${esc(point.id)}" ${canWrite?'':'disabled'}> Include ${esc(gcpPointName(point))}</label><small role="alert" hidden></small></div>`).join('')}</section>`);
+  const paint=(checkbox,point,row)=>{
+    checkbox.defaultChecked=checkbox.checked=point.included!==false;
+    checkbox.indeterminate=Boolean(row?.unknown);
+    checkbox.setAttribute('aria-disabled',String(Boolean(row?.pending||row?.unknown)));
+    checkbox.setAttribute('aria-busy',String(Boolean(row?.pending)));
+    const message=checkbox.closest('div').querySelector('[role="alert"]');
+    message.textContent=row?.error||'';message.hidden=!row?.error;
+  };
+  const live=()=>state.taskDetails[entry.taskId]?.gcp;
+  const find=pointId=>live()?.pointsSetId===setId&&live().points?.find(p=>p.id===pointId&&p.setId===setId);
+  const newerMarkerRead=generation=>(workspace.appliedPointReads?.get(setId)||0)>generation;
+  const unknownMessage='The Include change is unconfirmed; further changes to this point are blocked.';
+  const displayRow=pointId=>{
+    const operation=operations.get(pointId);
+    const warning=scope.uncertainties.get(pointId);
+    const row=operation||view.messages.get(pointId);
+    const outcome=operation?.unknown?unknownMessage:row?.grantEpoch===scope.grantEpoch?row.error:null;
+    return {...row,error:[outcome,warning?.setId===setId?GCP_INCLUDE_UNCERTAIN:null].filter(Boolean).join(' ')};
+  };
+  const current=()=>authorized()&&view.authorized()&&workspace.includeView===view&&workspace.setId===setId;
+  const writable=()=>current()&&can('viewer.gcp.write');
+  view.paintPoint=pointId=>{
+    const point=current()&&find(pointId);
+    if(!point)return;
+    const target=content.querySelector(`.gcp-include-list[data-set-id="${CSS.escape(setId)}"] .gcp-include-checkbox[data-point-id="${CSS.escape(pointId)}"]`);
+    if(target)paint(target,point,displayRow(pointId));
+  };
+  controls.querySelectorAll('.gcp-include-checkbox').forEach(checkbox=>{
+    const pointId=checkbox.dataset.pointId;
+    paint(checkbox,points.find(p=>p.id===pointId),displayRow(pointId));
+    if(!canWrite)return;
+    checkbox.onchange=async()=>{
+      const included=checkbox.checked;
+      checkbox.checked=checkbox.defaultChecked;
+      const previous=operations.get(pointId);
+      if(!checkbox.isConnected||!writable()||!find(pointId)||previous){checkbox.indeterminate=Boolean(previous?.unknown);return;}
+      const grantEpoch=scope.grantEpoch;
+      const row={pending:true,setId,grantEpoch,key:crypto.randomUUID(),body:{included}};
+      view.messages.delete(pointId);
+      operations.set(pointId,row);
+      const owns=()=>authorized()&&operations.get(pointId)===row;
+      const sameGrant=()=>scope.grantEpoch===grantEpoch&&gcpSessionSignature(state.adminSession)===signature&&!workspaceAuthorizationClearing;
+      const repaint=()=>{
+        const mounted=workspace.includeView;
+        if(authorized()&&mounted?.scope===scope&&mounted.setId===setId)mounted.paintPoint(pointId);
+      };
+      repaint();
+      const valid=point=>point?.id===pointId&&point.setId===setId&&typeof point.included==='boolean';
+      const setPath=`/api/v1/gcp-sets/${encodeURIComponent(setId)}`;
+      const route=`/api/v1/datasets/${encodeURIComponent(entry.datasetId)}/gcp-sets/${encodeURIComponent(setId)}/points/${encodeURIComponent(pointId)}/inclusion`;
+      const adopt=(point,readGeneration)=>{
+        if(!sameGrant())return;
+        const update=p=>p.id===pointId?{...p,included:point.included}:p;
+        if(find(pointId))live().points=live().points.map(update);
+        if(workspace.pointCache[setId])workspace.pointCache[setId]=workspace.pointCache[setId].map(update);
+        workspace.inclusionUpdates=new Map(workspace.inclusionUpdates).set(pointId,{included:point.included,readGeneration});
+      };
+      const guard=()=>{if(!owns()||!sameGrant())throw Error('Include authorization changed');};
+      let startedAtDispatch,appliedAtDispatch,finishReceiptSample;
+      const patch=async replay=>{
+        let sent=false;
+        const result=await api(route,{method:'PATCH',headers:{'Idempotency-Key':row.key},body:row.body,beforeDispatch:()=>()=>{
+          guard();
+          if(!writable()||!find(pointId)||sent||(replay&&Date.now()>row.replayUntil))throw Error('Include request cannot be sent');
+          sent=true;
+          if(!replay){
+            row.dispatched=true;row.replayUntil=Date.now()+30_000;
+            startedAtDispatch=workspace.startedPointReads?.get(setId);
+            appliedAtDispatch=workspace.appliedPointReads?.get(setId);
+            finishReceiptSample=beginGcpIncludeSample(workspace,setId);
+          }
+        }});
+        if(!valid(result?.point)||result.point.included!==included)throw Error('Unconfirmed Include change');
+        return result.point;
+      };
+      const superseded=error=>error?.serverResponse===true&&error.status===409&&error.code==='gcp_inclusion_superseded';
+      const refusal=error=>error?.serverResponse===true&&(superseded(error)||(error.status===404&&error.code==='gcp_point_not_found')||
+        (error.status===400&&['invalid_gcp_point','ERR_SQLITE_ERROR'].includes(error.code)));
+      const observe=async (generation,settled)=>{
+        guard();
+        const finish=beginGcpIncludeSample(workspace,setId,{fresh:settled,settledRow:settled?row:null});
+        try{
+          const result=await api(setPath,{beforeDispatch:()=>guard});
+          guard();
+          const point=result?.points?.find(valid);
+          if(result?.set?.id!==setId||result.set.datasetId!==entry.datasetId||!point)throw Error('Unconfirmed current value');
+          const adoptable=!newerMarkerRead(generation);
+          if(adoptable)adopt(point,generation);
+          finish([point],adoptable);
+        }finally{finish();}
+      };
+      const refusalMessage='The Include change was not applied because it was superseded by a newer change.';
+      const finishObservation=async message=>{
+        // Receipt settlement (including refusal) does not make an earlier
+        // GET current. A replacement view can display uncertainty in this scope.
+        const generation=workspace.readGeneration||0;
+        row.error=message;
+        try{
+          await observe(generation,true);
+        }catch{
+          if(owns()&&sameGrant())scope.uncertainties.set(pointId,{setId});
+        }
+      };
+      let definitive=false;
+      try{
+        const point=await patch(false);
+        if(!owns())return;
+        definitive=true;
+        if(!sameGrant())return;
+        finishReceiptSample?.([point]);
+        // A competing read may have sampled either side of the commit. The
+        // receipt settles the request, but a new observation owns the value.
+        if(workspace.startedPointReads?.get(setId)!==startedAtDispatch||workspace.appliedPointReads?.get(setId)!==appliedAtDispatch)await finishObservation();
+        else adopt(point);
+      }catch(error){
+        finishReceiptSample?.();
+        if(!owns())return;
+        if(!row.dispatched){definitive=true;row.error='The Include change was not sent.';return;}
+        definitive=Boolean(refusal(error));
+        if(superseded(error)){await finishObservation(refusalMessage);return;}
+        if(definitive){await finishObservation('The Include change was refused.');return;}
+        // This GET can show the last observation but cannot settle the write.
+        try{await observe(workspace.readGeneration||0,false);}catch{/* Observation is not a receipt. */}
+        if(!owns())return;
+        // A GET only observes the current value. Within this short window, the
+        // original key and body can recover a receipt without a second effect.
+        try{
+          await patch(true);
+        }catch(recoveryError){
+          definitive=Boolean(refusal(recoveryError));
+          if(superseded(recoveryError))await finishObservation(refusalMessage);
+          else if(definitive)await finishObservation('The Include change was refused.');
+          else row.unknown=true;
+          return;
+        }
+        if(!owns())return;
+        definitive=true;
+        await finishObservation('Could not confirm the original Include reply. The original request was recovered.');
+      }finally{
+        finishReceiptSample?.();
+        row.pending=false;
+        if(owns()){
+          if(definitive){
+            // A retired terminal write releases ownership, not value uncertainty.
+            // A replacement read started while this row was held cannot clear it.
+            if(row.dispatched&&!sameGrant())scope.uncertainties.set(pointId,{setId});
+            operations.delete(pointId);
+            if(sameGrant()&&row.error&&writable())view.messages.set(pointId,row);
+          }
+          repaint();
+        }
+      }
+    };
+  });
+}
+async function permitGcpSelection(taskId){
+  const workspace=gcpWorkspace(taskId),generation=workspace.selectionGeneration||0,draft=workspace.draftPixel,setId=workspace.setId,pointId=workspace.pointId,entry=storedGcpEntry,scope=storedGcpReceiptScope(),datasetId=state.tasks.find(task=>task.id===taskId)?.datasetId;
+  const saved=state.taskDetails[taskId]?.gcp?.correspondences?.find(mark=>mark.pointId===pointId&&mark.imageFileId===workspace.activeImage?.id);
+  if(draft&&workspace.activeImage&&(!saved||saved.pixelX!==draft.pixelX||saved.pixelY!==draft.pixelY)){
+    if(!await dialogs.confirm('Discard the unsaved image mark and change selection?',{title:'Unsaved image mark',submitLabel:'Change selection'}))return false;
+  }
+  return storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&storedGcpContext()?.task.id===taskId&&storedGcpContext()?.dataset.id===datasetId&&(workspace.selectionGeneration||0)===generation&&workspace.draftPixel===draft&&workspace.setId===setId&&workspace.pointId===pointId;
+}
+async function changeGcpSet(taskId,setId,selectionGuard=()=>true,readOwnership=null){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)||!selectionGuard()){content.querySelectorAll('.gcp-set-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.setId||'';});return;}workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;if(workspace.setId!==setId)workspace.includeView=null;workspace.setId=setId;workspace.pointId=null;releaseGcpImage(workspace);const recovery=readOwnership?.();paintStoredGcpSources();try{return await refreshGcpWorkspace(taskId,!recovery,recovery)}catch(error){toast(error.message,true)}}
+async function changeGcpPoint(taskId,pointId){const workspace=gcpWorkspace(taskId);if(!await permitGcpSelection(taskId)){content.querySelectorAll('.gcp-point-select').forEach(select=>{if(select.dataset.taskId===taskId)select.value=workspace.pointId||'';});return;}workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.pointId=pointId;releaseGcpImage(workspace);try{await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}}
+async function refreshGcpCandidates(event){event.preventDefault();const form=event.currentTarget,workspace=gcpWorkspace(form.dataset.taskId);try{const mode=form.elements.mode.value,radiusM=mode==='radius'?gcpRadiusMeters(form.elements.radius.value,form.dataset.radiusUnits):workspace.radiusM;workspace.mode=mode;workspace.radiusM=radiusM;await refreshGcpWorkspace(form.dataset.taskId)}catch(error){toast(error.message,true)}}
 async function privateGcpImage(datasetId,fileId){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store'});if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}const type=response.headers.get('content-type')||'';if(!type.toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return URL.createObjectURL(await response.blob())}
-async function openGcpImage(taskId,imageFileId,editingId=null){const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail||!workspace.pointId)return;const image=detail.gcp?.candidates?.find(candidate=>candidate.id===imageFileId)||{id:imageFileId,relativePath:imageFileId,width:null,height:null},mark=detail.gcp?.correspondences?.find(item=>item.id===editingId)||detail.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);releaseGcpImage(workspace);workspace.activeImage={...image};workspace.imageLoading=true;workspace.editingId=mark?.id||null;workspace.draftPixel=mark?{pixelX:mark.pixelX,pixelY:mark.pixelY}:null;render();try{workspace.imageUrl=await privateGcpImage(task.datasetId,imageFileId);workspace.imageLoading=false;render();queueMicrotask(()=>content.querySelector('.gcp-mark-image')?.focus())}catch(error){workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);render()}}}
+async function openGcpImage(taskId,imageFileId,editingId=null){
+  const task=state.tasks.find(item=>item.id===taskId),detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId);if(!task||!detail||!workspace.pointId)return;
+  const image=detail.gcp?.candidates?.find(candidate=>candidate.id===imageFileId)||{id:imageFileId,relativePath:imageFileId,width:null,height:null},mark=detail.gcp?.correspondences?.find(item=>item.id===editingId)||detail.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);
+  releaseGcpImage(workspace);workspace.activeImage={...image};workspace.imageLoading=true;workspace.editingId=mark?.id||null;workspace.draftPixel=mark?{pixelX:mark.pixelX,pixelY:mark.pixelY}:null;
+  const active=workspace.activeImage,pointId=workspace.pointId,entry=storedGcpEntry,token=state.token,scope=storedGcpReceiptScope(),focus=document.activeElement;
+  const current=()=>workspace.activeImage===active&&workspace.pointId===pointId&&!workspaceAuthorizationClearing&&can('viewer.gcp.read')&&storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&state.token===token&&state.expandedTaskId===taskId&&state.tasks.some(item=>item.id===taskId&&item.projectId===task.projectId&&item.datasetId===task.datasetId)&&(!entry||storedGcpCurrent(entry));
+  const paint=()=>{
+    const column=content.querySelector('.gcp-image-column');if(!column)return;
+    const template=document.createElement('template');template.innerHTML=gcpPanel(task,state.datasets.find(dataset=>dataset.id===task.datasetId),state.taskDetails[taskId].gcp);
+    const next=template.content.querySelector('.gcp-image-column');if(!next)return;
+    column.replaceWith(next);bindGcpMarkers(next);
+    content.querySelectorAll('.gcp-candidate').forEach(button=>{const selected=button.dataset.id===workspace.activeImage?.id;button.classList.toggle('active',selected);button.setAttribute('aria-pressed',String(selected));});
+    const image=next.querySelector('.gcp-mark-image');
+    if(image){const ready=()=>{if(!current()||!image.isConnected)return;configureGcpImage(image);if(document.activeElement===focus&&focus?.isConnected&&focus.matches('[data-action="gcp-open-image"],[data-action="gcp-edit-mark"]'))image.focus();};image.onload=ready;if(image.complete&&image.naturalWidth)ready();}
+  };
+  const settleRetired=()=>{
+    if(workspace.activeImage!==active)return;
+    workspace.imageLoading=false;
+    // Only the still-owned loading placeholder needs a visible update. Never
+    // reconstruct a newer source review, FileList or replacement image.
+    if(state.expandedTaskId!==taskId)return;
+    const status=content.querySelector('.gcp-image-column > .empty-state');
+    if(status?.textContent==='Loading the private source image…')status.textContent=workspace.pointId?'Select a suggested image to mark.':'Select a control point first.';
+  };
+  paint();try{
+    const url=await privateGcpImage(task.datasetId,imageFileId);if(!current()){URL.revokeObjectURL(url);settleRetired();return;}
+    workspace.imageUrl=url;workspace.imageLoading=false;paint();
+  }catch(error){if(!current()){settleRetired();return;}workspace.imageLoading=false;workspace.activeImage=null;if(error.status!==401){toast(error.message,true);paint();const status=content.querySelector('.gcp-image-column > .empty-state');if(status){status.textContent=error.message;status.setAttribute('role','alert');}}}
+}
 function configureGcpImage(image){const workspace=gcpWorkspace(image.dataset.taskId);if(!workspace.activeImage)return;workspace.activeImage.width=image.naturalWidth;workspace.activeImage.height=image.naturalHeight;image.tabIndex=0;image.setAttribute('role','button');image.setAttribute('aria-label',`${image.alt}. Click to set the control point pixel.`);const form=content.querySelector(`.gcp-mark-form[data-task-id="${CSS.escape(image.dataset.taskId)}"]`);if(form){form.elements.pixelX.max=String(Math.max(0,image.naturalWidth-0.001));form.elements.pixelY.max=String(Math.max(0,image.naturalHeight-0.001))}positionGcpMarker(image.dataset.taskId)}
 function positionGcpMarker(taskId){const workspace=gcpWorkspace(taskId),marker=content.querySelector(`.gcp-mark-image[data-task-id="${CSS.escape(taskId)}"]`)?.parentElement.querySelector('.gcp-marker');if(!marker)return;const style=gcpMarkerStyle(workspace);marker.hidden=!style;if(style)marker.style.cssText=style}
-function setGcpDraft(taskId,pixelX,pixelY){const workspace=gcpWorkspace(taskId);workspace.draftPixel=Number.isFinite(pixelX)&&Number.isFinite(pixelY)?{pixelX,pixelY}:null;positionGcpMarker(taskId)}
+function setGcpDraft(taskId,pixelX,pixelY){const workspace=gcpWorkspace(taskId);workspace.selectionGeneration=(workspace.selectionGeneration||0)+1;workspace.draftPixel=Number.isFinite(pixelX)&&Number.isFinite(pixelY)?{pixelX,pixelY}:null;positionGcpMarker(taskId)}
 function markGcpImage(event){if(!can('viewer.gcp.write'))return;const image=event.currentTarget,rect=image.getBoundingClientRect();if(!rect.width||!rect.height||!image.naturalWidth||!image.naturalHeight)return;const pixelX=Math.max(0,Math.min(image.naturalWidth-0.001,(event.clientX-rect.left)*image.naturalWidth/rect.width)),pixelY=Math.max(0,Math.min(image.naturalHeight-0.001,(event.clientY-rect.top)*image.naturalHeight/rect.height)),form=content.querySelector(`.gcp-mark-form[data-task-id="${CSS.escape(image.dataset.taskId)}"]`);if(!form)return;form.elements.pixelX.value=pixelX.toFixed(2);form.elements.pixelY.value=pixelY.toFixed(2);setGcpDraft(image.dataset.taskId,pixelX,pixelY)}
-async function saveGcpMark(event){event.preventDefault();const form=event.currentTarget,taskId=form.dataset.taskId,workspace=gcpWorkspace(taskId),pixelX=Number(form.elements.pixelX.value),pixelY=Number(form.elements.pixelY.value),imageFileId=form.elements.imageFileId.value,existing=state.taskDetails[taskId]?.gcp?.correspondences?.find(item=>item.id===workspace.editingId)||state.taskDetails[taskId]?.gcp?.correspondences?.find(item=>item.pointId===workspace.pointId&&item.imageFileId===imageFileId);if(!workspace.pointId||!Number.isFinite(pixelX)||!Number.isFinite(pixelY))return toast('Select a control point and valid image coordinates',true);if(state.busy)return;state.busy=true;try{const result=await navigationWork.trackGcpSave(()=>existing?api(`/api/v1/gcp-correspondences/${encodeURIComponent(existing.id)}`,{method:'PATCH',body:{pixelX,pixelY}}):api(`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`,{method:'POST',body:{pointId:workspace.pointId,imageFileId,pixelX,pixelY}}));workspace.editingId=result.correspondence.id;workspace.draftPixel={pixelX:result.correspondence.pixelX,pixelY:result.correspondence.pixelY};const acknowledgedMarks=state.taskDetails[taskId]?.gcp?.correspondences;if(Array.isArray(acknowledgedMarks)){const index=acknowledgedMarks.findIndex(mark=>mark.id===result.correspondence.id);if(index<0)acknowledgedMarks.push(result.correspondence);else acknowledgedMarks[index]=result.correspondence;}toast(existing?'GCP image mark updated':'GCP image mark saved');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}finally{state.busy=false}}
-async function editGcpMark(taskId,id){const detail=state.taskDetails[taskId],workspace=gcpWorkspace(taskId),mark=detail?.gcp?.correspondences?.find(item=>item.id===id);if(!mark)return;let located=null;for(const set of detail.gcp.sets||[]){let points=workspace.pointCache[set.id];if(!points){try{points=(await api(`/api/v1/gcp-sets/${encodeURIComponent(set.id)}`)).points||[];workspace.pointCache[set.id]=points}catch{continue}}if(points.some(point=>point.id===mark.pointId)){located=set.id;break}}if(!located)return toast('The marked control point is no longer available',true);workspace.setId=located;workspace.pointId=mark.pointId;try{await refreshGcpWorkspace(taskId,false);await openGcpImage(taskId,mark.imageFileId,id)}catch(error){toast(error.message,true)}}
+async function saveGcpMark(event){
+  event.preventDefault();
+  const form=event.currentTarget,taskId=form.dataset.taskId,entry=storedGcpEntry,workspace=gcpWorkspace(taskId);
+  const {pointId,activeImage,editingId,selectionGeneration}=workspace,imageFileId=form.elements.imageFileId.value;
+  const pixelX=Number(form.elements.pixelX.value),pixelY=Number(form.elements.pixelY.value);
+  const authority=gcpOperationAuthority(entry),live=()=>state.taskDetails[taskId]?.gcp;
+  const authorized=()=>entry?.taskId===taskId&&authority()&&state.gcpWorkspaces[taskId]===workspace;
+  const editor=()=>authorized()&&workspace.selectionGeneration===selectionGeneration&&workspace.pointId===pointId&&workspace.activeImage===activeImage&&workspace.editingId===editingId;
+  const target=mark=>mark?.pointId===pointId&&mark.imageFileId===imageFileId;
+  const find=()=>live()?.correspondences?.find(editingId?mark=>mark.id===editingId:target);
+  if(!authorized()||state.busy)return;
+  if(!pointId||activeImage?.id!==imageFileId||!Number.isFinite(pixelX)||!Number.isFinite(pixelY))return toast('Select a control point and valid image coordinates',true);
+  const existing=find();
+  if(editingId&&!target(existing))return toast('The saved mark no longer matches this point and image.',true);
+  const path=existing?`/api/v1/gcp-correspondences/${encodeURIComponent(existing.id)}`:`/api/v1/tasks/${encodeURIComponent(taskId)}/gcp-correspondences`;
+  const request=existing?{method:'PATCH',body:{pixelX,pixelY}}:{method:'POST',body:{pointId,imageFileId,pixelX,pixelY}};
+  state.busy=true;
+  try{
+    const result=await navigationWork.trackGcpSave(()=>api(path,{...request,beforeDispatch:()=>()=>{
+      if(!editor()||find()?.id!==existing?.id||(existing&&!target(find())))throw Error('The image mark selection changed before saving.');
+    }}));
+    if(!authorized()||!live())return;
+    const mark=result?.correspondence;
+    if(!mark?.id||!target(mark)||(existing&&mark.id!==existing.id)||!Number.isFinite(mark.pixelX)||!Number.isFinite(mark.pixelY))throw Error('The image mark acknowledgement could not be verified.');
+    const marks=live().correspondences||[];
+    live().correspondences=marks.some(item=>item.id===mark.id)?marks.map(item=>item.id===mark.id?mark:item):[...marks,mark];
+    workspace.markUpdates=new Map(workspace.markUpdates).set(mark.id,mark);
+    if(editor()){
+      workspace.editingId=mark.id;workspace.draftPixel={pixelX:mark.pixelX,pixelY:mark.pixelY};
+      const editorForm=content.querySelector('.gcp-mark-form');
+      if(editorForm){editorForm.elements.pixelX.value=mark.pixelX;editorForm.elements.pixelY.value=mark.pixelY;editorForm.querySelector('button').textContent='Update mark';positionGcpMarker(taskId);}
+    }
+    const list=content.querySelector('.gcp-mark-list');
+    if(list){
+      const {task,dataset}=storedGcpContext(),template=document.createElement('template');
+      template.innerHTML=gcpPanel(task,dataset,live());
+      const next=template.content.querySelector('.gcp-mark-list');
+      if(next){list.replaceWith(next);bindGcpMarkers(next);}
+    }
+    toast(existing?'GCP image mark updated':'GCP image mark saved');
+  }catch(error){if(editor())toast(error.message,true)}finally{state.busy=false}
+}
+async function editGcpMark(taskId,id){
+  const liveGcp=()=>state.taskDetails[taskId]?.gcp;
+  const findMark=()=>liveGcp()?.correspondences?.find(item=>item.id===id);
+  const mark=findMark(),context=storedGcpContext();
+  if(!mark||context?.task.id!==taskId)return;
+  const {pointId:targetPoint,imageFileId}=mark,workspace=gcpWorkspace(taskId),entry=storedGcpEntry,scope=storedGcpReceiptScope(),token=state.token;
+  const {setId,pointId,selectionGeneration,draftPixel,activeImage,editingId}=workspace;
+  const current=()=>{
+    const live=storedGcpContext(),correspondence=findMark();
+    return storedGcpEntry===entry&&storedGcpReceiptScope()===scope&&state.token===token&&can('viewer.gcp.write')&&live?.task.id===taskId&&live.task.projectId===context.task.projectId&&live.dataset.id===context.dataset.id&&state.gcpWorkspaces[taskId]===workspace&&correspondence?.pointId===targetPoint&&correspondence.imageFileId===imageFileId;
+  };
+  const original=()=>current()&&workspace.selectionGeneration===selectionGeneration&&workspace.setId===setId&&workspace.pointId===pointId&&workspace.draftPixel===draftPixel&&workspace.activeImage===activeImage&&workspace.editingId===editingId;
+  if(!original()||!await permitGcpSelection(taskId)||!original())return;
+
+  // Saved correspondences are task-wide; locate their point in the live sets.
+  const hasSet=id=>liveGcp()?.sets?.some(set=>set.id===id);
+  let located=null;
+  for(const set of liveGcp().sets||[]){
+    if(!hasSet(set.id))continue;
+    let points=workspace.pointCache[set.id];
+    if(!points){
+      try{points=(await api(`/api/v1/gcp-sets/${encodeURIComponent(set.id)}`)).points||[];}
+      catch{if(!original())return;continue;}
+      if(!original())return;
+      if(!hasSet(set.id))continue;
+      workspace.pointCache[set.id]=points;
+    }
+    if(points.some(point=>point.id===targetPoint)){located=set.id;break;}
+  }
+  if(!located)return toast('The marked control point is no longer available',true);
+  releaseGcpImage(workspace);if(workspace.setId!==located)workspace.includeView=null;workspace.setId=located;workspace.pointId=targetPoint;
+  const generation=workspace.selectionGeneration;
+  const selected=()=>current()&&workspace.selectionGeneration===generation&&workspace.setId===located&&workspace.pointId===targetPoint&&hasSet(located);
+  try{
+    const read=await refreshGcpWorkspace(taskId,false);
+    if(read?.status==='applied'&&selected()){
+      paintRecoveredGcpMarkers(storedGcpContext().task,state.taskDetails[taskId]);
+      await openGcpImage(taskId,imageFileId,id);
+    }
+  }catch(error){if(selected())toast(error.message,true);}
+}
+async function changeGcpRole(taskId,pointId,role){if(state.busy){render();return}state.busy=true;try{await api(`/api/v1/gcp-points/${encodeURIComponent(pointId)}`,{method:'PATCH',body:{role}});toast(role==='checkpoint'?'Checkpoint: kept out of processing and used to check accuracy':'Control point: used in processing');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true);render()}finally{state.busy=false}}
 async function deleteGcpMark(taskId,id){if(!await dialogs.confirm('Delete this saved image correspondence?',{title:'Delete image mark',submitLabel:'Delete mark',destructive:true}))return;if(state.busy)return;state.busy=true;try{await api(`/api/v1/gcp-correspondences/${encodeURIComponent(id)}`,{method:'DELETE'});const workspace=gcpWorkspace(taskId);if(workspace.editingId===id){workspace.editingId=null;workspace.draftPixel=null}toast('GCP image mark deleted');await refreshGcpWorkspace(taskId)}catch(error){toast(error.message,true)}finally{state.busy=false}}
 function newProjectModal(){openModal('Create project',`<form id="project-form" class="manage-form">${field('Project name','displayName','required maxlength="240"')}${field('Description','description','maxlength="1000"')}<button class="primary-button">Create project</button></form>`);modalContent.querySelector('#project-form').onsubmit=event=>{event.preventDefault();modal.close();mutate('/api/v1/projects',{method:'POST',body:values(event.currentTarget)},'Project created')}}
 // Property lines source: raw file bytes for the upload, JSON otherwise; the same Bearer session and Idempotency-Key rule as api().
@@ -1863,7 +2570,7 @@ async function publishAttempt(id){try{const result=await api(`/api/v1/attempts/$
 async function viewPublishedOutput(id){let launch=null;try{launch=await readyViewerLauncher();const result=await api(`/api/v1/processing/outputs/${encodeURIComponent(id)}/view-sessions`,{method:'POST',body:{}});if(result.sessionMode!=='published'||!reviewSessionController.track(launch.channelId,{sessionMode:'published',outputId:id,modelId:result.modelId,modelVersionId:result.modelVersionId,sessionTtlSeconds:result.sessionTtlSeconds}))throw responseError('invalid Viewer session response',502);if(!launch.navigate(result.embedUrl,{renewable:true}))throw responseError('invalid Viewer session response',502);setTimeout(()=>launch.close(),1000)}catch(error){launch?.fail();if(launch)reviewSessionController.untrack(launch.channelId);toast(error.message,true)}}
 async function downloadOutputAsset(id,url,isReport){const output=state.outputs.find(item=>item.id===id);if(!isReport)return outputDownloadMenu(output);if(!url)return toast('This output does not expose that artifact',true);try{await authenticatedDownload(url,`${safeFileName(output?.displayName)}-report.pdf`)}catch(error){toast(error.message,true)}}
 async function purgeTrash(id,entityId){const input=await dialogs.form({title:'Permanently delete item',message:`Permanent deletion cannot be undone. Type the exact identifier to continue: ${entityId}`,submitLabel:'Permanently delete',destructive:true,fields:[{name:'typedId',label:'Exact identifier',required:true,maxLength:entityId.length,exact:entityId}]});if(!input)return;return mutate(`/api/v1/storage/trash/${encodeURIComponent(id)}`,{method:'DELETE',body:{typedId:input.typedId}},'Item permanently deleted')}
-async function importGcp(event){event.preventDefault();const form=event.currentTarget,file=form.elements.file.files[0];if(!file)return;const format=form.elements.format.value,contentText=await file.text(),previewPath=`/api/v1/datasets/${encodeURIComponent(form.dataset.datasetId)}/gcp-sets/import-preview`;let declarations,preview;try{preview=await api(previewPath,{method:'POST',body:{format,content:contentText}})}catch(error){if(format!=='emlid-all-columns-v1'||!error.message.includes('units are not explicit'))return toast(error.message,true);const input=await dialogs.form({title:'Declare GCP units',message:'This file does not declare projected units. Choose the units used by its survey coordinates.',submitLabel:'Continue',fields:[{name:'linearUnit',label:'Projected units',required:true,options:[{value:'',label:'Choose units…'},{value:'m',label:'Meters (m)'},{value:'ftUS',label:'US survey feet (ftUS)'}],value:''}]});if(!input)return;declarations={linearUnit:input.linearUnit};try{preview=await api(previewPath,{method:'POST',body:{format,content:contentText,declarations}})}catch(retryError){return toast(retryError.message,true)}}const body={displayName:form.elements.displayName.value,format,fileName:file.name,content:contentText,...(declarations?{declarations}:{})};openModal('Confirm GCP import',`<div class="gcp-preview"><p>The API parsed <strong>${preview.pointCount}</strong> points. Confirm this authoritative mapping before writing the set.</p><dl class="detail-list"><div><dt>Point identifier</dt><dd>${esc(preview.columns?.id||'Unavailable')}</dd></div><div><dt>Survey coordinates</dt><dd>${esc((preview.columns?.authoritative||[]).join(', ')||'Unavailable')}</dd></div><div><dt>Cross-check only</dt><dd>${esc((preview.columns?.crossCheck||[]).join(', ')||'Unavailable')}</dd></div><div><dt>Coordinate system</dt><dd>${esc(preview.provenance?.coordinateSystem||'Unavailable')}</dd></div><div><dt>Vertical datum</dt><dd>${esc(preview.provenance?.verticalDatum||'Unavailable')}</dd></div><div><dt>Linear unit</dt><dd>${esc(preview.provenance?.linearUnit||'Unavailable')}</dd></div></dl>${(preview.warnings||[]).map(warning=>`<p class="form-note">Warning: ${esc(warning)}</p>`).join('')}<div class="row-actions"><button class="secondary-button modal-cancel">Cancel</button><button class="primary-button gcp-confirm">Confirm import</button></div></div>`);modalContent.querySelector('.modal-cancel').onclick=()=>modal.close();modalContent.querySelector('.gcp-confirm').onclick=async()=>{modal.close();await mutate(`/api/v1/datasets/${encodeURIComponent(form.dataset.datasetId)}/gcp-sets/import`,{method:'POST',body:{...body,confirmationToken:preview.confirmationToken}},'GCP set imported');await refreshTaskDetails(form.dataset.taskId)}}
+async function importGcp(event){event.preventDefault();const form=event.currentTarget,file=form.elements.file.files[0];if(!file)return;const format=form.elements.format.value,contentText=await file.text(),previewPath=`/api/v1/datasets/${encodeURIComponent(form.dataset.datasetId)}/gcp-sets/import-preview`;let declarations,preview;try{preview=await api(previewPath,{method:'POST',body:{format,content:contentText}})}catch(error){if(format!=='emlid-all-columns-v1'||!error.message.includes('units are not explicit'))return toast(error.message,true);const input=await dialogs.form({title:'Declare GCP units',message:'This file does not declare projected units. Choose the units used by its survey coordinates.',submitLabel:'Continue',fields:[{name:'linearUnit',label:'Projected units',required:true,options:[{value:'',label:'Choose units…'},{value:'m',label:'Meters (m)'},{value:'ftUS',label:'US survey feet (ftUS)'}],value:''}]});if(!input)return;declarations={linearUnit:input.linearUnit};try{preview=await api(previewPath,{method:'POST',body:{format,content:contentText,declarations}})}catch(retryError){return toast(retryError.message,true)}}const body={displayName:form.elements.displayName.value,format,fileName:file.name,content:contentText,...(declarations?{declarations}:{})};openModal('Confirm GCP import',`<div class="gcp-preview"><p>The API parsed <strong>${preview.pointCount}</strong> points. Confirm this authoritative mapping before writing the set.</p><dl class="detail-list"><div><dt>Point identifier</dt><dd>${esc(preview.columns?.id||'Unavailable')}</dd></div><div><dt>Survey coordinates</dt><dd>${esc((preview.columns?.authoritative||[]).join(', ')||'Unavailable')}</dd></div><div><dt>Cross-check only</dt><dd>${esc((preview.columns?.crossCheck||[]).join(', ')||'Unavailable')}</dd></div><div><dt>Source CS</dt><dd>${esc(preview.provenance?.coordinateSystem||'Unavailable')}</dd></div><div><dt>Output frame</dt><dd>${esc(gcpOutputFrameLabel(preview))}</dd></div><div><dt>Source vertical datum</dt><dd>${esc(preview.provenance?.verticalDatum||'Unavailable')}</dd></div><div><dt>Linear unit</dt><dd>${esc(preview.provenance?.linearUnit||'Unavailable')}</dd></div></dl>${(preview.warnings||[]).map(warning=>`<p class="form-note">Warning: ${esc(warning)}</p>`).join('')}<div class="row-actions"><button class="secondary-button modal-cancel">Cancel</button><button class="primary-button gcp-confirm">Confirm import</button></div></div>`);modalContent.querySelector('.modal-cancel').onclick=()=>modal.close();modalContent.querySelector('.gcp-confirm').onclick=async()=>{modal.close();await mutate(`/api/v1/datasets/${encodeURIComponent(form.dataset.datasetId)}/gcp-sets/import`,{method:'POST',body:{...body,confirmationToken:preview.confirmationToken}},'GCP set imported');await refreshTaskDetails(form.dataset.taskId)}}
 
 function associationModelId(item){return item?.modelId||item?.model_id||item?.viewerModelId||item?.viewer_model_id||null}
 function associationProjectId(item){return item?.projectId||item?.project_id||null}
