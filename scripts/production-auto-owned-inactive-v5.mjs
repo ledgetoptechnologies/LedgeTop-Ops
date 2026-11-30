@@ -12,8 +12,9 @@
  *   the module and ledger hashes it recorded; every write intent before it was acknowledged; nothing after it except
  *   one stage-zero intent that has no response at all (recorded but never acknowledged);
  * - the release run is the real production-auto-release workflow on main for that source commit, completed with
- *   failure, its Worker job failed at the release step and still uploaded and bound its sealed artifact, and the
- *   artifact the journal bound is that run's unexpired artifact with the same digest.
+ *   failure, its Worker job failed at the release step and still uploaded its sealed artifact, and either the
+ *   journal bound that run's unexpired artifact with the same digest, or the bind step itself failed (the journal
+ *   holds no artifact) and the artifact is the run's own, found by its exact name.
  *
  * Live state (verifyOwnedInactiveLiveState, against the run's own complete capture):
  * - the parent recorded at the start of the held run is still the only deployed version, at 100%, and the live
@@ -200,18 +201,28 @@ function verifyRun(op, run, jobs, artifact, worker) {
   need(own && own.job.conclusion === 'failure'
     && own.steps.filter(step => step.name === worker.step && step.conclusion === 'failure').length === 1
     && own.steps.filter(step => step.name === UPLOAD_STEP && step.conclusion === 'success').length === 1
-    && own.steps.filter(step => step.name === BIND_STEP && step.conclusion === 'success').length === 1);
+    && own.steps.filter(step => step.name === BIND_STEP
+      && step.conclusion === (op.artifact === null ? 'failure' : 'success')).length === 1);
   for (const [name, { job }] of byName) if (name !== worker.job) need(job.conclusion === 'skipped');
-  plain(op.artifact);
-  need(op.artifact.runId === op.workflow.runId && op.artifact.runAttempt === op.workflow.runAttempt
-    && op.artifact.releaseStepConclusion === 'failure' && op.artifact.uploadStepConclusion === 'success'
-    && SHA.test(op.artifact.digestSha256 ?? '') && op.artifact.name === `production-auto-${op.releaseId}`);
+  const name = `production-auto-${op.releaseId}`;
   plain(artifact);
-  need(artifact.id === op.artifact.artifactId && artifact.name === op.artifact.name && artifact.expired === false
-    && artifact.digest === `sha256:${op.artifact.digestSha256}`);
+  if (op.artifact === null) {
+    // The bind step failed, so the journal never recorded the artifact: it must be the run's own, by exact name.
+    need(artifact.name === name && artifact.expired === false && Number.isSafeInteger(artifact.id) && artifact.id > 0
+      && Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0
+      && /^sha256:[a-f0-9]{64}$/u.test(artifact.digest ?? ''));
+  } else {
+    plain(op.artifact);
+    need(op.artifact.runId === op.workflow.runId && op.artifact.runAttempt === op.workflow.runAttempt
+      && op.artifact.releaseStepConclusion === 'failure' && op.artifact.uploadStepConclusion === 'success'
+      && SHA.test(op.artifact.digestSha256 ?? '') && op.artifact.name === name);
+    need(artifact.id === op.artifact.artifactId && artifact.name === op.artifact.name && artifact.expired === false
+      && artifact.digest === `sha256:${op.artifact.digestSha256}`);
+  }
   plain(artifact.workflow_run);
   need(artifact.workflow_run.id === op.workflow.runId && artifact.workflow_run.head_branch === 'main'
     && artifact.workflow_run.head_sha === op.sourceCommit);
+  return artifact.digest.slice('sha256:'.length);
 }
 
 /** Read-only custody proof for one held run's inactive upload. Grants nothing by itself. */
@@ -235,11 +246,11 @@ export function verifyJournalOwnedInactiveCustody({ workerName, latestVersionId,
       && Number.isSafeInteger(op.workflow.runAttempt) && op.workflow.runAttempt > 0);
     const started = verifyReceipts(op, latestVersionId);
     verifyIntents(op, started.parentVersionId, latestVersionId, started.stagedDeploymentId !== null);
-    verifyRun(op, run, jobs, artifact, worker);
+    const artifactDigestSHA256 = verifyRun(op, run, jobs, artifact, worker);
     const custody = deepFreeze({ schemaVersion: 1, kind: 'owned-inactive-v5-custody', workerName, app: worker.app,
       journalHead, journalDocumentSHA256: sha256(journalBytes), operationSHA256: sha256(Buffer.from(canonical(op), 'utf8')),
       oldReleaseId: op.releaseId, oldSourceCommit: op.sourceCommit, oldWorkflowRunId: op.workflow.runId,
-      oldCreatedAt: op.createdAt, artifactDigestSHA256: op.artifact.digestSha256,
+      oldCreatedAt: op.createdAt, artifactDigestSHA256,
       parentVersionId: started.parentVersionId, candidateVersionId: latestVersionId,
       controlsSHA256: started.controlsSHA256, ownedUploadTagBaseline: started.ownedUploadTagBaseline,
       stagedDeploymentId: started.stagedDeploymentId,

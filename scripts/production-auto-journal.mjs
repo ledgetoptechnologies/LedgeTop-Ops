@@ -756,12 +756,18 @@ export class ProductionAutoJournal {
       const head = await this.#readHead(); need(head !== null);
       const loaded = await this.#readDocument(head);
       const named = loaded.document.operations.filter(op => op.receipts.some(row => row.candidateVersionId === latestVersionId));
-      need(named.length === 1 && named[0].artifact && Number.isSafeInteger(named[0].artifact.artifactId)
-        && Number.isSafeInteger(named[0].workflow?.runId));
+      need(named.length === 1 && Number.isSafeInteger(named[0].workflow?.runId) && SHA.test(named[0].releaseId ?? '')
+        && (named[0].artifact === null || Number.isSafeInteger(named[0].artifact?.artifactId)));
       const op = named[0];
       const run = await this.#request(`/actions/runs/${op.workflow.runId}`);
       const jobs = await this.#request(`/actions/runs/${op.workflow.runId}/jobs?filter=latest&per_page=100`);
-      const artifact = await this.#request(`/actions/artifacts/${op.artifact.artifactId}`);
+      let artifact;
+      if (op.artifact === null) {
+        // The run's bind step failed: find that run's own artifact by its exact name (read-only, exactly one).
+        const found = await this.#request(`/actions/runs/${op.workflow.runId}/artifacts?name=production-auto-${op.releaseId}&per_page=2`);
+        need(found?.total_count === 1 && Array.isArray(found.artifacts) && found.artifacts.length === 1);
+        artifact = found.artifacts[0];
+      } else artifact = await this.#request(`/actions/artifacts/${op.artifact.artifactId}`);
       return verifyJournalOwnedInactiveCustody({ workerName: this.#identity.workerName, latestVersionId,
         sourceCommit: this.#identity.sourceCommit, journalHead: head, journalBytes: loaded.bytes, run, jobs, artifact });
     } finally { release(); }
