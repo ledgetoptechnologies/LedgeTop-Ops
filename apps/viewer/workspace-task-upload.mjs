@@ -14,6 +14,9 @@ export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
     const sourcePath=String(file.webkitRelativePath||file.name||'');
     const role=photo.test(sourcePath)?'image':csv.test(sourcePath)&&file.size<=GCP_SOURCE_MAX_BYTES?'gcp_source':null;
     if(!role){ignored.push(sourcePath);continue;}
+    const unsafe=!sourcePath||sourcePath.startsWith('/')||/[\\\x00-\x1f:]/.test(sourcePath)||sourcePath.split('/').some(part=>!part||part==='.'||part==='..');
+    // A CSV is optional survey input: one that cannot travel is left behind rather than failing the photo selection.
+    if(role==='gcp_source'&&(unsafe||!(file.size>0))){ignored.push(sourcePath);continue;}
     if(!sourcePath||sourcePath.startsWith('/')||/[\\\x00-\x1f:]/.test(sourcePath)||sourcePath.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('A selected photo has an unsafe relative path.');
     if(!Number.isSafeInteger(file.size)||file.size<=0||file.size>limits.maxFileBytes)throw new Error(`Each photo must be nonempty and at most ${Math.floor(limits.maxFileBytes/1024**2)} MB.`);
     totalBytes+=file.size;
@@ -24,13 +27,13 @@ export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
   if(!selected.some(item=>item.role==='image'))throw new Error('Select supported photos or a folder containing photos.');
   selected.sort((a,b)=>compare(a.sourcePath,b.sourcePath));
   const paths=new Set(),counts=new Map();
-  for(const item of selected){if(paths.has(item.sourcePath))throw new Error('The same photo path was selected more than once.');paths.add(item.sourcePath);if(item.role!=='image')continue;const base=item.sourcePath.split('/').at(-1).toLowerCase();counts.set(base,(counts.get(base)||0)+1);}
+  for(const item of selected){if(paths.has(item.sourcePath))throw new Error('The same photo path was selected more than once.');paths.add(item.sourcePath);const base=item.sourcePath.split('/').at(-1).toLowerCase();counts.set(base,(counts.get(base)||0)+1);}
   // NodeODM accepts flat filenames. Reserve every original basename before assigning
   // collision names, so generated names cannot shadow another original photo.
   const names=new Set(counts.keys());
   selected.forEach((item,index)=>{
     let relativePath=item.sourcePath;const slash=relativePath.lastIndexOf('/'),base=relativePath.slice(slash+1);
-    if(item.role==='image'&&counts.get(base.toLowerCase())>1){const dot=base.lastIndexOf('.'),stem=base.slice(0,dot),ext=base.slice(dot);let suffix=0,name;do{name=`${stem}--photo-${index+1}${suffix?`-${suffix}`:''}${ext}`;suffix++;}while(names.has(name.toLowerCase()));names.add(name.toLowerCase());relativePath=relativePath.slice(0,slash+1)+name;}
+    if(counts.get(base.toLowerCase())>1){const dot=base.lastIndexOf('.'),stem=base.slice(0,dot),ext=base.slice(dot);let suffix=0,name;do{name=`${stem}--photo-${index+1}${suffix?`-${suffix}`:''}${ext}`;suffix++;}while(names.has(name.toLowerCase()));names.add(name.toLowerCase());relativePath=relativePath.slice(0,slash+1)+name;}
     item.relativePath=relativePath;item.id=`photo-${index+1}`;
   });
   return {items:selected,totalBytes,ignored,renamed:selected.filter(item=>item.relativePath!==item.sourcePath).map(({sourcePath,relativePath})=>({sourcePath,relativePath}))};

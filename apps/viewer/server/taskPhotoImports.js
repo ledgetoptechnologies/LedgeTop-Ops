@@ -65,7 +65,7 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       } } finally { directory.closeSync(); }
     } else if (stat.isFile() && IMAGE.test(relative)) {
       if (files.has(relative)) return;
-      if (files.size >= maxFiles) fail('import_selection_too_large');
+      if (files.size + sources.size >= maxFiles) fail('import_selection_too_large');
       if (!Number.isSafeInteger(stat.size) || stat.size <= 0) fail('invalid_image_size');
       byteSize += stat.size;
       if (!Number.isSafeInteger(byteSize)) fail('import_selection_too_large');

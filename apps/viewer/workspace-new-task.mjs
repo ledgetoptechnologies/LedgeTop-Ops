@@ -156,7 +156,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       let dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(dataset?.status!=='finalized'){if(!sourceOperation)throw new Error('Source is still preparing. Check Background work, then use this saved source when ready.');await checkOperation(sourceOperation);}
       if(signal.aborted)return;
       if(signal.aborted)return;
-      const fingerprint=JSON.stringify([datasetId,name,providerId,presetId,options]);if(submissionFingerprint&&submissionFingerprint!==fingerprint)submissionId=crypto.randomUUID();submissionFingerprint=fingerprint;
+      const fingerprint=JSON.stringify([datasetId,name,providerId,presetId,options,Boolean(form.elements.gcp?.checked)]);if(submissionFingerprint&&submissionFingerprint!==fingerprint)submissionId=crypto.randomUUID();submissionFingerprint=fingerprint;
       // GCP marks belong to a task, so a survey CSV (or the GCP box) saves a draft task and hands over to its GCP page;
       // processing starts there once points are tagged or skipped. Copies and uploads finish after this point, so their
       // CSVs are known from the selection; a saved source is read exactly: its GCP sets, then every discovery page.
