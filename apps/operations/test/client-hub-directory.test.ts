@@ -740,6 +740,22 @@ describe("source-qualified Client Hub directory", () => {
     expect((await listClientHubRoots(env, staff, { q: "private@example" })).clients).toEqual([]);
   });
 
+  it("finds an organization by a member contact's full name under the Individual Clients tab and names the contact", async () => {
+    await roots([{ id: "org-a", kind: "organization", name: "Synthetic Builders" }, { id: "solo", name: "Solo Person" }]);
+    await db.exec("INSERT INTO pa_clients(id,name,active,organization_id) VALUES('member-a','Avery Quintero-Lund',1,'org-a');");
+    await db.prepare(`INSERT INTO client_hub_search_values
+      (source_id,kind,root_public_id,record_type,record_id,field,normalized_value)
+      VALUES('project-alpha:primary','organization','org-a','pa_client','member-a','contact','avery quintero-lund')`).run();
+    for (const kind of [undefined, "standalone_client", "organization"] as const) {
+      const { clients } = await listClientHubRoots(env, staff, { q: "Avery Quintero-Lund", kind });
+      expect(clients.map(client => [client.public_id, client.matched_contact]), kind).toEqual([["org-a", "Avery Quintero-Lund"]]);
+    }
+    // Without a search the tab keeps its plain meaning.
+    expect((await listClientHubRoots(env, staff, { kind: "standalone_client" })).clients.map(client => client.public_id)).toEqual(["solo"]);
+    // An organization name match alone is not a person and stays off the Individual Clients tab.
+    expect((await listClientHubRoots(env, staff, { q: "Synthetic Builders", kind: "standalone_client" })).clients).toEqual([]);
+  });
+
   it("does not expose a stale standalone root after client reassignment or deactivation", async () => {
     await roots([{ id: "old-client", name: "Sensitive name" }]);
     expect((await listClientHubRoots(env, staff, { q: "Sensitive" })).clients).toHaveLength(1);

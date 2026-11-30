@@ -29,6 +29,8 @@ export interface ClientSummary {
   business_party_member_count?: number;
   meaningful_activity_at?: string | null;
   portal_access_state?: "active" | "revoked";
+  /** The business contact a search matched, when the match was a person. */
+  matched_contact?: string | null;
 }
 export interface ClientHubCapabilities {
   directory: boolean;
@@ -370,6 +372,8 @@ export function ClientDirectory({ nativeDirectoryProfileWrites = false }: { nati
         {client.business_party_id ? <small>Linked customer · {number(client.business_party_member_count || 0)} business records</small>
           : client.source_name && <small>{sourceDisplayName(client.source_name, client.source_id)}</small>}
         {!client.business_party_id && client.root_namespace === "portal" && <small>Portal workspace · business link pending</small>}
+        {client.matched_contact && client.matched_contact !== client.display_name
+          && <small className="client-directory-match">Contact: {client.matched_contact}</small>}
         <ClientBusinessUpdate value={client.meaningful_activity_at} asOf={activityAsOf} />
         {!client.business_party_id && <dl className="client-directory-card-counts">
           <div><dt>Shared projects</dt><dd>{number(client.project_count)}</dd></div>
