@@ -221,6 +221,10 @@ test('a later run refuses supersession once it may have written anything', () =>
     'an unsent Worker write intent': (v, later) => { later.intents[0].phase = 'asset-session'; later.intents[0].method = 'POST'; },
     'an unsent version upload intent': (v, later) => { later.intents[0].phase = 'worker-version-upload'; later.intents[0].method = 'POST'; },
     'a receipt that attempted writes': (v, later) => { later.receipts[1].writesAttempted = true; },
+    'two unacknowledged verifier intents': (v, later) => { later.intents.push({ ...later.intents[0], phase: 'temporary-verifier-enable',
+      method: 'POST', requestId: uuid(91), sequence: 2 }); },
+    'a lone verifier enable': (v, later) => { later.intents[0].phase = 'temporary-verifier-enable'; later.intents[0].method = 'POST'; },
+    'a verifier create on another name': (v, later) => { later.intents[0].temporaryWorkerName = 'ledgetop-clients'; },
     'a response with no intent': (v, later) => { later.intents = []; later.responses.push({ requestId: uuid(90) }); },
   };
   for (const [why, mutate] of Object.entries(cases))
