@@ -11,7 +11,10 @@ vi.mock('../src/worker/acl',()=>({sqlScope:mocks.scope}));
 vi.mock('../../client/src/worker/project-alpha-portal-authority',()=>({readPortalProjectionSourceProof:mocks.proof,
  portalProjectionSourceGuard:mocks.guard}));
 import {createDirectViewerClientGrant,decodeDirectViewerClientCursor,encodeDirectViewerClientCursor,readDirectViewerClientGrants,
- listDirectViewerClientGrantWorkspace} from '../src/worker/viewer-direct-client-grants';
+ listDirectViewerClientGrantWorkspace,viewerWorkspaceClientList} from '../src/worker/viewer-direct-client-grants';
+// The Viewer's own response check, so a field Ops adds for its own screens cannot break the Viewer's Share dialog again.
+// @ts-expect-error The Viewer server is untyped CommonJS.
+import viewerContract from '../../viewer/server/directClientGrantContract.js';
 
 // Synthetic data only.
 const principal:StaffPrincipal={id:'staff-one',email:'staff@example.test',displayName:'Staff',accessSubject:'staff-subject',projectAlphaUserId:null};
@@ -132,6 +135,15 @@ describe('direct Viewer client picker search',()=>{
   expect(ready).toEqual({'ws-principal':true,'ws-nobody':true,'ws-revoked':false});
   await database.prepare(`DELETE FROM portal_v2_workspace_memberships WHERE id='member-only'`).run();
   expect((await list(env,{q:'sign b'})).clients[0]?.signInReady).toBe(false);
+ });
+ it('sends the Viewer only client fields its Share dialog accepts',async()=>{
+  const {env}=await fixture([{id:'ws-principal',name:'Sign A',emails:[['a@one.example','active']]},{id:'ws-nobody',name:'Sign B'}]);
+  const raw=await list(env,{q:'sign'});
+  expect(raw.clients.map(client=>client.signInReady)).toEqual([true,false]);
+  expect(viewerContract.validDirectSnapshot({...raw,grants:[]},'list')).toBe(false);
+  const sent=viewerWorkspaceClientList(raw);
+  expect(sent.clients.map(client=>client.workspaceId)).toEqual(['ws-principal','ws-nobody']);
+  expect(viewerContract.validDirectSnapshot({...sent,grants:[]},'list')).toBe(true);
  });
  it('orders by name then a stable id and pages across ties with no duplicates or gaps',async()=>{
   const clients:Client[]=[

@@ -12,7 +12,7 @@ import { sendAdminAlert } from "./alerts";
 import { sendNotificationMail } from "./mailer";
 import type { Env, StaffPrincipal } from "./types";
 import { introspectClientViewerSourceAuthorization } from "./viewer-session-issuer";
-import {createDirectViewerClientGrant,listDirectViewerClientGrantWorkspace,revokeDirectViewerClientGrant,
+import {createDirectViewerClientGrant,listDirectViewerClientGrantWorkspace,revokeDirectViewerClientGrant,viewerWorkspaceClientList,
  directViewerClientGrantListQuerySchema,DirectViewerGrantError} from './viewer-direct-client-grants';
 import {directViewerShareNotifies} from './viewer-direct-client-share-notifications';
 import {listDirectViewerClientGroups} from './viewer-direct-client-groups';
@@ -462,7 +462,7 @@ export function registerViewerProcessingRoutes(app: ViewerApp): void {
     if (parsed.data.connection === "direct") {
       try {
         if(parsed.data.action==='list'){
-          const list=await listDirectViewerClientGrantWorkspace(c.env,principal,parsed.data.listQuery);
+          const list=viewerWorkspaceClientList(await listDirectViewerClientGrantWorkspace(c.env,principal,parsed.data.listQuery));
           // Only a Viewer that asks is told about the email: an older Viewer accepts no other capability.
           return c.json(parsed.data.capabilities&&list.capabilities&&directViewerShareNotifies(c.env)
             ?{...list,capabilities:{...list.capabilities,notifyClient:true}}:list);
