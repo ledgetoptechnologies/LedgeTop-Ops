@@ -329,7 +329,9 @@ test('changed, oversized, missing, nonregular and symlink inputs fail safely', a
     assert.doesNotMatch((await response.json()).error, /ENOENT|EISDIR|ELOOP|\/home|ltds|outside\.csv/);
   }
   assert.equal(sources.find((s) => s.fileId === 'digest').errorCode, 'gcp_source_changed');
-  assert.equal(sources.find((s) => s.fileId === 'oversized').errorCode, 'gcp_input_too_large');
+  // A file that grew past its recorded size changed after upload; only a manifest-known oversize is "too large".
+  assert.equal(sources.find((s) => s.fileId === 'oversized').errorCode, 'gcp_source_changed');
+  assert.equal(sources.find((s) => s.fileId === 'declared').errorCode, 'gcp_input_too_large');
   assert.equal(sources.find((s) => s.fileId === 'symlink').errorCode, 'gcp_source_unavailable');
 });
 
