@@ -922,3 +922,21 @@ test("a staged v5 allowance lets the superseding upload start from exactly that 
   const input = stagedInput(); input.state.deployment.id = "00000000-0000-4000-8000-000000000999";
   await assert.rejects(moved.provider.createInactiveVersion(input), /refused_or_uncertain/u); assert.equal(calls, 0);
 });
+test("metadata GETs retry transient provider failures with bounded backoff; other refusals and writes do not", async () => {
+  const path = "/workers/scripts/ledgetop-ops/schedules";
+  for (const fault of [() => Response.json({ success: false }, { status: 500 }), () => { throw new TypeError("network"); }]) {
+    let calls = 0; const pauses = [];
+    const { provider } = setup(async () => (++calls < 3 ? fault() : ok({ schedules: [] })), { verifierPause: async ms => { pauses.push(ms); } });
+    assert.deepEqual(await provider.get(path), { schedules: [] });
+    assert.equal(calls, 3); assert.deepEqual(pauses, [1000, 3000]);
+  }
+  let calls = 0; const pauses = [];
+  const always = setup(async () => { calls++; return Response.json({ success: false }, { status: 503 }); }, { verifierPause: async ms => { pauses.push(ms); } });
+  await assert.rejects(always.provider.get(path), /production_provider_refused_or_uncertain_no_retry/u);
+  assert.equal(calls, 4); assert.deepEqual(pauses, [1000, 3000, 9000]);
+  for (const status of [400, 403, 404]) {
+    let n = 0;
+    const { provider } = setup(async () => { n++; return Response.json({ success: false }, { status }); }, { verifierPause: async () => assert.fail("no retry") });
+    await assert.rejects(provider.get(path)); assert.equal(n, 1, String(status));
+  }
+});
