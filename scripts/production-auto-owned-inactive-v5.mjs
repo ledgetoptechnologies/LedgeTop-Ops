@@ -93,14 +93,19 @@ function selectHeldOperation(document, workerName, latestVersionId) {
   need(named.length === 1);
   const op = named[0];
   // The held run must be this Worker's newest journal operation that recorded any write intent. Later operations
-  // are allowed only if they never attempted a write (no intents; every receipt writesAttempted !== true), e.g. a
-  // later run that held before preparing; anything that may have written after it refuses.
+  // are allowed only if they never attempted a write: no responses, every receipt writesAttempted !== true, and at
+  // most one temporary-verifier create with unknown outcome (a verifier is a separate helper Worker that serves nothing
+  // of this one), e.g. a later run that held before preparing; anything that may have written after it refuses.
   need(iso(op.updatedAt) && operations.filter(row => row.updatedAt === op.updatedAt).length === 1);
   for (const row of operations) {
     // Every operation's timestamps must parse before comparing; an unparsable date would otherwise skip a row.
     need(iso(row.createdAt) && iso(row.updatedAt));
     if (row === op || !(Date.parse(row.updatedAt) > Date.parse(op.updatedAt) || Date.parse(row.createdAt) > Date.parse(op.createdAt))) continue;
-    need(list(row.intents, 512).length === 0 && list(row.responses, 512).length === 0
+    // The journal records no second intent before the first is acknowledged, so with no responses at most one
+    // intent exists, and it can only be the temporary verifier's create (its outcome is unknown).
+    need(list(row.intents, 512).length <= 1 && row.intents.every(intent => plain(intent).phase === 'temporary-verifier-create'
+        && intent.method === 'PUT' && /^ops-ui-verify-[a-f0-9]{24}$/u.test(intent.temporaryWorkerName ?? ''))
+      && list(row.responses, 512).length === 0
       && list(row.receipts, 64).every(receipt => plain(receipt).writesAttempted !== true));
   }
   need(op.workerName === workerName && op.releaseKind === 'retained-assets' && op.state === 'held'

@@ -830,7 +830,7 @@ test("a registered refusal while recording a mutation intent keeps its code; unk
 test("a provider refusal keeps only its method, fixed endpoint name, status and timeout for the hold line", async () => {
   const { productionAutoOriginalFailureDetails, trackProductionAutoStartupStageAsync } = await import("./production-auto-startup-diagnostics.mjs");
   // A failed GET: endpoint name and status number only.
-  const unavailable = setup(async () => Response.json({ success: false, errors: [{ code: 10013, message: token }] }, { status: 503 }));
+  const unavailable = setup(async () => Response.json({ success: false, errors: [{ code: 10013, message: token }] }, { status: 503 }), { verifierPause: async () => {} });
   let error = await unavailable.provider.readDeployment("ledgetop-clients").catch(caught => caught);
   assert.equal(error.message, "production_provider_refused_or_uncertain_no_retry");
   assert.equal(productionAutoOriginalFailureDetails(error).provider, "GET:deployments:503");
@@ -839,7 +839,7 @@ test("a provider refusal keeps only its method, fixed endpoint name, status and 
   error = await refused.provider.stageVersion({ workerName: "ledgetop-ops", parentVersionId: parent, candidateVersionId: candidate, message: "s" }).catch(caught => caught);
   assert.equal(productionAutoOriginalFailureDetails(error).provider, "POST:deployments:403");
   // A transport failure: no status, the exact built-in class, never its text.
-  const transport = setup(async () => { throw new TypeError(`fetch failed ${token}`); });
+  const transport = setup(async () => { throw new TypeError(`fetch failed ${token}`); }, { verifierPause: async () => {} });
   error = await transport.provider.readDeployment("ledgetop-ops").catch(caught => caught);
   assert.deepEqual({ ...productionAutoOriginalFailureDetails(error) }, { errorType: "TypeError", provider: "GET:deployments:none" });
   // A refusal raised while recording the intent (the post-intent fence) keeps the fence's step and read marks.
@@ -921,4 +921,26 @@ test("a staged v5 allowance lets the superseding upload start from exactly that 
   moved.provider.bindOwnedInactiveV5Allowance(mint(true));
   const input = stagedInput(); input.state.deployment.id = "00000000-0000-4000-8000-000000000999";
   await assert.rejects(moved.provider.createInactiveVersion(input), /refused_or_uncertain/u); assert.equal(calls, 0);
+});
+test("metadata GETs retry transient provider failures with bounded backoff; other refusals and writes do not", async () => {
+  const path = "/workers/scripts/ledgetop-ops/schedules";
+  // The pre-write fence capture reads deployments through the same get().
+  { let calls = 0; const { provider } = setup(async () => (++calls < 2 ? Response.json({ success: false }, { status: 500 }) : ok({ deployments: [] })),
+      { verifierPause: async () => {} });
+    assert.deepEqual(await provider.readDeployment("ledgetop-clients"), { deployments: [] }); assert.equal(calls, 2); }
+  for (const fault of [() => Response.json({ success: false }, { status: 500 }), () => { throw new TypeError("network"); }]) {
+    let calls = 0; const pauses = [];
+    const { provider } = setup(async () => (++calls < 3 ? fault() : ok({ schedules: [] })), { verifierPause: async ms => { pauses.push(ms); } });
+    assert.deepEqual(await provider.get(path), { schedules: [] });
+    assert.equal(calls, 3); assert.deepEqual(pauses, [1000, 3000]);
+  }
+  let calls = 0; const pauses = [];
+  const always = setup(async () => { calls++; return Response.json({ success: false }, { status: 503 }); }, { verifierPause: async ms => { pauses.push(ms); } });
+  await assert.rejects(always.provider.get(path), /production_provider_refused_or_uncertain_no_retry/u);
+  assert.equal(calls, 4); assert.deepEqual(pauses, [1000, 3000, 9000]);
+  for (const status of [400, 403, 404]) {
+    let n = 0;
+    const { provider } = setup(async () => { n++; return Response.json({ success: false }, { status }); }, { verifierPause: async () => assert.fail("no retry") });
+    await assert.rejects(provider.get(path)); assert.equal(n, 1, String(status));
+  }
 });
