@@ -643,6 +643,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       attempt=processing.retryAttempt(req.params.id,req.actorId);
     }catch(e){
       if(['gcp_dataset_mismatch','gcp_unsupported_frame','gcp_incompatible_frames'].includes(e?.code))return error(res,409,e.code);
+      if(e?.code==='gcp_decision_changed')return error(res,409,e.code,e.message);
       return next(e);
     }
     return attempt?res.status(202).json({attempt}):error(res,409,'attempt_not_retryable');

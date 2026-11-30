@@ -196,6 +196,19 @@ test('HTTP retry refuses a previous dataset that no longer matches the enabled G
   assert.equal(retry.status,409);assert.equal((await retry.json()).code,'gcp_dataset_mismatch');assert.deepEqual(counts(),before);
 });
 
+test('HTTP retry of a skipped run is refused with 409 once marks were added',async t=>{
+  const {base,dataset,database,processing,point,send}=await realInclude(t);
+  const task=processing.createTask({projectId:dataset.projectId,datasetId:dataset.id,displayName:'Skipped'});
+  const provider=processing.upsertProvider({type:'nodeodm',displayName:'Synthetic',endpoint:'http://127.0.0.1:3000',enabled:true});
+  const previous=processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'});
+  assert.equal(processing.cancelAttempt(previous.id).status,'cancelled');
+  const marked=await send(`${base}/api/v1/tasks/${task.id}/gcp-correspondences`,'POST','skip-mark-key',{pointId:point.id,imageFileId:'image-one',pixelX:0,pixelY:0});
+  assert.equal(marked.status,201);
+  const attempts=()=>database.prepare('SELECT COUNT(*) n FROM processing_attempts').get().n,before=attempts();
+  const retry=await send(`${base}/api/v1/attempts/${previous.id}/retry`,'POST','skip-retry-key',{});
+  assert.equal(retry.status,409);assert.equal((await retry.json()).code,'gcp_decision_changed');assert.equal(attempts(),before);
+});
+
 test('unexpected repository details are not reflected in GCP responses',async(t)=>{
   const {base,dataset}=await fixture(t),source='point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n';
   const response=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers:{authorization:'Bearer admin','content-type':'application/json','idempotency-key':'bad-source'},
