@@ -9,14 +9,14 @@ export const REPROCESSABLE_STATUSES=new Set(['failed','cancelled','published']);
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const compatiblePreset=(preset,provider)=>Boolean(provider&&preset.enabled&&(!preset.providerType||preset.providerType===provider.type)&&(!preset.capabilityFingerprint||preset.capabilityFingerprint===provider.capabilityFingerprint));
 
-export function mountTaskReprocess({container,task,attempt={},providers=[],presets=[],api,onComplete=()=>{},onCancel=()=>{}}){
+export function mountTaskReprocess({container,task,attempt={},submitLabel='Reprocess',providers=[],presets=[],api,onComplete=()=>{},onCancel=()=>{}}){
   const controller=new AbortController(),{signal}=controller;let busy=false,currentProviders=providers,currentPresets=presets,firstSync=true;
   container.insertAdjacentHTML('beforeend',`<form class="manage-form new-task-form reprocess-form">
     <label>Processing node<select name="providerId" required></select></label>
     <label>Processing preset (optional)<select name="presetId"><option value="">Node defaults</option></select></label>
     <div data-task-options></div>
     <p data-status role="status" aria-live="polite"></p>
-    <div class="row-actions"><button type="button" data-cancel>Cancel</button><button class="primary-button" type="submit">Reprocess</button></div>
+    <div class="row-actions"><button type="button" data-cancel>Cancel</button><button class="primary-button" type="submit">${escape(submitLabel)}</button></div>
   </form>`);
   const form=container.querySelector('.reprocess-form'),node=form.elements.providerId,preset=form.elements.presetId,status=form.querySelector('[data-status]');
   const taskOptions=mountTaskOptions({container:form.querySelector('[data-task-options]'),title:'Processing options',helpText:''});

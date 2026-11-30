@@ -17,6 +17,19 @@ Ground control is part of the default-off processing platform. It is available o
   attempt reuses its checksum-bound snapshot; retry creates a new Attempt and
   freezes a new snapshot from the correspondences current at retry time.
 
+## GCPs in New task
+
+Local files and folders and server-storage copies carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
+
+When the selection carries a CSV, the saved source has a GCP source (`GET /api/v1/datasets/:id/gcp-sources`), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task (`POST /api/v1/tasks`), and opens that task's GCP page. Duplicates skip this step.
+
+On a draft task's GCP page:
+
+- **Start processing** is allowed when the selected set has an included control and every included point has at least one mark.
+- **Skip GCPs** is allowed only while the task has no marks.
+
+Both open the run form pre-filled with the New task node, preset and options, and create the first attempt (`POST /api/v1/tasks/:id/attempts`), which writes `gcp_list.txt` as described below.
+
 ## Control points and checkpoints
 
 Every point has a role: `control` (default) or `checkpoint`. Emlid imports set `checkpoint` when the point's Code is CP, CHK, check or checkpoint; generic CSV takes an optional `role` column and GeoJSON an optional `properties.role`. Staff can change a role in the task's GCP panel (`PATCH /api/v1/gcp-points/:id` with `role`).

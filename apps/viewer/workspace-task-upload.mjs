@@ -1,7 +1,9 @@
 // Staff-only upload orchestration. Authorization and dataset admission remain server-owned.
 export const TASK_PHOTO_ACCEPT = '.jpg,.jpeg,.png,.tif,.tiff';
 export const TASK_PHOTO_LIMITS = Object.freeze({maxFiles:20000,maxFileBytes:64*1024**2,maxTotalBytes:128*1024**3,maxManifestBytes:2*1024**2});
-const photo = /\.(?:jpe?g|png|tiff?)$/i;
+const photo = /\.(?:jpe?g|png|tiff?)$/i, csv = /\.csv$/i;
+// A CSV may be a survey export: it rides along for GCP discovery. The server never sends gcp_source files to the node.
+export const GCP_SOURCE_MAX_BYTES = 2*1024*1024;
 const check = signal => { if(signal?.aborted)throw signal.reason||new DOMException('Upload cancelled','AbortError'); };
 const compare = (a,b) => a<b?-1:a>b?1:0;
 const digest = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(value=>value.toString(16).padStart(2,'0')).join('');
@@ -10,15 +12,19 @@ export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
   const selected=[],ignored=[];let totalBytes=0;
   for(const file of files||[]) {
     const sourcePath=String(file.webkitRelativePath||file.name||'');
-    if(!photo.test(sourcePath)){ignored.push(sourcePath);continue;}
+    const role=photo.test(sourcePath)?'image':csv.test(sourcePath)&&file.size<=GCP_SOURCE_MAX_BYTES?'gcp_source':null;
+    if(!role){ignored.push(sourcePath);continue;}
+    const unsafe=!sourcePath||sourcePath.startsWith('/')||/[\\\x00-\x1f:]/.test(sourcePath)||sourcePath.split('/').some(part=>!part||part==='.'||part==='..');
+    // A CSV is optional survey input: one that cannot travel is left behind rather than failing the photo selection.
+    if(role==='gcp_source'&&(unsafe||!(file.size>0))){ignored.push(sourcePath);continue;}
     if(!sourcePath||sourcePath.startsWith('/')||/[\\\x00-\x1f:]/.test(sourcePath)||sourcePath.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('A selected photo has an unsafe relative path.');
     if(!Number.isSafeInteger(file.size)||file.size<=0||file.size>limits.maxFileBytes)throw new Error(`Each photo must be nonempty and at most ${Math.floor(limits.maxFileBytes/1024**2)} MB.`);
     totalBytes+=file.size;
     if(!Number.isSafeInteger(totalBytes)||totalBytes>limits.maxTotalBytes)throw new Error('Selected photos exceed the browser transfer size limit.');
-    selected.push({file,sourcePath});
+    selected.push({file,sourcePath,role});
     if(selected.length>limits.maxFiles)throw new Error(`Select at most ${limits.maxFiles} photos.`);
   }
-  if(!selected.length)throw new Error('Select supported photos or a folder containing photos.');
+  if(!selected.some(item=>item.role==='image'))throw new Error('Select supported photos or a folder containing photos.');
   selected.sort((a,b)=>compare(a.sourcePath,b.sourcePath));
   const paths=new Set(),counts=new Map();
   for(const item of selected){if(paths.has(item.sourcePath))throw new Error('The same photo path was selected more than once.');paths.add(item.sourcePath);const base=item.sourcePath.split('/').at(-1).toLowerCase();counts.set(base,(counts.get(base)||0)+1);}
@@ -35,7 +41,7 @@ export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
 
 export async function prepareTaskPhotos(files,{signal,onProgress=()=>{},limits=TASK_PHOTO_LIMITS}={}) {
   check(signal);const selection=inspectTaskPhotos(files,{limits}),items=[];
-  const specFor=(item,sha256)=>({id:item.id,relativePath:item.relativePath,byteSize:item.file.size,sha256,contentType:item.file.type||'application/octet-stream',processingRole:'image'});
+  const specFor=(item,sha256)=>({id:item.id,relativePath:item.relativePath,byteSize:item.file.size,sha256,contentType:item.file.type||'application/octet-stream',processingRole:item.role});
   // Reject an oversized manifest using metadata before reading any photo pixels.
   // SHA-256 has a fixed encoded length. The server requires these digests up front
   // to identify resumable uploads and verify assembled originals, not for EXIF or

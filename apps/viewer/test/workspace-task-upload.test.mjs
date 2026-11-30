@@ -70,3 +70,21 @@ test('failed chunk or cancelled upload never finalizes and can be resumed by res
   const controller=new AbortController(),f=await transport({signal:controller.signal,onChunk:()=>controller.abort()});await assert.rejects(f.run(),{name:'AbortError'});assert.equal(f.chunks.length,1);assert.equal(f.calls.length,1);
   await assert.rejects(prepareTaskPhotos([file('a.jpg')],{signal:controller.signal}),{name:'AbortError'});
 });
+
+test('nested CSVs travel with the photos as GCP sources; oversized CSVs and other sidecars stay behind',async()=>{
+  const files=[file('flight/a.jpg'),file('flight/survey/nested/points.csv','Name,Easting\n'),file('flight/huge.csv','x'.repeat(2*1024*1024+1)),file('flight/notes.txt')];
+  const info=inspectTaskPhotos(files);
+  assert.deepEqual(info.items.map(item=>[item.relativePath,item.role]),[['flight/a.jpg','image'],['flight/survey/nested/points.csv','gcp_source']]);
+  assert.deepEqual(info.ignored,['flight/huge.csv','flight/notes.txt']);
+  const prepared=await prepareTaskPhotos(files);
+  assert.deepEqual(prepared.manifest.map(item=>[item.relativePath,item.processingRole]),[['flight/a.jpg','image'],['flight/survey/nested/points.csv','gcp_source']]);
+  assert.throws(()=>inspectTaskPhotos([file('only/points.csv')]),/supported/,'a CSV alone is not a photo selection');
+});
+
+test('same-named CSVs in different folders get distinct upload names; empty or unsafe CSVs are left behind, not fatal',()=>{
+  const info=inspectTaskPhotos([file('day1/a.jpg'),file('day1/points.csv','x'),file('day2/points.csv','y'),file('day2/empty.csv',''),file('day2/bad:name.csv','z')]);
+  const names=info.items.map(item=>item.relativePath.split('/').at(-1).toLowerCase());
+  assert.equal(new Set(names).size,names.length,'the upload route rejects duplicate basenames');
+  assert.deepEqual(info.items.filter(item=>item.role==='gcp_source').map(item=>item.sourcePath),['day1/points.csv','day2/points.csv']);
+  assert.deepEqual(info.ignored.sort(),['day2/bad:name.csv','day2/empty.csv']);
+});
