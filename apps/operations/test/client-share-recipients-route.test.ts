@@ -32,6 +32,16 @@ describe("combined client share recipient route", () => {
     expect(mocks.search).toHaveBeenCalledWith(env, principal, "folder-harbor", "Jobs/Clients/Harbor/", "Harbor", undefined, false);
   });
 
+  it("searches a single file by itemRef, after authorizing it, and takes exactly one reference", async () => {
+    mocks.authorizeItem.mockResolvedValue("Jobs/Clients/Harbor/report.pdf");
+    expect((await get("itemRef=file-harbor&q=Harbor")).status).toBe(200);
+    expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "file-harbor");
+    expect(mocks.search).toHaveBeenCalledWith(env, principal, "file-harbor", "Jobs/Clients/Harbor/report.pdf", "Harbor", undefined, true);
+    mocks.search.mockClear();
+    expect((await get("folderRef=folder-harbor&itemRef=file-harbor&q=Harbor")).status).toBe(400);
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
   it("refuses an invalid folder reference and an unauthorized folder without searching", async () => {
     expect((await get("folderRef=..%2Fsecret&q=Harbor")).status).toBe(400);
     const { HTTPException } = await import("hono/http-exception");

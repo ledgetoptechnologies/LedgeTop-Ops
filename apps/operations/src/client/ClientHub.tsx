@@ -674,7 +674,7 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
         </ClientCollection>
         <ClientCollection {...collectionProps} collection="authenticatedDeliveryGrants" label="Client portal deliveries" title="Client portal deliveries" level={3} initial={data.authenticatedDeliveryGrants} page={data.pages?.authenticatedDeliveryGrants}
           emptyTitle="No client portal deliveries">
-          {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("authenticatedDeliveryGrants", grant)}><div><strong>{grant.r2_prefix}{grant.object_path ?? ""}</strong><small>{grant.object_path ? "File" : "Folder"} · {grant.audience_type} audience · {date(grant.expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.expires_at} /></div>)}</div>}
+          {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("authenticatedDeliveryGrants", grant)}><div><strong>{grant.object_path ? `${grant.r2_prefix.replace(/\/?$/, "/")}${grant.object_path}` : grant.r2_prefix}</strong><small>{grant.object_path ? "File" : "Folder"} · {grant.audience_type} audience · {date(grant.expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.expires_at} /></div>)}</div>}
         </ClientCollection>
       </Card></div>}
       {data.nativeDirectoryProfile?.kind === "client" && <OpsServiceManagement customerRecordId={data.nativeDirectoryProfile.recordId} />}

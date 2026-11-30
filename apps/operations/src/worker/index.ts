@@ -1576,7 +1576,7 @@ app.get("/api/delivery/authenticated-grants", async (c) => {
 /** Exactly one of folderRef (a folder) or itemRef (a file). */
 function shareTargetRef(c:Context<{Bindings:Env;Variables:Variables}>):{ref:string;file:boolean}{
   const folderRef=c.req.query("folderRef"),itemRef=c.req.query("itemRef"),ref=itemRef??folderRef??"";
-  if(!folderRef===!itemRef||!/^[A-Za-z0-9_-]{2,1400}$/.test(ref))throw new HTTPException(400,{message:"Folder reference is invalid"});
+  if(!folderRef===!itemRef||!/^[A-Za-z0-9_-]{2,1400}$/.test(ref))throw new HTTPException(400,{message:itemRef===undefined?"Folder reference is invalid":"Reference is invalid"});
   return {ref,file:itemRef!==undefined};
 }
 async function authenticatedGrantInput(c:Context<{Bindings:Env;Variables:Variables}>):Promise<AuthenticatedDeliveryGrantInput>{

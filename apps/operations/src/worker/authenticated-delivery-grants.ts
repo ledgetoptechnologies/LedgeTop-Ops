@@ -772,7 +772,11 @@ export async function listAuthenticatedDeliveryGrants(
   if (rows.results.length > 100)
     throw new HTTPException(409, { message: "This folder has too many grant records to manage safely" });
   const live = new Map(await Promise.all([...new Set(rows.results.flatMap(row => row.object_path === null ? [] : [row.object_path]))]
-    .map(async path => { const object = await env.DATA_BUCKET.head(context.prefix + path); return [path, !!object && !isMovedSourceMarker(object)] as const; })));
+    .map(async path => {
+      // An R2 error must not hide the list staff revoke from; such a file shows as available until the next load.
+      try { const object = await env.DATA_BUCKET.head(context.prefix + path); return [path, !!object && !isMovedSourceMarker(object)] as const; }
+      catch { return [path, true] as const; }
+    })));
   return { folderBindingId,objectPath,sourceId:'project-alpha:primary',projectName:context.ownerType==='project'?context.ownerName:null,
     accessTermsSupported:Boolean(owner),projectEndSupported:lifecycle!==null,grants: rows.results.map(row => ({
     id: row.id, grantId: row.logical_grant_id, version: row.grant_version,

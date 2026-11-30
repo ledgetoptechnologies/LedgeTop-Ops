@@ -5210,7 +5210,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, file = false, canRevok
   // A file is sent as itemRef; the server resolves its folder binding and path.
   type Input = {folderBindingId?: string; itemRef?: string; audienceType: AuthenticatedGrantAudienceType; audiencePublicId: string; reasonCode: string; expiresAt: string | null; accessTerms?: PrimaryGrantTerms};
   type Preview = Context & {operation: Omit<Input, "itemRef"> & {objectPath?: string}; contextVersion: string; workspaceId: string; workspaceLabel: string; audienceLabel: string; recipientCount: number; dynamicAudience: boolean; recipientPreview: {mode: "exact" | "dynamic"; currentAuthorizedCount: number | null; truncated: boolean}; accessTerms: PrimaryGrantTerms | null; effectiveAccessExpiresAt: string | null};
-  type Pending = {path: string; body: string; key: string; action: "create" | "restore" | "revoke"; context: Context; audience: AuthenticatedGrant["audience"]; terms: PrimaryGrantTerms | null; version: number; grantId?: string};
+  type Pending = {path: string; body: string; key: string; action: "create" | "restore" | "revoke"; context: Context; audience: AuthenticatedGrant["audience"]; terms: PrimaryGrantTerms | null; version: number; grantId?: string; /** The grant's own file; a folder's list also holds its files' grants. */ objectPath: string | null};
   const [folderBindingId, setFolderBindingId] = useState(""), [objectPath, setObjectPath] = useState<string | null>(null);
   const [context, setContext] = useState<Context | null>(null);
   const [grants, setGrants] = useState<AuthenticatedGrant[]>([]);
@@ -5362,7 +5362,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, file = false, canRevok
     try {
       const value = await api<{grant: AuthenticatedGrant & {folderBindingId: string}; replayed: boolean}>(operation.path, {method: "POST", headers: {"Idempotency-Key": operation.key}, body: operation.body, signal: controller.signal});
       if (controller.signal.aborted || !alive.current || generation !== epoch.current) return;
-      if (!validGrant(value.grant) || value.grant.folderBindingId !== folderBindingId || value.grant.objectPath !== objectPath || value.grant.audience.type !== operation.audience.type || value.grant.audience.publicId !== operation.audience.publicId || value.grant.version !== operation.version || value.grant.status !== (operation.action === "revoke" ? "revoked" : "active") || operation.grantId && value.grant.grantId !== operation.grantId || operation.action !== "revoke" && !sameTerms(value.grant.accessTerms, operation.terms) || typeof value.replayed !== "boolean") throw invalidResponse();
+      if (!validGrant(value.grant) || value.grant.folderBindingId !== folderBindingId || value.grant.objectPath !== operation.objectPath || value.grant.audience.type !== operation.audience.type || value.grant.audience.publicId !== operation.audience.publicId || value.grant.version !== operation.version || value.grant.status !== (operation.action === "revoke" ? "revoked" : "active") || operation.grantId && value.grant.grantId !== operation.grantId || operation.action !== "revoke" && !sameTerms(value.grant.accessTerms, operation.terms) || typeof value.replayed !== "boolean") throw invalidResponse();
       pending.current = null; setPreview(null); setRestoreTarget(null); restoring.current = null; setTargetType("principal"); setSelected(null); setQuery(""); resetTerms(); onSelectionReset?.();
       setMessage(operation.action === "create" ? "Authenticated portal access granted. It does not create a public link." : operation.action === "revoke" ? "Authenticated portal access revoked." : "Authenticated portal access restored as a new version with the reviewed terms.");
       await load();
@@ -5375,7 +5375,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, file = false, canRevok
     // The server takes a file only as itemRef, never a path from the browser.
     const {accessTerms, objectPath: _path, folderBindingId: _binding, ...rest} = operation, fields = {...rest, ...(file ? {itemRef: folder.id} : {folderBindingId: operation.folderBindingId})};
     const body = restoring ? {expectedVersion: restoreTarget.version, reasonCode: operation.reasonCode, expiresAt: operation.expiresAt, ...(accessTerms ? {accessTerms} : {}), expectedContextVersion: preview.contextVersion} : {...fields, ...(accessTerms ? {accessTerms} : {}), expectedContextVersion: preview.contextVersion};
-    void execute({path: restoring ? `/api/delivery/authenticated-grants/${encodeURIComponent(restoreTarget.grantId)}/restore` : "/api/delivery/authenticated-grants", body: JSON.stringify(body), key: crypto.randomUUID(), action: restoring ? "restore" : "create", context, audience: {type: selected.type, publicId: selected.publicId}, terms: preview.accessTerms, version: restoring ? restoreTarget.version + 1 : 1, ...(restoring ? {grantId: restoreTarget.grantId} : {})});
+    void execute({path: restoring ? `/api/delivery/authenticated-grants/${encodeURIComponent(restoreTarget.grantId)}/restore` : "/api/delivery/authenticated-grants", body: JSON.stringify(body), key: crypto.randomUUID(), action: restoring ? "restore" : "create", context, audience: {type: selected.type, publicId: selected.publicId}, terms: preview.accessTerms, version: restoring ? restoreTarget.version + 1 : 1, objectPath: restoring ? restoreTarget.objectPath : objectPath, ...(restoring ? {grantId: restoreTarget.grantId} : {})});
   };
   const mutate = (grant: AuthenticatedGrant, action: "revoke" | "restore") => {
     if (busy || uncertain || loading || !context || action === "revoke" && !canRevoke) return;
@@ -5387,7 +5387,7 @@ function PrimaryAuthenticatedDeliveryGrantPanel({ folder, file = false, canRevok
       choices: [{value: "revoke", label: "Revoke access", tone: "danger"}]}).then(choice => {
       confirmingRevoke.current = false;
       if (choice !== "revoke" || !alive.current || generation !== epoch.current || mutationBusy.current) return;
-      void execute({path: `/api/delivery/authenticated-grants/${encodeURIComponent(grant.grantId)}/revoke`, body: JSON.stringify({expectedVersion: grant.version, reasonCode: reason}), key: crypto.randomUUID(), action, context, audience: grant.audience, terms: grant.accessTerms, version: grant.version, grantId: grant.grantId});
+      void execute({path: `/api/delivery/authenticated-grants/${encodeURIComponent(grant.grantId)}/revoke`, body: JSON.stringify({expectedVersion: grant.version, reasonCode: reason}), key: crypto.randomUUID(), action, context, audience: grant.audience, terms: grant.accessTerms, version: grant.version, grantId: grant.grantId, objectPath: grant.objectPath});
     });
   };
   const termsLabel = (terms: PrimaryGrantTerms | null) => !terms ? "Existing access rules — unclassified" : terms.kind === "customer" ? "Customer — retained project history until revoked" : terms.mode === "project_end" ? "Collaborator — project completion + 7 days" : terms.mode === "specific_date" ? "Collaborator — specific expiry date" : "Collaborator — until revoked";
