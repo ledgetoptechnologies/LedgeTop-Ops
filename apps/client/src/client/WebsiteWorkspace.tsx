@@ -17,6 +17,10 @@ const indexLabel = { indexed: "Indexed", "not-indexed": "Not indexed", unknown: 
 const titleCase = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const fitOptions = { padding: 0.19, maxZoom: 1.08 };
 const canvasLabels = { "controls.fitView.ariaLabel": "fit view", "controls.zoomIn.ariaLabel": "zoom in" };
+const compactOverviewThreshold = 24;
+const overviewColumns = 7;
+const depthGroup = (page: WebsitePage) => page.kind === "external" ? 0
+  : Math.min(new URL(page.url).pathname.split("/").filter(Boolean).length, 2);
 
 type PageNode = Node<{ page: WebsitePage; active: boolean; select: (id: string) => void }, "websitePage">;
 
@@ -47,12 +51,22 @@ type Projection = ReturnType<typeof projectWebsiteGraph>;
 function SiteGraph({ graph, selectedId, select }: { graph: Projection; selectedId?: string; select: PageNode["data"]["select"] }) {
   const nodes = useMemo(() => {
     const rows = [0, 0, 0];
+    const compact = graph.pages.length > compactOverviewThreshold;
+    const groupOffsets = [0];
+    if (compact) {
+      const counts = [0, 0, 0];
+      for (const page of graph.pages) counts[depthGroup(page)]!++;
+      for (const count of counts.slice(0, -1)) {
+        groupOffsets.push(groupOffsets[groupOffsets.length - 1]! + (count ? Math.ceil(count / overviewColumns) * 110 + 24 : 0));
+      }
+    }
     return graph.pages.map((page): PageNode => {
-      const depth = new URL(page.url).pathname.split("/").filter(Boolean).length;
-      const column = page.kind === "external" ? 0 : Math.min(depth, 2);
-      const row = rows[column]!;
-      rows[column] = row + 1;
-      return { id: page.id, type: "websitePage", position: { x: column * 288, y: row * 125 + (column === 0 ? 48 : 0) },
+      const group = depthGroup(page);
+      const row = rows[group]!++;
+      const position = compact
+        ? { x: (row % overviewColumns) * 240, y: groupOffsets[group]! + Math.floor(row / overviewColumns) * 110 }
+        : { x: group * 288, y: row * 125 + (group === 0 ? 48 : 0) };
+      return { id: page.id, type: "websitePage", position,
         width: 186, height: 82, selected: page.id === selectedId, data: { page, active: page.id === selectedId, select } };
     });
   }, [graph.pages, selectedId, select]);
@@ -90,6 +104,7 @@ function PageInspector({ page, graph }: { page?: WebsitePage; graph: Projection 
       {page.kind === "external" && <p>External reference · captured relationship only</p>}
       <dl className="ww-evidence">
         <dt>HTTP response</dt><dd>{page.http ? <>HTTP {page.http.status} <CheckedAt value={page.http.checkedAt} /></> : "Not observed"}</dd>
+        {page.http?.redirectTarget && <><dt>HTTP redirect target</dt><dd>{page.http.redirectTarget}</dd></>}
         <dt>Search index</dt><dd>{page.index ? <>{indexLabel[page.index.state]} · {page.index.scope} <CheckedAt value={page.index.checkedAt} /></> : "Not observed"}</dd>
         <dt>Canonical target</dt><dd>{page.canonical ? <>{page.canonical.url} <CheckedAt value={page.canonical.checkedAt} /></> : "Not observed"}</dd>
         <dt>Incoming hyperlinks</dt><dd>{graph.links.incoming}</dd>
@@ -117,7 +132,8 @@ function PageInspector({ page, graph }: { page?: WebsitePage; graph: Projection 
 function SnapshotExplorer({ snapshot }: { snapshot: ParsedSnapshot }) {
   const [selectedId, setSelectedId] = useState<string>();
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<"graph" | "list">("graph");
+  const largeSnapshot = snapshot.pages.length > compactOverviewThreshold;
+  const [view, setView] = useState<"graph" | "list">(largeSnapshot ? "list" : "graph");
   const [focused, setFocused] = useState(false);
   const [showGlobal, setShowGlobal] = useState(false);
   const [kinds, setKinds] = useState<readonly WebsiteEdgeKind[]>(websiteEdgeKinds);
@@ -147,7 +163,10 @@ function SnapshotExplorer({ snapshot }: { snapshot: ParsedSnapshot }) {
         </label>)}
         <label><input type="checkbox" checked={showGlobal} onChange={e => setShowGlobal(e.target.checked)} /> Show global navigation links</label>
       </fieldset>
-      <p className="ww-count" role="status">{graph.pages.length} of {snapshot.pages.length} pages · {graph.edges.length} visible relationships. Path hierarchy is inferred; all other edges are captured.</p>
+      {largeSnapshot && <p className="ww-muted">Large snapshot: use the page list or search for readable details. Graph Fit shows the overview.</p>}
+      <p className="ww-count" role="status">{graph.pages.length} of {snapshot.pages.length} pages · {graph.edges.length} visible relationships. Path hierarchy is inferred; all other edges are captured.
+        {graph.focusPaused && <> <strong>Focus paused: search excludes the selected page.</strong></>}
+      </p>
       <div className="ww-layout">
         <div className="ww-results">
           {!graph.pages.length ? <EmptyState title="No matching pages" detail="Try another title or URL." /> : view === "graph" ?

@@ -15,7 +15,7 @@ const snapshot = {
         { title: "Review the estimate checklist", priority: "medium", state: "approved", ownerInput: "Checklist supplied in this fixture" }] },
     { id: "work", title: "Project gallery", url: `${root}/services/gallery`, http: { status: 200, checkedAt },
       canonical: { url: `${root}/services`, checkedAt } },
-    { id: "old", title: "Old gallery URL", url: `${root}/work`, http: { status: 301, checkedAt } },
+    { id: "old", title: "Old gallery URL", url: `${root}/work`, http: { status: 301, checkedAt, redirectTarget: `${root}/services/gallery` } },
     { id: "contact", title: "Contact", url: `${root}/contact`, http: { status: 200, checkedAt },
       recommendations: [{ title: "Clarify business hours", priority: "low", state: "completed", ownerInput: "None outstanding in this fixture" }],
       staffNotes: "synthetic staff field not rendered" },
@@ -45,6 +45,14 @@ const report = {
 
 const mode = (window as Window & { websiteMode?: string }).websiteMode;
 const data = mode === "empty" ? { ...snapshot, pages: [], edges: [] }
+  : mode === "large" ? {
+    ...snapshot, sourceRevision: "synthetic-same-depth-120",
+    pages: Array.from({ length: 120 }, (_, index) => {
+      const number = String(index + 1).padStart(3, "0");
+      return { id: `page-${number}`, title: `Catalog page ${number}`, url: `${root}/catalog-${number}`, http: { status: 200, checkedAt } };
+    }),
+    edges: [{ kind: "hyperlink", source: "page-120", target: "page-119", checkedAt }],
+  }
   : mode === "invalid" ? { ...snapshot, pages: [{ ...snapshot.pages[0], url: "javascript:alert(1)" }] } : snapshot;
 const publication = mode === "empty" ? null : mode === "invalid" ? { ...report, state: "withdrawn" } : report;
 createRoot(document.getElementById("root")!).render(<main style={{ maxWidth: 1400, margin: "0 auto", padding: "clamp(12px, 2.2vw, 32px)" }}>

@@ -8,7 +8,7 @@ const base = {
     { id: "home", title: "Home", url: "https://studio.example/", http: { status: 200, checkedAt }, index: { state: "indexed", checkedAt, scope: "Synthetic URL inspection" } },
     { id: "work", title: "Work", url: "https://studio.example/work", index: { state: "pending", checkedAt, scope: "Synthetic URL inspection" },
       canonical: { url: "https://studio.example/", checkedAt }, recommendations: [{ title: "Review target", priority: "high", state: "proposed", ownerInput: "Confirm preferred URL" }] },
-    { id: "alias", title: "Alias", url: "https://studio.example/work/old", http: { status: 301, checkedAt } },
+    { id: "alias", title: "Alias", url: "https://studio.example/work/old", http: { status: 301, checkedAt, redirectTarget: "https://studio.example/work" } },
     { id: "outside", title: "Directory", url: "https://directory.example/studio", kind: "external" },
   ],
   edges: [
@@ -56,6 +56,33 @@ describe("website snapshot", () => {
     [{ pages: [{ ...base.pages[1], recommendations: [{ title: "Review target", priority: "high", state: "approved" }] }], edges: [] }, /owner/i],
   ])("rejects malformed or unsubstantiated snapshots %#", (patch, error) => {
     expect(parseWebsiteSnapshot({ ...base, ...patch })).toMatchObject({ ok: false, error: expect.stringMatching(error) });
+  });
+
+  it.each([
+    ["missing target", { status: 301, checkedAt }, {}],
+    ["different endpoint", { status: 301, checkedAt, redirectTarget: "https://studio.example/" }, {}],
+    ["non-redirect status", { status: 200, checkedAt, redirectTarget: "https://studio.example/work" }, {}],
+    ["not modified response", { status: 304, checkedAt, redirectTarget: "https://studio.example/work" }, {}],
+    ["unsafe target", { status: 301, checkedAt, redirectTarget: "https://studio.example/work?token=redacted" }, {}],
+    ["stale edge date", base.pages[2]!.http, { checkedAt: "2026-11-29T19:00:00Z" }],
+    ["future observation", { status: 301, checkedAt: "2026-11-30T00:00:00Z", redirectTarget: "https://studio.example/work" }, {}],
+  ])("rejects redirect evidence with %s", (_name, http, edgePatch) => {
+    const pages = base.pages.map(page => page.id === "alias" ? { ...page, http } : page);
+    const edges = base.edges.map(edge => edge.kind === "redirect" ? { ...edge, ...edgePatch } : edge);
+    expect(parseWebsiteSnapshot({ ...base, pages, edges })).toMatchObject({ ok: false, error: expect.stringMatching(/redirect|HTTP/i) });
+  });
+
+  it("preserves separately evidenced redirect hops and refuses competing or collapsed edges", () => {
+    const pages = base.pages.map(page => page.id === "work"
+      ? { ...page, http: { status: 307, checkedAt, redirectTarget: "https://STUDIO.example:443" } } : page);
+    const edges = [...base.edges, { kind: "redirect", source: "work", target: "home", checkedAt }];
+    const parsed = parseWebsiteSnapshot({ ...base, pages, edges });
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.snapshot.pages.find(page => page.id === "work")?.http?.redirectTarget).toBe("https://studio.example/");
+    expect(parsed.snapshot.edges.filter(edge => edge.kind === "redirect")).toEqual(edges.filter(edge => edge.kind === "redirect"));
+    const collapsed = { kind: "redirect", source: "alias", target: "home", checkedAt };
+    expect(parseWebsiteSnapshot({ ...base, pages, edges: [...edges, collapsed] })).toMatchObject({ ok: false, error: expect.stringMatching(/redirect/i) });
+    expect(parseWebsiteSnapshot({ ...base, pages, edges: [...edges.filter(edge => edge.source !== "alias"), collapsed] })).toMatchObject({ ok: false, error: expect.stringMatching(/redirect/i) });
   });
 
   it("filters focused neighbors by enabled types without changing unique captured link counts", () => {

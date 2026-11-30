@@ -13,7 +13,7 @@ export type WebsitePage = {
   title: string;
   url: string;
   kind: "page" | "external";
-  http: { status: number; checkedAt: string } | null;
+  http: { status: number; checkedAt: string; redirectTarget?: string } | null;
   index: { state: "indexed" | "not-indexed" | "unknown"; checkedAt: string; scope: string } | null;
   canonical: { url: string; checkedAt: string } | null;
   recommendations: Recommendation[];
@@ -39,6 +39,7 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const text = (value: unknown, max: number): value is string => typeof value === "string" && value.length <= max && value.trim().length > 0;
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value);
 const missing = (value: unknown) => value === null || value === undefined;
+const redirectStatuses = new Set([300, 301, 302, 303, 307, 308]);
 
 function timestamp(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return false;
@@ -112,6 +113,11 @@ export function parseWebsiteSnapshot(value: unknown): ParseResult {
       if (!record(http) || typeof http.status !== "number" || !Number.isInteger(http.status) || http.status < 100 || http.status > 599
         || !dated(http.checkedAt)) return fail("Invalid dated HTTP observation.");
       page.http = { status: http.status, checkedAt: http.checkedAt };
+      if (http.redirectTarget !== undefined) {
+        const target = publicWebsiteUrl(http.redirectTarget);
+        if (!target || !redirectStatuses.has(http.status)) return fail("Invalid HTTP redirect target observation.");
+        page.http.redirectTarget = target.href;
+      }
     }
     if (!missing(item.index)) {
       const index = item.index;
@@ -140,7 +146,7 @@ export function parseWebsiteSnapshot(value: unknown): ParseResult {
 
   const edges = new Map<string, WebsiteEdge>();
   const externalEvidence = new Set<string>();
-  const redirectTargets = new Map<string, string>();
+
   for (const item of value.edges) {
     if (!record(item) || !id(item.source) || !id(item.target)) return fail("Invalid edge endpoints.");
     const source = pages.get(item.source), target = pages.get(item.target);
@@ -157,10 +163,10 @@ export function parseWebsiteSnapshot(value: unknown): ParseResult {
       edge = { ...relation, kind, placement };
     } else {
       if (kind === "canonical" && (source.canonical?.url !== target.url || source.canonical.checkedAt !== item.checkedAt)) return fail("Canonical edge has no matching dated observation.");
-      if (kind === "redirect") {
-        if (!source.http || ![300, 301, 302, 303, 307, 308].includes(source.http.status) || source.http.checkedAt !== item.checkedAt) return fail("Redirect edge has no matching dated HTTP observation.");
-        if (redirectTargets.has(source.id) && redirectTargets.get(source.id) !== target.id) return fail("Conflicting redirect targets.");
-        redirectTargets.set(source.id, target.id);
+      // Each edge is one captured hop, backed by the source's single dated HTTP response.
+      if (kind === "redirect" && (!source.http || !redirectStatuses.has(source.http.status)
+        || source.http.checkedAt !== item.checkedAt || source.http.redirectTarget !== target.url)) {
+        return fail("Redirect edge has no matching dated HTTP target observation.");
       }
       edge = { ...relation, kind };
     }
@@ -203,5 +209,6 @@ export function projectWebsiteGraph(snapshot: WebsiteSnapshot, options: {
     if (edge.source === selectedId) links.outgoing++;
     if (edge.target === selectedId) links.incoming++;
   }
-  return { pages, edges: edges.filter(edge => visible.has(edge.source) && visible.has(edge.target)), links };
+  const focusPaused = focused && !!query && selectedId !== undefined && !selected;
+  return { pages, edges: edges.filter(edge => visible.has(edge.source) && visible.has(edge.target)), links, focusPaused };
 }

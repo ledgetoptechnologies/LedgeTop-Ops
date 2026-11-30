@@ -182,3 +182,62 @@ test("keeps empty and rejected inputs out of the map and report", async ({ page 
   await expect(page.getByText("No client report preview available")).toBeVisible();
   await expect(page.getByText("Email capture details")).toHaveCount(0);
 });
+
+test("fits all 120 same-depth nodes and supports inspecting and focusing from search", async ({ page, viewport }) => {
+  await render(page, "large");
+  const list = page.getByRole("region", { name: "Page list" });
+  await expect(list.getByRole("button")).toHaveCount(120);
+  await expect(page.getByText(/Large snapshot: use the page list or search/)).toBeVisible();
+  await page.getByRole("button", { name: "Graph", exact: true }).click();
+  const map = page.getByRole("region", { name: "Site graph" });
+  const cards = map.getByRole("button", { name: /^Inspect Catalog page/ });
+  await expect(cards).toHaveCount(120);
+  await map.getByRole("button", { name: "fit view" }).click();
+  await expect.poll(() => map.evaluate(canvas => {
+    const bounds = canvas.getBoundingClientRect();
+    return [...canvas.querySelectorAll(".ww-node")].filter(node => {
+      const rect = node.getBoundingClientRect();
+      return rect.width >= 16 && rect.height >= 8 && rect.left >= bounds.left && rect.right <= bounds.right &&
+        rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    }).length;
+  }), { timeout: 2000 }).toBe(120);
+  await expectFits(page, viewport!.width);
+  await shot(page, "large-fit");
+
+  const search = page.getByRole("searchbox", { name: "Search pages" });
+  await search.fill("120");
+  await map.getByRole("button", { name: "Inspect Catalog page 120" }).click();
+  const inspector = page.getByRole("region", { name: "Page inspector" });
+  await expect(inspector).toContainText("https://studio.example/catalog-120");
+  await page.getByRole("checkbox", { name: "Focus on selected page" }).check();
+  await search.clear();
+  await expect(cards).toHaveCount(2);
+  await page.getByRole("button", { name: "Page list", exact: true }).click();
+  await expect(list.getByRole("button")).toHaveCount(2);
+  await list.getByRole("button", { name: "Inspect Catalog page 119" }).press("Enter");
+  await expect(inspector.getByRole("heading", { name: "Catalog page 119" })).toBeVisible();
+});
+
+test("explains that search excluding the selected page suspends neighbor focus", async ({ page }) => {
+  await render(page);
+  const map = page.getByRole("region", { name: "Site graph" });
+  const inspector = page.getByRole("region", { name: "Page inspector" });
+  await map.getByRole("button", { name: "Inspect Services" }).click();
+  const focus = page.getByRole("checkbox", { name: "Focus on selected page" });
+  const search = page.getByRole("searchbox", { name: "Search pages" });
+  await focus.check();
+  await expect(map.getByRole("button", { name: "Inspect Old gallery URL" })).toHaveCount(0);
+  await search.fill("Old gallery URL");
+  await expect(focus).toBeChecked();
+  await expect(inspector.getByRole("heading", { name: "Services" })).toBeVisible();
+  await expect(map.getByRole("button", { name: "Inspect Old gallery URL" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Focus paused: search excludes the selected page." })).toBeVisible({ timeout: 2000 });
+  await search.clear();
+  await expect(map.getByRole("button", { name: "Inspect Old gallery URL" })).toHaveCount(0);
+  await expect(page.getByText("Focus paused:", { exact: false })).toHaveCount(0);
+  await search.fill("Old gallery URL");
+  await map.getByRole("button", { name: "Inspect Old gallery URL" }).click();
+  await expect(inspector).toContainText("HTTP 301");
+  await expect(inspector.getByText("HTTP redirect target", { exact: true }).locator("xpath=following-sibling::dd[1]"))
+    .toHaveText("https://studio.example/services/gallery");
+});
