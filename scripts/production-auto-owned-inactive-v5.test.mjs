@@ -190,6 +190,43 @@ test('an unbound held run refuses anything its own artifact does not prove', () 
     assert.throws(() => verifyJournalOwnedInactiveCustody(unbound(mutate)), REFUSED, why);
 });
 
+// A later run that recorded only a temporary-verifier intent it never sent, then held before any Worker write.
+const laterVerifierOnly = (mutate = () => {}) => input(v => {
+  const later = heldOperation({ source: '8'.repeat(40), stageZero: false });
+  later.createdAt = '2026-11-28T00:00:00.000Z'; later.updatedAt = '2026-11-28T00:01:00.000Z';
+  later.receipts = [later.receipts[0], { failureCode: 'release_prepare_failed', phase: 'prepare', reconciliationCode: 'not_attempted',
+    recordedAt: '2026-11-28T00:01:00.000Z', status: 'held', writesAttempted: false }];
+  later.intents = later.intents.slice(0, 1); later.responses = [];
+  v.document.operations.push(later);
+  mutate(v, later);
+});
+
+test('a later run that only recorded an unsent temporary-verifier intent does not block supersession', () => {
+  assert.ok(isOwnedInactiveV5Custody(verifyJournalOwnedInactiveCustody(laterVerifierOnly())));
+  // Also when the held run's own artifact bind failed (the shape of the stuck release).
+  assert.ok(isOwnedInactiveV5Custody(verifyJournalOwnedInactiveCustody(unbound(v => {
+    const later = heldOperation({ source: '8'.repeat(40), stageZero: false });
+    later.createdAt = '2026-11-28T00:00:00.000Z'; later.updatedAt = '2026-11-28T00:01:00.000Z'; later.artifact = null;
+    later.receipts = [later.receipts[0], { failureCode: 'release_prepare_failed', phase: 'prepare', reconciliationCode: 'not_attempted',
+      recordedAt: '2026-11-28T00:01:00.000Z', status: 'held', writesAttempted: false }];
+    later.intents = later.intents.slice(0, 1); later.responses = [];
+    v.document.operations.push(later); }))));
+});
+
+test('a later run refuses supersession once it may have written anything', () => {
+  const cases = {
+    'a verifier intent that got a response': (v, later) => { const id = later.intents[0].requestId;
+      later.responses.push({ ciphertextBytes: 1000, ciphertextFile: `responses/${id}.sealed.json`, ciphertextSha256: 'f'.repeat(64),
+        errorCodes: [], providerAcknowledged: true, requestId: id, responseBytes: 100, responseSha256: '9'.repeat(64), status: 200 }); },
+    'an unsent Worker write intent': (v, later) => { later.intents[0].phase = 'asset-session'; later.intents[0].method = 'POST'; },
+    'an unsent version upload intent': (v, later) => { later.intents[0].phase = 'worker-version-upload'; later.intents[0].method = 'POST'; },
+    'a receipt that attempted writes': (v, later) => { later.receipts[1].writesAttempted = true; },
+    'a response with no intent': (v, later) => { later.intents = []; later.responses.push({ requestId: uuid(90) }); },
+  };
+  for (const [why, mutate] of Object.entries(cases))
+    assert.throws(() => verifyJournalOwnedInactiveCustody(laterVerifierOnly(mutate)), REFUSED, why);
+});
+
 function liveSnapshot(mutate = () => {}) {
   const resources = { bindings: [{ name: 'ASSETS', type: 'assets' }, { name: 'DB', type: 'd1', id: 'x' }],
     script: { etag: 'parent-etag', last_deployed_from: 'wrangler', handlers: ['fetch'] },
