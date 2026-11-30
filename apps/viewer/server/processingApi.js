@@ -637,7 +637,16 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       return next(e);
     }
   });
-  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res)=>{const a=processing.retryAttempt(req.params.id,req.actorId);return a?res.status(202).json({attempt:a}):error(res,409,'attempt_not_retryable');});
+  router.post('/api/v1/attempts/:id/retry',authorize('viewer.processing.write'),mutate,(req,res,next)=>{
+    let attempt;
+    try{
+      attempt=processing.retryAttempt(req.params.id,req.actorId);
+    }catch(e){
+      if(['gcp_dataset_mismatch','gcp_unsupported_frame','gcp_incompatible_frames'].includes(e?.code))return error(res,409,e.code);
+      return next(e);
+    }
+    return attempt?res.status(202).json({attempt}):error(res,409,'attempt_not_retryable');
+  });
   router.post('/api/v1/attempts/:id/review-sessions',authorize('viewer.processing.publish'),mutate,(req,res)=>{
     if(!onlyKeys(req.body,[]))return error(res,400,'invalid_request');
     const attempt=processing.getAttempt(req.params.id);
