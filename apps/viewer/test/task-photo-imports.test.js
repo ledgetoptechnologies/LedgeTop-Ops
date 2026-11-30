@@ -135,3 +135,23 @@ test('authenticated copy endpoint is durable/idempotent and worker finalizes a f
   assert.equal(fs.existsSync(path.join(context.config.datasetImportMount, 'raw/day/a.jpg')), true);
   assert.equal((await fetch(url, { ...request, headers: { 'content-type': 'application/json' } })).status, 401);
 });
+
+test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {
+  const { storage, photo } = fixture(t);
+  photo('raw/day1/a.jpg'); photo('raw/survey/nested/points.csv', 'Name,Easting\n'); photo('raw/huge.csv', 'x'.repeat(2 * 1024 * 1024 + 1));
+  const selected = selectPhotos(storage, ['raw']);
+  assert.deepEqual(selected.files.map(file => file.relativePath), ['raw/day1/a.jpg']);
+  assert.deepEqual(selected.sources.map(file => file.relativePath), ['raw/survey/nested/points.csv']);
+  assert.equal((await previewPhotos(storage, ['raw'])).photoCount, 1);
+  assert.throws(() => selectPhotos(storage, ['raw/survey']), /no_raw_images/);
+});
+
+test('copy writes CSV sources with the gcp_source role', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t); photo('raw/a.jpg'); photo('raw/gcp/points.csv', 'Name\n');
+  const dataset = { id: 'gcp-one', relativePath: 'gcp-one', status: 'finalizing', storageMode: 'managed' };
+  let saved;
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (saved = { ...dataset, status: 'finalized', files }) };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify(selectPhotos(storage, ['raw'])) }, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.deepEqual(saved.files.map(file => [file.relativePath, file.processingRole]), [['raw/a.jpg', 'image'], ['raw/gcp/points.csv', 'gcp_source']]);
+  assert.equal(fs.readFileSync(storage.resolve('datasets', 'gcp-one/raw/gcp/points.csv'), 'utf8'), 'Name\n');
+});

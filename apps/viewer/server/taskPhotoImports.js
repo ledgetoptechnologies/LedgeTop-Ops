@@ -12,7 +12,9 @@ const { jpegMetadata, readHead } = require('./storageManager');
 const { parsePhotoExif } = require('./photoExif.mjs');
 const { fsyncDirectory, fsyncDirectoryTree } = require('./durableFs');
 
-const IMAGE = /\.(?:jpe?g|png|tiff?)$/i;
+const IMAGE = /\.(?:jpe?g|png|tiff?)$/i, CSV = /\.csv$/i;
+// Survey exports ride along for GCP discovery as gcp_source files, which are never sent to the node.
+const { MAX_SOURCE_BYTES } = require('./gcpImport');
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 function locate(storage, relative, allowRoot = false) {
   if (typeof relative !== 'string' || (!relative && !allowRoot) || (relative && (safeRelativePath(relative) !== relative || relative.includes('\\')))) fail('invalid_import_path');
@@ -48,7 +50,7 @@ function identity(stat) { return { byteSize: stat.size, dev: stat.dev, ino: stat
 function sameIdentity(a, b) { return ['byteSize', 'dev', 'ino', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key]); }
 function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = {}) {
   if (!Array.isArray(paths) || !paths.length || paths.length > maxFiles) fail('invalid_raw_selection');
-  const files = new Map();
+  const files = new Map(), sources = new Map();
   let visited = 0, byteSize = 0;
   const deadline = Date.now() + 10000;
   function walk(relative, explicit = false, depth = 0) {
@@ -68,6 +70,11 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       byteSize += stat.size;
       if (!Number.isSafeInteger(byteSize)) fail('import_selection_too_large');
       files.set(relative, { sourcePath: relative, relativePath: relative, ...identity(stat) });
+    } else if (stat.isFile() && CSV.test(relative)) {
+      if (sources.has(relative) || stat.size > MAX_SOURCE_BYTES) return;
+      if (files.size + sources.size >= maxFiles) fail('import_selection_too_large');
+      byteSize += stat.size;
+      sources.set(relative, { sourcePath: relative, relativePath: relative, ...identity(stat) });
     } else if (explicit || !stat.isFile()) fail('invalid_raw_image');
   }
   for (const relative of [...new Set(paths)].sort()) walk(relative, true);
@@ -85,7 +92,7 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
     names.add(name.toLowerCase());
     file.relativePath = file.sourcePath.slice(0, -base.length) + name;
   });
-  return { files: selected, byteSize };
+  return { files: selected, sources: [...sources.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), byteSize };
 }
 
 async function previewPhotos(storage, paths, maxFiles = 20000) {
@@ -150,10 +157,10 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   if (dataset?.status === 'finalized') return { dataset };
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
   storage.requireSpace('datasets', payload.byteSize);
-  const files = [];
-  for (let index = 0; index < payload.files.length; index++) {
+  const files = [], copies = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
+  for (let index = 0; index < copies.length; index++) {
     if (signal?.aborted) fail('operation_lease_lost');
-    const file = payload.files[index], source = locate(storage, file.sourcePath);
+    const file = copies[index], source = locate(storage, file.sourcePath);
     const destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`), temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
     const handle = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     try {
@@ -165,11 +172,11 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
       if (!sameIdentity(file, identity(await handle.stat())) || locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.statSync(source)))) fail('import_source_changed');
       const copied = fs.statSync(temp);
       if (copied.size !== file.byteSize) fail('import_source_changed');
-      await updateProgress(0.05 + 0.9 * index / payload.files.length);
+      await updateProgress(0.05 + 0.9 * index / copies.length);
       fs.renameSync(temp, destination);
-      files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256: hash.digest('hex'), processingRole: 'image', metadata: { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
+      files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256: hash.digest('hex'), processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
     } finally { await handle.close(); if (fs.existsSync(temp)) fs.unlinkSync(temp); }
-    await updateProgress(0.05 + 0.9 * (index + 1) / payload.files.length);
+    await updateProgress(0.05 + 0.9 * (index + 1) / copies.length);
   }
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
   fsyncDirectory(storage.roots.datasets, { code: 'import_durability_failed' });
