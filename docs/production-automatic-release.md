@@ -33,3 +33,7 @@ alone does not prove old URLs work. There is no automatic pruning job.
 
 CI exercises the migration reader and runtime mutation fences with synthetic
 provider responses. Those tests do not constitute live production acceptance.
+
+A release is one-shot per source commit. If the Client job held after it
+activated, Operations and Sync wait for the next main commit, which releases
+all three again.
