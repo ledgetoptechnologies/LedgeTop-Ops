@@ -11,171 +11,247 @@ permissions:
   contents: read
 
 jobs:
-  source-invariants:
+  changes:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    # Drafts and branches other than main are tested on staging, not on GitHub minutes.
+    # Which suites this push must run; see scripts/ci-changed-suites.mjs. A skipped suite still reports its required
+    # job as passed, so suites skip only on an explicit 'false' and a failed selection fails every dependent job.
     runs-on: ubuntu-24.04
+    outputs:
+      core: ${{ steps.select.outputs.core }}
+      viewer: ${{ steps.select.outputs.viewer }}
+      thumbnail: ${{ steps.select.outputs.thumbnail }}
+      pickup: ${{ steps.select.outputs.pickup }}
     steps:
       - name: Check out the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Select suites changed since the newest green main CI
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-changed-suites.mjs >> "$GITHUB_OUTPUT"
+
+  source-invariants:
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: changes
+    env:
+      RUN: ${{ needs.changes.outputs.core != 'false' }}
+    # Drafts and branches other than main are tested on staging, not on GitHub minutes.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the exact commit
+        if: needs.changes.outputs.core != 'false' || needs.changes.outputs.viewer != 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Use the supported Node runtime
+        if: needs.changes.outputs.core != 'false' || needs.changes.outputs.viewer != 'false'
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24
 
       - name: Install locked staging authority test dependencies
+        if: env.RUN == 'true'
         run: |
           npm ci --prefix apps/operations
           npm ci --prefix apps/client
 
       - name: Verify dormant retained-runtime cohort bridge
+        if: env.RUN == 'true'
         run: node --test scripts/native-staff-cohort-review-bridge.test.mjs scripts/native-staff-cohort-review-bridge-upload-plan.test.mjs scripts/native-staff-cohort-review-bridge-inactive-upload.test.mjs
 
       - name: Verify native staff bootstrap artifact composition
+        if: env.RUN == 'true'
         run: node --test scripts/native-staff-bootstrap-artifact-composer.test.mjs
 
       - name: Verify dormant native staff bootstrap provisioner without credentials
+        if: env.RUN == 'true'
         run: node --test scripts/native-staff-bootstrap-provisioner.test.mjs scripts/native-staff-bootstrap-provisioner.windows.test.mjs
 
       - name: Verify guarded production deployment tooling without credentials
+        if: env.RUN == 'true'
         run: node --test scripts/production-deploy.test.mjs scripts/ordinary-frontend-release-plan.test.mjs scripts/ordinary-frontend-preserved-preflight.test.mjs scripts/ordinary-frontend-candidate-verifier.test.mjs scripts/ordinary-frontend-retained-plan.test.mjs scripts/ordinary-frontend-retained-executor.integration.test.mjs scripts/native-staff-cutover-readiness.test.mjs scripts/native-staff-cutover-access-group-observation.test.mjs scripts/access-group-read-capsule.test.mjs
 
       - name: Verify post-0226 preservation and native local JSON output without credentials
+        if: env.RUN == 'true'
         run: node --test scripts/ordinary-frontend-authority-post0226.test.mjs scripts/ordinary-frontend-authority-post0226-native-json.test.mjs scripts/ordinary-frontend-canonical-browser-retirement.test.mjs
 
       - name: Verify source38 inventory and targeted inquiry packet without provider access
+        if: env.RUN == 'true'
         run: node --test scripts/production-auto-migration-profile/source38-inventory-v2/gate.test.mjs scripts/production-auto-migration-profile/client-0242-targeted-v1/packet.test.mjs
 
       - name: Verify content-free Viewer startup diagnostics
+        if: needs.changes.outputs.core != 'false' || needs.changes.outputs.viewer != 'false'
         run: node --test scripts/viewer-startup-diagnostics.test.mjs
 
       - name: Verify the Viewer uses the shared brand mark, colours and titles
+        if: needs.changes.outputs.core != 'false' || needs.changes.outputs.viewer != 'false'
         run: node --test scripts/viewer-brand.test.mjs
 
       - name: Verify retained automatic release components without credentials
+        if: env.RUN == 'true'
         run: node --test scripts/production-auto-github-quota.test.mjs scripts/production-auto-cloudflare-pacer.test.mjs scripts/production-auto-migration-profile/installed-schema-preservation-v1/installed-schema-preservation.test.mjs scripts/production-auto-assets.test.mjs scripts/production-auto-upload.test.mjs scripts/production-auto-verify.test.mjs scripts/production-auto-verify-workerd.test.mjs scripts/production-auto-coordinate.test.mjs scripts/production-auto-hold-codes.test.mjs scripts/production-auto-startup-diagnostics.test.mjs scripts/production-auto-ci.test.mjs scripts/production-auto-provider.test.mjs scripts/production-auto-journal.test.mjs scripts/production-auto-owned-inactive-policy.test.mjs scripts/production-auto-owned-inactive-admission.test.mjs scripts/production-auto-upload-tag.test.mjs scripts/production-auto-journal-artifact.test.mjs scripts/production-auto-runtime.test.mjs scripts/production-auto-sync-runtime.test.mjs scripts/production-auto-time.test.mjs scripts/production-auto-migration-readiness.test.mjs scripts/production-auto-migration-classification.test.mjs scripts/production-auto-migration-classifier.test.mjs scripts/production-auto-readonly-probe.test.mjs scripts/production-auto-diagnostic-run.test.mjs scripts/production-auto-diagnostic-mode.test.mjs scripts/production-auto-diagnostic-transport.test.mjs
 
       - name: Verify inactive additive UI binding preparation
+        if: env.RUN == 'true'
         run: node --test scripts/ui-additive-release-plan.test.mjs
 
       - name: Verify additive UI asset policy and local binding contract
+        if: env.RUN == 'true'
         run: |
           node apps/operations/node_modules/typescript/bin/tsc --project apps/ui-release-assets/tsconfig.json --noEmit
           node --test scripts/ui-release-assets.test.mjs scripts/ui-release-catalog.test.mjs scripts/ui-release-packet.test.mjs scripts/ui-release-assets-local.test.mjs
 
       - name: Verify isolated canonical navigation preparation
+        if: env.RUN == 'true'
         run: node --test scripts/canonical-domain-navigation.test.mjs
 
       - name: Verify canonical delivery host compatibility
+        if: env.RUN == 'true'
         run: node --test scripts/canonical-delivery-compatibility.test.mjs scripts/production-delivery-domain-transition.test.mjs
 
       - name: Verify main-only workflow trigger policy
-        run: node --test scripts/workflow-trigger-policy.test.mjs scripts/ci-operations-shards.test.mjs
+        if: env.RUN == 'true'
+        run: node --test scripts/workflow-trigger-policy.test.mjs scripts/ci-operations-shards.test.mjs scripts/ci-changed-suites.test.mjs
 
       - name: Verify offline retained UI asset planning
+        if: env.RUN == 'true'
         run: node --test scripts/production-ui-assets.test.mjs
 
       - name: Verify repository contracts
+        if: env.RUN == 'true'
         run: node --test scripts/source-layout-invariants.test.mjs scripts/client-portal-joined-acceptance.test.mjs scripts/client-portal-rollout-manifest.test.mjs scripts/client-portal-release-profile.test.mjs scripts/staging-cloudflare-d1-target.test.mjs scripts/staging-native-migration-profile.test.mjs scripts/staging-project-alpha-api-v2-acceptance-profile.test.mjs scripts/staging-project-alpha-api-v2-viewer-acceptance-profile.test.mjs scripts/staging-project-alpha-directory-adoption-acceptance-profile.test.mjs scripts/staging-directory-writes-acceptance-profile.test.mjs scripts/staging-paired-end-to-end-acceptance-profile.test.mjs scripts/staging-native-workspace-acceptance-cli.test.mjs scripts/staging-directory-nonmutation-snapshot-verifier.test.mjs scripts/native-recipient-route-mount.test.mjs scripts/native-delivery-migration-evidence.test.mjs scripts/pa-api-v2-staging-acceptance.test.mjs scripts/pa-api-v2-directory-staging-acceptance.test.mjs scripts/ops-project-v2-joined-live-acceptance.test.mjs scripts/ops-directory-v2-joined-live-acceptance.test.mjs
 
       - name: Verify credential-safe two-source staging connection profile
+        if: env.RUN == 'true'
         run: node --test scripts/staging-ops-two-source-connection-profile-v1.test.mjs
 
       - name: Verify Windows staging preflight without network or credentials
+        if: env.RUN == 'true'
         run: node --test scripts/windows-files-source-preparation.test.mjs scripts/windows-files-staging-composition.test.mjs scripts/windows-files-staging-preflight.test.mjs scripts/windows-files-schema-query.test.mjs scripts/windows-files-schema-object-digests.test.mjs scripts/windows-files-canonical-comparison.test.mjs scripts/windows-files-canonical-runner.test.mjs scripts/windows-files-schema-definition-diagnostic.test.mjs scripts/windows-files-ddl-lexical-attribution.test.mjs scripts/windows-files-conditional-raise-d1.test.mjs
 
       - name: Verify frozen203 paired staging authority and cleanup
+        if: env.RUN == 'true'
         run: node --test scripts/staging-pa-ops-authority-v203.test.mjs
 
       - name: Verify exact204 project staging authority and migration preparation
+        if: env.RUN == 'true'
         run: node --test scripts/staging-project-authority-v204.test.mjs scripts/staging-native-project-203-204-migrations.test.mjs
 
       - name: Verify exact205 native billing source migration preparation
+        if: env.RUN == 'true'
         run: node --test scripts/staging-native-billing-source-204-205-migrations.test.mjs
 
       - name: Verify isolated staging receiver and connector profiles
+        if: env.RUN == 'true'
         run: node --test scripts/staging-ops-sync-v203.test.mjs scripts/staging-pa-ops-connectors-v203.test.mjs
 
       - name: Verify exact paired native portal migration release chains
+        if: env.RUN == 'true'
         run: node --test scripts/staging-authority-migration-chain-v185.test.mjs scripts/staging-native-portal-149-194-migrations.test.mjs scripts/staging-native-directory-196-198-migrations.test.mjs scripts/staging-native-directory-198-199-migrations.test.mjs scripts/staging-native-directory-200-203-migrations.test.mjs scripts/restrict-private-authority-file.test.mjs scripts/ordered-read-only-snapshot.test.mjs scripts/read-complete-table-snapshot.test.mjs
 
       - name: Verify non-deploying paired staging config generator
+        if: env.RUN == 'true'
         run: node --test scripts/staging-paired-end-to-end-acceptance-cli.test.mjs
 
       - name: Verify isolated Project adoption finalization staging window
+        if: env.RUN == 'true'
         run: node --test scripts/staging-project-alpha-project-adoption-finalization-acceptance-profile.test.mjs scripts/staging-project-adoption-live-settings-preservation.test.mjs scripts/staging-project-adoption-live-settings-profile.test.mjs scripts/staging-pa-native-portal-acceptance-profile.test.mjs scripts/staging-pa-native-portal-acceptance-cli.test.mjs
 
       - name: Verify exact live staging settings preservation
+        if: env.RUN == 'true'
         run: node --test scripts/staging-paired-live-settings-preservation.test.mjs
 
       - name: Verify non-deploying staging release gates
+        if: env.RUN == 'true'
         run: node --test scripts/staging-preflight.test.mjs scripts/staging-bootstrap.test.mjs scripts/staging-evidence.test.mjs scripts/staging-acceptance.test.mjs scripts/staging-native-client-onboarding-acceptance-profile.test.mjs scripts/staging-ops-project-v2-joined-acceptance-profile.test.mjs
 
       - name: Verify governed staging authority packets locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-native-authority-packet.test.mjs scripts/staging-bounded-guards.test.mjs scripts/staging-onboarding-authority-packet.test.mjs scripts/staging-native-authority-window.test.mjs
 
       - name: Rehearse the captured Operations upgrade without production access
+        if: env.RUN == 'true'
         run: node --test scripts/production-native-authority-packet.test.mjs scripts/production-ops-structural-upgrade-rehearsal.test.mjs
 
       - name: Verify retained staging authority and paired cleanup locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-retained-directory-authority.test.mjs scripts/staging-retained-directory-authority-window.test.mjs scripts/staging-retained-directory-authority-fullschema.test.mjs
 
       - name: Verify exact organization staging authority and paired cleanup locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-organization-relationship-authority.test.mjs scripts/staging-organization-relationship-authority-window.test.mjs scripts/staging-organization-relationship-authority-fullschema.test.mjs
 
       - name: Verify scoped Project staging authority and recipient readback locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-project-business-area-authority-packet.test.mjs scripts/staging-recipient-authority-readback.test.mjs
 
       - name: Verify staging portal byte fixtures without remote writes
+        if: env.RUN == 'true'
         run: node --test scripts/staging-portal-byte-fixture.test.mjs
 
       - name: Verify credential-preserving portal browser acceptance transport locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-client-portal-browser-context-acceptance.test.mjs scripts/staging-client-portal-playwright-context-request.test.mjs scripts/staging-client-portal-principal-observation.test.mjs
 
       - name: Verify local relationship recovery proposal against the canonical schema
+        if: env.RUN == 'true'
         run: node --test scripts/staging-directory-relationship-recovery-proposal.test.mjs
 
       - name: Verify bounded v184 relationship recovery authority and release configuration locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-relationship-generation-recovery-authority-v184.test.mjs scripts/staging-relationship-generation-recovery-authority-v184-window.test.mjs scripts/staging-relationship-generation-recovery-authority-v184-fullschema.test.mjs scripts/staging-relationship-recovery-release-config.test.mjs
 
       - name: Verify closed-lineage Project authority and paired cleanup locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-project-business-area-authority-v184.test.mjs scripts/staging-project-business-area-authority-v184-apply.test.mjs scripts/staging-project-business-area-authority-v184-fullschema.test.mjs
 
       - name: Verify organization-scoped Project authority and paired cleanup locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-project-organization-authority-v184.test.mjs scripts/staging-project-organization-authority-v184-fullschema.test.mjs
 
       - name: Verify ordinary Directory scalar settlement and cleanup locally
+        if: env.RUN == 'true'
         run: node --test scripts/staging-directory-scalar-settlement.test.mjs scripts/staging-directory-scalar-settlement-fullschema.test.mjs
 
       - name: Verify private scalar authority window and uncertain-outcome reconciliation
+        if: env.RUN == 'true'
         run: node --test scripts/staging-directory-scalar-authority-v184-window.test.mjs
 
       - name: Verify read-only scalar evidence and drain-only acceptance preparation
+        if: env.RUN == 'true'
         run: node --test scripts/staging-directory-scalar-evidence-capture.test.mjs scripts/staging-directory-scalar-queue-preflight.test.mjs scripts/staging-directory-scalar-drain-acceptance-cli.test.mjs
 
       - name: Verify scalar authority provision and acknowledged cleanup against the full schema
+        if: env.RUN == 'true'
         run: node --test scripts/historical-0195-scalar-writer-fixture.test.mjs scripts/staging-directory-scalar-authority-v184.test.mjs scripts/staging-directory-scalar-authority-v184-fullschema.test.mjs
 
   incoming-pickup:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: changes
+    env:
+      RUN: ${{ needs.changes.outputs.pickup != 'false' }}
     name: incoming-pickup-alpine
     # Drafts and branches other than main are tested on staging, not on GitHub minutes.
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the exact commit
+        if: env.RUN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Use the supported Node runtime
+        if: env.RUN == 'true'
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24
 
       - name: Verify pickup source and Linux fixtures
+        if: env.RUN == 'true'
         run: |
           bash -n scripts/truenas/incoming-pickup-worker.sh
           bash -n scripts/truenas/incoming-pickup-alpine.test.sh
@@ -184,9 +260,11 @@ jobs:
           python3 -B scripts/truenas/incoming-zip-receipts.test.py
 
       - name: Build the pinned TrueNAS pickup image
+        if: env.RUN == 'true'
         run: docker build -f scripts/truenas/incoming-pickup.Dockerfile -t ledgetop-incoming-pickup:ci .
 
       - name: Verify Alpine musl no-replace promotion
+        if: env.RUN == 'true'
         run: >-
           docker run --rm
           -v "$PWD/scripts/truenas/incoming-pickup-alpine.test.sh:/tmp/incoming-pickup-alpine.test.sh:ro"
@@ -196,6 +274,9 @@ jobs:
 
   packages:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: changes
+    env:
+      RUN: ${{ matrix.package == 'thumbnail-renderer' && needs.changes.outputs.thumbnail != 'false' || matrix.package != 'thumbnail-renderer' && needs.changes.outputs.core != 'false' }}
     name: ${{ matrix.shard && format('{0}-{1}', matrix.package, matrix.shard) || matrix.package }}
     # Drafts and branches other than main are tested on staging, not on GitHub minutes.
     runs-on: ubuntu-24.04
@@ -215,48 +296,50 @@ jobs:
           - { package: thumbnail-renderer, shard: 0 }
     steps:
       - name: Check out the exact commit
+        if: env.RUN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Use the supported Node runtime
+        if: env.RUN == 'true'
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24
 
       - name: Install linked application dependencies
-        if: matrix.package != 'thumbnail-renderer'
+        if: env.RUN == 'true' && matrix.package != 'thumbnail-renderer'
         run: |
           npm --prefix apps/client ci
           npm --prefix apps/operations ci
           npm --prefix apps/ops-sync ci
 
       - name: Install Viewer dependency for joined sharing transport tests
-        if: matrix.package == 'operations'
+        if: env.RUN == 'true' && matrix.package == 'operations'
         run: npm --prefix apps/viewer ci --ignore-scripts --no-audit
 
       - name: Install locked Logs test dependencies
-        if: matrix.package == 'operations' && matrix.shard == 1
+        if: env.RUN == 'true' && matrix.package == 'operations' && matrix.shard == 1
         working-directory: apps/logs
         run: npm ci --ignore-scripts --include=dev
 
       - name: Test Logs
-        if: matrix.package == 'operations' && matrix.shard == 1
+        if: env.RUN == 'true' && matrix.package == 'operations' && matrix.shard == 1
         working-directory: apps/logs
         run: npm test
 
       - name: Typecheck
-        if: matrix.shard <= 1
+        if: env.RUN == 'true' && matrix.shard <= 1
         working-directory: apps/${{ matrix.package }}
         run: npm run check
 
       - name: Check reviewed migration inventory before the full Operations suite
-        if: matrix.package == 'operations' && matrix.shard == 1
+        if: env.RUN == 'true' && matrix.package == 'operations' && matrix.shard == 1
         working-directory: apps/operations
         run: npm exec -- vitest run test/reviewed-migration-chain.test.ts --config vitest.config.ts
 
       - name: Check Operations origin and Viewer routes before the full suite
-        if: matrix.package == 'operations' && matrix.shard == 1
+        if: env.RUN == 'true' && matrix.package == 'operations' && matrix.shard == 1
         working-directory: apps/operations
         run: >-
           npm exec -- vitest run
@@ -269,16 +352,20 @@ jobs:
           --config vitest.config.ts
 
       - name: Test
+        if: env.RUN == 'true'
         working-directory: apps/${{ matrix.package }}
         run: npm test${{ matrix.shard > 0 && format(' -- --shard={0}/4', matrix.shard) || '' }}
 
       - name: Build deployable application
-        if: matrix.package != 'thumbnail-renderer' && matrix.shard <= 1
+        if: env.RUN == 'true' && matrix.package != 'thumbnail-renderer' && matrix.shard <= 1
         working-directory: apps/${{ matrix.package }}
         run: npm run build
 
   operations-browser:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: changes
+    env:
+      RUN: ${{ needs.changes.outputs.core != 'false' }}
     name: operations-browser-${{ matrix.project }}
     # Drafts and branches other than main are tested on staging, not on GitHub minutes.
     runs-on: ubuntu-24.04
@@ -289,26 +376,31 @@ jobs:
         project: [desktop-edge, mobile-edge]
     steps:
       - name: Check out the exact commit
+        if: env.RUN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Use the supported Node runtime
+        if: env.RUN == 'true'
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24
 
       - name: Install linked application dependencies
+        if: env.RUN == 'true'
         run: |
           npm --prefix apps/client ci
           npm --prefix apps/operations ci
           npm --prefix apps/ops-sync ci
 
       - name: Install Microsoft Edge
+        if: env.RUN == 'true'
         working-directory: apps/operations
         run: npx playwright install --with-deps msedge
 
       - name: Run Operations browser acceptance suite
+        if: env.RUN == 'true'
         working-directory: apps/operations
         run: npm run test:browser -- --project=${{ matrix.project }} --workers=2
 
@@ -323,6 +415,9 @@ jobs:
 
   client-browser:
     if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    needs: changes
+    env:
+      RUN: ${{ needs.changes.outputs.core != 'false' }}
     name: client-browser-${{ matrix.project }}
     # Drafts and branches other than main are tested on staging, not on GitHub minutes.
     runs-on: ubuntu-24.04
@@ -337,40 +432,47 @@ jobs:
             form-factor: mobile
     steps:
       - name: Check out the exact commit
+        if: env.RUN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Use the supported Node runtime
+        if: env.RUN == 'true'
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: 24
 
       - name: Install linked application dependencies
+        if: env.RUN == 'true'
         run: |
           npm --prefix apps/client ci
           npm --prefix apps/operations ci
           npm --prefix apps/ops-sync ci
 
       - name: Install Microsoft Edge
+        if: env.RUN == 'true'
         working-directory: apps/client
         run: npx playwright install --with-deps msedge
 
       - name: Build Client Portal browser fixture
+        if: env.RUN == 'true'
         working-directory: apps/client
         run: npm run build
 
       - name: Verify canonical delivery redirect fragment compatibility
-        if: matrix.project == 'desktop-edge'
+        if: env.RUN == 'true' && matrix.project == 'desktop-edge'
         env:
           CANONICAL_DELIVERY_BROWSER_CHANNEL: msedge
         run: node --test scripts/canonical-delivery-browser.test.mjs
 
       - name: Run Client Portal browser acceptance suite
+        if: env.RUN == 'true'
         working-directory: apps/client
         run: npx playwright test --config playwright.config.ts --project=${{ matrix.project }} --workers=2
 
       - name: Run dual-domain Client Portal acceptance suite
+        if: env.RUN == 'true'
         working-directory: apps/client
         run: npx playwright test --config playwright.j7.config.ts --project=drone-${{ matrix.form-factor }} --project=technology-${{ matrix.form-factor }} --workers=2
 

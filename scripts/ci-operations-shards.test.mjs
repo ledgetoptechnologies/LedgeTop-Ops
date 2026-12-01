@@ -30,7 +30,7 @@ test('Logs tests run once within the existing required Operations shard 1', () =
   const install = step('Install locked Logs test dependencies');
   const tests = step('Test Logs');
   for (const entry of [install, tests]) {
-    assert.match(entry, /if: matrix\.package == 'operations' && matrix\.shard == 1\n/u);
+    assert.match(entry, /if: env\.RUN == 'true' && matrix\.package == 'operations' && matrix\.shard == 1\n/u);
     assert.match(entry, /working-directory: apps\/logs\n/u);
     assert.doesNotMatch(entry, /continue-on-error:/u, 'Logs failures must fail the required shard');
   }
@@ -47,8 +47,8 @@ test('the packages matrix produces exactly the package-family names the release 
   assert.deepEqual(names, ['client', 'operations-1', 'operations-2', 'operations-3', 'operations-4', 'ops-sync', 'thumbnail-renderer']);
   for (const name of names) assert.ok(REQUIRED_MAIN_JOBS.includes(name), `${name} is required for release`);
   assert.ok(!REQUIRED_MAIN_JOBS.includes('operations'), 'no stale unsharded name that CI never produces');
-  assert.equal(REQUIRED_MAIN_JOBS.length, 13);
-  assert.equal(new Set(REQUIRED_MAIN_JOBS).size, 13);
+  assert.equal(REQUIRED_MAIN_JOBS.length, 14);
+  assert.equal(new Set(REQUIRED_MAIN_JOBS).size, 14);
 });
 
 test('the Operations shards are 1..N of N and every other package runs its full suite unsharded', () => {
@@ -61,10 +61,10 @@ test('the Operations shards are 1..N of N and every other package runs its full 
 });
 
 test('typecheck, the Operations pre-suite checks and the build run exactly once per package', () => {
-  assert.match(step('Typecheck'), /if: matrix\.shard <= 1\n/u);
-  assert.match(step('Check reviewed migration inventory before the full Operations suite'), /if: matrix\.package == 'operations' && matrix\.shard == 1\n/u);
-  assert.match(step('Check Operations origin and Viewer routes before the full suite'), /if: matrix\.package == 'operations' && matrix\.shard == 1\n/u);
-  assert.match(step('Build deployable application'), /if: matrix\.package != 'thumbnail-renderer' && matrix\.shard <= 1\n/u);
+  assert.match(step('Typecheck'), /if: env\.RUN == 'true' && matrix\.shard <= 1\n/u);
+  assert.match(step('Check reviewed migration inventory before the full Operations suite'), /if: env\.RUN == 'true' && matrix\.package == 'operations' && matrix\.shard == 1\n/u);
+  assert.match(step('Check Operations origin and Viewer routes before the full suite'), /if: env\.RUN == 'true' && matrix\.package == 'operations' && matrix\.shard == 1\n/u);
+  assert.match(step('Build deployable application'), /if: env\.RUN == 'true' && matrix\.package != 'thumbnail-renderer' && matrix\.shard <= 1\n/u);
   // Exactly one entry per package satisfies shard <= 1.
   for (const pkg of new Set(entries.map(e => e.pkg))) assert.equal(entries.filter(e => e.pkg === pkg && e.shard <= 1).length, 1, pkg);
 });
