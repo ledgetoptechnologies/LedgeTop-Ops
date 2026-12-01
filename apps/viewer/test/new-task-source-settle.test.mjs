@@ -1,5 +1,6 @@
 // Hermes's #871 probe (reviews/gcp871-90f423f9-main/main-success-shape-probe.test.mjs, sha256 3117891346f05eb9…),
-// adapted only in paths and pins: the shipped New task source requests, run against a committing fixture.
+// adapted in paths and pins, and answering the read-only duplicate check (#878): the shipped New task source requests,
+// run against a committing fixture.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -25,6 +26,8 @@ async function schedule(mode, unreadable) {
     crypto: { randomUUID: () => `request-${++serial}` }, settledRefusal,
     setUploading() {}, checkOperation: async () => {},
     api: async (path, options = {}) => {
+      // The duplicate check New task runs before a new copy is a read; this selection has none.
+      if (path === '/api/v1/dataset-imports/duplicates') return { count: 0, choices: [] };
       if (options.method === 'POST') {
         const key = options.headers['Idempotency-Key'];
         requests.push(key);
