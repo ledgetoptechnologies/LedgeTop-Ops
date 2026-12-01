@@ -37,6 +37,8 @@ const reviewedGcpRolesMigration = { version: 93, name: 'gcp_point_roles' };
 const reviewedGcpRolesSqlSha256 = '35741fb2eb5a77d0bb24c1f2a4c42c3ee535a0a079b66f37e4a229ac49be8adc';
 const reviewedGcpInclusionMigration = { version: 94, name: 'gcp_point_inclusion' };
 const reviewedGcpInclusionSqlSha256 = '364f3bfe0905bb0b936e5632329cf33a3ffccf8fd8a613da2d5e5eeab9940f17';
+const reviewedHashStateMigration = { version: 96, name: 'dataset_file_hash_state' };
+const reviewedHashStateSqlSha256 = '5fb1557eceefbe763ec6bd2d86a8ea1f964bbb6c325674e16550fdebaaef2dd7';
 const reviewedTimerMigration = { version: 83, name: 'provider_engine_processing_elapsed' };
 const reviewedTimerSqlSha256 = 'c8b8205fbcf5b066030223c1176527f347ffc1bf4861b6ccf32e5845000f3214';
 // Schema 84 is below the pinned maximum (it was reserved before 85 and 86 shipped), so
@@ -44,7 +46,7 @@ const reviewedTimerSqlSha256 = 'c8b8205fbcf5b066030223c1176527f347ffc1bf4861b6cc
 // candidate image is checked for it by name.
 const reviewedMarksMigration = { version: 84, name: 'viewer_coordinate_marks' };
 const reviewedMarksSqlSha256 = 'a52d3f8dca73392f6032d080364e50e2eb1253fb62083f5f7f57943c848d69ab';
-const attestedMigrations = [reviewedMarksMigration, { version: 90, name: 'viewer_mark_sharing' }, reviewedAuthorizationGenerationMigration, reviewedRestrictedSessionLifecycleMigration, reviewedGcpRolesMigration, reviewedGcpInclusionMigration];
+const attestedMigrations = [reviewedMarksMigration, { version: 90, name: 'viewer_mark_sharing' }, reviewedAuthorizationGenerationMigration, reviewedRestrictedSessionLifecycleMigration, reviewedGcpRolesMigration, reviewedGcpInclusionMigration, reviewedHashStateMigration];
 const imageSchemaQuery = '            try{process.stdout.write(String(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get().version));}\n';
 const reviewedImageSchemaQuery = `            try {
               const readMigration=db.prepare("SELECT name FROM schema_migrations WHERE version=?");
@@ -59,7 +61,7 @@ const reviewedTrashPurgeMigration = { version: 86, name: 'trash_container_purge_
 const reviewedTrashPurgeSqlSha256 = '52576879d42af94bde93b510d936442a8d6e407e559068bbb1874442b2d61f8b';
 const reviewedMarkSharingMigration = { version: 90, name: 'viewer_mark_sharing' };
 const reviewedMarkSharingSqlSha256 = 'cb17340d0a549ba04ece26cfb31aec4253d02a6cf3ad771eb1be114f656c15dc';
-const reviewedCandidateSchemaPin = 'EXPECTED_SCHEMA_VERSION: "94"';
+const reviewedCandidateSchemaPin = 'EXPECTED_SCHEMA_VERSION: "96"';
 const reviewedConverter = {
   patchSha256: 'fb35e1f99e76d6af99748681b65e08c3e0072da23cb7d61098c4bea1e45e604c',
   lockSetSha256: 'b30f6a37f1d3cc542ea10a484672750d93af70d76b57257dce2ff47abab64d98',
@@ -82,9 +84,10 @@ const reviewedConverter = {
 // 48 (its earlier reservation, 52, was never shipped). Schema 92 guards redemption
 // and renewal of restricted Viewer credentials. Schema 93 adds the ground control
 // point role (control or checkpoint) and immutable per-attempt checkpoint lists.
-// Schema 94 adds the persisted inclusion flag for ground control points.
+// Schema 94 adds the persisted inclusion flag for ground control points. Schema 96 adds the
+// dataset file hash state (95 belongs to another branch).
 // The candidate image verification and attestation pins advance from the upstream
-// 38 to 94; the other runtime, numerical, promotion and digest guards remain fully compared.
+// 38 to 96; the other runtime, numerical, promotion and digest guards remain fully compared.
 // The reviewed Obj2Tiles build updates its bounded-concurrency patch and adds
 // the ImageSharp 3.2.0 locked dependency/license notices. The image verifier pins
 // the exact patch, lock-set and license-notice digests, checks the embedded
@@ -360,10 +363,10 @@ test('No script writes the Viewer image to a registry', () => {
   assert.deepEqual(writers.filter(file => !file.endsWith('.test.mjs')), []);
 });
 
-test('Viewer publication preserves the reviewed migrations through schema 94', () => {
+test('Viewer publication preserves the reviewed migrations through schema 96', () => {
   const migrations = MIGRATIONS.filter(({ version }) => version >= reviewedAckMigrations[0].version);
   assert.deepEqual(migrations.map(({ version, name }) => ({ version, name })),
-    [...reviewedAckMigrations, reviewedFolderMigration, reviewedTimerMigration, reviewedMarksMigration, reviewedProviderRemovalMigration, reviewedTrashPurgeMigration, reviewedMarkSharingMigration, reviewedAuthorizationGenerationMigration, reviewedRestrictedSessionLifecycleMigration, reviewedGcpRolesMigration, reviewedGcpInclusionMigration], 'another schema advance requires a new explicit gate review');
+    [...reviewedAckMigrations, reviewedFolderMigration, reviewedTimerMigration, reviewedMarksMigration, reviewedProviderRemovalMigration, reviewedTrashPurgeMigration, reviewedMarkSharingMigration, reviewedAuthorizationGenerationMigration, reviewedRestrictedSessionLifecycleMigration, reviewedGcpRolesMigration, reviewedGcpInclusionMigration, reviewedHashStateMigration], 'another schema advance requires a new explicit gate review');
   const timer = migrations.find(({ version }) => version === reviewedTimerMigration.version);
   const sqlSha256 = createHash('sha256').update(timer.sql.replace(/\r\n/g, '\n')).digest('hex');
   assert.equal(sqlSha256, reviewedTimerSqlSha256, 'migration 83 SQL must match the reviewed timer schema');
@@ -381,6 +384,8 @@ test('Viewer publication preserves the reviewed migrations through schema 94', (
   assert.equal(createHash('sha256').update(gcpRoles.sql.replace(/\r\n/g, '\n')).digest('hex'), reviewedGcpRolesSqlSha256, 'migration 93 SQL must match the reviewed GCP roles schema');
   const gcpInclusion = migrations.find(({ version }) => version === reviewedGcpInclusionMigration.version);
   assert.equal(createHash('sha256').update(gcpInclusion.sql.replace(/\r\n/g, '\n')).digest('hex'), reviewedGcpInclusionSqlSha256, 'migration 94 SQL must match the reviewed GCP inclusion schema');
+  const hashState = migrations.find(({ version }) => version === reviewedHashStateMigration.version);
+  assert.equal(createHash('sha256').update(hashState.sql.replace(/\r\n/g, '\n')).digest('hex'), reviewedHashStateSqlSha256, 'migration 96 SQL must match the reviewed hash-state schema');
 });
 
 test('The candidate image check refuses missing or renamed attested migrations', async (t) => {

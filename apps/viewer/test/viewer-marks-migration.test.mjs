@@ -31,6 +31,12 @@ function withMigrations(keep, work) {
 const releasedAt = level => item => item.version !== 84 && item.version <= level;
 
 const quote = name => '"' + name.replaceAll('"', '""') + '"';
+// Schema 96 adds dataset_files.hash_state; an upgraded row is 'verified' and otherwise unchanged.
+function before96(name, rows) {
+  if (name !== 'dataset_files') return rows;
+  assert.ok(rows.every(row => row.hash_state === 'verified'), 'upgraded dataset files are verified');
+  return rows.map(({ hash_state, ...row }) => row);
+}
 function snapshot(db) {
   const objects = db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => ({ ...row }));
   const rows = {};
@@ -107,7 +113,7 @@ test('Include migration upgrades populated v93 points and retains their roles an
   const before = snapshot(db);
   db.close();
   const upgraded = open();
-  assert.equal(upgraded.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 94);
+  assert.equal(upgraded.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 96);
   const after = snapshot(upgraded);
   assert.deepEqual(after.rows.gcp_points,before.rows.gcp_points.map(point=>({...point,included:1})));
   assert.deepEqual(after.rows.gcp_image_correspondences,before.rows.gcp_image_correspondences);
@@ -257,7 +263,7 @@ test('a process killed inside 84 leaves the populated database at 86; two proces
   const current = open();
   assert.equal(current.prepare('SELECT count(*) n FROM schema_migrations WHERE version=84').get().n, 1);
   for (const [name, rows] of Object.entries(before.rows)) {
-    if (name !== 'schema_migrations') assert.deepEqual(snapshot(current).rows[name], rows, name);
+    if (name !== 'schema_migrations') assert.deepEqual(before96(name, snapshot(current).rows[name]), rows, name);
   }
   healthy(current);
 });
@@ -316,18 +322,18 @@ test('schema 90 to 92 preserves populated Marks data, sharing behavior and the l
   assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 90);
 
   applyMigrations(db);
-  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 94,
-    'schema 90 must advance to 94 through the additive first-share, GCP role and Include migrations');
+  assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 96,
+    'schema 90 must advance to 96 through the additive first-share, GCP role, Include and hash-state migrations');
   const after = snapshot(db);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version <= 90), before.rows.schema_migrations);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version > 90).map(({ version, name }) => [version, name]),
-    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles'], [94, 'gcp_point_inclusion']]);
+    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles'], [94, 'gcp_point_inclusion'], [96, 'dataset_file_hash_state']]);
   for (const name of markTables) {
     assert.deepEqual(after.rows[name], before.rows[name], `${name}: every stored value survives`);
     assert.deepEqual(after.objects.filter(row => row.name === name), before.objects.filter(row => row.name === name));
   }
   for (const [name, rows] of Object.entries(before.rows)) {
-    if (name !== 'schema_migrations' && name !== 'session_grants') assert.deepEqual(after.rows[name], rows, name);
+    if (name !== 'schema_migrations' && name !== 'session_grants') assert.deepEqual(before96(name, after.rows[name]), rows, name);
   }
   assert.equal(MIGRATIONS.find(item => item.version === 90).verify(db), true);
   assert.equal(MIGRATIONS.find(item => item.version === 91).verify(db), true);
