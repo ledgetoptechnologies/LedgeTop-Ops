@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { pipeline } = require('node:stream');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
 const storageManager = require('./storageManager');
@@ -483,12 +484,12 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         res.setHeader('Content-Length', String(stat.size));
         res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        if (req.method === 'HEAD') return res.end();
+        // A client that went away during a first-request hash gets nothing; the descriptor is closed below.
+        if (req.method === 'HEAD' || res.destroyed) return res.end();
         const stream = fs.createReadStream(null, { fd: descriptor, start: 0, end: stat.size - 1, autoClose: true });
         served = true;
-        stream.on('error', (streamError) => { if (!res.headersSent) next(streamError); else res.destroy(streamError); });
-        res.on('close', () => stream.destroy());
-        return stream.pipe(res);
+        // pipeline closes the descriptor on end, on a read error and when the client aborts.
+        return pipeline(stream, res, (streamError) => { if (streamError && !res.headersSent) next(streamError); });
       } finally { if (!served) fs.closeSync(descriptor); }
     } catch (caught) {
       if (caught?.code === 'ENOENT' || caught?.code === 'invalid_storage_location') return error(res, 409, 'dataset_image_unavailable');

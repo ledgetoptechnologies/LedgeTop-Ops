@@ -296,6 +296,12 @@ async function readHeadAsync(target, maxBytes = 256 * 1024) {
 function sameHashedFile(identity, stat) { return stat.isFile() && stat.size === identity.byteSize && stat.ino === identity.ino && stat.mtimeMs === identity.mtimeMs; }
 // One full read of a moved photo, pinned to the identity recorded at the move (size, inode, mtime; the device
 // number is not compared because a remount may renumber it). A changed, missing or linked file is 'failed'.
+// Input identity (managed storage only): after the move, a photo is identified by its byte size, inode and mtime in
+// milliseconds, recorded at finalize. The deferred hash and the GCP image route accept a file only while all three match.
+// Limits: this assumes nothing but the Viewer writes under the managed datasets root, and a write that keeps the size
+// and restores the mtime is not detected until the full hash (deferred pass, processing upload, originals ZIP) reads it.
+// The device number is not compared, so a remount does not fail every row; a cross-filesystem copy (EXDEV) is hashed
+// while copying and needs no identity.
 async function hashMovedFile(storage, dataset, row, signal) {
   const failed = { id: row.id, hashState: 'failed' }, identity = row.metadata?.identity;
   if (!identity || identity.byteSize !== row.byteSize) return failed;
@@ -329,11 +335,12 @@ async function finishHashes(processing, storage, dataset, moves, rows, updatePro
       if (batch.length >= HASH_BATCH_FILES || Date.now() - lastFlush >= HASH_BATCH_MS) flush();
       if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(hashes.size / total); }
     });
-  } finally { flush(); }
+  } finally { if (!signal?.aborted) flush(); }
   if (failed) fail('dataset_hash_failed');
   return processing.completeDatasetHashes(dataset.id, manifestOf(moves, hashes), lease);
 }
-const operationLease = (operation) => ({ operationId: operation.id, owner: operation.lease_owner });
+// The claim this worker holds: operation, dataset, owner and claim generation. Every finalize, hash and seal write checks it.
+const operationLease = (operation) => ({ operationId: operation.id, datasetId: operation.dataset_id, owner: operation.lease_owner, attempt: operation.attempt_count });
 const importMoves = (payload) => [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);

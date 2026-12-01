@@ -17,6 +17,8 @@ const { createProcessingApi } = require('../server/processingApi');
 const { mountGcpRoutes } = require('../server/gcpApi');
 const { selectPhotos, copyTaskPhotos } = require('../server/taskPhotoImports');
 
+// The serial manifest of pendingDataset's single photo.
+const ONE_MANIFEST = crypto.createHash('sha256').update(JSON.stringify([{ relativePath: 'DJI_0001.JPG', byteSize: 9, sha256: crypto.createHash('sha256').update('photo one').digest('hex') }])).digest('hex');
 const WORKER = 'dataset-worker-a', leaseUntil = () => new Date(Date.now() + 600_000).toISOString();
 const linuxOnly = { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' };
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -38,8 +40,8 @@ function fixture(t) {
     const dataset = processing.createDataset({ projectId: project.id, displayName: `Import ${id.slice(0, 8)}`, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: id, status: 'finalizing', metadata: { rawPhotoCopy: true } });
     const payload = { rawPhotoCopy: true, moveSources: true, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
     const t0 = new Date().toISOString(), operationId = crypto.randomUUID();
-    database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,lease_owner,lease_expires_at,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:test',NULL,?,?,'leased',?,?,?,?,?)").run(operationId, dataset.id, JSON.stringify(payload), WORKER, leaseUntil(), t0, t0, t0);
-    return { dataset, selected, operationId, operation: { id: operationId, dataset_id: dataset.id, payload_json: JSON.stringify(payload), lease_owner: WORKER } };
+    database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,lease_owner,lease_expires_at,attempt_count,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:test',NULL,?,?,'leased',?,?,1,?,?,?)").run(operationId, dataset.id, JSON.stringify(payload), WORKER, leaseUntil(), t0, t0, t0);
+    return { dataset, selected, operationId, operation: { id: operationId, dataset_id: dataset.id, payload_json: JSON.stringify(payload), lease_owner: WORKER, attempt_count: 1 } };
   };
   const submit = (datasetId) => processing.createTaskSubmission({ subject: 'ops:test', submissionId: crypto.randomUUID(), requestHash: crypto.randomBytes(32).toString('hex'), projectId: project.id, datasetId, taskDisplayName: 'Example task', providerId: provider.id, options: { dsm: true }, capabilityFingerprint: 'fp' });
   return { root, config, database, processing, repository, storage, project, provider, photo, serverImport, submit };
@@ -122,12 +124,12 @@ test('a retry after an interruption while hashing hashes only the rows that are 
 function pendingDataset(f, { operation = 'leased' } = {}) {
   const dataset = f.processing.createDataset({ projectId: f.project.id, displayName: `Pending ${crypto.randomUUID().slice(0, 8)}`, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', status: 'finalizing' });
   const t0 = new Date().toISOString();
-  const operationId = crypto.randomUUID(), lease = { operationId, owner: WORKER };
-  if (operation) f.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,lease_owner,lease_expires_at,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:test',NULL,?,'{}',?,?,?,?,?,?)").run(operationId, dataset.id, operation, WORKER, leaseUntil(), t0, t0, t0);
+  const operationId = crypto.randomUUID(), lease = { operationId, datasetId: dataset.id, owner: WORKER, attempt: 1 };
   const absolute = path.join(f.config.datasetsMount, dataset.relativePath, 'DJI_0001.JPG'); fs.mkdirSync(path.dirname(absolute), { recursive: true }); fs.writeFileSync(absolute, 'photo one');
-  const stat = fs.statSync(absolute);
+  const stat = fs.statSync(absolute), payload = JSON.stringify({ rawPhotoCopy: true, files: [{ relativePath: 'DJI_0001.JPG', byteSize: stat.size }], sources: [] });
+  if (operation) f.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,lease_owner,lease_expires_at,attempt_count,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:test',NULL,?,?,?,?,?,1,?,?,?)").run(operationId, dataset.id, payload, operation, WORKER, leaseUntil(), t0, t0, t0);
   const finalized = f.processing.finalizeDataset(dataset.id, [{ id: crypto.randomUUID(), relativePath: 'DJI_0001.JPG', byteSize: stat.size, hashState: 'pending', processingRole: 'image', contentType: 'image/jpeg', metadata: { identity: { byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs } } }], null);
-  const verify = () => { f.processing.recordDatasetFileHashes(dataset.id, [{ id: finalized.files[0].id, hashState: 'verified', sha256: sha256('photo one') }], lease); return f.processing.completeDatasetHashes(dataset.id, sha256('manifest'), lease); };
+  const verify = () => { f.processing.recordDatasetFileHashes(dataset.id, [{ id: finalized.files[0].id, hashState: 'verified', sha256: sha256('photo one') }], lease); return f.processing.completeDatasetHashes(dataset.id, ONE_MANIFEST, lease); };
   return { dataset: finalized, absolute, verify, lease };
 }
 
@@ -142,7 +144,7 @@ test('processing start waits on pending hashes: a submission is deferred, a draf
   assert.throws(() => f.processing.createAttempt({ taskId: draft.id, providerId: f.provider.id }), { code: 'dataset_hashes_pending' });
   verify();
   const provenance = f.processing.getAttemptProvenance(submitted.attempt.id)?.submission;
-  assert.equal(provenance.datasetManifestSha256, sha256('manifest'));
+  assert.equal(provenance.datasetManifestSha256, ONE_MANIFEST);
   assert.deepEqual(provenance.inputFiles.map(file => file.sha256), [sha256('photo one')]);
   assert.equal(f.processing.claimJob('worker').attempt_id, submitted.attempt.id);
   assert.ok(f.processing.createAttempt({ taskId: draft.id, providerId: f.provider.id }));
@@ -204,10 +206,10 @@ test('a dataset whose rows are all verified is not ready until its manifest and 
   assert.equal(f.processing.getDataset(dataset.id).manifestSha256, null);
   assert.throws(() => f.processing.requireVerifiedHashes(dataset.id), { code: 'dataset_hashes_pending' });
   assert.equal(f.processing.claimJob('worker'), null, 'a submission is not claimed before the seal');
-  f.processing.completeDatasetHashes(dataset.id, sha256('manifest'), lease);
+  f.processing.completeDatasetHashes(dataset.id, ONE_MANIFEST, lease);
   assert.equal(f.processing.datasetHashState(dataset.id), 'verified');
   assert.doesNotThrow(() => f.processing.requireVerifiedHashes(dataset.id));
-  assert.equal(f.processing.getAttemptProvenance(submitted.attempt.id)?.submission?.datasetManifestSha256, sha256('manifest'));
+  assert.equal(f.processing.getAttemptProvenance(submitted.attempt.id)?.submission?.datasetManifestSha256, ONE_MANIFEST);
   assert.equal(f.processing.claimJob('worker').attempt_id, submitted.attempt.id);
 });
 
@@ -259,9 +261,9 @@ test('a retry refused for pending or failed hashes answers 409 with its code, no
 
 test('a worker that lost the import lease cannot record hashes or seal the manifest', t => {
   const f = fixture(t), { dataset, lease } = pendingDataset(f), row = [{ id: dataset.files[0].id, hashState: 'verified', sha256: sha256('photo one') }];
-  for (const stale of [{ ...lease, owner: 'dataset-worker-old' }, { ...lease, operationId: crypto.randomUUID() }, undefined]) {
+  for (const stale of [{ ...lease, owner: 'dataset-worker-old' }, { ...lease, operationId: crypto.randomUUID() }, { ...lease, datasetId: crypto.randomUUID() }, { ...lease, attempt: 0 }, undefined]) {
     assert.throws(() => f.processing.recordDatasetFileHashes(dataset.id, row, stale), { code: 'operation_lease_lost' });
-    assert.throws(() => f.processing.completeDatasetHashes(dataset.id, sha256('manifest'), stale), { code: 'operation_lease_lost' });
+    assert.throws(() => f.processing.completeDatasetHashes(dataset.id, ONE_MANIFEST, stale), { code: 'operation_lease_lost' });
   }
   f.database.prepare('UPDATE dataset_operations SET lease_expires_at=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), lease.operationId);
   assert.throws(() => f.processing.recordDatasetFileHashes(dataset.id, row, lease), { code: 'operation_lease_lost' }, 'an expired lease writes nothing');
@@ -269,14 +271,14 @@ test('a worker that lost the import lease cannot record hashes or seal the manif
   assert.equal(f.processing.getDataset(dataset.id).manifestSha256, null);
   f.database.prepare('UPDATE dataset_operations SET lease_expires_at=? WHERE id=?').run(leaseUntil(), lease.operationId);
   f.processing.recordDatasetFileHashes(dataset.id, row, lease);
-  assert.equal(f.processing.completeDatasetHashes(dataset.id, sha256('manifest'), lease).hashState, 'verified', 'the lease holder records and seals');
+  assert.equal(f.processing.completeDatasetHashes(dataset.id, ONE_MANIFEST, lease).hashState, 'verified', 'the lease holder records and seals');
 });
 
 test('an import whose lease moved to another worker can neither finalize nor hash', linuxOnly, async t => {
   const f = fixture(t);
   for (let index = 0; index < 3; index++) f.photo(`job/p${index}.jpg`, `photo ${index}`);
   const { dataset, operation } = f.serverImport(['job']);
-  f.database.prepare("UPDATE dataset_operations SET lease_owner='dataset-worker-b' WHERE id=?").run(operation.id);
+  f.database.prepare("UPDATE dataset_operations SET lease_owner='dataset-worker-b',attempt_count=attempt_count+1 WHERE id=?").run(operation.id);
   await assert.rejects(copyTaskPhotos(operation, f, noop, new AbortController().signal), { code: 'operation_lease_lost' });
   const stale = f.processing.getDataset(dataset.id, true);
   assert.equal(stale.status, 'finalizing', 'the old worker did not finalize');
@@ -300,4 +302,49 @@ test('the GCP image route serves the bytes of the file it checked, not a file re
   assert.ok(swapped);
   assert.equal(served.status, 200);
   assert.equal(await served.text(), 'photo one', 'the checked descriptor is what is served');
+});
+
+test('a seal must reproduce the committed rows in payload order', t => {
+  const f = fixture(t), { dataset, lease } = pendingDataset(f);
+  f.processing.recordDatasetFileHashes(dataset.id, [{ id: dataset.files[0].id, hashState: 'verified', sha256: sha256('photo one') }], lease);
+  assert.throws(() => f.processing.completeDatasetHashes(dataset.id, sha256('some other manifest'), lease), { code: 'dataset_manifest_conflict' });
+  assert.equal(f.processing.getDataset(dataset.id).manifestSha256, null);
+  assert.equal(f.processing.completeDatasetHashes(dataset.id, ONE_MANIFEST, lease).manifestSha256, ONE_MANIFEST);
+});
+
+test('a worker whose heartbeat failed and whose lease was reclaimed writes no buffered hash row on the way out', linuxOnly, async t => {
+  const f = fixture(t);
+  for (let index = 0; index < 4; index++) f.photo(`job/p${index}.jpg`, `photo ${index}`);
+  const { dataset, operation } = f.serverImport(['job']), controller = new AbortController();
+  // The first hashing progress beat finds the lease reclaimed by another worker: the heartbeat fails and aborts.
+  const beat = async (value) => {
+    if (value < 0.1) return;
+    f.database.prepare("UPDATE dataset_operations SET lease_owner='dataset-worker-b',attempt_count=attempt_count+1 WHERE id=?").run(operation.id);
+    controller.abort(); throw Object.assign(new Error('dataset operation lease was lost'), { code: 'operation_lease_lost' });
+  };
+  await assert.rejects(copyTaskPhotos(operation, f, beat, controller.signal), { code: 'operation_lease_lost' });
+  const after = f.processing.getDataset(dataset.id, true);
+  assert.ok(after.files.every(file => file.hashState === 'pending'), 'no row was written after the lease moved');
+  assert.equal(after.manifestSha256, null);
+});
+
+test('a stale, aborted replay of an all-verified dataset neither seals nor admits a job while a new owner holds the import', linuxOnly, async t => {
+  const f = fixture(t);
+  for (let index = 0; index < 3; index++) f.photo(`job/p${index}.jpg`, `photo ${index}`);
+  const { dataset, operation } = f.serverImport(['job']);
+  const complete = f.processing.completeDatasetHashes.bind(f.processing);
+  f.processing.completeDatasetHashes = () => { throw Object.assign(new Error('worker stopped before the seal'), { code: 'operation_lease_lost' }); };
+  await assert.rejects(copyTaskPhotos(operation, f, noop, new AbortController().signal), { code: 'operation_lease_lost' });
+  f.processing.completeDatasetHashes = complete;
+  const submitted = f.submit(dataset.id);
+  f.database.prepare("UPDATE dataset_operations SET lease_owner='dataset-worker-b',attempt_count=attempt_count+1 WHERE id=?").run(operation.id);
+  const aborted = new AbortController(); aborted.abort();
+  await assert.rejects(copyTaskPhotos(operation, f, noop, aborted.signal), { code: 'operation_lease_lost' });
+  assert.equal(f.processing.getDataset(dataset.id).manifestSha256, null, 'the stale replay did not seal');
+  assert.equal(f.processing.getAttemptProvenance(submitted.attempt.id), null, 'no provenance from the stale replay');
+  assert.equal(f.processing.claimJob('worker'), null, 'no job admitted');
+  // The new owner's replay seals and admits it.
+  const current = { ...operation, lease_owner: 'dataset-worker-b', attempt_count: 2 };
+  assert.equal((await copyTaskPhotos(current, f, noop, new AbortController().signal)).dataset.hashState, 'verified');
+  assert.equal(f.processing.claimJob('worker').attempt_id, submitted.attempt.id);
 });
