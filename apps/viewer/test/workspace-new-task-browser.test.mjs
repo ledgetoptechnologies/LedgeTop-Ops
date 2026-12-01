@@ -33,8 +33,17 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url==='/api/v1/processing/presets'){if(!opts.method||opts.method==='GET')return{presets:currentPresets};if(window.fixture.failPreset){window.fixture.failPreset=false;throw new Error('Preset connection interrupted');}const preset={...opts.body,id:'saved-preset',providerType:'nodeodm',capabilityFingerprint:'fp'};currentPresets=[...currentPresets.filter(item=>item.id!==preset.id),preset];return{preset};}
  if(url.startsWith('/api/v1/dataset-imports/browse')){if(window.fixture?.holdBrowse)await new Promise(resolve=>window.fixture.releaseBrowse=resolve);return{path:'raw',parentPath:'',entries:[{name:'flight',relativePath:'raw/flight',kind:'folder'}],nextOffset:null};}
  if(url==='/api/v1/dataset-imports/photo-preview'){if(window.fixture?.holdPreview){window.fixture.previewSignal=opts.signal;await new Promise(resolve=>window.fixture.releasePreview=resolve);}return{points:[{latitude:45.5,longitude:-90.25,name:'Server photo'}],missingGpsCount:0,unscannedCount:0};}
- if(url==='/api/v1/dataset-imports/copy'){const key=opts.headers?.['Idempotency-Key'],print=JSON.stringify(opts.body);window.fixture.copyReceipts??=new Map();if(window.fixture.copyReceipts.has(key)&&window.fixture.copyReceipts.get(key)!==print)throw window.fixture.refuse('Idempotency-Key was reused with a different request',409,'idempotency_conflict');window.fixture.copyReceipts.set(key,print);if(window.fixture.copyNameTaken){window.fixture.copyNameTaken=false;throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');}datasetStatus='finalizing';return{dataset:{id:'dataset'},operation:{id:'copy',status:'queued'}};}
- if(url==='/api/v1/datasets'){if(window.fixture.failDatasetCreate){window.fixture.failDatasetCreate=false;throw new Error('Dataset request interrupted');}return{dataset:{id:'dataset'}};}
+ if(url==='/api/v1/dataset-imports/copy'){const key=opts.headers?.['Idempotency-Key'],print=JSON.stringify(opts.body),receipts=window.fixture.copyReceipts??=new Map(),prior=receipts.get(key);
+  // Like the server: a reused key with another body conflicts, a recorded refusal replays, and a copy committed without a
+  // recorded reply answers with its operation only, which names the dataset.
+  if(prior&&prior.print!==print)throw window.fixture.refuse('Idempotency-Key was reused with a different request',409,'idempotency_conflict');
+  if(prior?.refused)throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');
+  if(prior){datasetStatus='finalizing';return{operation:{id:'copy',status:'queued',datasetId:'dataset'}};}
+  if(window.fixture.copyNameTaken){window.fixture.copyNameTaken=false;receipts.set(key,{print,refused:true});throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');}
+  receipts.set(key,{print});window.fixture.copyCommits=(window.fixture.copyCommits||0)+1;
+  if(window.fixture.copyLoseReply){window.fixture.copyLoseReply=false;throw new Error('The connection closed before the reply.');}
+  datasetStatus='finalizing';return{dataset:{id:'dataset'},operation:{id:'copy',status:'queued'}};}
+ if(url==='/api/v1/datasets'){if(window.fixture.refuseDatasetCreate){window.fixture.refuseDatasetCreate=false;throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');}if(window.fixture.failDatasetCreate){window.fixture.failDatasetCreate=false;throw new Error('Dataset request interrupted');}return{dataset:{id:'dataset'}};}
  if(url.endsWith('/uploads'))return{uploadToken:'scoped',upload:{id:'upload',datasetId:'dataset',status:'open',chunkSize:2,files:opts.body.files.map(file=>({...file,chunkCount:Math.ceil(file.byteSize/2),missingChunks:Array.from({length:Math.ceil(file.byteSize/2)},(_,i)=>i)}))}};
  if(url.endsWith('/finalize')){datasetStatus='finalizing';return{operation:{id:'assemble',status:'queued'}};}
  if(url.startsWith('/api/v1/operations/')&&window.fixture.nextOperation){const operation=window.fixture.nextOperation;window.fixture.nextOperation=null;return{operation};}
@@ -760,15 +769,24 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(uploads[0].body.files[0].byteSize,uploads[1].body.files[0].byteSize);
       assert.notEqual(uploads[0].body.files[0].sha256,uploads[1].body.files[0].sha256);
     });
-    await t.test('changed dataset creation name receives a new request key after failure',async()=>{
+    await t.test('an unanswered dataset create is resent exactly after a rename; a refused one is a new request',async()=>{
       await delay(80);await client.eval("fixture.mount('rename');fixture.failDatasetCreate=true");
       await until(()=>client.eval("!!document.querySelector('[aria-label=\"crop\"]')"));
       await client.eval("fixture.select();fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Dataset request interrupted')"));
       await client.eval("document.querySelector('[name=taskDisplayName]').value='Different request';fixture.submit()");
       await until(()=>client.eval('!!fixture.done()'));
-      const creates=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/datasets'&&x.method==='POST')");
-      assert.equal(creates.length,2);assert.notEqual(creates[0].headers['Idempotency-Key'],creates[1].headers['Idempotency-Key']);
+      let creates=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/datasets'&&x.method==='POST')");
+      assert.equal(creates.length,2);assert.equal(creates[1].headers['Idempotency-Key'],creates[0].headers['Idempotency-Key']);assert.deepEqual(creates[1].body,creates[0].body,'the rename waits for the unanswered create');
+      // A refusal the server recorded settles the create: the renamed retry is a new request.
+      await delay(80);await client.eval("fixture.mount('rename');fixture.refuseDatasetCreate=true");
+      await until(()=>client.eval("!!document.querySelector('[aria-label=\"crop\"]')"));
+      await client.eval("fixture.select();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('already has a dataset')"));
+      await client.eval("document.querySelector('[name=taskDisplayName]').value='Different request';fixture.submit()");
+      await until(()=>client.eval('!!fixture.done()'));
+      creates=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/datasets'&&x.method==='POST')");
+      assert.equal(creates.length,2);assert.notEqual(creates[1].headers['Idempotency-Key'],creates[0].headers['Idempotency-Key']);assert.equal(creates[1].body.displayName,'Different request');
     });
     await t.test('a copy the server refused is a new request next time: changing the name sends a new key, never idempotency_conflict',async()=>{
       await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.copyNameTaken=true;document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));
@@ -784,6 +802,36 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(copies.length,3);assert.equal(new Set(copies.map(x=>x.headers['Idempotency-Key'])).size,3,'each refused copy leaves a spent key');
       assert.equal(copies[2].body.displayName,'Renamed flight');
       assert.equal(await client.eval("document.querySelector('[data-status]')?.textContent.includes('idempotency')||false"),false);
+    });
+    await t.test('a copy whose reply was lost is resent exactly, even after a rename, and commits once',async()=>{
+      await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.copyCommits=0;fixture.copyLoseReply=true;document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));
+      await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('connection closed')"));
+      await client.eval("document.querySelector('[name=taskDisplayName]').value='Renamed after a lost reply';fixture.submit()");
+      await until(()=>client.eval('!!fixture.done()'));
+      const copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
+      assert.equal(copies.length,2);assert.equal(copies[1].headers['Idempotency-Key'],copies[0].headers['Idempotency-Key'],'same key');
+      assert.deepEqual(copies[1].body,copies[0].body,'same body: the rename waits for the unanswered copy');
+      assert.equal(await client.eval('fixture.copyCommits'),1,'one copy committed');
+    });
+    await t.test('an unanswered copy is settled before anything new, even with the form emptied; a reselection is a new copy only when the request differs',async()=>{
+      const pick=async()=>{await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click()");};
+      await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.copyCommits=0;fixture.copyLoseReply=true;document.querySelector('[data-source=server]').click()");await pick();
+      await client.eval('fixture.submit()');await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('connection closed')"));
+      // Unselect (a source reset) and clear the name: the earlier copy can still be settled, resent exactly.
+      await client.eval("document.querySelector('[data-pick]').click();document.querySelector('[name=taskDisplayName]').value=''");
+      assert.equal(await client.eval("document.querySelector('[data-source-check]').hidden"),false);
+      await client.eval("document.querySelector('[data-source-check]').click()");
+      await until(async()=>(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"))===2);
+      await until(()=>client.eval("document.querySelector('[data-source-check]').hidden"));
+      let copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
+      assert.equal(copies[1].headers['Idempotency-Key'],copies[0].headers['Idempotency-Key']);assert.deepEqual(copies[1].body,copies[0].body);
+      // The same folder and name again: the committed copy is that request, so it is used; nothing is copied twice.
+      await client.eval(`document.querySelector('[name=taskDisplayName]').value=${JSON.stringify(copies[0].body.displayName)}`);await pick();await client.eval('fixture.submit()');
+      await until(()=>client.eval('!!fixture.done()'));
+      copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
+      assert.equal(copies.length,2,'no new copy for the same request');assert.equal(await client.eval('fixture.copyCommits'),1);
+      assert.ok((await client.eval('fixture.calls')).some(x=>x.url==='/api/v1/task-submissions'&&x.body.datasetId==='dataset'),'the recovered operation named the dataset');
     });
     await t.test('failed source operation stays failed without task submission or automatic duplicate copy',async()=>{
       await client.eval("fixture.mount('failed');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Copy validation failed')"));await client.eval('fixture.submit()');await delay(100);assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions')"),false);

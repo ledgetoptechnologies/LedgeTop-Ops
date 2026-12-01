@@ -161,6 +161,59 @@ test('a New task source named like an existing dataset gets a unique name instea
   assert.equal(plain.status, 409); assert.equal((await plain.json()).code, 'dataset_name_conflict');
 });
 
+// The real routes and receipt middleware: a request whose response was committed but never recorded or delivered.
+async function sourceServer(t, storage) {
+  const database = openDatabase(':memory:'), processing = new ProcessingRepository(database), repository = new ViewerRepository(database), token = 'test-source-receipt-token-00000000000000';
+  const project = processing.createProject({ displayName: 'Receipt project' });
+  processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:receipt', permissions: ['viewer.datasets.import', 'viewer.datasets.read', 'viewer.datasets.write'], expiresAt: new Date(Date.now() + 600000).toISOString() });
+  const app = express(); app.use(express.json({ verify: (req, res, bytes) => { req.rawBody = bytes; } })); app.use(createProcessingApi({ repository, processing, storage }));
+  const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); database.close(); });
+  const post = (route, key, body) => fetch(`http://127.0.0.1:${server.address().port}/api/v1${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify(body) });
+  return { database, processing, project, post };
+}
+
+test('a copy committed without its recorded reply replays its operation, which names the dataset; no second copy', async t => {
+  const context = fixture(t); context.photo('raw/day/a.jpg');
+  const { database, processing, project, post } = await sourceServer(t, context.storage);
+  const record = processing.completeSubjectOperationReceipt; processing.completeSubjectOperationReceipt = () => {}; // the reply is never recorded
+  const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
+  const first = await (await post('/dataset-imports/copy', 'copy-lost-reply-key-0001', body)).json();
+  processing.completeSubjectOperationReceipt = record;
+  const replay = await post('/dataset-imports/copy', 'copy-lost-reply-key-0001', body), replayed = await replay.json();
+  assert.equal(replay.status, 202); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true');
+  assert.equal(replayed.dataset, undefined, 'the recovered reply carries only the operation');
+  assert.equal(replayed.operation.id, first.operation.id); assert.equal(replayed.operation.datasetId, first.dataset.id);
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 1);
+});
+
+test('an upload source create and its receipt commit together: an expired claim replays the dataset, never a suffixed copy', async t => {
+  const { database, processing, project, post } = await sourceServer(t, fixture(t).storage);
+  const record = processing.completeAdminIdempotency; processing.completeAdminIdempotency = () => {}; // the separate receipt hook is interrupted
+  const body = { projectId: project.id, displayName: 'Flight photos', uniqueName: true };
+  const first = await (await post('/datasets', 'dataset-lost-receipt-0001', body)).json();
+  processing.completeAdminIdempotency = record;
+  database.prepare('UPDATE admin_idempotency SET created_at=? WHERE idempotency_key=?').run(new Date(Date.now() - 16 * 60_000).toISOString(), 'dataset-lost-receipt-0001');
+  const replay = await post('/datasets', 'dataset-lost-receipt-0001', body), replayed = await replay.json();
+  assert.equal(replay.status, 201); assert.equal(replayed.dataset.id, first.dataset.id); assert.equal(replayed.dataset.displayName, 'Flight photos');
+  assert.deepEqual(database.prepare('SELECT display_name FROM datasets').all().map(row => row.display_name), ['Flight photos']);
+});
+
+test('a copy refused for storage is recorded under its key, and New task treats it as settled', async t => {
+  const context = fixture(t); context.photo('raw/day/a.jpg');
+  const storage = Object.create(context.storage); storage.requireSpace = () => { throw Object.assign(new Error('not enough space'), { code: 'insufficient_storage' }); };
+  const { post, project } = await sourceServer(t, storage);
+  const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
+  const refused = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), payload = await refused.json();
+  assert.equal(refused.status, 400); assert.equal(payload.code, 'insufficient_storage');
+  const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body);
+  assert.equal(replay.status, 400); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true', 'the endpoint recorded it for this key');
+  const { settledRefusal } = await import('../workspace-gcp-start.mjs');
+  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: payload.code }, 'copy'), true);
+  for (const code of ['something_new', 'idempotency_in_progress', 'authorization_required']) assert.equal(settledRefusal({ serverResponse: true, status: 409, code }, 'copy'), false, code);
+  assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'insufficient_storage' }, 'copy'), false);
+});
+
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {
   const { storage, photo } = fixture(t);
   photo('raw/day1/a.jpg'); photo('raw/survey/nested/points.csv', 'Name,Easting\n'); photo('raw/huge.csv', 'x'.repeat(2 * 1024 * 1024 + 1));

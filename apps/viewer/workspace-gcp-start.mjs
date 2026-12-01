@@ -31,7 +31,8 @@ const TERMINAL={
     'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed','too_many_gcp_correspondences'],
   // New task source preparation: a recorded refusal spends the key, so the next try is a new request.
   copy:['invalid_project','invalid_raw_import','invalid_raw_selection','invalid_import_path','import_selection_too_large','import_directory_too_large',
-    'import_mount_unavailable','import_source_changed','no_raw_images','invalid_raw_image','invalid_image_size','dataset_unavailable','dataset_name_conflict'],
+    'import_mount_unavailable','import_source_changed','no_raw_images','invalid_raw_image','invalid_image_size','dataset_unavailable','dataset_name_conflict',
+    'insufficient_storage'],
   datasetCreate:['invalid_project','display_name_required','dataset_name_conflict'],
   include:['gcp_inclusion_superseded','gcp_point_not_found','invalid_gcp_point'],
   role:['gcp_point_not_found','invalid_gcp_point'],

@@ -1574,14 +1574,18 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     }
     if(existing)return {created:false,record:existing};
     try{
+      const claimedAt=now();
       this.database.prepare('INSERT INTO admin_idempotency(session_id,idempotency_key,method,path,request_hash,created_at,expires_at) VALUES (?,?,?,?,?,?,?)')
-        .run(sessionId,key,method,route,requestHash,now(),new Date(Date.now()+24*3600_000).toISOString());
-      return {created:true};
+        .run(sessionId,key,method,route,requestHash,claimedAt,new Date(Date.now()+24*3600_000).toISOString());
+      return {created:true,claimedAt};
     }catch(error){
       if(!String(error.message).includes('UNIQUE constraint failed'))throw error;
       return {created:false,record:this.getAdminIdempotency(sessionId,key)};
     }
   }
+  // Records the response inside the caller's transaction, only for the claim this request still holds: a create and its
+  // receipt commit together, so a lost receipt can never let an expired claim run the create a second time.
+  completeAdminIdempotencyClaim({sessionId,key,requestHash,claimedAt},status,response){return this.database.prepare('UPDATE admin_idempotency SET response_status=?,response_json=? WHERE session_id=? AND idempotency_key=? AND request_hash=? AND created_at=? AND response_status IS NULL').run(status,JSON.stringify(response),sessionId,key,requestHash,claimedAt).changes===1;}
   completeAdminIdempotency(sessionId,key,status,response) { this.database.prepare('UPDATE admin_idempotency SET response_status=?,response_json=? WHERE session_id=? AND idempotency_key=?').run(status,JSON.stringify(response),sessionId,key); }
   getAdminIdempotency(sessionId,key) {
     return this.database.prepare('SELECT * FROM admin_idempotency WHERE session_id=? AND idempotency_key=?').get(sessionId,key);

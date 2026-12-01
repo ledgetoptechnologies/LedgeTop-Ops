@@ -21,8 +21,8 @@ export function defaultTaskName(project,date=new Date()){
 export function mountNewTask({container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'session',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
   const controller=new AbortController(),{signal}=controller;
   dialog.classList.add('new-task-modal');
-  let source=duplicate?'existing':'pc',files=[],selectedPaths=new Set(),busy=false,datasetId='',currentProviders=providers,submissionId=crypto.randomUUID(),copyKey=crypto.randomUUID(),copyPrint='';
-  let prepared=null,browseGeneration=0,sourceOperation=null,datasetKey=crypto.randomUUID(),submissionFingerprint='',pendingPhotoResume=null,datasetRequestName='';
+  let source=duplicate?'existing':'pc',files=[],selectedPaths=new Set(),busy=false,datasetId='',currentProviders=providers,submissionId=crypto.randomUUID(),pendingSource=null,sourceGeneration=0;
+  let prepared=null,browseGeneration=0,sourceOperation=null,submissionFingerprint='',pendingPhotoResume=null;
   const ready=datasets.filter(item=>item.projectId===project.id&&item.status==='finalized'&&(!duplicate||item.id===duplicate.datasetId));
   let pendingProvider=duplicate?.providerId||'',pendingPreset=duplicate?.presetId||'';
   container.insertAdjacentHTML('beforeend',`<form class="manage-form new-task-form">
@@ -45,7 +45,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     <p class="form-note">Photos keep their original size. Changes apply only to this task unless you save a new preset.</p>
     <progress data-progress aria-label="Photo preparation and upload progress" max="100" value="0" hidden></progress><p data-status role="status" aria-live="polite"></p>
     ${canGcp&&!duplicate?'<section class="gcp-card" data-gcp-card aria-label="Ground control points" hidden></section>':''}
-    <div class="new-task-start"><p class="form-note" data-gcp-start-note role="status"></p><button type="button" data-start-check hidden>Check the earlier Start</button><button class="primary-button" type="submit">Start processing</button></div>
+    <div class="new-task-start"><p class="form-note" data-gcp-start-note role="status"></p><button type="button" data-source-check hidden>Check the earlier source</button><button type="button" data-start-check hidden>Check the earlier Start</button><button class="primary-button" type="submit">Start processing</button></div>
   </form>`);
   let gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null},attemptKey=crypto.randomUUID(),savedCheck=0,pendingStart=null,gcpCard=null,gcpNote=null,startButton=null;
   const form=container.querySelector('.new-task-form'),status=form.querySelector('[data-status]'),selection=form.querySelector('[data-selection]'),node=form.elements.providerId,progress=form.querySelector('progress');
@@ -103,8 +103,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   }
   function refreshOptionsOnOpen(){if(!busy)void refreshTaskCapabilities().catch(error=>{if(!signal.aborted)say(`Node capability refresh failed; cached settings and your draft are retained: ${error.message}`);});}
   function setBusy(value){busy=value;for(const element of form.querySelectorAll('input,select,button'))if(!element.closest('[data-task-options]'))element.disabled=value;paintGcp();taskOptions.setDisabled(value);progress.hidden=!value||presetSaving;if(!value)setUploading(false);updateTransfer();if(!value)providerOptions();}
-  function resetSource(){resetGcp();clearPhotoPreview();pendingPhotoResume=null;datasetRequestName='';datasetId='';prepared=null;sourceOperation=null;submissionFingerprint='';datasetKey=crypto.randomUUID();submissionId=crypto.randomUUID();copyPrint='';copyKey=crypto.randomUUID();}
-  function selectFiles(list){if(busy||!list?.length)return;const resumable=datasetId&&prepared&&!sourceOperation?{datasetId,datasetKey,manifest:JSON.stringify(prepared.manifest)}:pendingPhotoResume;resetSource();pendingPhotoResume=resumable;files=[...list];try{const info=inspectTaskPhotos(files),photos=info.items.filter(item=>item.role==='image').length,csvs=info.items.length-photos;if(csvs)gcp.found={names:info.items.filter(item=>item.role==='gcp_source').map(item=>item.file.name)};paintGcp();selection.textContent=`${photos.toLocaleString()} ${photos===1?'photo':'photos'}${csvs?` and ${csvs} CSV`:''} selected${info.ignored.length?`; ${info.ignored.length} unsupported files skipped`:''}${info.renamed.length?`; ${info.renamed.length} duplicate filenames will be renamed in the processing copy`:''}.`;say('');schedulePhotoPreview();}catch(error){files=[];selection.textContent='No valid selection.';say(error.message);}}
+  function resetSource(){resetGcp();clearPhotoPreview();pendingPhotoResume=null;datasetId='';prepared=null;sourceOperation=null;submissionFingerprint='';submissionId=crypto.randomUUID();sourceGeneration++;}
+  function selectFiles(list){if(busy||!list?.length)return;const resumable=datasetId&&prepared&&!sourceOperation?{datasetId,manifest:JSON.stringify(prepared.manifest)}:pendingPhotoResume;resetSource();pendingPhotoResume=resumable;files=[...list];try{const info=inspectTaskPhotos(files),photos=info.items.filter(item=>item.role==='image').length,csvs=info.items.length-photos;if(csvs)gcp.found={names:info.items.filter(item=>item.role==='gcp_source').map(item=>item.file.name)};paintGcp();selection.textContent=`${photos.toLocaleString()} ${photos===1?'photo':'photos'}${csvs?` and ${csvs} CSV`:''} selected${info.ignored.length?`; ${info.ignored.length} unsupported files skipped`:''}${info.renamed.length?`; ${info.renamed.length} duplicate filenames will be renamed in the processing copy`:''}.`;say('');schedulePhotoPreview();}catch(error){files=[];selection.textContent='No valid selection.';say(error.message);}}
   async function browse(path='',offset=0){if(busy||signal.aborted||source!=='server')return;const generation=++browseGeneration,host=form.querySelector('[data-server-browser]'),usable=()=>!busy&&!signal.aborted&&source==='server'&&generation===browseGeneration;host.textContent='Loading folders…';try{const page=await api(`/api/v1/dataset-imports/browse?path=${encodeURIComponent(path)}&offset=${offset}&limit=100`,{signal});if(signal.aborted||source!=='server'||generation!==browseGeneration)return;host.innerHTML=`<div class="row-actions">${path?'<button type="button" data-parent>Up one folder</button><button type="button" data-select-folder>Select this folder</button>':''}</div><p>${escape(page.path||'Import folder')}</p><div class="task-source-browser">${page.entries.map((item,index)=>`<div><label><input type="checkbox" data-pick="${index}" ${selectedPaths.has(item.relativePath)?'checked':''}>${escape(item.name)}</label>${item.kind==='folder'?`<button type="button" data-open="${index}">Open folder</button>`:''}</div>`).join('')||'<p>No photos or folders here.</p>'}</div>${page.nextOffset!=null?'<button type="button" data-next>Next page</button>':''}`;
       for(const control of host.querySelectorAll('button,input'))control.disabled=busy;
       const update=()=>{resetSource();const csvs=[...selectedPaths].filter(path=>/\.csv$/i.test(path));if(csvs.length)gcp.found={names:csvs.map(path=>path.split('/').at(-1))};paintGcp();selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;schedulePhotoPreview();};
@@ -123,15 +123,36 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}
+  // The source request (upload dataset create or server copy) still waiting for its answer. It is resent exactly (path, body
+  // and key) before anything new, whatever the form now says, until the endpoint settles it: a success or a refusal it
+  // records. A success is used for the selection it was made for; a copy settled after a reselection is kept, and used if
+  // the next copy request is exactly the same, so the same folder is never copied twice.
+  const copyBody=()=>({projectId:project.id,displayName:form.elements.taskDisplayName.value.trim(),paths:[...selectedPaths]});
+  let settledCopy=null;
+  function adoptSource(endpoint,result){
+    // A recovered copy receipt answers with its operation only; the operation names the dataset.
+    datasetId=result?.dataset?.id||result?.operation?.datasetId||'';if(!datasetId)throw new Error('Source preparation did not return a dataset. Try again.');
+    if(result.operation){sourceOperation=result.operation;if(endpoint==='copy')setUploading(true);}
+  }
+  async function settleSource(){
+    const pending=pendingSource;if(!pending)return;let result;
+    try{result=await api(pending.path,{method:'POST',headers:{'Idempotency-Key':pending.key},body:pending.body,signal});}
+    catch(error){if(!settledRefusal(error,pending.endpoint))throw error;if(pendingSource===pending)pendingSource=null;if(pending.generation===sourceGeneration)throw error;return;}
+    if(pendingSource===pending)pendingSource=null;if(signal.aborted)return;
+    if(pending.generation===sourceGeneration)return adoptSource(pending.endpoint,result);
+    if(pending.endpoint==='copy')settledCopy={print:JSON.stringify(pending.body),result};
+  }
+  function sourceRequest(endpoint,path,body){
+    if(endpoint==='copy'&&settledCopy?.print===JSON.stringify(body)){const {result}=settledCopy;settledCopy=null;return adoptSource(endpoint,result);}
+    pendingSource={endpoint,path,body,key:crypto.randomUUID(),generation:sourceGeneration};return settleSource();
+  }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
   async function prepareSource(name){
+      await settleSource();
       if(source==='existing')datasetId=form.elements.existingDataset.value;
-      else if(source==='pc'){const existing=datasetId?(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset:null;if(existing?.status!=='finalized'&&!sourceOperation){setUploading(true);{prepared??=await prepareTaskPhotos(files,{signal,onProgress:showProgress});if(!datasetId&&pendingPhotoResume){if(JSON.stringify(prepared.manifest)===pendingPhotoResume.manifest){datasetId=pendingPhotoResume.datasetId;datasetKey=pendingPhotoResume.datasetKey;}pendingPhotoResume=null;}if(!datasetId){if(datasetRequestName&&datasetRequestName!==name)datasetKey=crypto.randomUUID();datasetRequestName=name;try{datasetId=(await api('/api/v1/datasets',{method:'POST',headers:{'Idempotency-Key':datasetKey},body:{projectId:project.id,displayName:name,uniqueName:true},signal})).dataset.id;}catch(error){if(settledRefusal(error,'datasetCreate'))datasetKey=crypto.randomUUID();throw error;}}
+      else if(source==='pc'){const existing=datasetId?(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset:null;if(existing?.status!=='finalized'&&!sourceOperation){setUploading(true);{prepared??=await prepareTaskPhotos(files,{signal,onProgress:showProgress});if(!datasetId&&pendingPhotoResume){if(JSON.stringify(prepared.manifest)===pendingPhotoResume.manifest)datasetId=pendingPhotoResume.datasetId;pendingPhotoResume=null;}if(!datasetId)await sourceRequest('datasetCreate','/api/v1/datasets',{projectId:project.id,displayName:name,uniqueName:true});
         const result=await uploadTaskPhotos({datasetId,prepared,api,token,fetcher,signal,onProgress:showProgress});sourceOperation=result.operation;}}
-      }else {if(!datasetId){
-        // One key per exact copy request: a changed name or selection, or a refusal the server recorded, is a new request.
-        const copyBody={projectId:project.id,displayName:name,paths:[...selectedPaths]},print=JSON.stringify(copyBody);if(copyPrint&&copyPrint!==print)copyKey=crypto.randomUUID();copyPrint=print;
-        let result;try{result=await api('/api/v1/dataset-imports/copy',{method:'POST',headers:{'Idempotency-Key':copyKey},body:copyBody,signal});}catch(error){if(settledRefusal(error,'copy')){copyKey=crypto.randomUUID();copyPrint='';}throw error;}datasetId=result.dataset.id;sourceOperation=result.operation;setUploading(true);}}
+      }else if(!datasetId)await sourceRequest('copy','/api/v1/dataset-imports/copy',{...copyBody(),displayName:name});
       let dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(dataset?.status!=='finalized'){if(!sourceOperation)throw new Error('Source is still preparing. Check Background work, then use this saved source when ready.');await checkOperation(sourceOperation);}
       return dataset;
   }
@@ -158,6 +179,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   }
   function paintGcp(){
     const check=form.querySelector('[data-start-check]');if(check){check.hidden=!pendingStart;check.disabled=busy;}
+    const sourceCheck=form.querySelector('[data-source-check]');if(sourceCheck){sourceCheck.hidden=!pendingSource;sourceCheck.disabled=busy;}
     if(!gcpCard)return;const found=gcp.found,names=found?.names?.length?found.names.join(', '):found?`${found.count||1} survey ${found.count>1?'files':'file'}`:'';
     const chip=names?`<span class="gcp-card-file">${escape(names)}</span>`:'';let body;
     if(gcp.decision==='skip')body=`<div class="gcp-card-head"><h3>Ground control points skipped</h3>${chip}</div><div class="row-actions"><button type="button" data-gcp-use>Use GCPs</button></div>`;
@@ -205,7 +227,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     gcp.checking=false;paintGcp();
   }
   async function openGcpEditor(){
-    if(busy||signal.aborted)return;const name=form.elements.taskDisplayName.value.trim();
+    if(busy||signal.aborted)return;if(pendingSource){setBusy(true);try{await settleSource();}catch(error){if(!signal.aborted)say(error.message);return;}finally{if(!signal.aborted)setBusy(false);}}
+    const name=form.elements.taskDisplayName.value.trim();
     if(!name)return say('Enter a task name first.');if(!hasSelection())return say('Select source photos first.');
     setBusy(true);
     try{
@@ -261,8 +284,13 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     catch(error){if(!signal.aborted)say(error.message);}finally{if(!signal.aborted&&!completed)setBusy(false);}
   }
   form.querySelector('[data-start-check]').onclick=()=>void checkEarlierStart();
+  // Works whatever the form says, so an unanswered source request can always be settled.
+  async function checkEarlierSource(){if(busy||!pendingSource)return;setBusy(true);say('Checking the earlier source…');
+    try{await settleSource();if(!signal.aborted)say('');}catch(error){if(!signal.aborted)say(error.message);}finally{if(!signal.aborted)setBusy(false);}}
+  form.querySelector('[data-source-check]').onclick=()=>void checkEarlierSource();
   form.onsubmit=async event=>{event.preventDefault();if(busy)return;
-    if(pendingStart)return checkEarlierStart();const name=form.elements.taskDisplayName.value.trim(),providerId=node.value;if(!name||!providerId)return say('Enter a task name and choose an available processing node.');
+    if(pendingStart)return checkEarlierStart();if(pendingSource){setBusy(true);try{await settleSource();}catch(error){if(!signal.aborted)say(error.message);return;}finally{if(!signal.aborted)setBusy(false);}}
+    const name=form.elements.taskDisplayName.value.trim(),providerId=node.value;if(!name||!providerId)return say('Enter a task name and choose an available processing node.');
     if(source==='pc'&&!files.length||source==='server'&&!selectedPaths.size||source==='existing'&&!form.elements.existingDataset.value)return say('Select source photos first.');
     if(!taskOptions.validate().valid)return say('Check the highlighted processing options before starting.');
     let options;try{options=taskOptions.getOptions();}catch(error){return say(error.message);}
