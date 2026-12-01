@@ -51,7 +51,7 @@ async function adoptImport(operation, { processing, storage }, owner, updateProg
   const payload = JSON.parse(operation.payload_json || '{}');
   const existing = processing.getDataset(operation.dataset_id, true);
   const finishAuthorizationAndSource = () => {
-    if (payload.storageMode === 'adopted' && ['dataset_import', 'terra_import'].includes(payload.rootKey)) {
+    if (payload.storageMode === 'adopted' && payload.rootKey === 'dataset_import') {
       try {
         const source = storage.resolve(payload.rootKey, payload.relativePath, { mustExist: true });
         storage.removeAdoptedSource(source);

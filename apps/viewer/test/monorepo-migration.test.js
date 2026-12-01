@@ -18,7 +18,8 @@ test('relocated Compose changes only the shared API/worker image from the import
   const baseline = normalize(baselineBytes.toString('utf8'));
   assert.equal(baseline.split(manifest.previousImage).length - 1, 1, 'the upstream services shared one image anchor');
   const compose = normalize(fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8'));
-  assert.equal(compose, baseline.replace(manifest.previousImage, manifest.image),
+  // DJI Terra import was removed later (no backward compatibility), taking its mount with it.
+  assert.equal(compose, baseline.replace(manifest.previousImage, manifest.image).replace('    TERRA_IMPORT_MOUNT: /app/storage/imports/terra\n', ''),
     'service names, health checks, commands, mounts, environment, ports and hardening must remain unchanged');
   assert.match(compose, /viewer-api:[\s\S]*<<: \*runtime/);
   assert.match(compose, /viewer-worker:[\s\S]*<<: \*runtime/);

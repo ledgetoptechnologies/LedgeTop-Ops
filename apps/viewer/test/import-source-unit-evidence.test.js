@@ -30,7 +30,7 @@ function nativeLas(unit, conflict = false) {
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'import-unit-'));
   const config = { storageReserveBytes: 0, storageReservePercent: 0, uploadMaxFiles: 1000 };
-  for (const key of ['datasetsMount', 'modelsMount', 'cacheMount', 'trashMount', 'terraImportMount', 'datasetImportMount']) {
+  for (const key of ['datasetsMount', 'modelsMount', 'cacheMount', 'trashMount', 'datasetImportMount']) {
     config[key] = path.join(root, key); fs.mkdirSync(config[key]);
   }
   const db = openDatabase(path.join(root, 'viewer.sqlite'));
@@ -50,20 +50,11 @@ async function raster(file, units) {
   })));
 }
 
-for (const provider of ['terra', 'webodm']) for (const [units, expected, factor] of [[9001, 'm', 1], [9002, 'ft', .3048], [9003, 'us-ft', 1200 / 3937], [null, null, null]]) {
-  test(`${provider} import persists only explicit registered raster units: ${expected || 'unknown'}`, async t => {
+for (const [units, expected, factor] of [[9001, 'm', 1], [9002, 'ft', .3048], [9003, 'us-ft', 1200 / 3937], [null, null, null]]) {
+  test(`webodm import persists only explicit registered raster units: ${expected || 'unknown'}`, async t => {
     const c = fixture(t), project = c.processing.createProject({ displayName: 'Units' });
-    let operation;
-    if (provider === 'terra') {
-      await raster(path.join(c.config.terraImportMount, 'Project', 'Task', 'dsm.tif'), units);
-      c.processing.createCatalogScanOperation({ provider: 'terra', subject: 'staff', sessionId: 's' });
-      await processOneDatasetOperation(c, 'worker');
-      const candidate = c.processing.listCatalogCandidatesPage({ provider: 'terra' }).items[0];
-      operation = c.processing.createCatalogMapOperation({ candidateId: candidate.id, subject: 'staff', sessionId: 's', request: { projectId: project.id, taskDisplayName: 'Units', storageMode: 'adopted' } });
-    } else {
-      await raster(path.join(c.config.datasetImportMount, 'task', 'dsm.tif'), units);
-      operation = c.processing.createWebodmTaskImportOperation({ subject: 'staff', sessionId: 's', request: { sourceRelativePath: 'task', sourceKind: 'folder', projectId: project.id, taskDisplayName: 'Units' } });
-    }
+    await raster(path.join(c.config.datasetImportMount, 'task', 'dsm.tif'), units);
+    const operation = c.processing.createWebodmTaskImportOperation({ subject: 'staff', sessionId: 's', request: { sourceRelativePath: 'task', sourceKind: 'folder', projectId: project.id, taskDisplayName: 'Units' } });
     await processOneDatasetOperation(c, 'worker');
     const complete = c.processing.getDatasetOperation(operation.id);
     assert.equal(complete.status, 'succeeded', complete.errorMessage);
@@ -87,18 +78,12 @@ async function registered(t) {
   return { ...c, file, operation };
 }
 
-for (const provider of ['terra', 'webodm']) for (const [unit, expected, factor, conflict] of [[9001, 'm', 1], [9002, 'ft', .3048], [9003, 'us-ft', 1200 / 3937], [null, null], [9999, null], [9001, null, null, true]]) {
-  test(`${provider} binary LAS import preserves explicit units or display-only metadata: ${unit}/${!!conflict}`, async t => {
+for (const [unit, expected, factor, conflict] of [[9001, 'm', 1], [9002, 'ft', .3048], [9003, 'us-ft', 1200 / 3937], [null, null], [9999, null], [9001, null, null, true]]) {
+  test(`webodm binary LAS import preserves explicit units or display-only metadata: ${unit}/${!!conflict}`, async t => {
     const c = fixture(t), project = c.processing.createProject({ displayName: 'Native units' });
-    const root = provider === 'terra' ? path.join(c.config.terraImportMount, 'Project', 'Task') : path.join(c.config.datasetImportMount, 'task');
+    const root = path.join(c.config.datasetImportMount, 'task');
     fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(path.join(root, 'odm_georeferenced_model.las'), nativeLas(unit, conflict));
-    let operation;
-    if (provider === 'terra') {
-      c.processing.createCatalogScanOperation({ provider, subject: 'staff', sessionId: 's' });
-      await processOneDatasetOperation(c, 'worker');
-      const candidate = c.processing.listCatalogCandidatesPage({ provider }).items[0];
-      operation = c.processing.createCatalogMapOperation({ candidateId: candidate.id, subject: 'staff', sessionId: 's', request: { projectId: project.id, taskDisplayName: 'Native units', storageMode: 'adopted' } });
-    } else operation = c.processing.createWebodmTaskImportOperation({ subject: 'staff', request: { projectId: project.id, sourceRelativePath: 'task', sourceKind: 'folder', taskDisplayName: 'Native units' } });
+    const operation = c.processing.createWebodmTaskImportOperation({ subject: 'staff', request: { projectId: project.id, sourceRelativePath: 'task', sourceKind: 'folder', taskDisplayName: 'Native units' } });
     await processOneDatasetOperation(c, 'worker');
     const complete = c.processing.getDatasetOperation(operation.id);
     assert.equal(complete.status, 'succeeded', complete.errorMessage);

@@ -8,7 +8,7 @@ compose_dir="${COMPOSE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pw
 viewer_config="${VIEWER_ENV_FILE:-/mnt/Plugins/App_Data/Model-Viewer/Config/viewer.env}"
 storage_path=/mnt/Plugins/App_Data/Model-Viewer/Storage
 storage_sentinel=.ltds-viewer-storage-root
-required_paths=(data datasets models cache trash imports imports/datasets imports/terra)
+required_paths=(data datasets models cache trash imports imports/datasets)
 cd -- "$compose_dir"
 
 fail() { echo "viewer storage: $*" >&2; exit 1; }
@@ -51,7 +51,7 @@ case "$command_name" in
     echo "storage=$storage_path owner=$(stat -c '%u:%g' -- "$storage_path") mode=$(stat -c '%a' -- "$storage_path")"
     docker run --rm --read-only --user 568:568 --cap-drop ALL --security-opt no-new-privileges \
       -v "$storage_path:/app/storage" --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-      "$viewer_image" sh -ceu 'for path in data datasets models cache trash imports imports/datasets imports/terra; do test -d "/app/storage/$path" && test -r "/app/storage/$path" && test -w "/app/storage/$path"; done; marker=/app/storage/data/.uid-568-write-test; : > "$marker"; rm -f "$marker"; stat -c "storage uid=%u gid=%g mode=%a" /app/storage'
+      "$viewer_image" sh -ceu 'for path in data datasets models cache trash imports imports/datasets; do test -d "/app/storage/$path" && test -r "/app/storage/$path" && test -w "/app/storage/$path"; done; marker=/app/storage/data/.uid-568-write-test; : > "$marker"; rm -f "$marker"; stat -c "storage uid=%u gid=%g mode=%a" /app/storage'
     ;;
   repair-ownership)
     [[ "$target" == CONFIRM_UID_568 ]] || fail "repair requires: $0 repair-ownership CONFIRM_UID_568"

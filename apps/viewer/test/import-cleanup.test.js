@@ -305,6 +305,36 @@ test('unchanged source ZIP is hash-bound, quarantined, and deleted after readine
   assert.equal(c.db.prepare('SELECT state FROM retained_imports WHERE id=?').get('zip-executor').state, 'ready');
 });
 
+// The NAS share keeps ACL-derived mode bits: a quarantine made with 0700 still reports group/other access.
+function shareIgnoresChmod(t) {
+  const mkdir = fs.mkdirSync;
+  t.after(() => { fs.mkdirSync = mkdir; });
+  fs.mkdirSync = (target, options) => {
+    const made = mkdir(target, options);
+    if (String(target).endsWith('.quarantine')) fs.chmodSync(target, 0o777);
+    return made;
+  };
+}
+
+test('ZIP and staging cleanup complete on a share that reports group and other mode bits', async (t) => {
+  const c = fixture(t);
+  shareIgnoresChmod(t);
+  const zip = insertZipCleanup(c, 'zip-acl-share', 'incoming/acl-backup.zip', Buffer.from('acl share zip'));
+  const stagingId = insertCleanup(c, 'staging-acl-share');
+  const staging = path.join(c.config.cacheMount, 'webodm-task-imports', 'staging-acl-share');
+  fs.mkdirSync(path.join(staging, 'extracted'), { recursive: true });
+  fs.writeFileSync(path.join(staging, 'extracted', 'photo.jpg'), 'photo');
+  for (let index = 0; index < 2; index += 1) {
+    await processOneImportCleanup({ processing: c.processing, storage: c.storage }, 'cleanup-worker', { now: () => START });
+  }
+  assert.equal(row(c, zip.cleanupId).status, 'complete', row(c, zip.cleanupId).last_error);
+  assert.equal(fs.existsSync(zip.absolutePath), false);
+  assert.equal(row(c, stagingId).status, 'complete', row(c, stagingId).last_error);
+  assert.equal(fs.existsSync(staging), false);
+  assert.deepEqual(fs.readdirSync(path.join(c.config.cacheMount, 'webodm-task-imports')), []);
+  assert.deepEqual(fs.readdirSync(path.join(c.config.datasetImportMount, 'incoming')), []);
+});
+
 test('same-size replacement at the source ZIP path is never deleted', async (t) => {
   const c = fixture(t), original = Buffer.from('original backup bytes'), replacement = Buffer.from('replacement bytes!!!!');
   assert.equal(replacement.length, original.length);
@@ -999,7 +1029,7 @@ test('configured cleanup root replacement is rejected against the startup pin', 
   assert.deepEqual(fs.readdirSync(c.config.cacheMount), []);
 });
 
-for (const collisionType of ['file', 'directory']) test(`ZIP quarantine ${collisionType} collision is never overwritten`, async (t) => {
+for (const collisionType of ['file', 'directory']) test(`ZIP quarantine ${collisionType} collision is never overwritten or is reused when it is an empty owned directory`, async (t) => {
   const c = fixture(t), bytes = Buffer.from(`${collisionType} collision source`);
   const cleanup = insertZipCleanup(c, `zip-collision-${collisionType}`, `incoming/collision-${collisionType}.zip`, bytes);
   const first = c.processing.claimImportCleanup('intent-worker', { leaseSeconds: 30, at: START });
@@ -1017,10 +1047,17 @@ for (const collisionType of ['file', 'directory']) test(`ZIP quarantine ${collis
     { processing: c.processing, storage: c.storage }, 'successor-worker', { now: () => START + 30_000 },
   ), true);
 
-  assert.equal(row(c, cleanup.cleanupId).status, 'source_changed');
-  assert.equal(fs.readFileSync(cleanup.absolutePath).equals(bytes), true);
-  if (collisionType === 'file') assert.equal(fs.readFileSync(collision, 'utf8'), 'collision sentinel');
-  else assert.deepEqual(fs.readdirSync(collision), []);
+  if (collisionType === 'file') {
+    assert.equal(row(c, cleanup.cleanupId).status, 'source_changed');
+    assert.equal(fs.readFileSync(cleanup.absolutePath).equals(bytes), true);
+    assert.equal(fs.readFileSync(collision, 'utf8'), 'collision sentinel');
+  } else {
+    // An empty worker-owned directory at the journaled intent path is the quarantine an earlier
+    // attempt made (the NAS reports it as group/other accessible); it is reused, not overwritten.
+    assert.equal(row(c, cleanup.cleanupId).status, 'complete', row(c, cleanup.cleanupId).last_error);
+    assert.equal(fs.existsSync(cleanup.absolutePath), false);
+    assert.equal(fs.existsSync(collision), false);
+  }
 });
 
 test('ZIP quarantine payload collision appearing at rename time is preserved as terminal no-delete', async (t) => {
@@ -1373,7 +1410,7 @@ test('cleanup journal matrix never schedules operator folders or mounted catalog
     'matrix-folder': ['staging_tree'],
     'matrix-node': ['staging_tree'],
   });
-  assert.equal(c.db.prepare("SELECT COUNT(*) n FROM import_cleanup_jobs WHERE root_key IN ('webodm','terra_import')").get().n, 0);
+  assert.equal(c.db.prepare("SELECT COUNT(*) n FROM import_cleanup_jobs WHERE root_key='webodm'").get().n, 0);
 });
 
 test('transient ZIP quarantine rename failure resumes from its empty private intent', async (t) => {

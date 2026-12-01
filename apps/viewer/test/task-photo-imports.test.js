@@ -71,21 +71,199 @@ test('photo location preview reads bounded JPEG GPS coordinates', async t => {
   assert.equal((await previewPhotos(storage,['heading'])).points[0].trueHeading,270,'server preview retains encoded true orientation');
 });
 
-test('copy streams into managed dataset without deleting originals and detects source mutation', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
-  const { storage, photo } = fixture(t), source = photo('raw/a.jpg');
-  const selected = selectPhotos(storage, ['raw']);
+const sha256 = (value) => require('node:crypto').createHash('sha256').update(value).digest('hex');
+
+test('import moves photos into the managed dataset with verified SHA-256, removes emptied folders and keeps sidecars', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t), source = photo('job/raw/a.jpg'), sidecar = photo('job/flight/notes.txt'); photo('job/flight/b.jpg', 'second');
+  const sourceIno = fs.statSync(source).ino;
+  const selected = selectPhotos(storage, ['job']);
   const dataset = { id: 'dataset-one', relativePath: 'dataset-one', status: 'finalizing', storageMode: 'managed' };
   let saved;
   const processing = { getDataset: () => dataset, finalizeDataset: (id, files, hash) => (saved = { ...dataset, status: 'finalized', files, hash }) };
-  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify(selected) };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
   await copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal);
-  assert.equal(fs.readFileSync(source, 'utf8'), 'photo bytes');
-  assert.equal(fs.readFileSync(storage.resolve('datasets', 'dataset-one/raw/a.jpg'), 'utf8'), 'photo bytes');
-  assert.equal(saved.files[0].metadata.sourcePath, 'raw/a.jpg');
+  const moved = storage.resolve('datasets', 'dataset-one/job/raw/a.jpg');
+  assert.equal(fs.existsSync(source), false, 'the import source is gone');
+  assert.equal(fs.statSync(moved).ino, sourceIno, 'same filesystem uses a rename, not a second copy');
+  assert.equal(fs.readFileSync(moved, 'utf8'), 'photo bytes');
+  assert.equal(saved.files.find(file => file.relativePath === 'job/raw/a.jpg').sha256, sha256('photo bytes'));
+  assert.equal(saved.files[0].metadata.sourcePath, 'job/flight/b.jpg');
   assert.equal(saved.files[0].processingRole, 'image');
-  fs.writeFileSync(source, 'changed data');
+  assert.equal(fs.existsSync(path.join(config.datasetImportMount, 'job/raw')), false, 'emptied folders are removed');
+  assert.equal(fs.readFileSync(sidecar, 'utf8'), 'photo bytes', 'files that were not imported stay');
+});
+
+test('import across filesystems copies, verifies the copy and only then removes the source', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t), source = photo('raw/a.jpg');
+  const selected = selectPhotos(storage, ['raw']);
+  const dataset = { id: 'cross', relativePath: 'cross', status: 'finalizing', storageMode: 'managed' };
+  let saved;
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (saved = { ...dataset, status: 'finalized', files }) };
+  const rename = fs.renameSync;
+  t.after(() => { fs.renameSync = rename; });
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.equal(fs.existsSync(source), false);
+  assert.equal(fs.readFileSync(storage.resolve('datasets', 'cross/raw/a.jpg'), 'utf8'), 'photo bytes');
+  assert.equal(saved.files[0].sha256, sha256('photo bytes'));
+});
+
+test('a cross-filesystem copy interrupted after its source was removed resumes from the recorded copy', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t), first = photo('raw/a.jpg', 'first'), second = photo('raw/b.jpg', 'second');
+  const selected = selectPhotos(storage, ['raw']);
+  let dataset = { id: 'cross-retry', relativePath: 'cross-retry', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (dataset = { ...dataset, status: 'finalized', files }) };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
+  const rename = fs.renameSync, unlink = fs.unlinkSync;
+  t.after(() => { fs.renameSync = rename; fs.unlinkSync = unlink; });
+  fs.renameSync = (from, to) => { if (from === first || from === second) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  // The worker stops right after removing the first source, before the second photo is copied.
+  fs.unlinkSync = target => { unlink(target); if (target === first) throw Object.assign(new Error('worker stopped'), { code: 'EINTR' }); };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /worker stopped/);
+  fs.unlinkSync = unlink;
+  assert.equal(fs.existsSync(first), false);
+  assert.notEqual(fs.statSync(storage.resolve('datasets', 'cross-retry/raw/a.jpg')).ino, undefined);
+  const result = await copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.deepEqual(result.dataset.files.map(file => file.sha256), [sha256('first'), sha256('second')]);
+  assert.equal(fs.existsSync(second), false);
+  assert.equal(fs.existsSync(path.join(storage.roots.cache, 'raw-photo-moves', 'cross-retry')), false, 'the recovery evidence is removed once finalized');
+});
+
+test('a cross-filesystem move makes new destination and evidence folders durable before the unlink, and the import side before finalizing', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t), source = photo('job/raw/a.jpg'); photo('job/raw/notes.txt');
+  const selected = selectPhotos(storage, ['job']);
+  const synced = new Set(), openSync = fs.openSync, rename = fs.renameSync, unlink = fs.unlinkSync;
+  t.after(() => { fs.openSync = openSync; fs.renameSync = rename; fs.unlinkSync = unlink; });
+  fs.openSync = (target, flags, ...rest) => { if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) synced.add(path.resolve(String(target))); return openSync(target, flags, ...rest); };
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  const datasets = path.resolve(config.datasetsMount), cache = path.resolve(config.cacheMount), imports = fs.realpathSync.native(config.datasetImportMount);
+  let atUnlink, atFinalize;
+  fs.unlinkSync = target => { if (target === source) atUnlink = new Set(synced); return unlink(target); };
+  const dataset = { id: 'durable', relativePath: 'durable', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => { atFinalize = new Set(synced); return { ...dataset, status: 'finalized', files }; } };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
+  for (const dir of [path.join(datasets, 'durable', 'job', 'raw'), path.join(datasets, 'durable', 'job'), path.join(datasets, 'durable'), datasets,
+    path.join(cache, 'raw-photo-moves', 'durable'), path.join(cache, 'raw-photo-moves'), cache]) assert.ok(atUnlink.has(dir), `${dir} synced before the source is removed`);
+  for (const dir of [path.join(imports, 'job', 'raw'), path.join(imports, 'job'), imports]) assert.ok(atFinalize.has(dir), `${dir} synced before finalizing`);
+});
+
+test('symlinked dataset and cache roots bound every durability walk at the canonical root', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, photo, config } = fixture(t), source = photo('job/raw/a.jpg');
+  const realDatasets = path.join(root, 'real-datasets'), realCache = path.join(root, 'real-cache');
+  fs.mkdirSync(realDatasets); fs.mkdirSync(realCache);
+  fs.symlinkSync(realDatasets, path.join(root, 'datasets-link'), 'dir'); fs.symlinkSync(realCache, path.join(root, 'cache-link'), 'dir');
+  const storage = new StorageManager({ ...config, datasetsMount: path.join(root, 'datasets-link'), cacheMount: path.join(root, 'cache-link') });
+  const selected = selectPhotos(storage, ['job']), synced = [], openSync = fs.openSync, rename = fs.renameSync;
+  t.after(() => { fs.openSync = openSync; fs.renameSync = rename; });
+  fs.openSync = (target, flags, ...rest) => { if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY) && !String(target).startsWith('/proc/')) synced.push(path.resolve(String(target))); return openSync(target, flags, ...rest); };
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  const dataset = { id: 'linked', relativePath: 'linked', status: 'finalizing', storageMode: 'managed' };
+  let saved;
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (saved = { ...dataset, status: 'finalized', files }) };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.equal(saved.files.length, 1);
+  const imports = fs.realpathSync.native(config.datasetImportMount), inside = (dir, top) => dir === top || dir.startsWith(top + path.sep);
+  assert.ok(synced.length > 0);
+  for (const dir of synced) assert.ok(inside(dir, realDatasets) || inside(dir, realCache) || inside(dir, imports), `${dir} is outside the canonical roots`);
+  for (const dir of [realDatasets, realCache, path.join(realDatasets, 'linked')]) assert.ok(synced.includes(dir), `${dir} synced`);
+});
+
+test('a fault while inspecting or syncing an import folder fails the import instead of being skipped as removed', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t); photo('job/raw/a.jpg'); photo('job/raw/notes.txt');
+  const selected = selectPhotos(storage, ['job']), openSync = fs.openSync, existsSync = fs.existsSync, faulty = path.join(fs.realpathSync.native(config.datasetImportMount), 'job');
+  t.after(() => { fs.openSync = openSync; fs.existsSync = existsSync; });
+  // The folder is still there, but inspecting it fails (existsSync reports false) and opening it is denied.
+  fs.existsSync = target => path.resolve(String(target)) === faulty ? false : existsSync(target);
+  fs.openSync = (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === faulty && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) throw Object.assign(new Error('synthetic permission fault'), { code: 'EACCES' });
+    return openSync(target, flags, ...rest);
+  };
+  const dataset = { id: 'faulty', relativePath: 'faulty', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal),
+    error => error.code === 'import_durability_failed' && error.cause?.code === 'EACCES');
+});
+
+test('an import root that cannot be opened for syncing is refused before any photo moves', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t), original = photo('job/raw/a.jpg');
+  const selected = selectPhotos(storage, ['job']), openSync = fs.openSync, importRoot = fs.realpathSync.native(config.datasetImportMount);
+  t.after(() => { fs.openSync = openSync; });
+  fs.openSync = (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === importRoot && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) throw Object.assign(new Error('synthetic root open denial'), { code: 'EACCES' });
+    return openSync(target, flags, ...rest);
+  };
+  const dataset = { id: 'preflight', relativePath: 'preflight', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal),
+    error => error.code === 'import_durability_failed' && error.cause?.code === 'EACCES');
+  assert.equal(fs.readFileSync(original, 'utf8'), 'photo bytes', 'the original is still in the import folder');
+});
+
+test('a linked evidence folder never lets cleanup reach outside the cache, whether moving or already finalized', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, storage, photo, config } = fixture(t), original = photo('job/raw/a.jpg');
+  const outside = path.join(root, 'outside-cache'), marker = path.join(outside, 'linked', 'protected.txt');
+  fs.mkdirSync(path.dirname(marker), { recursive: true }); fs.writeFileSync(marker, 'unrelated retained bytes');
+  fs.symlinkSync(outside, path.join(config.cacheMount, 'raw-photo-moves'), 'dir');
+  const selected = selectPhotos(storage, ['job']);
+  let dataset = { id: 'linked', relativePath: 'linked', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /invalid_storage_location|escapes/);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'photo bytes', 'nothing moved');
+  dataset = { ...dataset, status: 'finalized' };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /invalid_storage_location|escapes/);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'unrelated retained bytes', 'the outside marker survives');
+});
+
+test('a recorded copy whose bytes changed afterwards is refused on retry', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t), first = photo('raw/a.jpg', 'first');
+  const selected = selectPhotos(storage, ['raw']);
+  const dataset = { id: 'cross-changed', relativePath: 'cross-changed', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
+  const rename = fs.renameSync, unlink = fs.unlinkSync;
+  t.after(() => { fs.renameSync = rename; fs.unlinkSync = unlink; });
+  fs.renameSync = (from, to) => { if (from === first) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  fs.unlinkSync = target => { unlink(target); if (target === first) throw Object.assign(new Error('worker stopped'), { code: 'EINTR' }); };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /worker stopped/);
+  fs.unlinkSync = unlink;
+  const copy = storage.resolve('datasets', 'cross-changed/raw/a.jpg'), before = fs.statSync(copy);
+  const fd = fs.openSync(copy, 'r+'); fs.writeSync(fd, 'FIRST', 0); fs.closeSync(fd); // same size, same inode
+  fs.utimesSync(copy, before.atime, before.mtime);
   await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /import_source_changed/);
+});
+
+test('a cross-filesystem fallback checks space before copying and leaves the source', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t), source = photo('raw/a.jpg');
+  const selected = selectPhotos(storage, ['raw']);
+  const dataset = { id: 'cross-full', relativePath: 'cross-full', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  const rename = fs.renameSync;
+  t.after(() => { fs.renameSync = rename; });
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  storage.requireSpace = () => { throw Object.assign(new Error('insufficient storage headroom'), { code: 'insufficient_storage' }); };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal), /insufficient storage/);
+  assert.equal(fs.readFileSync(source, 'utf8'), 'photo bytes');
+});
+
+test('a copy queued before imports moved their sources is refused and its photos stay', async t => {
+  const { storage, photo } = fixture(t), source = photo('raw/a.jpg');
+  const dataset = { id: 'legacy', relativePath: 'legacy', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify(selectPhotos(storage, ['raw'])) }, { storage, processing }, async () => {}, new AbortController().signal), /raw_copy_predates_move/);
+  assert.equal(fs.readFileSync(source, 'utf8'), 'photo bytes');
+  assert.equal(fs.existsSync(storage.resolve('datasets', 'legacy/raw/a.jpg')), false);
+});
+
+test('a changed source is refused and left in place', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t), source = photo('raw/a.jpg');
+  const selected = selectPhotos(storage, ['raw']);
+  const dataset = { id: 'changed', relativePath: 'changed', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  fs.writeFileSync(source, 'changed data');
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal), /import_source_changed/);
   assert.equal(fs.readFileSync(source, 'utf8'), 'changed data');
+  assert.equal(fs.existsSync(storage.resolve('datasets', 'changed/raw/a.jpg')), false);
 });
 
 test('symlinks and pre-cancelled copies are rejected', async t => {
@@ -94,25 +272,36 @@ test('symlinks and pre-cancelled copies are rejected', async t => {
   catch (error) { if (error.code === 'EPERM') { t.skip('symlink permission unavailable'); return; } throw error; }
   assert.throws(() => selectPhotos(storage, ['link']), /invalid_import_path/);
   const selected = selectPhotos(storage, ['raw']), controller = new AbortController(); controller.abort();
-  await assert.rejects(copyTaskPhotos({ dataset_id: 'one', payload_json: JSON.stringify(selected) }, { storage, processing: { getDataset: () => ({ status: 'finalizing', storageMode: 'managed' }) } }, async () => {}, controller.signal), /operation_lease_lost/);
+  await assert.rejects(copyTaskPhotos({ dataset_id: 'one', payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing: { getDataset: () => ({ status: 'finalizing', storageMode: 'managed' }) } }, async () => {}, controller.signal), /operation_lease_lost/);
 });
 
-test('partial copy retry safely replaces managed copies and finalized replay needs no originals', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
-  const { storage, photo } = fixture(t); photo('raw/a.jpg', 'first'); const second = photo('raw/b.jpg', 'second');
+test('partial move retry resumes from photos already moved and finalized replay needs no originals', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t); const first = photo('raw/a.jpg', 'first'); const second = photo('raw/b.jpg', 'second');
   const selected = selectPhotos(storage, ['raw']);
   let dataset = { id: 'retry-one', relativePath: 'retry-one', status: 'finalizing', storageMode: 'managed' };
   const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (dataset = { ...dataset, status: 'finalized', files }) };
-  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify(selected) };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
   await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async progress => { if (progress > 0.4) throw new Error('simulated lease loss'); }, new AbortController().signal), /simulated lease loss/);
+  assert.equal(fs.existsSync(first), false);
   assert.equal(fs.readFileSync(storage.resolve('datasets', 'retry-one/raw/a.jpg'), 'utf8'), 'first');
-  const result = await copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal);
-  assert.equal(result.dataset.files.length, 2);
   assert.equal(fs.readFileSync(second, 'utf8'), 'second');
-  fs.unlinkSync(second); // Only the test simulates external removal after successful import.
+  const result = await copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.deepEqual(result.dataset.files.map(file => file.sha256), [sha256('first'), sha256('second')]);
+  assert.equal(fs.existsSync(second), false);
   assert.equal((await copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal)).dataset.status, 'finalized');
 });
 
-test('authenticated copy endpoint is durable/idempotent and worker finalizes a fresh managed dataset without source removal', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+test('a retry refuses a dataset file that is not the photo it moved', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t); const first = photo('raw/a.jpg', 'first');
+  const selected = selectPhotos(storage, ['raw']);
+  const dataset = { id: 'retry-two', relativePath: 'retry-two', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  fs.unlinkSync(first);
+  const planted = storage.resolve('datasets', 'retry-two/raw/a.jpg'); fs.mkdirSync(path.dirname(planted), { recursive: true }); fs.writeFileSync(planted, 'first');
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal), /import_source_changed/);
+});
+
+test('authenticated copy endpoint is durable/idempotent and worker moves photos into a fresh managed dataset', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
   const context = fixture(t), database = openDatabase(path.join(context.root, 'test.sqlite'));
   const processing = new ProcessingRepository(database), repository = new ViewerRepository(database), token = 'test-raw-import-token-000000000000000000';
   const project = processing.createProject({ displayName: 'Photo project' });
@@ -127,13 +316,13 @@ test('authenticated copy endpoint is durable/idempotent and worker finalizes a f
   assert.equal(body.dataset.storageMode, 'managed');
   assert.equal(body.dataset.metadata.gcpSourceCount, 1, 'New task learns of the survey CSV before the copy finishes');
   assert.equal(body.operation.type, 'raw_photo_copy');
-  assert.equal(body.operation.source.originalsPreserved, true);
+  assert.equal(body.operation.source.originalsPreserved, undefined);
   assert.equal(body.operation.projectId, project.id);
   const replay = await fetch(url, request), replayBody = await replay.json(); assert.equal(replay.status, 202); assert.equal(replayBody.operation.id, body.operation.id);
   await processOneDatasetOperation({ processing, repository, storage: context.storage, config: context.config }, 'test-worker');
   const complete = processing.getDatasetOperation(body.operation.id); assert.equal(complete.status, 'succeeded', JSON.stringify(complete));
   assert.deepEqual(processing.getDataset(body.dataset.id, true).files.map(file => [file.relativePath, file.processingRole]).sort(), [['raw/day/a.jpg', 'image'], ['raw/day/survey/nested/points.csv', 'gcp_source']]);
-  assert.equal(fs.existsSync(path.join(context.config.datasetImportMount, 'raw/day/a.jpg')), true);
+  assert.equal(fs.existsSync(path.join(context.config.datasetImportMount, 'raw')), false, 'the photo and its survey CSV moved; emptied folders are gone');
   assert.equal((await fetch(url, { ...request, headers: { 'content-type': 'application/json' } })).status, 401);
 });
 
@@ -213,19 +402,102 @@ test('a create whose claim was replaced rolls back and leaves the replacement cl
   assert.equal(claim.response_status, null, 'no receipt is written into the claim that replaced this one');
 });
 
-test('a copy refused for storage is recorded under its key, and New task treats it as settled', async t => {
-  const context = fixture(t); context.photo('raw/day/a.jpg');
-  const storage = Object.create(context.storage); storage.requireSpace = () => { throw Object.assign(new Error('not enough space'), { code: 'insufficient_storage' }); };
-  const { post, project } = await sourceServer(t, storage);
+test('a copy refused at the endpoint is recorded under its key, and New task treats a storage refusal as settled', async t => {
+  // Server imports move their photos, so the endpoint no longer refuses for space (a cross-filesystem fallback
+  // checks space per file in the worker). The recorded-refusal path is exercised with a selection that has no photos.
+  const context = fixture(t); context.photo('raw/day/points.csv', 'Name\n');
+  const { post, project } = await sourceServer(t, context.storage);
   const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
   const refused = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), payload = await refused.json();
-  assert.equal(refused.status, 400); assert.equal(payload.code, 'insufficient_storage');
-  const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body);
+  assert.equal(refused.status, 400); assert.equal(payload.code, 'no_raw_images');
+  const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), replayed = await replay.json();
   assert.equal(replay.status, 400); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true', 'the endpoint recorded it for this key');
   const { settledRefusal } = await import('../workspace-gcp-start.mjs');
-  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: payload.code }, 'copy'), true);
+  // The client classifier settles the actual response and its replay, not just a code written here.
+  assert.equal(settledRefusal({ serverResponse: true, status: refused.status, code: payload.code }, 'copy'), true);
+  assert.equal(settledRefusal({ serverResponse: true, status: replay.status, code: replayed.code }, 'copy'), true);
+  // Independent control: a storage refusal from the server stays settled.
+  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'insufficient_storage' }, 'copy'), true);
   for (const code of ['something_new', 'idempotency_in_progress', 'authorization_required']) assert.equal(settledRefusal({ serverResponse: true, status: 409, code }, 'copy'), false, code);
   assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'insufficient_storage' }, 'copy'), false);
+});
+
+test('a selected folder that vanished before the copy request is a settled source change; a missing import root is not', async t => {
+  const context = fixture(t); context.photo('raw/day/a.jpg');
+  const { post, project } = await sourceServer(t, context.storage);
+  fs.renameSync(path.join(context.config.datasetImportMount, 'raw'), path.join(context.root, 'moved-away'));
+  const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
+  const refused = await post('/dataset-imports/copy', 'copy-vanished-key-0001', body), payload = await refused.json();
+  assert.equal(refused.status, 400); assert.equal(payload.code, 'import_source_changed');
+  const replay = await post('/dataset-imports/copy', 'copy-vanished-key-0001', body), replayed = await replay.json();
+  assert.equal(replay.headers.get('Idempotency-Replayed'), 'true'); assert.equal(replayed.code, 'import_source_changed');
+  const { settledRefusal } = await import('../workspace-gcp-start.mjs');
+  assert.equal(settledRefusal({ serverResponse: true, status: refused.status, code: payload.code }, 'copy'), true);
+  assert.equal(settledRefusal({ serverResponse: true, status: replay.status, code: replayed.code }, 'copy'), true);
+  // Control: with the import root itself gone the fault keeps its raw code and is not settled.
+  fs.renameSync(context.config.datasetImportMount, path.join(context.root, 'imports-gone'));
+  assert.throws(() => selectPhotos(context.storage, ['raw/day']), error => error.code === 'ENOENT');
+  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'ENOENT' }, 'copy'), false);
+});
+
+// Each case runs in a child process under a parent timeout, so a blocking open can never hang the suite.
+function resumeWithRecord(kind) {
+  const { spawnSync } = require('node:child_process'), crypto = require('node:crypto');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-copy-leaf-'));
+  try {
+    const config = { datasetsMount: path.join(root, 'datasets'), modelsMount: path.join(root, 'models'), cacheMount: path.join(root, 'cache'), trashMount: path.join(root, 'trash'), datasetImportMount: path.join(root, 'imports'), storageReserveBytes: 0, storageReservePercent: 0 };
+    Object.values(config).filter(value => typeof value === 'string').forEach(dir => fs.mkdirSync(dir, { recursive: true }));
+    const original = path.join(config.datasetImportMount, 'raw/a.jpg'); fs.mkdirSync(path.dirname(original)); fs.writeFileSync(original, 'photo bytes');
+    const storage = new StorageManager(config), selected = selectPhotos(storage, ['raw']), file = selected.files[0];
+    // A cross-filesystem copy that finished and removed its source: only the recorded copy remains.
+    const destination = path.join(config.datasetsMount, 'leaf', file.relativePath);
+    fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); fs.unlinkSync(original);
+    const stat = fs.statSync(destination), dir = path.join(config.cacheMount, 'raw-photo-moves', 'leaf'), leaf = path.join(dir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`);
+    const record = JSON.stringify({ byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sourcePath: file.sourcePath, relativePath: file.relativePath, sha256: sha256('photo bytes') });
+    fs.mkdirSync(dir, { recursive: true });
+    if (kind === 'fifo') assert.equal(spawnSync('mkfifo', [leaf]).status, 0, 'mkfifo');
+    else if (kind === 'symlink') { fs.writeFileSync(path.join(root, 'outside.json'), record); fs.symlinkSync(path.join(root, 'outside.json'), leaf); }
+    else fs.writeFileSync(leaf, record);
+    const child = `const { StorageManager } = require(${JSON.stringify(path.join(__dirname, '../server/storageManager'))});
+      const { copyTaskPhotos } = require(${JSON.stringify(path.join(__dirname, '../server/taskPhotoImports'))});
+      const dataset = { id: 'leaf', relativePath: 'leaf', status: 'finalizing', storageMode: 'managed' };
+      const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => ({ ...dataset, status: 'finalized', files }) };
+      copyTaskPhotos({ dataset_id: 'leaf', payload_json: ${JSON.stringify(JSON.stringify({ ...selected, moveSources: true }))} }, { storage: new StorageManager(${JSON.stringify(config)}), processing }, async () => {}, new AbortController().signal)
+        .then(result => console.log('RESULT ' + result.dataset.status), error => console.log('ERROR ' + error.code));`;
+    const run = spawnSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 15000 });
+    return { timedOut: run.error?.code === 'ETIMEDOUT', out: run.stdout.trim() };
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+test('a FIFO at a recovery record path is refused without blocking; a record file resumes and a linked record is refused', { skip: process.platform !== 'linux' && 'FIFO and durable fsync require Linux' }, () => {
+  const fifo = resumeWithRecord('fifo');
+  assert.equal(fifo.timedOut, false, 'opening the record must not block on a FIFO');
+  assert.equal(fifo.out, 'ERROR import_source_changed');
+  assert.equal(resumeWithRecord('file').out, 'RESULT finalized', 'control: a regular record file resumes the recorded copy');
+  assert.equal(resumeWithRecord('symlink').out, 'ERROR import_source_changed', 'control: a linked record is refused');
+});
+
+test('a recovery record that is a link is refused and never read through the link', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, storage, photo, config } = fixture(t), original = photo('raw/a.jpg');
+  const selected = selectPhotos(storage, ['raw']), file = selected.files[0];
+  const destination = storage.resolve('datasets', `link-record/${file.relativePath}`);
+  fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); fs.unlinkSync(original);
+  const stat = fs.statSync(destination), crypto = require('node:crypto');
+  const record = JSON.stringify({ byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sourcePath: file.sourcePath, relativePath: file.relativePath, sha256: sha256('photo bytes') });
+  const outside = path.join(root, 'outside-record.json'); fs.writeFileSync(outside, record);
+  const dir = path.join(config.cacheMount, 'raw-photo-moves', 'link-record'); fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`));
+  const openSync = fs.openSync, readFileSync = fs.readFileSync, cache = fs.realpathSync.native(config.cacheMount);
+  let outsideReads = 0;
+  t.after(() => { fs.openSync = openSync; fs.readFileSync = readFileSync; });
+  const outsideCache = target => { try { const real = fs.realpathSync.native(String(target)); return real !== cache && !real.startsWith(cache + path.sep) && real === fs.realpathSync.native(outside); } catch { return false; } };
+  fs.openSync = (target, ...rest) => { const fd = openSync(target, ...rest); if (outsideCache(target)) outsideReads++; return fd; };
+  fs.readFileSync = (target, ...rest) => { if (typeof target === 'string' && outsideCache(target)) outsideReads++; return readFileSync(target, ...rest); };
+  const dataset = { id: 'link-record', relativePath: 'link-record', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal), /import_source_changed/);
+  assert.equal(outsideReads, 0, 'the linked record was never opened or read');
+  assert.equal(readFileSync(outside, 'utf8'), record, 'the outside file is unchanged');
 });
 
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {
@@ -243,7 +515,7 @@ test('copy writes CSV sources with the gcp_source role', { skip: process.platfor
   const dataset = { id: 'gcp-one', relativePath: 'gcp-one', status: 'finalizing', storageMode: 'managed' };
   let saved;
   const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (saved = { ...dataset, status: 'finalized', files }) };
-  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify(selectPhotos(storage, ['raw'])) }, { storage, processing }, async () => {}, new AbortController().signal);
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selectPhotos(storage, ['raw']), moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
   assert.deepEqual(saved.files.map(file => [file.relativePath, file.processingRole]), [['raw/a.jpg', 'image'], ['raw/gcp/points.csv', 'gcp_source']]);
   assert.equal(fs.readFileSync(storage.resolve('datasets', 'gcp-one/raw/gcp/points.csv'), 'utf8'), 'Name\n');
 });

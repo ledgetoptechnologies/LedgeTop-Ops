@@ -7,7 +7,7 @@ for capacity/reservation clients; the additive `usage` DTO is a separate census.
 ## Scope and categories
 
 The census measures regular files beneath configured datasets, models, cache,
-trash, dataset-import and Terra-import roots. It does not traverse external
+trash and dataset-import roots. It does not traverse external
 WebODM media roots, ZFS snapshots, or arbitrary parents. Database/WAL files and
 other application data outside these configured roots are explicitly excluded.
 This is **logical regular-file size**, not ZFS allocated/compressed size, and it

@@ -2699,7 +2699,7 @@ function installMeasurementWorkspace() {
     onAccessLost:measurementAccessLost,
   });
   viewerProductDownloads?.destroy();
-  viewerProductDownloads=mountViewerProductDownloads({reportHost:document.getElementById('model-report-download'),getAssetRoot:()=>TILES_URL||EPT_URL||ORTHO_URL||DSM_URL||DTM_URL||GLB_URL,permitted:()=>SHARE_PERMISSIONS.download===true,reportPermitted:()=>reportPermitted(SHARE_PERMISSIONS)});
+  viewerProductDownloads=mountViewerProductDownloads({reportHost:document.getElementById('model-report-download'),getAssetRoot:()=>TILES_URL||EPT_URL||ORTHO_URL||DSM_URL||DTM_URL||GLB_URL,permitted:()=>SHARE_PERMISSIONS.download===true||SHARE_PERMISSIONS.originals===true,reportPermitted:()=>reportPermitted(SHARE_PERMISSIONS)});
   syncOrthoExportAction();
 }
 

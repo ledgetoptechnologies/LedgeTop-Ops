@@ -18,7 +18,7 @@ All managed application bytes live below the fixed host path
 Compose `create_host_path: false`. The operator must create the sentinel and
 directory skeleton shown in the README as UID/GID `568:568` before first boot;
 Docker is not allowed to silently create a root-owned target. This one dataset
-contains the database, browser imports, datasets, Terra imports, models, cache,
+contains the database, browser imports, datasets, models, cache,
 and trash on one filesystem for journaled atomic renames. The API and worker
 run as `568:568`, with all capabilities dropped. Preserve and back up this
 entire dataset across image updates or app/project renames.
@@ -104,7 +104,7 @@ non-overridable ceilings of 16 CPUs and 24 GiB RAM so the 24-core server retains
 No mesh conversion runs on the Hermes host or through an SMB-mounted working
 copy.
 
-A newly processed NodeODM result, mounted WebODM task import, or Terra catalog
+A newly processed NodeODM result, mounted WebODM task import, or WebODM catalog
 import does not become `ready_for_review` while a discovered textured mesh still
 needs streaming assets. When both textured OBJ and independent companion GLB
 are available, the required derivative lane generates ETC1S KTX2 3D Tiles even
@@ -162,7 +162,7 @@ lifecycle timestamps.
 
 An administrator with `viewer.processing.publish` may inspect an unpublished `ready_for_review` result through `POST /api/v1/attempts/:id/review-sessions` using an exact `{}` body and an `Idempotency-Key`. The one-use grant is bound to the authenticated subject, attempt, model, and immutable model version, and it exposes only reviewable derived kinds (`glb`, `tiles`, `ept`, `ortho`, `dsm`, `dtm`) whose integrity metadata is complete. It neither publishes the version nor creates a public share. Redemption and every model, nested asset, and range request revalidate that the exact attempt is still `ready_for_review`; publishing, cancellation, version replacement, expiry, or explicit subject-scoped `DELETE /api/v1/attempts/:id/review-sessions` fails closed immediately. A renewed grant for the same subject and target renews the existing browser token/session so camera, layer, and measurement state remain in place.
 
-Adopted catalog moves are journaled before filesystem mutation. If a same-filesystem Terra rename succeeds but later catalog registration fails, maintenance restores the deterministic destination to its original import path (or removes a duplicate copy) before clearing the intent. This reconciliation survives restart and prevents unaccounted dataset bytes even when the failed operation is never manually retried.
+Adopted catalog moves are journaled before filesystem mutation. If a same-filesystem rename succeeds but later catalog registration fails, maintenance restores the deterministic destination to its original import path (or removes a duplicate copy) before clearing the intent. This reconciliation survives restart and prevents unaccounted dataset bytes even when the failed operation is never manually retried.
 
 ## Moving tasks between folders and projects
 
@@ -174,8 +174,7 @@ Sharing: no grant is edited. Project shares and project-scoped client grants fin
 
 ## Existing-model catalog migration
 
-Durable mounted-tree scans discover WebODM outputs without API credentials and
-Terra output drops. Candidate rows retain scan generation, last-seen time, full
+Durable mounted-tree scans discover WebODM outputs without API credentials. Candidate rows retain scan generation, last-seen time, full
 source fingerprint, mapping identity, and `source_changed` versus `not_seen`
 staleness. Repeat scans are duplicate-safe. An unchanged mapped candidate is a
 no-op; a changed source must be explicitly reviewed and mapped again. A remap
@@ -183,9 +182,7 @@ keeps its LTDS Project, Task, and model IDs but creates a new immutable Dataset,
 Attempt, and model Version. It cannot be moved to a different project. A
 missing candidate is non-actionable until it is seen again.
 
-WebODM is always `external_reference`. Terra may be reference-only or adopted;
-same-filesystem adoption is an atomic rename and cross-filesystem adoption is
-copy-verify-promote followed by a durable source-cleanup journal. The approved
+WebODM is always `external_reference`. The approved
 scan fingerprint is rechecked at worker start and during adoption. Operation-
 owned project/dataset/task/attempt/model rows are rolled back on a failed map,
 while the same deterministic IDs are reused on retry after restart. Pre-existing
@@ -400,3 +397,7 @@ After activation, run `node scripts/production-readiness.mjs --verify-mount-opti
 Processing logs are sanitized, capped per attempt, and retained for a bounded number of days. Client-facing errors never contain credentials, query tokens, absolute server paths, or multiline provider stderr. Terminal callbacks are delivered from a durable outbox with an exact-body HMAC, stable event ID, redirect rejection, bounded responses, and exponential retry. The callback URL must be exactly the configured Ops origin plus `/api/viewer/events` with no credentials, query, or fragment.
 
 See [ODM_PROVIDER_COMPATIBILITY.md](ODM_PROVIDER_COMPATIBILITY.md) for upstream route evidence and option behavior.
+
+## Original photos
+
+The Viewer holds the only copy of uploaded and imported photos. A server photo import moves the selected photos from `imports/datasets` into `datasets/<dataset id>` (a rename on the same filesystem, otherwise copy, verify the SHA-256 and remove the source) and removes the folders it emptied; files it did not import stay. Staff download a dataset's photos, all or one folder, from the task menu (`POST /api/v1/datasets/:id/originals/download-grants`, `viewer.datasets.read`) as one streamed ZIP; every photo is checked against its recorded SHA-256 while it streams. A staff share link can allow **Original photos**; client grants and project shares never carry it.

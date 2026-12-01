@@ -9,7 +9,7 @@ official_latest_image="ghcr.io/ledgetoptechnologies/ledgetop-ops-viewer:latest"
 rollback_compose="$compose_dir/scripts/docker-compose.rollback.yml"
 storage_path=/mnt/Plugins/App_Data/Model-Viewer/Storage
 storage_sentinel=.ltds-viewer-storage-root
-required_storage_paths=(data datasets models cache trash imports imports/datasets imports/terra)
+required_storage_paths=(data datasets models cache trash imports imports/datasets)
 cd -- "$compose_dir"
 
 fail() { echo "viewer update: $*" >&2; exit 1; }

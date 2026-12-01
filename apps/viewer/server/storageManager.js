@@ -8,17 +8,16 @@ const { safeRelativePath } = require('./processingSecurity');
 const { fsyncDirectory, fsyncDirectoryTree } = require('./durableFs');
 const { inodeHeadroom } = require('./inodeHeadroom');
 
-const SCOPED_STORAGE_ROOT = /^(webodm|terra|terra_import)@([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i;
+const SCOPED_STORAGE_ROOT = /^(webodm)@([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i;
 
 function scopedStorageRootKey(value) {
   const match = String(value || '').match(SCOPED_STORAGE_ROOT);
   if (!match) return null;
-  return match[1].toLowerCase() === 'webodm' ? 'webodm' : 'terra_import';
+  return 'webodm';
 }
 
 function physicalStorageRootKey(value) {
   const key = String(value || '');
-  if (key === 'terra') return 'terra_import';
   return scopedStorageRootKey(key) || key;
 }
 
@@ -83,10 +82,9 @@ class StorageManager {
     this.cleanupRootPins=new Map();
     if(config.datasetImportMount)this.roots.dataset_import=config.datasetImportMount;
     if(config.webodmMediaMount)this.roots.webodm=config.webodmMediaMount;
-    if(config.terraImportMount)this.roots.terra_import=config.terraImportMount;
   }
   initialize() {
-    for(const key of ['datasets','models','cache','trash','dataset_import','terra_import'])if(this.roots[key])fs.mkdirSync(this.roots[key],{recursive:true});
+    for(const key of ['datasets','models','cache','trash','dataset_import'])if(this.roots[key])fs.mkdirSync(this.roots[key],{recursive:true});
     for(const key of ['cache','dataset_import']){
       if(!this.roots[key]||this.cleanupRootPins.has(key))continue;
       const realPath=fs.realpathSync.native(this.roots[key]),fd=fs.openSync(realPath,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW|fs.constants.O_CLOEXEC);
@@ -164,8 +162,8 @@ class StorageManager {
     if(!fs.existsSync(source))return true;
     let descriptor;try{descriptor=fs.openSync(source,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);const held=fs.fstatSync(descriptor,{bigint:true});if(!sameObject(held,true)||await verify(source)!==true)return false;try{fs.renameSync(source,quarantine);}catch(error){if(error.code==='ENOENT')return false;throw error;}const moved=fs.lstatSync(quarantine,{bigint:true});if(String(moved.dev)!==String(held.dev)||String(moved.ino)!==String(held.ino)||await verify(quarantine)!==true){if(!fs.existsSync(source)&&String(moved.dev)===String(held.dev)&&String(moved.ino)===String(held.ino))fs.renameSync(quarantine,source);return false;}removeVerified(descriptor,held);return true;}finally{if(descriptor!==undefined)fs.closeSync(descriptor);}
   }
-  removeVerifiedAdoptedSource(absolutePath,descriptor,expectedDev,expectedIno){const resolved=path.resolve(absolutePath),allowed=Object.entries(this.roots).some(([key,root])=>['dataset_import','terra_import'].includes(key)&&root&&(resolved===path.resolve(root)||resolved.startsWith(`${path.resolve(root)}${path.sep}`)));if(!allowed)throw Object.assign(new Error('import cleanup path is outside an adoptable root'),{code:'invalid_source_cleanup'});const held=fs.fstatSync(descriptor,{bigint:true});if(String(held.dev)!==String(expectedDev)||String(held.ino)!==String(expectedIno))throw Object.assign(new Error('opened cleanup source identity changed'),{code:'source_changed'});const openedRoot=`/proc/self/fd/${descriptor}`;for(const entry of fs.readdirSync(openedRoot))fs.rmSync(path.join(openedRoot,entry),{recursive:true,force:false});const current=fs.lstatSync(resolved,{bigint:true});if(String(current.dev)!==String(held.dev)||String(current.ino)!==String(held.ino))throw Object.assign(new Error('cleanup quarantine path was replaced'),{code:'source_changed'});fs.rmdirSync(resolved);}
-  removeAdoptedSource(absolutePath){if(!absolutePath)return;const resolved=path.resolve(absolutePath);const allowed=Object.entries(this.roots).some(([key,root])=>['dataset_import','terra_import'].includes(key)&&root&&(resolved===path.resolve(root)||resolved.startsWith(`${path.resolve(root)}${path.sep}`)));if(!allowed)throw new Error('import cleanup path is outside an adoptable root');fs.rmSync(resolved,{recursive:true,force:true});}
+  removeVerifiedAdoptedSource(absolutePath,descriptor,expectedDev,expectedIno){const resolved=path.resolve(absolutePath),allowed=Object.entries(this.roots).some(([key,root])=>key==='dataset_import'&&root&&(resolved===path.resolve(root)||resolved.startsWith(`${path.resolve(root)}${path.sep}`)));if(!allowed)throw Object.assign(new Error('import cleanup path is outside an adoptable root'),{code:'invalid_source_cleanup'});const held=fs.fstatSync(descriptor,{bigint:true});if(String(held.dev)!==String(expectedDev)||String(held.ino)!==String(expectedIno))throw Object.assign(new Error('opened cleanup source identity changed'),{code:'source_changed'});const openedRoot=`/proc/self/fd/${descriptor}`;for(const entry of fs.readdirSync(openedRoot))fs.rmSync(path.join(openedRoot,entry),{recursive:true,force:false});const current=fs.lstatSync(resolved,{bigint:true});if(String(current.dev)!==String(held.dev)||String(current.ino)!==String(held.ino))throw Object.assign(new Error('cleanup quarantine path was replaced'),{code:'source_changed'});fs.rmdirSync(resolved);}
+  removeAdoptedSource(absolutePath){if(!absolutePath)return;const resolved=path.resolve(absolutePath);const allowed=Object.entries(this.roots).some(([key,root])=>key==='dataset_import'&&root&&(resolved===path.resolve(root)||resolved.startsWith(`${path.resolve(root)}${path.sep}`)));if(!allowed)throw new Error('import cleanup path is outside an adoptable root');fs.rmSync(resolved,{recursive:true,force:true});}
   reconcileAdoptionIntent(rootKey,relativePath,datasetRelative){
     const source=this.resolve(rootKey,relativePath),destination=this.resolve('datasets',datasetRelative),incomplete=`${destination}.incomplete`;
     const recover=(candidate)=>{if(!fs.existsSync(candidate))return false;if(!fs.existsSync(source)){fs.mkdirSync(path.dirname(source),{recursive:true});fs.renameSync(candidate,source);}else fs.rmSync(candidate,{recursive:true,force:true});return true;};
