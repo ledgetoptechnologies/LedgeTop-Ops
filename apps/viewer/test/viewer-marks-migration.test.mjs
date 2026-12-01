@@ -323,11 +323,11 @@ test('schema 90 to 92 preserves populated Marks data, sharing behavior and the l
 
   applyMigrations(db);
   assert.equal(db.prepare('SELECT MAX(version) v FROM schema_migrations').get().v, 96,
-    'schema 90 must advance to 96 through the additive first-share, GCP role, Include and hash-state migrations');
+    'schema 90 must advance to 96 through the additive first-share, GCP role, Include, default-preset and hash-state migrations');
   const after = snapshot(db);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version <= 90), before.rows.schema_migrations);
   assert.deepEqual(after.rows.schema_migrations.filter(row => row.version > 90).map(({ version, name }) => [version, name]),
-    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles'], [94, 'gcp_point_inclusion'], [96, 'dataset_file_hash_state']]);
+    [[91, 'task_authorization_generations'], [92, 'restricted_viewer_session_lifecycle'], [93, 'gcp_point_roles'], [94, 'gcp_point_inclusion'], [95, 'processing_preset_default'], [96, 'dataset_file_hash_state']]);
   for (const name of markTables) {
     assert.deepEqual(after.rows[name], before.rows[name], `${name}: every stored value survives`);
     assert.deepEqual(after.objects.filter(row => row.name === name), before.objects.filter(row => row.name === name));
