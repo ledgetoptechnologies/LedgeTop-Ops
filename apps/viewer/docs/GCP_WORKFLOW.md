@@ -26,6 +26,8 @@ Ground control is part of the default-off processing platform. It is available o
 
 Choose files, the server-storage browser and folders of either kind carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
 
+Photos picked one by one in the server-storage browser bring the CSVs of each photo's folder tree (at any depth) as well, never that folder's other photos. A saved copy made before CSVs travelled with photos keeps its survey file on the import mount: `GET /api/v1/datasets/:datasetId/gcp-folder-sources` lists the CSVs in the folder tree its copy operation recorded, and `POST /api/v1/datasets/:datasetId/gcp-sets/import-folder-source` (`{path}`, Idempotency-Key) imports one of those paths only. New task shows the found card for them, and the editor imports every valid one automatically when no survey file came with the photos.
+
 New task shows a **Ground control points** card next to Start processing:
 
 - A local selection or a server-storage pick that includes a CSV shows **Ground control points found** with the file names at once. A server folder's CSVs are known when its copy finishes (`metadata.gcpSourceCount`), so Start stops there and shows the same card. A saved source is read exactly: its GCP sets, then every `GET /api/v1/datasets/:id/gcp-sources` page. A CSV that could not be read, or a reply without its collections, shows the error with Try again and Skip GCPs, never "no survey".

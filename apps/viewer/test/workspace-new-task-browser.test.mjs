@@ -50,6 +50,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
  if(url==='/api/v1/datasets/dataset/gcp-sets')return window.fixture.gcpSetsMissing?{}:{sets:window.fixture.gcpSets||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50'){if(window.fixture.failDiscovery)throw new Error('Discovery failed');return window.fixture.gcpCursorMissing?{sources:window.fixture.gcpSources||[]}:{sources:window.fixture.gcpSources||[],nextCursor:window.fixture.gcpSourcesNext?'page-2':null};}
+ if(url==='/api/v1/datasets/dataset/gcp-folder-sources')return{sources:window.fixture.folderSources||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50&cursor=page-2')return{sources:window.fixture.gcpSourcesNext,nextCursor:window.fixture.gcpRepeatCursor?'page-2':null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
  if(url==='/api/v1/datasets/dataset')return{dataset:{id:'dataset',projectId:'project',status:datasetStatus,metadata:window.fixture.datasetMetadata||{}}};
@@ -72,7 +73,7 @@ fixture.startRecoveryUpload=()=>{
 };
 // GCP mocks: a synthetic site near 10N 20E with 48 photos on a 12 m grid. Never a real survey.
 const gcpState={sets:[],points:[],marks:[],sources:[],images:[],calls:[],fail:null,nextId:1,receipts:new Map(),attempt:null};
-function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],calls:[],fail:null,loseReply:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
+function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],folderSources:[],calls:[],fail:null,loseReply:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
 function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,dy,role,included)=>({id,setId:'set',label,externalId:label,latitude:10+dy*m,longitude:20+dx*m/c,elevationM:250,easting:1000+dx,northing:2000+dy,role,included});
   gcpState.sets=[{id:'set',displayName:'Site points.csv',sourceFilename:'Site points.csv',pointCount:5}];
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
@@ -109,6 +110,8 @@ function gcpHandle(method,u,path,opts){
   if(path.endsWith('/inclusion')){const p=gcpState.points.find(x=>x.id===path.split('/').at(-2));p.included=opts.body.included;return{point:Object.assign({},p)};}
   if(path.startsWith('/api/v1/gcp-points/')){const p=gcpState.points.find(x=>x.id===path.split('/').pop());p.role=opts.body.role;return{point:Object.assign({},p)};}
   if(path.endsWith('/gcp-sources'))return{sources:gcpState.sources,nextCursor:null};
+  if(path.endsWith('/gcp-folder-sources'))return{sources:gcpState.folderSources};
+  if(path.endsWith('/import-folder-source')){gcpState.folderSources.find(x=>x.path===opts.body.path).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
   if(path.endsWith('/gcp-sets/import-preview'))return{pointCount:1,controlCount:1,checkpointCount:0,confirmationToken:'manual-token'};
   if(path.endsWith('/gcp-sets/import')){const set={id:'manual-'+(gcpState.nextId++),displayName:opts.body.displayName,pointCount:0};gcpState.sets.push(set);return{set};}
   if(path.endsWith('/import-source-preview'))return{confirmationToken:'token-'+opts.body.declarations.linearUnit,pointCount:5};
@@ -608,6 +611,15 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'3 controls, 1 checkpoint, 0 marks'],order);
       }
     });
+    await t.test('GCP editor: with no survey file among the photos, a valid CSV beside them on the import mount is imported automatically',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcp.folderSources=[{path:'site/flight.csv',name:'site/flight.csv',importable:false,format:null,errorCode:'unsupported_gcp_format'},{path:'site/survey/points.csv',name:'site/survey/points.csv',importable:true,format:'emlid-all-columns-v1'}];fixture.editor()");
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      const imports=await gcpCalls('POST','/import-folder-source');
+      assert.equal(imports.length,1);assert.deepEqual(imports[0].body,{path:'site/survey/points.csv'});assert.ok(imports[0].headers['Idempotency-Key']);
+      assert.equal((await gcpCalls('POST','/import-source')).length,0);
+      await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+      assert.equal(await client.eval('fixture.closed.saved'),true);
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);
@@ -679,6 +691,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("document.querySelector('[data-gcp-card]').textContent.includes('points.csv')"));
       calls=await client.eval('fixture.calls');assert.equal(calls.some(x=>x.url==='/api/v1/task-submissions'||x.url==='/api/v1/tasks'),false);assert.ok(calls.some(x=>x.url.includes('/gcp-sources')));
       await client.eval('fixture.gcpSources=[]');
+      // A copy saved before CSVs travelled with photos: the survey CSV beside the photos on the import mount is found too.
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.folderSources=[{path:'site/flight.csv',name:'site/flight.csv',importable:false,format:null},{path:'site/survey/points.csv',name:'site/survey/points.csv',importable:true,format:'emlid-all-columns-v1'}];document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
+      await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-gcp-card]').textContent.includes('points.csv')"));
+      calls=await client.eval('fixture.calls');assert.equal(calls.some(x=>x.url==='/api/v1/task-submissions'||x.url==='/api/v1/tasks'),false);assert.ok(calls.some(x=>x.url.endsWith('/gcp-folder-sources')));
+      await client.eval('fixture.folderSources=[]');
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.failDiscovery=true;document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
       await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-gcp-card]').textContent.includes('Discovery failed')"));

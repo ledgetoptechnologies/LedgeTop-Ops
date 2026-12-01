@@ -42,6 +42,8 @@ const TERMINAL={
   markDelete:['gcp_correspondence_not_found'],
   importFile:['invalid_gcp_import','invalid_gcp_set_name','invalid_gcp_filename','gcp_preview_confirmation_required','dataset_not_available','dataset_not_found',
     'invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format','gcp_source_conflict'],
+  importFolderSource:['gcp_source_not_found','dataset_not_found','invalid_gcp_import','unsupported_gcp_format','invalid_gcp_input','gcp_units_required',
+    'gcp_input_too_large','gcp_source_unavailable','gcp_header_unreadable','dataset_not_available','gcp_source_conflict'],
   importSource:['gcp_source_not_found','gcp_preview_confirmation_required','gcp_source_changed','dataset_not_available','dataset_not_found','gcp_source_conflict',
     'invalid_source_file','invalid_gcp_import','invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format'],
 };

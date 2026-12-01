@@ -450,3 +450,34 @@ test('an instant read is excluded by default when its 2-minute average shares th
   // 1 and 10 have averages (1a, 10a): excluded. 3 has none and 1ab is not an average of 1a: both stay included.
   assert.deepEqual(included, { '1a': true, 1: false, '2a': true, 3: true, '10a': true, 10: false, '1ab': true });
 });
+
+test('a saved copy finds the survey CSVs beside its photos on the import mount and imports only those, by path', async (t) => {
+  const c = await fixture(t, [['photo', 'a.jpg', 'jpeg', 'image/jpeg']]);
+  const mount = path.join(c.root, 'imports'), put = (name, content) => { fs.mkdirSync(path.dirname(path.join(mount, name)), { recursive: true }); fs.writeFileSync(path.join(mount, name), content); };
+  put('site/a.jpg', 'jpeg'); put('site/survey/points.csv', EMLID); put('site/flight.csv', NOT_GCP); put('elsewhere/points.csv', EMLID);
+  const app = express(); app.use(express.json()); const router = express.Router();
+  const respond = (res, status, code, message = code) => res.status(status).json({ code, error: message });
+  mountGcpRoutes(router, { repository: { audit() {} }, processing: c.processing,
+    storage: { resolve: StorageManager.prototype.resolve, roots: { datasets: path.join(c.root, 'datasets'), dataset_import: mount } },
+    authorize: () => (req, res, next) => { req.actorId = 'ops:1'; next(); }, mutate: (req, res, next) => next(), error: respond });
+  app.use(router);
+  const server = await new Promise((resolve) => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/api/v1/datasets/${c.dataset.id}`;
+  const list = async () => (await (await fetch(`${base}/gcp-folder-sources`)).json()).sources;
+  const post = (body) => fetch(`${base}/gcp-sets/import-folder-source`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.deepEqual(await list(), [], 'no copy operation, nothing to look at');
+  const at = new Date().toISOString();
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ rawPhotoCopy: true, files: [{ sourcePath: 'site/a.jpg', relativePath: 'site/a.jpg' }], sources: [] }), at, at, at);
+  const sources = await list();
+  assert.deepEqual(sources.map((source) => [source.path, source.importable, source.pointCount]), [['site/flight.csv', false, 0], ['site/survey/points.csv', true, 3]]);
+  const first = await post({ path: 'site/survey/points.csv' });
+  assert.equal(first.status, 201); assert.equal((await first.json()).set.sourceFilename, 'points.csv');
+  assert.equal((await post({ path: 'site/survey/points.csv' })).status, 200, 'the same file again reuses its set');
+  assert.equal((await list()).find((source) => source.path === 'site/survey/points.csv').importedSetId !== null, true);
+  assert.equal((await post({ path: 'site/flight.csv' })).status, 400);
+  assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 404, 'only CSVs beside the copied photos');
+  assert.equal((await post({ path: '../outside.csv' })).status, 404);
+  assert.equal((await post({ path: 'site/survey/points.csv', extra: 1 })).status, 400);
+});

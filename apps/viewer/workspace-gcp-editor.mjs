@@ -99,10 +99,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(current=()=>true,acked=[]){
-    const problems=[];let unitsSource=null;const seen=new Set();
+    const problems=[];let unitsSource=null,stored=0;const seen=new Set();
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
-      if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
+      if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');stored+=page.sources.length;
       for(const source of page.sources){
         if(source.importedSetId)continue;
         if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
@@ -112,6 +112,16 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(page.nextCursor===null||page.nextCursor===undefined)break;
       if(typeof page.nextCursor!=='string'||seen.has(page.nextCursor))throw new Error('Survey files could not be read. Try again.');
       seen.add(page.nextCursor);cursor=page.nextCursor;
+    }
+    // No survey file came with the photos: a saved copy's CSVs beside them on the import mount are imported the same way.
+    if(!stored){
+      if(!current())return {stale:true};const folder=await call(`${base}/gcp-folder-sources`);if(!current())return {stale:true};
+      if(!Array.isArray(folder?.sources))throw new Error('Survey files could not be read. Try again.');
+      for(const source of folder.sources){
+        if(source.importedSetId)continue;
+        if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`folder:${source.path}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
+        if(source.format||source.errorCode==='invalid_gcp_input'||source.errorCode==='gcp_units_required')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
+      }
     }
     return {problems,unitsSource};
   }

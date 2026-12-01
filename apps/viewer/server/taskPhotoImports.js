@@ -189,4 +189,4 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
   return { dataset: processing.finalizeDataset(dataset.id, files, manifestHash) };
 }
-module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };
+module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate };

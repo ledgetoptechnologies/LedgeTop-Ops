@@ -7,6 +7,7 @@ const { GcpRepository } = require('./gcpRepository');
 const { gcpOutputFrame } = require('./gcpOdm');
 const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, gcpHeaderReadable, MAX_SOURCE_BYTES } = require('./gcpImport');
 const { hashFile } = require('./storageManager');
+const { selectPhotos, locate } = require('./taskPhotoImports');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
 
 function onlyKeys(value, allowed) {
@@ -127,6 +128,75 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   const storedToken = (datasetId, file, format, declarations, parsed) => storedConfirmationToken({ datasetId, fileId: file.id,
     rootKey: file.root_key, datasetRelativePath: file.dataset_relative_path, fileRelativePath: file.relative_path,
     format, declarations: declarations ?? null, parsed });
+
+  // Survey CSVs beside a saved copy's photos on the import mount that the copy did not bring (datasets saved before CSVs
+  // travelled with photos): the folders its copy operation recorded, searched at any depth. Only these paths import.
+  const folderSources = (datasetId) => {
+    const row = processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
+      AND json_extract(payload_json,'$.rawPhotoCopy')=1 ORDER BY created_at DESC LIMIT 1`).get(datasetId);
+    if (!row) return [];
+    const payload = JSON.parse(row.payload_json), copied = new Set((payload.sources || []).map((file) => file.sourcePath));
+    const folders = [...new Set((payload.files || []).map((file) => path.posix.dirname(file.sourcePath)).filter((folder) => folder && folder !== '.'))].sort()
+      .filter((folder, index, all) => !all.some((other) => other !== folder && folder.startsWith(`${other}/`)));
+    if (!folders.length) return [];
+    return selectPhotos(storage, folders, 20000, { checkSpace: false }).sources.filter((file) => !copied.has(file.sourcePath));
+  };
+  const readFolderCsv = (relative) => {
+    const absolute = locate(storage, relative), stat = fs.lstatSync(absolute);
+    if (!stat.isFile()) throw sourceError({ code: 'gcp_source_unavailable' });
+    if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+    const bytes = fs.readFileSync(absolute);
+    if (bytes.length > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+    const content = bytes.toString('utf8');
+    if (!Buffer.from(content, 'utf8').equals(bytes)) throw sourceError({ code: 'invalid_gcp_input' });
+    return content;
+  };
+  const listFolderSources = (datasetId) => {
+    try { return folderSources(datasetId); }
+    catch (caught) { if (caught?.code === 'import_mount_unavailable') throw caught; return []; }
+  };
+
+  router.get('/api/v1/datasets/:datasetId/gcp-folder-sources', authorize('viewer.gcp.read'), (req, res, next) => {
+    if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
+    try {
+      const sources = listFolderSources(req.params.datasetId).map((file) => {
+        const source = { path: file.sourcePath, name: file.sourcePath, format: null, pointCount: 0, checkpointCount: 0, importable: false, error: null, importedSetId: null };
+        try {
+          const content = readFolderCsv(file.sourcePath), { format, parsed } = parseStored(content);
+          Object.assign(source, { format, pointCount: parsed.points.length, checkpointCount: parsed.points.filter((point) => point.role === 'checkpoint').length, importable: true,
+            importedSetId: processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_sha256=? ORDER BY created_at LIMIT 1').get(req.params.datasetId, parsed.sourceSha256)?.id || null });
+        } catch (caught) { const safe = sourceError(caught); source.error = safe.message; source.errorCode = safe.code; }
+        return source;
+      });
+      return res.json({ sources });
+    } catch (caught) { return caught?.code === 'import_mount_unavailable' ? error(res, 503, 'import_mount_unavailable') : next(caught); }
+  });
+
+  router.post('/api/v1/datasets/:datasetId/gcp-sets/import-folder-source', authorize('viewer.gcp.write'), mutate, (req, res, next) => {
+    if (!onlyKeys(req.body, ['path']) || typeof req.body.path !== 'string' || !req.body.path || req.body.path.length > 1000)
+      return error(res, 400, 'invalid_gcp_import');
+    if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
+    try {
+      if (!listFolderSources(req.params.datasetId).some((file) => file.sourcePath === req.body.path)) return error(res, 404, 'gcp_source_not_found');
+      const content = readFolderCsv(req.body.path), { format, parsed } = parseStored(content);
+      // The same file imported again (a retried or repeated request) is the set it made, not another one.
+      const earlier = processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_file_id IS NULL AND source_sha256=? AND source_filename=? ORDER BY created_at LIMIT 1')
+        .get(req.params.datasetId, parsed.sourceSha256, path.posix.basename(req.body.path));
+      if (earlier) { const set = gcp.getSet(earlier.id, true); return res.status(200).json({ set, points: set.points }); }
+      const { set, reused } = gcp.importSetResult({ datasetId: req.params.datasetId, displayName: path.posix.basename(req.body.path).slice(0, 160), sourceFormat: format,
+        sourceFileId: null, sourceFilename: path.posix.basename(req.body.path), sourceSha256: parsed.sourceSha256, sourceContent: content, crs: parsed.crs,
+        elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points, createdBy: req.actorId },
+      { auditImport: (set) => repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.set_imported', entityType: 'gcp_set', entityId: set.id,
+        details: { datasetId: set.datasetId, sourceFormat: format, pointCount: set.pointCount, importFolderPath: req.body.path } }) });
+      return res.status(reused ? 200 : 201).json({ set, points: set.points });
+    } catch (caught) {
+      if (caught?.code && String(caught.code).startsWith('ERR_')) return next(caught);
+      if (caught?.code === 'import_mount_unavailable') return error(res, 503, caught.code);
+      if (['dataset_not_available', 'gcp_source_conflict'].includes(caught?.code)) return fail(caught, res, error);
+      const safe = sourceError(caught);
+      return error(res, 400, safe.code, safe.message);
+    }
+  });
 
   router.post('/api/v1/datasets/:datasetId/gcp-sets/import-source-preview', authorize('viewer.gcp.write'), async (req, res) => {
     if (!validStoredBody(req.body, ['fileId', 'declarations'])) return error(res, 400, 'invalid_gcp_preview');

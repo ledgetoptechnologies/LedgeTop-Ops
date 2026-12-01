@@ -120,6 +120,9 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       for(const item of page.sources){if(!item||typeof item!=='object'||typeof item.fileId!=='string')unsure();if(item.importable===true||(typeof item.format==='string'&&item.format)||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return String(item.name||'survey file').split('/').at(-1);
         const clean=item.importable===false&&item.format===null&&item.error===null&&item.errorCode===undefined,knownNegative=item.importable===false&&['unsupported_gcp_format','gcp_input_too_large'].includes(item.errorCode);if(!clean&&!knownNegative)uncertain=true;}
       if(page.nextCursor===null)break;if(typeof page.nextCursor!=='string'||!page.nextCursor||seen.has(page.nextCursor))unsure();seen.add(page.nextCursor);cursor=page.nextCursor;}
+    // A copy saved before CSVs travelled with photos: its survey CSV is still beside the photos on the import mount.
+    const folder=await api(`${base}/gcp-folder-sources`,{signal});if(!Array.isArray(folder?.sources))unsure();
+    const valid=folder.sources.find(item=>item?.importable===true);if(valid)return String(valid.name||'survey file').split('/').at(-1);
     if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}
