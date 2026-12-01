@@ -118,8 +118,9 @@ try{
 // A refused verifier read keeps only its fixed method, the verifier's own allowlisted stage and a status
 // (e.g. HEAD:verifier_upstream_status:503), never path, body or other header text. Unknown stages stay generic.
 const VERIFIER_STAGES = new Set(["upstream-status", "upstream-transfer", "upstream-mime", "upstream-length", "upstream-exception"]);
-const refuse = (method, status, endpoint = "verifier_asset") => { throw markProductionAutoProviderFailure(
-  Error("static_asset_verification_refused"), { method, endpoint, status }); };
+const ASSET_ENDPOINT = "verifier_asset";
+const refuse = (method, status, endpoint) => { throw markProductionAutoProviderFailure(
+  Error("static_asset_verification_refused"), { method, endpoint: endpoint ?? ASSET_ENDPOINT, status }); };
 function refuseStatus(response, method) {
   const stage = response.headers.get("X-Ops-Static-Check"), upstream = response.headers.get("X-Ops-Upstream-Status") ?? "";
   if (!VERIFIER_STAGES.has(stage)) refuse(method, response.status);
