@@ -8,6 +8,11 @@ const check = signal => { if(signal?.aborted)throw signal.reason||new DOMExcepti
 const compare = (a,b) => a<b?-1:a>b?1:0;
 const digest = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(value=>value.toString(16).padStart(2,'0')).join('');
 
+// A server import's move phase runs from 5% to 95% (server/taskPhotoImports.js). fileCount and that progress both count every
+// moved file: the photos plus the survey CSVs that move with them.
+export function serverImportText(operation){const source=operation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
+  const share=Math.min(1,Math.max(0,((Number(operation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Importing photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+
 export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
   const selected=[],ignored=[];let totalBytes=0;
   for(const file of files||[]) {

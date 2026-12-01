@@ -1,4 +1,4 @@
-import {TASK_PHOTO_ACCEPT,inspectTaskPhotos,prepareTaskPhotos,uploadTaskPhotos} from './workspace-task-upload.mjs';
+import {TASK_PHOTO_ACCEPT,inspectTaskPhotos,prepareTaskPhotos,serverImportText,uploadTaskPhotos} from './workspace-task-upload.mjs';
 import {providerSubmissionState,selectSubmissionProvider} from './server/providerSelection.mjs';
 import {mountPhotoMap} from './workspace-task-photo-map.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
@@ -180,9 +180,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       return dataset;
   }
   // Marking needs the finished source, so the GCP path waits for the copy or upload instead of handing it to the server.
-  // A server import reports how far it is: the worker moves progress from 5% to 95% over its files.
-  function preparingText(){const source=sourceOperation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
-    const share=Math.min(1,Math.max(0,((Number(sourceOperation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Importing photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+  function preparingText(){return serverImportText(sourceOperation);}
   // A dataset opens for GCP editing as soon as its photos are in place; processing waits until every photo is checked.
   // A server without photo checks sends no hashState, and nothing waits.
   async function waitVerified(){

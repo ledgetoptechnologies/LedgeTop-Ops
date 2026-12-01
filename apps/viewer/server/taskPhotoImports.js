@@ -443,7 +443,8 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     }
     files.push({ id: file.id || crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, hashState: sha256 ? 'verified' : 'pending', processingRole: file.role || 'image', destination,
       metadata: { sourcePath: file.sourcePath, ...(sha256 ? {} : { identity }) } });
-    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 * (index + 1) / moves.length); }
+    // The move phase runs from 5% to 95% over every moved file (photos and survey CSVs), the same count New task shows.
+    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 + 0.9 * (index + 1) / moves.length); }
   }
   // GPS is needed as soon as the dataset is usable (the GCP editor ranks photos by it): the one deliberate extra read is this 256 KiB head.
   await pooled(files.filter(file => file.processingRole === 'image'), HEAD_READS, async (file) => { file.metadata = { ...jpegMetadata(await readHeadAsync(file.destination)), ...file.metadata }; });
