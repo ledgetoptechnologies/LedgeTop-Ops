@@ -620,13 +620,14 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
     const mapReadyWithPoints="!!document.querySelector('[data-ed-map] .leaflet-control-zoom-in')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===5";
     await t.test('GCP editor map: satellite imagery; real +/-, wheel and drag move it and change the scale; Fit all; a click on a point selects it',async()=>{
       await desktop();
-      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
-      await until(()=>client.eval(mapReadyWithPoints));
+      // Without the far BASE point, so the four site points are far enough apart on screen to click one.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.points=fixture.gcp.points.filter(p=>p.id!=='pbase');fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-map] .leaflet-control-zoom-in')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===4"));
       await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));
       assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .leaflet-tile-pane')"),'imagery layer');
       assert.match(await client.eval("document.querySelector('[data-ed-map] .leaflet-tile-pane img')?.src||''"),/World_Imagery\/MapServer\/tile\/\d+\/\d+\/\d+$/,'satellite tiles requested');
       // A real click on a point marker (drawn above the photo dots) selects it.
-      const target=await client.eval("[...document.querySelectorAll('[data-ed-map] [data-ed-map-point]')].find(p=>!p.classList.contains('sel')&&!p.classList.contains('off')&&p.dataset.edMapPoint!=='pbase').dataset.edMapPoint");
+      const target=await client.eval("[...document.querySelectorAll('[data-ed-map] [data-ed-map-point]')].find(p=>!p.classList.contains('sel')&&!p.classList.contains('off')).dataset.edMapPoint");
       await press(await mapAt(`[data-ed-map] [data-ed-map-point="${target}"] svg`));
       await until(()=>client.eval(`document.querySelector('[data-ed-map] [data-ed-map-point="${target}"]').classList.contains('sel')`));
       await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));
@@ -645,6 +646,31 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(async()=>{const after=await mapAt('[data-ed-map] [data-ed-map-point]');return after.x-before.x>=50&&after.y-before.y>=25;});
       await press(await mapAt('[data-ed-map] [data-ed-map-fit]'));
       await until(()=>client.eval("(()=>{const m=document.querySelector('[data-ed-map]').getBoundingClientRect();return [...document.querySelectorAll('[data-ed-map] [data-ed-map-point]')].every(p=>{const r=p.getBoundingClientRect();return r.left>=m.left&&r.right<=m.right+40&&r.top>=m.top&&r.bottom<=m.bottom;});})()"));
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    const inMap="(sel=>{const m=document.querySelector('[data-ed-map]').getBoundingClientRect();return [...document.querySelectorAll(sel)].every(e=>{const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return x>=m.left&&x<=m.right&&y>=m.top&&y<=m.bottom;});})";
+    await t.test('GCP editor map: the first view shows every imported point, a far one included, and the photos',async()=>{
+      await desktop();
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval(mapReadyWithPoints+"&&document.querySelectorAll('[data-ed-map] [data-ed-cam]').length===48"));
+      assert.equal(await client.eval(`${inMap}('[data-ed-map] [data-ed-map-point] svg')`),true,'all 5 points, BASE 2.5 km away included, are inside the map');
+      assert.equal(await client.eval(`${inMap}('[data-ed-map] [data-ed-cam]')`),true,'all photo positions are inside the map');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    await t.test('GCP editor map: Web Mercator keeps east-west and north-south distances equal at 43°N and matches the scale bar',async()=>{
+      await desktop();
+      // Three points at 43°N: B is 100 m east of A, C is 100 m north of A. Raw lon/lat would stretch A-B by 1/cos(43°) ≈ 1.37.
+      await client.eval(`fixture.gcpReset();fixture.gcp.images=[];const m=1/111320,lat=43,lon=-88,c=Math.cos(lat*Math.PI/180),pt=(id,label,dx,dy)=>({id,setId:'set',label,externalId:label,latitude:lat+dy*m,longitude:lon+dx*m/c,elevationM:250,role:'control',included:true});
+        fixture.gcp.sets=[{id:'set',displayName:'Scale.csv',sourceFilename:'Scale.csv',pointCount:3}];fixture.gcp.points=[pt('sa','A',0,0),pt('sb','B',100,0),pt('sc','C',0,100)];fixture.editor()`);
+      await until(()=>client.eval("!!document.querySelector('[data-ed-map] .leaflet-control-scale-line')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===3"));await delay(200);
+      const at=id=>mapAt(`[data-ed-map] [data-ed-map-point="${id}"] svg`),a=await at('sa'),b=await at('sb'),c=await at('sc');
+      const east=b.x-a.x,north=a.y-c.y,truth=await client.eval('[fixture.haversine(fixture.gcp.points[0],fixture.gcp.points[1]),fixture.haversine(fixture.gcp.points[0],fixture.gcp.points[2])]');
+      assert.ok(Math.abs(b.y-a.y)<1.5&&Math.abs(c.x-a.x)<1.5,'B is due east and C due north of A on screen');
+      assert.ok(Math.abs(east/north-truth[0]/truth[1])<0.03,`screen east/north ratio ${(east/north).toFixed(3)} matches the ground ratio`);
+      const scale=await client.eval("(()=>{const e=document.querySelector('[data-ed-map] .leaflet-control-scale-line');return{text:e.textContent,width:e.getBoundingClientRect().width};})()");
+      const [,value,unit]=scale.text.match(/([\d.]+)\s*(ft|mi|m|km)/),metres=Number(value)*{ft:0.3048,mi:1609.344,m:1,km:1000}[unit];
+      const measured=east*metres/scale.width;
+      assert.ok(Math.abs(measured-truth[0])/truth[0]<0.03,`A-B measured against the scale bar: ${measured.toFixed(1)} m, ground ${truth[0].toFixed(1)} m`);
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
     });
     await t.test('GCP editor map: photo positions that arrive late complete the first fit, but never undo a move the user made meanwhile',async()=>{

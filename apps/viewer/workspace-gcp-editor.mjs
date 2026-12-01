@@ -358,8 +358,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     Object.assign(mapState,{L,map,layer:L.layerGroup().addTo(map)});paintMap();return L;
   }).catch(()=>{mapState.failed=true;if(!closed)paintMap();return null;});
   function mapPoints(){return s.points.filter(item=>Number.isFinite(item.latitude)&&Number.isFinite(item.longitude));}
-  function fitAll(){const {L,map}=mapState;if(!map)return;const cameras=s.images.filter(image=>Number.isFinite(image.latitude)&&Number.isFinite(image.longitude));
-    const list=[...mapPoints(),...cameras].map(item=>[item.latitude,item.longitude]);if(list.length)frameTo(L.latLngBounds(list),{padding:[40,40],maxZoom:20});}
+  // Every imported point, the selected point's photos and its radius ring, with padding.
+  function fitAll(){const {L,map}=mapState;if(!map)return;const point=pointById(s.selected);
+    const cameras=point&&s.imagesFor===point.id?s.images.filter(image=>Number.isFinite(image.latitude)&&Number.isFinite(image.longitude)):[];
+    const list=[...mapPoints(),...cameras].map(item=>[item.latitude,item.longitude]);let box=list.length?L.latLngBounds(list):null;
+    if(point&&Number.isFinite(point.latitude)&&Number.isFinite(point.longitude)){const ring=L.latLng(point.latitude,point.longitude).toBounds(s.radiusM*2);box=box?box.extend(ring):ring;}
+    if(box)frameTo(box,{padding:[40,40],maxZoom:21});}
   function frameTo(box,options){mapState.auto=true;try{mapState.map.fitBounds(box,{...options,animate:false});}finally{mapState.auto=false;}}
   function paintMap(){
     const host=$('[data-ed-map]'),info=$('[data-ed-map-info]'),point=pointById(s.selected);
@@ -376,12 +380,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       const role=item.role==='checkpoint'?'checkpoint':'control',shape=role==='control'?'M10 1L19 17H1Z':'M10 1L19 10L10 19L1 10Z';
       L.marker([item.latitude,item.longitude],{keyboard:false,zIndexOffset:item.id===s.selected?2000:1000,icon:L.divIcon({className:'gcp-ed-mk',iconSize:[20,20],iconAnchor:[10,10],
         html:`<span class="gcp-ed-mpt ${role}${item.included===false?' off':''}${item.id===s.selected?' sel':''}" data-ed-map-point="${esc(item.id)}"><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="${shape}"/></svg><b>${esc(pointName(item))}</b></span>`})}).addTo(layer);}
-    // A newly selected point frames its radius at once, then its radius and photos once its photos arrive, unless the user
-    // has moved the map or pressed Fit all meanwhile. After that the view is the user's.
-    const frame=()=>{const box=L.latLng(point.latitude,point.longitude).toBounds(s.radiusM*2.4);
-      frameTo(cameras.length?box.extend(L.latLngBounds(cameras.map(image=>[image.latitude,image.longitude]))):box,{padding:[30,30],maxZoom:21});};
-    if(point&&mapState.framedFor!==point.id){Object.assign(mapState,{framedFor:point.id,final:false,moved:false});frame();}
-    if(point&&!mapState.final&&s.imagesFor===point.id){mapState.final=true;if(!mapState.moved)frame();}
+    // A newly selected point frames everything (Fit all) at once, and again once its photos arrive, unless the user has
+    // moved the map or pressed Fit all meanwhile. After that the view is the user's.
+    if(point&&mapState.framedFor!==point.id){Object.assign(mapState,{framedFor:point.id,final:false,moved:false});fitAll();}
+    if(point&&!mapState.final&&s.imagesFor===point.id){mapState.final=true;if(!mapState.moved)fitAll();}
     else if(!point&&mapState.framedFor===null&&mapPoints().length){fitAll();mapState.framedFor='';}
   }
 

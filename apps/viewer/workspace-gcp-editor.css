@@ -97,7 +97,8 @@
 .gcp-ed-cam.mk{width:10px;height:10px;margin:1px;background:var(--orange,#ee5007)}
 .gcp-ed-mpt{position:relative;display:block;width:20px;height:20px;cursor:pointer}
 .gcp-ed-mpt svg{display:block;overflow:visible}
-.gcp-ed-mpt b{position:absolute;left:22px;top:1px;white-space:nowrap;color:#e7e9eb;font:600 12px var(--font,system-ui,sans-serif);text-shadow:0 0 3px #000,0 0 2px #000}
+/* Labels sit on a dark chip so the radius ring or imagery under them never makes them unreadable. */
+.gcp-ed-mpt b{position:absolute;left:22px;top:0;padding:1px 5px;border-radius:4px;background:rgba(10,12,14,.78);white-space:nowrap;color:#e7e9eb;font:600 12px var(--font,system-ui,sans-serif)}
 .gcp-ed-mpt.sel svg{filter:drop-shadow(0 0 0 #fff) drop-shadow(0 0 3px #fff)}
 .gcp-ed-mpt path{stroke:#111317;stroke-width:1.5}
 .gcp-ed-mpt.control path{fill:var(--orange,#ee5007)}
