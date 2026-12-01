@@ -1,7 +1,8 @@
 // Benchmark a New task server import on one filesystem: time until the dataset is usable (finalized)
 // and until every photo hash is verified, on synthetic photos.
 //   node scripts/bench-server-import.mjs [--count 3000] [--mb 2] [--dir /tmp] [--drop-caches] [--old <taskPhotoImports.js>]
-// --drop-caches (Linux, root) empties the page cache before each run so reads come from disk.
+// --drop-caches (Linux, root) empties the page cache before each run so reads come from disk; if it cannot, the run
+// fails before any timing instead of reporting a warm run as cold.
 // --old runs an earlier copyTaskPhotos (for example one exported with git show into an older server
 // folder) on the same number and size of photos first, for comparison.
 import { createRequire } from 'node:module';
@@ -44,12 +45,12 @@ function setup(root, label) {
 }
 function drop() {
   if (!dropCaches) return;
-  try { fs.writeFileSync('/proc/sys/vm/drop_caches', '3'); } catch (error) { console.warn(`page cache not dropped: ${error.code}`); }
+  fs.writeFileSync('/proc/sys/vm/drop_caches', '3'); // throws (EACCES/EROFS/ENOENT) when the cache cannot be dropped
 }
 const seconds = (from, to) => (Number(to - from) / 1e9);
 const report = (label, toUsable, toVerified) => console.log(`${label.padEnd(9)} usable after ${toUsable.toFixed(2)} s, verified after ${toVerified.toFixed(2)} s, ${(count * bytes / 1048576 / toVerified).toFixed(1)} MB/s over the import`);
 
-console.log(`${count} photos x ${(bytes / 1048576).toFixed(2)} MiB = ${(count * bytes / 1073741824).toFixed(2)} GiB on ${base}${dropCaches ? ' (page cache dropped before each run)' : ' (page cache warm)'}`);
+console.log(`${count} photos x ${(bytes / 1048576).toFixed(2)} MiB = ${(count * bytes / 1073741824).toFixed(2)} GiB on ${base}${dropCaches ? ' (cold: page cache dropped before each timed run)' : ' (page cache warm)'}`);
 
 async function run(label, copy) {
   const root = fs.mkdtempSync(path.join(base, `bench-import-${label}-`));
