@@ -12,10 +12,15 @@ Ground control is part of the default-off processing platform. It is available o
 - Database triggers reject task, GCP, or image combinations from different datasets.
 - Dataset CSV/GCP source files are finalized with the private `gcp_source`
   processing role. They are retained for administrative provenance but never
-  uploaded to ODM. Each attempt instead snapshots a deterministic private ODM
-  `gcp_list.txt` from its saved correspondences. Restart/replay of that same
-  attempt reuses its checksum-bound snapshot; retry creates a new Attempt and
-  freezes a new snapshot from the correspondences current at retry time.
+  uploaded to ODM. An attempt whose included control marks exist snapshots a
+  deterministic private ODM `gcp_list.txt` from them, replacing any provider
+  `gcp_list.txt` in the source. Without one, a provider `gcp_list.txt` in the
+  source is forwarded as uploaded, unless the run skipped GCPs (see below); an
+  attempt that has excluded or checkpoint-only points and a provider list is
+  refused (`gcp_manual_input_conflict`). Restart/replay of that same attempt
+  reuses its frozen inputs; retry creates a new Attempt and freezes a new
+  snapshot from the correspondences current at retry time (a skipped run's
+  retry stays skipped).
 
 ## GCPs in New task
 
@@ -43,9 +48,9 @@ Every point has a role: `control` (default) or `checkpoint`. Emlid imports set `
 
 When an attempt is created:
 
-- Control marks become `gcp_list.txt`. Checkpoint marks never reach ODM.
+- Included control marks become the generated `gcp_list.txt`. Checkpoint marks never reach ODM. A skipped run has no generated list.
 - Checkpoint marks are frozen with their surveyed position, Elevation and ellipsoidal height in the immutable `processing_attempt_gcp_checkpoints` row for the accuracy report.
-- If the attempt has a `gcp_list.txt`, its options get `use-exif: false`. ODM georeferences from photo GPS and ignores the GCP file when `use-exif` is on, and the Large 3D and High-Res presets set it.
+- If the attempt has a generated `gcp_list.txt`, its options get `use-exif: false` (a provider list forwarded from the source does not change options). ODM georeferences from photo GPS and ignores the GCP file when `use-exif` is on, and the Large 3D and High-Res presets set it.
 
 ## Checkpoint accuracy
 

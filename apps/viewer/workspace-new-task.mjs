@@ -109,10 +109,10 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   // A failed read stops the submission (it is not 'no GCPs'); the error is shown and the box can still be ticked.
   // A file that could not be read is uncertain, not 'no survey': the submission stops and says so.
   async function savedSourceHasGcp(id){const base=`/api/v1/datasets/${encodeURIComponent(id)}`,unsure=()=>{throw new Error('Survey files in this source could not be checked. Tick Ground control points, or try again.');};
-    const {sets}=await api(`${base}/gcp-sets`,{signal});if(!Array.isArray(sets))unsure();if(sets.length)return true;let uncertain=false;
+    const {sets}=await api(`${base}/gcp-sets`,{signal});if(!Array.isArray(sets))unsure();if(sets.length)return true;let uncertain=false;const seen=new Set();
     for(let cursor=null;;){const page=await api(`${base}/gcp-sources?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`,{signal});if(!Array.isArray(page?.sources))unsure();
-      for(const item of page.sources){if(item.importable||item.format||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return true;if(['gcp_source_unavailable','gcp_source_changed'].includes(item.errorCode))uncertain=true;}
-      if(page.nextCursor===null)break;if(typeof page.nextCursor!=='string'||!page.nextCursor)unsure();cursor=page.nextCursor;}
+      for(const item of page.sources){if(!item||typeof item!=='object'||typeof item.fileId!=='string')unsure();if(item.importable||item.format||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return true;if(['gcp_source_unavailable','gcp_source_changed'].includes(item.errorCode))uncertain=true;}
+      if(page.nextCursor===null)break;if(typeof page.nextCursor!=='string'||!page.nextCursor||seen.has(page.nextCursor))unsure();seen.add(page.nextCursor);cursor=page.nextCursor;}
     if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}

@@ -150,3 +150,16 @@ test('Retry keeps a Skip decision, and refuses once marks were added after it',a
   mark(c,draft,task,'control');
   assert.throws(()=>c.processing.retryAttempt(retried.id,'ops:1'),error=>error.code==='gcp_decision_changed');
 });
+
+test('an ordinary metadata update cannot clear a GCP draft\'s pending decision',t=>{
+  const c=fixture(t),{draft,provider}=flight(c);
+  const {task}=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h',projectId:draft.projectId,datasetId:draft.id,displayName:'GCP draft',gcpDecision:true});
+  c.processing.updateTaskMetadata(task.id,{metadata:{note:'renamed in Ops'}});
+  c.processing.updateTaskMetadata(task.id,{metadata:{gcpDecisionRequired:false}});
+  const updated=c.processing.getTask(task.id);
+  assert.equal(updated.metadata.gcpDecisionRequired,true);assert.equal(updated.metadata.note,undefined,'other metadata is replaced as before');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_decision_required');
+  const plain=c.processing.createTask({projectId:draft.projectId,datasetId:draft.id,displayName:'Plain'});
+  c.processing.updateTaskMetadata(plain.id,{metadata:{gcpDecisionRequired:true}});
+  assert.equal(c.processing.getTask(plain.id).metadata.gcpDecisionRequired,undefined,'only New task sets it');
+});
