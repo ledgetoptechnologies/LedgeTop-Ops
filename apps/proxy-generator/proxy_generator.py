@@ -12,6 +12,7 @@ import math
 import os
 import pathlib
 import re
+import selectors
 import signal
 import sqlite3
 import subprocess
@@ -147,28 +148,64 @@ class ProbeCapture(asyncio.SubprocessProtocol):
         self.ready.set()
 
 
-def signal_probe(transport, force=False):
-    with contextlib.suppress(ProcessLookupError):
-        if os.name == "posix":
-            os.killpg(transport.get_pid(), signal.SIGKILL if force else signal.SIGTERM)
-        elif transport.get_returncode() is None:
-            if force:
-                transport.kill()
-            else:
-                transport.terminate()
+def probe_poll_interval(deadline):
+    if STOP.is_set():
+        raise JobError("stopped")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise JobError("process_timeout")
+    return min(0.5, max(0.01, remaining))
 
 
-async def run_probe_capture(args, timeout):
+def run_posix_probe_capture(args, timeout):
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                if not selector.select(probe_poll_interval(deadline)):
+                    continue
+                remaining = PROBE_OUTPUT_LIMIT - len(output)
+                chunk = os.read(process.stdout.fileno(), min(64 * 1024, remaining + 1))
+                if not chunk:
+                    break
+                if len(chunk) > remaining:
+                    raise JobError("probe_too_large")
+                output.extend(chunk)
+        while True:
+            try:
+                exit_status = process.wait(timeout=probe_poll_interval(deadline))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if exit_status:
+            raise JobError("process_failed")
+        return bytes(output)
+    finally:
+        try:
+            # Keep the group leader unreaped until the group has been signalled.
+            # Its PID stays reserved even if it exited while a descendant held stdout.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+        finally:
+            process.stdout.close()
+
+
+async def run_windows_probe_capture(args, timeout):
     transport, capture = await asyncio.get_running_loop().subprocess_exec(
         ProbeCapture, *args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + timeout
     try:
         while not capture.ready.is_set():
-            if STOP.is_set() or time.monotonic() >= deadline:
-                raise JobError("stopped" if STOP.is_set() else "process_timeout")
+            interval = probe_poll_interval(deadline)
             try:
-                await asyncio.wait_for(capture.ready.wait(), min(0.5, max(0.01, deadline - time.monotonic())))
+                await asyncio.wait_for(capture.ready.wait(), interval)
             except TimeoutError:
                 continue
         if capture.too_large:
@@ -184,11 +221,15 @@ async def run_probe_capture(args, timeout):
                 pipe = transport.get_pipe_transport(1)
                 if pipe is not None:
                     pipe.close()
-                signal_probe(transport)
+                if transport.get_returncode() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        transport.terminate()
                 try:
                     await asyncio.wait_for(capture.finished.wait(), 2)
                 except TimeoutError:
-                    signal_probe(transport, force=True)
+                    if transport.get_returncode() is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            transport.kill()
                     await asyncio.wait_for(capture.finished.wait(), 5)
         finally:
             transport.close()
@@ -198,7 +239,9 @@ def run_process(args, timeout, capture=False):
     if STOP.is_set():
         raise JobError("stopped")
     if capture:
-        return asyncio.run(run_probe_capture(args, timeout))
+        if os.name == "posix":
+            return run_posix_probe_capture(args, timeout)
+        return asyncio.run(run_windows_probe_capture(args, timeout))
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True)

@@ -215,15 +215,32 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(app.JobError, "^stopped$"):
             app.run_process([sys.executable, "-c", "raise SystemExit(0)"], 5, capture=True)
 
+    def test_capture_stops_while_running(self):
+        timer = threading.Timer(0.15, app.STOP.set)
+        timer.start()
+        try:
+            with self.assertRaisesRegex(app.JobError, "^stopped$"):
+                app.run_process([sys.executable, "-c", "import time; time.sleep(10)"], 3, capture=True)
+        finally:
+            timer.cancel()
+            timer.join()
+            app.STOP.clear()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process groups and procfs required")
-    def test_capture_timeout_releases_stdout_inherited_by_child(self):
+    def test_capture_timeout_reaps_owned_term_resistant_group_after_leader_exit(self):
         pid_file = pathlib.Path(self.tmp.name) / "capture-child-pid"
-        script = ("import pathlib, subprocess, sys; "
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
-            "pathlib.Path(sys.argv[1]).write_text(str(child.pid))")
+        descendant = ("import os, pathlib, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getpgrp()} {sys.argv[2]}'); "
+            "time.sleep(8)")
+        leader = ("import os, subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], str(os.getpid())])")
         with self.assertRaisesRegex(app.JobError, "^process_timeout$"):
-            app.run_process([sys.executable, "-c", script, str(pid_file)], 0.5, capture=True)
-        status = pathlib.Path(f"/proc/{int(pid_file.read_text())}/status")
+            app.run_process([sys.executable, "-c", leader, descendant, str(pid_file)], 0.8, capture=True)
+        pid, group, leader_pid = map(int, pid_file.read_text().split())
+        self.assertEqual(group, leader_pid)
+        self.assertNotEqual(group, os.getpgrp())
+        status = pathlib.Path(f"/proc/{pid}/status")
         # The group leader exited before the child released the captured pipe.
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
