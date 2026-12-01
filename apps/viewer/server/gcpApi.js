@@ -460,27 +460,36 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       const relative = path.posix.join(image.dataset_relative_path, image.relative_path);
       const absolute = storage.resolve(image.root_key, relative, { mustExist: true });
       // An identity check, never a per-request hash: the size, inode and mtime recorded for the file. A row from
-      // before identities were recorded is hashed once, then pinned to its identity.
-      let stat, descriptor;
-      try { descriptor = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); stat = fs.fstatSync(descriptor); }
+      // before identities were recorded is hashed once, then pinned to its identity. The bytes served come from the
+      // same descriptor that was checked (non-blocking, no-follow open), never from a second open of the path.
+      let descriptor, served = false;
+      try { descriptor = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)); }
       catch (caught) { if (caught.code === 'ELOOP') return error(res, 409, 'dataset_image_changed'); throw caught; }
-      finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
-      let recorded = null; try { recorded = JSON.parse(image.metadata_json || '{}').identity || null; } catch { /* no recorded identity */ }
-      if (!stat.isFile() || stat.size !== image.byte_size || (recorded && (stat.ino !== recorded.ino || stat.mtimeMs !== recorded.mtimeMs)))
-        return error(res, 409, 'dataset_image_changed');
-      if (!recorded) {
-        if (image.hash_state !== 'verified' || await hashFile(absolute) !== image.sha256) return error(res, 409, 'dataset_image_changed');
-        const after = fs.lstatSync(absolute);
-        if (after.ino !== stat.ino || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return error(res, 409, 'dataset_image_changed');
-        processing.database.prepare("UPDATE dataset_files SET metadata_json=json_set(metadata_json,'$.identity',json(?)) WHERE id=? AND dataset_id=?")
-          .run(JSON.stringify({ byteSize: stat.size, ino: stat.ino, mtimeMs: stat.mtimeMs }), image.id, image.dataset_id);
-      }
-      const filename = path.posix.basename(image.relative_path).replace(/[\r\n]/g, '_');
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('Content-Type', image.mime_type);
-      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      return res.sendFile(absolute, (sendError) => { if (sendError && !res.headersSent) next(sendError); });
+      try {
+        const stat = fs.fstatSync(descriptor);
+        let recorded = null; try { recorded = JSON.parse(image.metadata_json || '{}').identity || null; } catch { /* no recorded identity */ }
+        if (!stat.isFile() || stat.size !== image.byte_size || stat.size === 0 || (recorded && (stat.ino !== recorded.ino || stat.mtimeMs !== recorded.mtimeMs)))
+          return error(res, 409, 'dataset_image_changed');
+        if (!recorded) {
+          if (image.hash_state !== 'verified' || await hashFile(absolute, { fd: descriptor }) !== image.sha256) return error(res, 409, 'dataset_image_changed');
+          const after = fs.fstatSync(descriptor);
+          if (after.ino !== stat.ino || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return error(res, 409, 'dataset_image_changed');
+          processing.database.prepare("UPDATE dataset_files SET metadata_json=json_set(metadata_json,'$.identity',json(?)) WHERE id=? AND dataset_id=?")
+            .run(JSON.stringify({ byteSize: stat.size, ino: stat.ino, mtimeMs: stat.mtimeMs }), image.id, image.dataset_id);
+        }
+        const filename = path.posix.basename(image.relative_path).replace(/[\r\n]/g, '_');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Content-Type', image.mime_type);
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (req.method === 'HEAD') return res.end();
+        const stream = fs.createReadStream(null, { fd: descriptor, start: 0, end: stat.size - 1, autoClose: true });
+        served = true;
+        stream.on('error', (streamError) => { if (!res.headersSent) next(streamError); else res.destroy(streamError); });
+        res.on('close', () => stream.destroy());
+        return stream.pipe(res);
+      } finally { if (!served) fs.closeSync(descriptor); }
     } catch (caught) {
       if (caught?.code === 'ENOENT' || caught?.code === 'invalid_storage_location') return error(res, 409, 'dataset_image_unavailable');
       return next(caught);

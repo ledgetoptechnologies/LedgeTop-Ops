@@ -315,11 +315,11 @@ async function hashMovedFile(storage, dataset, row, signal) {
 const manifestOf = (moves, hashes) => crypto.createHash('sha256').update(JSON.stringify(moves.map(({ relativePath, byteSize }) => ({ relativePath, byteSize, sha256: hashes.get(relativePath) })))).digest('hex');
 // Hash every pending row once, record results in batches, then store the manifest (same order and shape as
 // before: the payload's photos, then its sources). A failed row fails the operation; the dataset stays blocked.
-async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal) {
+async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal, lease) {
   const total = rows.length, hashes = new Map(rows.filter(row => row.hashState === 'verified').map(row => [row.relativePath, row.sha256]));
   const pending = rows.filter(row => row.hashState === 'pending'), batch = [];
   let failed = rows.some(row => row.hashState === 'failed'), lastFlush = Date.now(), lastProgress = 0;
-  const flush = () => { if (batch.length) processing.recordDatasetFileHashes(dataset.id, batch.splice(0)); lastFlush = Date.now(); };
+  const flush = () => { if (batch.length) processing.recordDatasetFileHashes(dataset.id, batch.splice(0), lease); lastFlush = Date.now(); };
   try {
     if (!failed) await pooled(pending, HASH_READS, async (row) => {
       if (signal?.aborted) fail('operation_lease_lost');
@@ -331,8 +331,9 @@ async function finishHashes(processing, storage, dataset, moves, rows, updatePro
     });
   } finally { flush(); }
   if (failed) fail('dataset_hash_failed');
-  return processing.completeDatasetHashes(dataset.id, manifestOf(moves, hashes));
+  return processing.completeDatasetHashes(dataset.id, manifestOf(moves, hashes), lease);
 }
+const operationLease = (operation) => ({ operationId: operation.id, owner: operation.lease_owner });
 const importMoves = (payload) => [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
@@ -340,7 +341,7 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
     // A retry after a crash while hashing resumes with the rows that are still pending.
     if (!dataset.hashState || dataset.hashState === 'verified') return { dataset };
-    return { dataset: await finishHashes(processing, storage, dataset, importMoves(payload), dataset.files, updateProgress, signal) };
+    return { dataset: await finishHashes(processing, storage, dataset, importMoves(payload), dataset.files, updateProgress, signal, operationLease(operation)) };
   }
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
   // Queued before imports moved their sources: those were promised a copy, so refuse instead of moving.
@@ -378,8 +379,8 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   for (const file of files) delete file.destination;
   // Usable now (photo list, GPS, GCP editor); processing and originals wait until every pending row is hashed.
   const verified = files.every(file => file.hashState === 'verified');
-  const finalized = processing.finalizeDataset(dataset.id, files, verified ? manifestOf(moves, new Map(files.map(file => [file.relativePath, file.sha256]))) : null);
+  const finalized = processing.finalizeDataset(dataset.id, files, verified ? manifestOf(moves, new Map(files.map(file => [file.relativePath, file.sha256]))) : null, operationLease(operation));
   fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
-  return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal) };
+  return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal, operationLease(operation)) };
 }
 module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };
