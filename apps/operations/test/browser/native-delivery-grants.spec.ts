@@ -103,7 +103,7 @@ test("a person with several projects must choose one before review", async ({pag
   await page.getByRole("combobox", {name: "Recipient role"}).selectOption("collaborator");
   await page.getByRole("combobox", {name: "Collaborator access duration"}).selectOption("until_revoked");
   await page.getByRole("button", {name: "Review connected workspace access"}).click();
-  expect(calls.find(call => call.path.endsWith("/preview"))?.body).toMatchObject({sourceId: targetB.sourceId, workspaceId: targetB.workspaceId, projectId: annex.projectId, principalPublicId: recipientB.principalPublicId});
+  await expect.poll(() => calls.find(call => call.path.endsWith("/preview"))?.body).toMatchObject({sourceId: targetB.sourceId, workspaceId: targetB.workspaceId, projectId: annex.projectId, principalPublicId: recipientB.principalPublicId});
 });
 
 test("a customer role is explicitly chosen and retains completed history only for the reviewed grant", async ({page}) => {
@@ -176,7 +176,7 @@ test("choosing another person clears the earlier terms and review and uses that 
   await expect(page.getByRole("combobox", {name: "Recipient role"})).toHaveValue("");
   await expect(page.getByText(`Project (the only one available for this person): ${targetC.projectName}`, {exact: false})).toBeVisible();
   await page.getByRole("combobox", {name: "Recipient role"}).selectOption("customer"); await page.getByRole("button", {name: "Review connected workspace access"}).click();
-  expect(calls.filter(call => call.path.endsWith("/preview")).at(-1)?.body).toMatchObject({sourceId: targetC.sourceId, workspaceId: targetC.workspaceId, projectId: targetC.projectId});
+  await expect.poll(() => calls.filter(call => call.path.endsWith("/preview")).at(-1)?.body).toMatchObject({sourceId: targetC.sourceId, workspaceId: targetC.workspaceId, projectId: targetC.projectId});
 });
 
 test("a Drone Services client opens the Drone Services steps and a connected person opens the connected steps", async ({page}, testInfo) => {
