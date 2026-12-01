@@ -75,7 +75,7 @@ const defaults: ClientShareRecipientDependencies = {
  * administrator/owner or view-all plus folder-division permissions for the
  * others. A forbidden or failed half contributes no rows and no counts. */
 export async function searchClientShareRecipients(env: Env, principal: StaffPrincipal, folderRef: string, folderKey: string, queryValue: string,
-  deps: ClientShareRecipientDependencies = defaults): Promise<ClientShareRecipientSearch> {
+  deps: ClientShareRecipientDependencies = defaults, file = false): Promise<ClientShareRecipientSearch> {
   const query = queryValue.normalize("NFC").trim();
   if (query.length < 2 || query.length > 100) throw new HTTPException(400, { message: "Recipient search is invalid" });
   const recipients: ClientShareRecipient[] = [];
@@ -84,7 +84,7 @@ export async function searchClientShareRecipients(env: Env, principal: StaffPrin
 
   if (deps.primaryEnabled(env)) {
     try {
-      const result = await deps.searchPrimary(env, principal, folderKey, query);
+      const result = await deps.searchPrimary(env, principal, folderKey, query, undefined, file);
       primary = "ready";
       for (const audience of result.audiences) {
         if (!AUDIENCE_TYPES.has(audience.type as ClientShareAudienceType)) continue;
@@ -104,7 +104,8 @@ export async function searchClientShareRecipients(env: Env, principal: StaffPrin
   }
 
   let nativeReady = false;
-  try { nativeReady = await deps.nativeReady(env); } catch (cause) { native = "failed"; deps.report?.("native", cause); }
+  // Connected workspaces have no file grants; a file is shared through its linked primary folder only.
+  if (!file) try { nativeReady = await deps.nativeReady(env); } catch (cause) { native = "failed"; deps.report?.("native", cause); }
   if (nativeReady) {
     try {
       const result = await deps.searchNative(env, principal, folderRef, query);

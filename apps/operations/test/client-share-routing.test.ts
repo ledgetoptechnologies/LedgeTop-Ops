@@ -106,9 +106,12 @@ describe("combined client share dialog source", () => {
     expect(app).toContain('unified preselected={backend === "primary" ? recipient : null} historyTarget={historyNode}');
     expect(app).toContain('otherBackendSelected={backend === "native"}');
     expect(app).toContain('unified preselected={backend === "native" ? recipient : null} historyTarget={historyNode}');
-    expect(app).toContain('aria-label="Client access for this folder"');
-    expect(app).toContain("No client access is recorded for this folder.");
+    expect(app).toContain("aria-label={`Client access for this ${file ? \"file\" : \"folder\"}`}");
+    expect(app).toContain("No client access is recorded for this {file ? \"file\" : \"folder\"}.");
     expect(app).toContain("Restore as new version");
+    // A folder's list holds its files' grants too: a revoke is checked against that grant's own file.
+    expect(app).toContain("value.grant.objectPath !== operation.objectPath");
+    expect(app).toContain("objectPath: grant.objectPath});");
     expect(native).toContain('"Cancel unpublished access"');
     expect(native).toContain("/api/delivery/client-share-recipients/projects?");
   });

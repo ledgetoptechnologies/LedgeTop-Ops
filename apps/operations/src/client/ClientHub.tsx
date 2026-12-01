@@ -43,7 +43,7 @@ interface ClientDetailResponse {
   projects: Array<CollectionItem & { id: string; account_id?: string; project_name: string; client_name: string; active: number; can_request_service: number }>;
   requests: Array<CollectionItem & { id: string; title: string; status: string; project_name: string | null; created_at: string }>;
   deliveryGrants: Array<CollectionItem & { share_id: string; account_id?: string; label: string | null; r2_prefix: string; project_name: string; revoked_at: string | null; expires_at: string | null }>;
-  authenticatedDeliveryGrants: Array<CollectionItem & { id: string; status: string; r2_prefix: string; audience_type: string; expires_at: string | null }>;
+  authenticatedDeliveryGrants: Array<CollectionItem & { id: string; status: string; r2_prefix: string; audience_type: string; expires_at: string | null; object_path?: string | null }>;
   viewerGrants: Array<CollectionItem & { id: string; status: string; scope_type: string; project_name: string; model_title: string | null; authorization_expires_at: string | null }>;
   capabilities: ClientHubCapabilities;
   contextVersion?: string;
@@ -674,7 +674,7 @@ function ClientWorkspace({ route, canReviewFeedback, invitationAccess, nativeDir
         </ClientCollection>
         <ClientCollection {...collectionProps} collection="authenticatedDeliveryGrants" label="Client portal deliveries" title="Client portal deliveries" level={3} initial={data.authenticatedDeliveryGrants} page={data.pages?.authenticatedDeliveryGrants}
           emptyTitle="No client portal deliveries">
-          {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("authenticatedDeliveryGrants", grant)}><div><strong>{grant.r2_prefix}</strong><small>{grant.audience_type} audience · {date(grant.expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.expires_at} /></div>)}</div>}
+          {items => <div className="simple-rows">{items.map(grant => <div key={collectionKey("authenticatedDeliveryGrants", grant)}><div><strong>{grant.object_path ? `${grant.r2_prefix.replace(/\/?$/, "/")}${grant.object_path}` : grant.r2_prefix}</strong><small>{grant.object_path ? "File" : "Folder"} · {grant.audience_type} audience · {date(grant.expires_at)}</small></div><GrantStatus status={grant.status} expiresAt={grant.expires_at} /></div>)}</div>}
         </ClientCollection>
       </Card></div>}
       {data.nativeDirectoryProfile?.kind === "client" && <OpsServiceManagement customerRecordId={data.nativeDirectoryProfile.recordId} />}

@@ -11,6 +11,7 @@ import {createPrimaryWorkspaceBinding,searchPrimaryWorkspaceBindingTargets} from
 import {createAuthenticatedDeliveryGrant,listAuthenticatedDeliveryGrants,previewAuthenticatedDeliveryGrant,resolveFileGrantTarget,
   restoreAuthenticatedDeliveryGrant,revokeAuthenticatedDeliveryGrant,FILE_GRANTS_PER_BINDING} from '../src/worker/authenticated-delivery-grants';
 import {saveAuthenticatedDeliveryNotificationPolicy} from '../src/worker/authenticated-delivery-change-notifications';
+import {searchClientShareRecipients} from '../src/worker/client-share-recipients';
 import type {Env as ClientEnv} from '../../client/src/worker/types';
 import type {Env as OpsEnv,StaffPrincipal} from '../src/worker/types';
 
@@ -129,5 +130,29 @@ describe('Ops single-file client grants',()=>{
   const folderGrant=await createAuthenticatedDeliveryGrant(opsEnv,staff,{folderBindingId:bindingId,audienceType:'principal',audiencePublicId:person,reasonCode:'client_delivery_access'},'file-grant-folder-too');
   expect(folderGrant.grant.objectPath).toBeNull();
   expect((await deliveries()).map(item=>item.kind).sort()).toEqual(['file','folder']);
+ },120_000);
+
+ // Hub 2496ea83 step B3: the file Share panel and broken-grant status.
+ it('searches a file\'s recipients through its linked folder, never a connected workspace',async()=>{
+  const result=await searchClientShareRecipients(opsEnv,staff,'file-ref',folder+'p/b.pdf','Client',undefined,true);
+  expect(result.primary).toBe('ready');expect(result.native).toBe('unavailable');
+  expect(result.recipients.find(r=>r.publicId===person)).toMatchObject({backend:'primary',folderBindingId:bindingId});
+  expect((await searchClientShareRecipients(opsEnv,staff,'file-ref','Jobs/Clients/_synthetic-unlinked/x.pdf','Client',undefined,true)).primary).toBe('unavailable');
+ },60_000);
+
+ it('lists one file\'s grants for its Share panel and keeps a grant whose file is gone, marked broken',async()=>{
+  const file=await listAuthenticatedDeliveryGrants(opsEnv,staff,folder+'p/a.pdf',{file:true});
+  expect(file).toMatchObject({folderBindingId:bindingId,objectPath:'p/a.pdf'});
+  expect(file.grants.map(grant=>[grant.objectPath,grant.fileAvailable])).toEqual([['p/a.pdf',true]]);
+  expect((await listAuthenticatedDeliveryGrants(opsEnv,staff,folder+'p/b.pdf',{file:true})).grants).toEqual([]);
+  const all=(await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants;
+  expect(all.map(grant=>`${grant.objectPath}:${grant.fileAvailable}`).sort()).toEqual(['null:undefined','p/a.pdf:true']);
+  // A folder read as a file, or a file read as a folder, fails closed.
+  expect(await status(listAuthenticatedDeliveryGrants(opsEnv,staff,folder,{file:true}))).toBe(404);
+  expect(await status(listAuthenticatedDeliveryGrants(opsEnv,staff,folder+'p/a.pdf'))).toBe(404);
+  // Moved or deleted: still listed (never silently gone), marked broken; the client sees only the folder.
+  await bucket.delete(folder+'p/a.pdf');await db.prepare('DELETE FROM file_index WHERE r2_key=?').bind(folder+'p/a.pdf').run();
+  expect((await listAuthenticatedDeliveryGrants(opsEnv,staff,folder)).grants.find(grant=>grant.objectPath==='p/a.pdf')).toMatchObject({status:'active',fileAvailable:false});
+  expect((await deliveries()).map(item=>item.kind)).toEqual(['folder']);
  },120_000);
 });

@@ -43,7 +43,7 @@ describe("combined client share recipient search", () => {
 
   it("returns every audience kind from both back ends with division labels and id-based keys", async () => {
     const d = deps(), result = await search(d);
-    expect(d.searchPrimary).toHaveBeenCalledWith(env, staff, "Jobs/Harbor/", "Harbor");
+    expect(d.searchPrimary).toHaveBeenCalledWith(env, staff, "Jobs/Harbor/", "Harbor", undefined, false);
     expect(d.searchNative).toHaveBeenCalledWith(env, staff, "folder-ref", "Harbor");
     expect(result.primary).toBe("ready"); expect(result.native).toBe("ready");
     const byKind = Object.fromEntries(result.recipients.filter(row => row.backend === "primary").map(row => [row.audienceType, row]));

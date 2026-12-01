@@ -1539,11 +1539,11 @@ app.get("/api/delivery/authenticated-grants/audiences", async (c) => c.json(
   ),
 ));
 app.get("/api/delivery/client-share-recipients", async c => {
-  const folderRef=c.req.query("folderRef")||"",q=c.req.query("q")||"";
-  if(!/^[A-Za-z0-9_-]{2,1400}$/.test(folderRef))throw new HTTPException(400,{message:"Folder reference is invalid"});
-  const folderKey=await authorizeItem(c.env,c.get("principal"),folderRef);
+  // itemRef: a single file, shared through its nearest linked folder.
+  const {ref,file}=shareTargetRef(c),q=c.req.query("q")||"";
+  const key=await authorizeItem(c.env,c.get("principal"),ref);
   c.header("Cache-Control","no-store");
-  return c.json(await searchClientShareRecipients(c.env,c.get("principal"),folderRef,folderKey,q));
+  return c.json(await searchClientShareRecipients(c.env,c.get("principal"),ref,key,q,undefined,file));
 });
 app.get("/api/delivery/client-share-recipients/projects", async c => {
   const value={folderRef:c.req.query("folderRef")||"",sourceId:c.req.query("sourceId")||"",workspaceId:c.req.query("workspaceId")||"",
@@ -1570,12 +1570,15 @@ app.post("/api/delivery/authenticated-grants/bindings/:bindingId/revoke",async c
   return c.json(await revokePrimaryWorkspaceBinding(c.env,c.get("principal"),c.req.param("bindingId"),folderKey,input,c.req.header("Idempotency-Key")||""));
 });
 app.get("/api/delivery/authenticated-grants", async (c) => {
-  const folderRef = c.req.query("folderRef") || "";
-  if (!/^[A-Za-z0-9_-]{2,1400}$/.test(folderRef))
-    throw new HTTPException(400, { message: "Folder reference is invalid" });
-  const folderKey = await authorizeItem(c.env, c.get("principal"), folderRef);
-  return c.json(await listAuthenticatedDeliveryGrants(c.env, c.get("principal"), folderKey));
+  const {ref,file}=shareTargetRef(c);
+  return c.json(await listAuthenticatedDeliveryGrants(c.env, c.get("principal"), await authorizeItem(c.env, c.get("principal"), ref), {file}));
 });
+/** Exactly one of folderRef (a folder) or itemRef (a file). */
+function shareTargetRef(c:Context<{Bindings:Env;Variables:Variables}>):{ref:string;file:boolean}{
+  const folderRef=c.req.query("folderRef"),itemRef=c.req.query("itemRef"),ref=itemRef??folderRef??"";
+  if(!folderRef===!itemRef||!/^[A-Za-z0-9_-]{2,1400}$/.test(ref))throw new HTTPException(400,{message:itemRef===undefined?"Folder reference is invalid":"Reference is invalid"});
+  return {ref,file:itemRef!==undefined};
+}
 async function authenticatedGrantInput(c:Context<{Bindings:Env;Variables:Variables}>):Promise<AuthenticatedDeliveryGrantInput>{
   const {itemRef,folderBindingId,...rest}=await body(c,authenticatedGrantSchema);
   if(!itemRef===!folderBindingId)throw new HTTPException(400,{message:"Choose a folder or a file"});

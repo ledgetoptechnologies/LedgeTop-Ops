@@ -7,8 +7,8 @@ const INPUT_ID = "client-share-recipient-search";
 
 /** One client search across both grant back ends. Filters as you type; the
  * chosen row is carried by its id-based key, never by its display text. */
-export function ClientSharePicker({ folderId, disabled, selected, onSelect, onPrimaryState }: {
-  folderId: string; disabled: boolean; selected: ClientShareRecipient | null;
+export function ClientSharePicker({ folderId, file = false, disabled, selected, onSelect, onPrimaryState }: {
+  folderId: string; /** folderId is a single file's ref. */ file?: boolean; disabled: boolean; selected: ClientShareRecipient | null;
   onSelect: (recipient: ClientShareRecipient | null) => void; onPrimaryState?: (state: ClientShareBackendState) => void;
 }) {
   const [query, setQuery] = useState(""), [options, setOptions] = useState<ClientShareRecipient[]>([]);
@@ -27,7 +27,7 @@ export function ClientSharePicker({ folderId, disabled, selected, onSelect, onPr
     const controller = new AbortController(); request.current = controller;
     const timer = window.setTimeout(() => {
       setLoading(true); setError("");
-      api<unknown>(`/api/delivery/client-share-recipients?${new URLSearchParams({ folderRef: folderId, q: value })}`, { signal: controller.signal })
+      api<unknown>(`/api/delivery/client-share-recipients?${new URLSearchParams({ [file ? "itemRef" : "folderRef"]: folderId, q: value })}`, { signal: controller.signal })
         .then(result => {
           if (controller.signal.aborted) return;
           if (!validClientShareRecipientSearch(result)) throw new Error("Client choices could not be verified. Search again.");
@@ -42,7 +42,7 @@ export function ClientSharePicker({ folderId, disabled, selected, onSelect, onPr
         .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     }, 250);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [folderId, query, selected, disabled, onPrimaryState]);
+  }, [folderId, file, query, selected, disabled, onPrimaryState]);
   useEffect(() => () => request.current?.abort(), []);
   const details = recipientDetails(options);
   return <div className="client-share-picker">

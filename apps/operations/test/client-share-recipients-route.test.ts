@@ -29,7 +29,17 @@ describe("combined client share recipient route", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "folder-harbor");
-    expect(mocks.search).toHaveBeenCalledWith(env, principal, "folder-harbor", "Jobs/Clients/Harbor/", "Harbor");
+    expect(mocks.search).toHaveBeenCalledWith(env, principal, "folder-harbor", "Jobs/Clients/Harbor/", "Harbor", undefined, false);
+  });
+
+  it("searches a single file by itemRef, after authorizing it, and takes exactly one reference", async () => {
+    mocks.authorizeItem.mockResolvedValue("Jobs/Clients/Harbor/report.pdf");
+    expect((await get("itemRef=file-harbor&q=Harbor")).status).toBe(200);
+    expect(mocks.authorizeItem).toHaveBeenCalledWith(env, principal, "file-harbor");
+    expect(mocks.search).toHaveBeenCalledWith(env, principal, "file-harbor", "Jobs/Clients/Harbor/report.pdf", "Harbor", undefined, true);
+    mocks.search.mockClear();
+    expect((await get("folderRef=folder-harbor&itemRef=file-harbor&q=Harbor")).status).toBe(400);
+    expect(mocks.search).not.toHaveBeenCalled();
   });
 
   it("refuses an invalid folder reference and an unauthorized folder without searching", async () => {
