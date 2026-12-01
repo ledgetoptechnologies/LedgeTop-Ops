@@ -43,7 +43,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   dialog.innerHTML=`<div class="gcp-ed-bar"><button type="button" class="gcp-ed-ghost" data-ed-cancel>Cancel</button><h2>Edit GCPs</h2><span class="gcp-ed-sources" data-ed-sources></span><span class="gcp-ed-spacer"></span><span class="gcp-ed-status" data-ed-status role="status"></span><button type="button" class="gcp-ed-primary" data-ed-save>Save</button></div>
     <div class="gcp-ed-leave" data-ed-leave hidden role="alert"><span data-ed-leave-text></span><button type="button" class="gcp-ed-ghost" data-ed-stay>Stay</button><button type="button" class="gcp-ed-danger" data-ed-leave-go>Leave without saving</button></div>
     <div class="gcp-ed-grid"><aside class="gcp-ed-points" aria-label="Points"><div class="gcp-ed-colhead"><h3>Points</h3><span class="gcp-ed-count" data-ed-point-count></span></div><div data-ed-points></div></aside>
-    <section class="gcp-ed-photos" aria-label="Photos"><div class="gcp-ed-colhead"><h3 data-ed-photo-title>Photos</h3><button type="button" class="gcp-ed-ghost" data-ed-next>Next point</button>
+    <section class="gcp-ed-photos" aria-label="Photos"><div class="gcp-ed-colhead"><h3 data-ed-photo-title>Photos</h3><button type="button" class="gcp-ed-link" data-ed-thumbs-retry hidden>Retry thumbnails</button><button type="button" class="gcp-ed-ghost" data-ed-next>Next point</button>
       <div class="gcp-ed-radius" role="group" aria-label="Radius"><span>Radius</span>${RADIUS_PRESETS[units].map(value=>`<button type="button" data-ed-radius="${value}">${value}</button>`).join('')}<input id="gcp-ed-radius-custom" type="number" min="0.1" step="any" aria-label="Custom radius in ${units==='metric'?'metres':'feet'}" data-ed-radius-custom><span>${unit}</span></div></div>
       <div class="gcp-ed-photo-grid" data-ed-photos></div></section>
     <section class="gcp-ed-map" aria-label="Map"><div class="gcp-ed-leaflet" data-ed-map></div><div class="gcp-ed-map-info" data-ed-map-info></div>
@@ -294,6 +294,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   const thumbs=new Map(),thumbQueue=[];let thumbActive=0;
   function paintPhotos(){
     const point=pointById(s.selected),host=$('[data-ed-photos]');
+    $('[data-ed-thumbs-retry]').hidden=true;
     $('[data-ed-photo-title]').innerHTML=point?`Photos near ${esc(pointName(point))} <span class="gcp-ed-count">${visible().length}</span>`:'Photos';
     dialog.querySelectorAll('[data-ed-radius]').forEach(button=>button.setAttribute('aria-pressed',String(Math.abs(gcpRadiusMeters(button.dataset.edRadius,units)-s.radiusM)<1e-6)));
     const custom=$('[data-ed-radius-custom]');if(doc.activeElement!==custom)custom.value=String(gcpRadiusValue(s.radiusM,units));
@@ -308,19 +309,23 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
       host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(s.images[0].distanceM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
     host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
-    host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});
+    host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});paintThumbRetry();
   }
   // Thumbnails decode the private photo once, three at a time, and keep a small copy. Only photos still on screen are
   // fetched; a thumbnail shows that it is loading, and one that failed is tried again (three times, further apart each
-  // time, and again whenever the grid is drawn later) instead of staying blank.
+  // time). After that, Retry thumbnails sends the ones still not loaded through the same queue.
   function thumbNote(canvas,text){const g=canvas.getContext('2d');g.fillStyle='#202428';g.fillRect(0,0,canvas.width,canvas.height);
     g.fillStyle='#9aa1a8';g.font='600 18px system-ui,sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(text,canvas.width/2,canvas.height/2);}
   function drawThumb(canvas,image){
     const cached=thumbs.get(image.id);
     if(cached?.canvas){const g=canvas.getContext('2d');g.drawImage(cached.canvas,0,0,canvas.width,canvas.height);const mark=markAt(s.selected,image.id);if(mark)crosshair(g,mark.pixelX/cached.width*canvas.width,mark.pixelY/cached.height*canvas.height,9);return;}
-    if(cached?.failed){thumbNote(canvas,cached.tries<3?'Not loaded · retrying':'Not loaded');if(Date.now()>=cached.retryAt){thumbs.set(image.id,{loading:true,tries:cached.tries});thumbQueue.push(image);pumpThumbs();}return;}
+    if(cached?.failed){thumbNote(canvas,cached.tries<3?'Not loaded · retrying':'Not loaded');paintThumbRetry();if(Date.now()>=cached.retryAt){thumbs.set(image.id,{loading:true,tries:cached.tries});thumbQueue.push(image);pumpThumbs();}return;}
     thumbNote(canvas,'Loading…');if(!cached){thumbs.set(image.id,{loading:true,tries:0});thumbQueue.push(image);pumpThumbs();}
   }
+  const exhausted=id=>{const cached=thumbs.get(id);return Boolean(cached?.failed&&cached.tries>=3);};
+  function paintThumbRetry(){$('[data-ed-thumbs-retry]').hidden=![...dialog.querySelectorAll('[data-ed-thumb]')].some(canvas=>exhausted(canvas.dataset.edThumb));}
+  function retryThumbs(){const list=visible();
+    dialog.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const id=canvas.dataset.edThumb,image=list.find(item=>item.id===id);if(image&&exhausted(id)){thumbs.get(id).retryAt=0;drawThumb(canvas,image);}});paintThumbRetry();}
   const onScreen=id=>Boolean(dialog.querySelector(`[data-ed-thumb="${CSS.escape(id)}"]`));
   function pumpThumbs(){
     while(thumbActive<3&&thumbQueue.length){const image=thumbQueue.shift();
@@ -337,7 +342,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // The map is Leaflet over the Viewer's satellite imagery (the same layer as New task's photo preview): drag, wheel and
   // pinch to move, +/- and Fit all, and a scale bar in the editor's units. Points and camera positions are small HTML
   // markers carrying the same data attributes the rest of the editor uses, so a click selects or opens exactly as before.
-  const mapState={L:null,map:null,layer:null,framedFor:null,failed:false};
+  const mapState={L:null,map:null,layer:null,framedFor:null,final:false,moved:false,auto:false,failed:false};
   const mapReady=import('leaflet').then(async module=>{
     if(closed)return null;const L=module.default||module;await import('leaflet/dist/leaflet.css');if(closed)return null;
     const map=L.map($('[data-ed-map]'),{zoomControl:false,attributionControl:true,zoomSnap:.25,maxZoom:22}).setView([0,0],2);
@@ -345,14 +350,17 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       attribution:'Tiles © Esri — Sources: Esri, Maxar, Earthstar Geographics, and the GIS User Community'}).addTo(map);
     L.control.zoom({position:'topright'}).addTo(map);
     const Fit=L.Control.extend({onAdd(){const button=doc.createElement('button');button.type='button';button.className='gcp-ed-fitall';button.textContent='Fit all';button.setAttribute('data-ed-map-fit','');
-      L.DomEvent.disableClickPropagation(button);button.addEventListener('click',()=>fitAll());return button;}});
+      L.DomEvent.disableClickPropagation(button);button.addEventListener('click',()=>{fitAll();mapState.moved=true;});return button;}});
     new Fit({position:'topright'}).addTo(map);
     L.control.scale({position:'bottomleft',metric:units==='metric',imperial:units!=='metric'}).addTo(map);
+    // Any move the editor did not make itself (drag, wheel, pinch, +/-) is the user's; framing never overrides it.
+    map.on('movestart zoomstart',()=>{if(!mapState.auto)mapState.moved=true;});
     Object.assign(mapState,{L,map,layer:L.layerGroup().addTo(map)});paintMap();return L;
   }).catch(()=>{mapState.failed=true;if(!closed)paintMap();return null;});
   function mapPoints(){return s.points.filter(item=>Number.isFinite(item.latitude)&&Number.isFinite(item.longitude));}
   function fitAll(){const {L,map}=mapState;if(!map)return;const cameras=s.images.filter(image=>Number.isFinite(image.latitude)&&Number.isFinite(image.longitude));
-    const list=[...mapPoints(),...cameras].map(item=>[item.latitude,item.longitude]);if(list.length)map.fitBounds(L.latLngBounds(list),{padding:[40,40],maxZoom:20,animate:false});}
+    const list=[...mapPoints(),...cameras].map(item=>[item.latitude,item.longitude]);if(list.length)frameTo(L.latLngBounds(list),{padding:[40,40],maxZoom:20});}
+  function frameTo(box,options){mapState.auto=true;try{mapState.map.fitBounds(box,{...options,animate:false});}finally{mapState.auto=false;}}
   function paintMap(){
     const host=$('[data-ed-map]'),info=$('[data-ed-map-info]'),point=pointById(s.selected);
     info.innerHTML=point?`<b>${esc(pointName(point))}</b><span>${esc(point.latitude.toFixed(7))}, ${esc(point.longitude.toFixed(7))}</span><span>Z ${esc(gcpHeight(point.elevationM,units))}</span>`:mapState.failed?'<span>Map unavailable.</span>':'';
@@ -366,11 +374,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         html:`<span class="gcp-ed-cam${state}" data-ed-cam="${esc(image.id)}"></span>`})}).addTo(layer);}
     for(const item of [...mapPoints()].sort((a,b)=>(a.id===s.selected)-(b.id===s.selected))){
       const role=item.role==='checkpoint'?'checkpoint':'control',shape=role==='control'?'M10 1L19 17H1Z':'M10 1L19 10L10 19L1 10Z';
-      L.marker([item.latitude,item.longitude],{keyboard:false,zIndexOffset:item.id===s.selected?1000:0,icon:L.divIcon({className:'gcp-ed-mk',iconSize:[20,20],iconAnchor:[10,10],
+      L.marker([item.latitude,item.longitude],{keyboard:false,zIndexOffset:item.id===s.selected?2000:1000,icon:L.divIcon({className:'gcp-ed-mk',iconSize:[20,20],iconAnchor:[10,10],
         html:`<span class="gcp-ed-mpt ${role}${item.included===false?' off':''}${item.id===s.selected?' sel':''}" data-ed-map-point="${esc(item.id)}"><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="${shape}"/></svg><b>${esc(pointName(item))}</b></span>`})}).addTo(layer);}
-    // A newly selected point frames its radius and photos once; after that the view is the user's.
-    if(point&&mapState.framedFor!==point.id){const box=L.latLng(point.latitude,point.longitude).toBounds(s.radiusM*2.4);
-      map.fitBounds(cameras.length?box.extend(L.latLngBounds(cameras.map(image=>[image.latitude,image.longitude]))):box,{padding:[30,30],maxZoom:21,animate:false});mapState.framedFor=point.id;}
+    // A newly selected point frames its radius at once, then its radius and photos once its photos arrive, unless the user
+    // has moved the map or pressed Fit all meanwhile. After that the view is the user's.
+    const frame=()=>{const box=L.latLng(point.latitude,point.longitude).toBounds(s.radiusM*2.4);
+      frameTo(cameras.length?box.extend(L.latLngBounds(cameras.map(image=>[image.latitude,image.longitude]))):box,{padding:[30,30],maxZoom:21});};
+    if(point&&mapState.framedFor!==point.id){Object.assign(mapState,{framedFor:point.id,final:false,moved:false});frame();}
+    if(point&&!mapState.final&&s.imagesFor===point.id){mapState.final=true;if(!mapState.moved)frame();}
     else if(!point&&mapState.framedFor===null&&mapPoints().length){fitAll();mapState.framedFor='';}
   }
 
@@ -418,7 +429,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   $('[data-ed-vremove]')?.addEventListener('click',()=>{const image=viewer.list[viewer.index];if(image)removeMark(s.selected,image.id);});
 
   // ---------- leaving ----------
-  function finish(saved){if(closed)return;closed=true;mapState.map?.remove();mapState.map=null;clearInterval(watch);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
+  function finish(saved){if(closed)return;closed=true;
+    // Leaflet may still have a drag-inertia pan (next frame) or a zoom animation end (250 ms) queued; removing the map
+    // before they run makes them throw, so stop it and remove it once they have passed.
+    const map=mapState.map;mapState.map=null;if(map){map.stop();requestAnimationFrame(()=>setTimeout(()=>map.remove(),300));}clearInterval(watch);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
   function askLeave(){const failed=[...s.writes.values()].filter(write=>write.state==='failed').length,saving=[...s.writes.values()].filter(write=>write.state==='saving').length;
     $('[data-ed-leave-text]').textContent=failed?`${plural(failed,'change')} could not be saved. Leave anyway?`:`${plural(saving,'change')} ${saving===1?'is':'are'} still saving. Leave anyway?`;
     $('[data-ed-leave]').hidden=false;$('[data-ed-stay]').focus();}
@@ -450,6 +464,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(target.matches('[data-ed-retry]')){if(reloading())return;for(const entry of s.writes.values())if(entry.state==='failed')void attempt(entry);return;}
     if(target.matches('[data-ed-reload]')){if(!reloading()&&!editsOpen())void load();return;}
     if(target.matches('[data-ed-images-retry]')){void loadImages();return;}
+    if(target.matches('[data-ed-thumbs-retry]')){retryThumbs();return;}
     if(target.matches('[data-ed-units-import]'))void importWithUnits();
   });
   dialog.addEventListener('change',event=>{

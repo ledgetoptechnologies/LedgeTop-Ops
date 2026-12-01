@@ -78,7 +78,8 @@
 .gcp-ed-photo-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
 .gcp-ed-photo-d{flex:none;color:var(--muted,#aab1bb);font-variant-numeric:tabular-nums}
 .gcp-ed-badge{position:absolute;top:8px;right:8px;padding:1px 7px;border-radius:999px;background:var(--orange,#ee5007);color:#fff;font-size:11px;font-weight:700}
-.gcp-ed-map{position:relative;border-left:1px solid var(--border,#2e3238);background:#1b1f22}
+/* isolation keeps Leaflet's panes and the map's info/legend (z 400-1000) inside the map, under the photo viewer (z 10). */
+.gcp-ed-map{position:relative;isolation:isolate;border-left:1px solid var(--border,#2e3238);background:#1b1f22}
 .gcp-ed-leaflet{position:absolute;inset:0;background:#1b1f22}
 .gcp-ed-map .leaflet-top{top:52px}
 .gcp-ed-fitall{padding:6px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;color:#e7e9eb;font:600 12px var(--font,system-ui,sans-serif);cursor:pointer}
