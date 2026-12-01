@@ -230,10 +230,16 @@ test('trashing the project later never shortens the keep-until-deleted deadline 
   assert.deepEqual(f.sweep(), [copied.id]);
   const projectItem = trashProjectTree(f.processing, f.storage, f.project.id, 'ops:staff');
   assert.ok(projectItem);
+  const photo = path.join(f.config.trashMount, f.processing.activeTrashForEntity('dataset', copied.id).relativePath, 'a.jpg');
+  // An older worker (main 96ddaaf6) at +60 days: its retention query, verbatim, picks due roots and purges each with
+  // everything under it, without looking at the children's own deadlines.
+  const later = new Date(Date.now() + 60 * 86400_000).toISOString();
+  const olderRetention = f.database.prepare('SELECT * FROM storage_trash t WHERE permanently_deleted_at IS NULL AND (purge_after<=? OR purge_started_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id)');
+  for (const root of olderRetention.all(later)) assert.ok(purgeContainerTrash(f.processing, f.storage, root.id, 'older-retention') || root.entity_type === 'dataset');
+  assert.equal(fs.existsSync(photo) && fs.readFileSync(photo, 'utf8'), 'photo', 'the moved-in photo still exists after old-style root retention');
   const keep = '9999-12-31T23:59:59.999Z';
   for (const [kind, id] of [['dataset', copied.id], ['task', task.id], ['project', f.project.id]])
     assert.equal(f.processing.activeTrashForEntity(kind, id).purgeAfter, keep, `${kind} item keeps the moved-in photos`);
-  const olderRetention = f.database.prepare('SELECT * FROM storage_trash t WHERE permanently_deleted_at IS NULL AND (purge_after<=? OR purge_started_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id)');
-  assert.deepEqual(olderRetention.all(new Date(Date.now() + 60 * 86400_000).toISOString()), [], 'neither the project nor anything in it is due, for this or an older Viewer');
-  assert.equal(f.processing.expiredTrash(Date.now() + 60 * 86400_000).length, 0);
+  assert.deepEqual(olderRetention.all(later), [], 'no root is due, for this or an older Viewer');
+  assert.equal(f.processing.expiredTrash(Date.parse(later)).length, 0);
 });
