@@ -103,7 +103,8 @@ function gcpHandle(method,u,path,opts){
   if(path.endsWith('/gcp-sets/import-preview'))return{pointCount:1,controlCount:1,checkpointCount:0,confirmationToken:'manual-token'};
   if(path.endsWith('/gcp-sets/import')){const set={id:'manual-'+(gcpState.nextId++),displayName:opts.body.displayName,pointCount:0};gcpState.sets.push(set);return{set};}
   if(path.endsWith('/import-source-preview'))return{confirmationToken:'token-'+opts.body.declarations.linearUnit,pointCount:5};
-  if(path.endsWith('/import-source')){gcpState.sources.find(x=>x.fileId===opts.body.fileId).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
+  if(path.endsWith('/import-source')){if(opts.body.fileId==='b'){gcpState.sources.find(x=>x.fileId==='b').importedSetId='set-b';gcpState.sets.push({id:'set-b',displayName:'B.csv',sourceFilename:'B.csv',pointCount:1});gcpState.points.push({id:'pb1',setId:'set-b',label:'B1',externalId:'B1',latitude:10,longitude:20,elevationM:250,role:'control',included:true});return{set:gcpState.sets.at(-1)};}
+  gcpState.sources.find(x=>x.fileId===opts.body.fileId).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
   if(path.endsWith('/gcp-images')){const p=gcpState.points.find(x=>x.id===u.searchParams.get('pointId')),limit=Number(u.searchParams.get('limit')||100);return{images:gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).sort((a,b)=>a.distanceM-b.distanceM).slice(0,limit)};}
   if(path.endsWith('/gcp-checkpoints'))return{reportStatus:'no_checkpoints',checkpoints:[]};
   if(path==='/api/v1/tasks/draft-task/attempts'){if(gcpState.attempt?.active)throw fixture.refuse('This task already has a run.',409,'attempt_in_progress');gcpState.attempt={id:'attempt-'+(gcpState.nextId++),status:'pending'};return{attempt:Object.assign({},gcpState.attempt)};}
@@ -564,6 +565,39 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await gcpCalls('POST','/import-source')).length,1);
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'2 controls, 1 checkpoint, 0 marks']);
+    });
+    await t.test('GCP editor: two stored sources, A lost its reply; Retry and Try again never overlap, and Save counts every acknowledged import',async()=>{
+      const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent");
+      const sources="[{fileId:'a',name:'flight/a/A.csv',format:'emlid-all-columns-v1',importable:true},{fileId:'b',name:'flight/b/B.csv',format:'emlid-all-columns-v1',importable:true}]";
+      for(const order of ['try-again-first','retry-first']){
+        await client.eval(`fixture.gcpReset();fixture.gcp.sources=${sources};fixture.gcp.loseReply=(path,method)=>path.endsWith('/import-source')&&method==='POST';fixture.editor()`);
+        await until(async()=>(await status()).startsWith('1 change not saved')&&await client.eval("!!document.querySelector('[data-ed-reload]')"));
+        assert.equal((await gcpCalls('POST','/import-source')).length,1,`${order}: A sent; B not yet`);
+        if(order==='try-again-first'){
+          // Try again starts a load that sends B; while B is in flight, Retry of A waits.
+          await client.eval("fixture.holdDispatch=(url,method)=>method==='POST'&&url.endsWith('/import-source');document.querySelector('[data-ed-reload]').click()");
+          await until(()=>client.eval('!!fixture.releaseDispatch'));
+          // The load hides Retry; a stale click (if any button is still there) is refused.
+          await client.eval("document.querySelector('[data-ed-retry]')?.click()");
+          assert.equal((await gcpCalls('POST','/import-source')).length,1,'no Retry over the load');
+          await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');
+          await until(async()=>(await gcpCalls('POST','/import-source')).length===2&&!(await status()).startsWith('Loading'));
+          await client.eval("document.querySelector('[data-ed-retry]').click()");
+        }else{
+          // Retry of A is in flight; Try again waits instead of starting a load over it.
+          await client.eval("fixture.holdDispatch=(url,method)=>method==='POST'&&url.endsWith('/import-source');document.querySelector('[data-ed-retry]').click()");
+          await until(()=>client.eval('!!fixture.releaseDispatch'));
+          await client.eval("document.querySelector('[data-ed-reload]')?.click()");
+          assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.url.includes('/gcp-sources')).length,1,'no new load over the Retry');
+          await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');
+        }
+        await until(async()=>!(await status()).includes('not saved')&&!(await status()).startsWith('Loading')&&!(await status()).includes('Saving')&&await client.eval("document.querySelectorAll('.gcp-ed-pt').length===6"));
+        const stored=await gcpCalls('POST','/import-source');
+        assert.deepEqual(stored.map(call=>call.body.fileId).sort(),['a','a','b'],`${order}: A once plus its keyed replay, B once`);
+        assert.equal(new Set(stored.filter(call=>call.body.fileId==='a').map(call=>call.headers['Idempotency-Key'])).size,1);
+        await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+        assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'3 controls, 1 checkpoint, 0 marks'],order);
+      }
     });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");

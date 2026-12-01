@@ -91,21 +91,21 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);throw Object.assign(error,{settled:true});}
         if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
       // A first send inside the initial load is read by that load; any other send, and every Retry, reads the points again.
-      if(reload||!first){await load({importSources:reload==='sources'});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
+      if(reload||!first){await load({importSources:reload!==true});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
     };
     s.writes.set(key,entry);paintStatus();
-    try{await entry.run(entry.idempotency,true);if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
+    try{await entry.run(entry.idempotency,true);if(!reload)return entry;if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
     catch(error){if(!error.settled){entry.state='failed';entry.error=error.message;}paint();throw error;}
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
-  async function importFoundSources(current=()=>true){
+  async function importFoundSources(current=()=>true,acked=[]){
     const problems=[];let unitsSource=null;const seen=new Set();
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})});continue;}
+        if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -121,11 +121,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   async function load({importSources=true}={}){
     const generation=++readGeneration;s.loading=true;s.error='';paint();
+    // Automatic imports this load sends are settled only when this load has read their points; if it does not (it failed,
+    // or a newer load took over), they stay open and Retry reads again.
+    const acked=[];let read=false;
     try{
       let data=await readAll();
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
-        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
+        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
         if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
@@ -133,12 +136,17 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       Object.assign(s,data);
       const nearest=await Promise.all(s.points.map(point=>nearestFor(point).catch(()=>({distanceM:null,outside:false,unknown:true}))));
       if(!live()||generation!==readGeneration)return;
-      s.nearest=new Map(s.points.map((point,index)=>[point.id,nearest[index]]));
+      s.nearest=new Map(s.points.map((point,index)=>[point.id,nearest[index]]));read=true;
       if(task.latestAttempt?.id)call(`/api/v1/attempts/${enc(task.latestAttempt.id)}/gcp-checkpoints`).then(result=>{if(live()){s.checkpoints=result;paintPoints();}},()=>{});
       s.loading=false;
       if(!pointById(s.selected)){const open=s.points.find(point=>point.included!==false&&!marksFor(point.id).length&&!s.nearest.get(point.id)?.outside);s.selected=(open||s.points.find(point=>point.included!==false)||s.points[0])?.id||null;}
       paint();if(s.selected)void loadImages();
     }catch(error){if(!live()||generation!==readGeneration)return;s.loading=false;s.error=error.message||'Ground control points could not be read.';paint();}
+    finally{
+      for(const entry of acked){if(!entry||s.writes.get(entry.key)!==entry||entry.state!=='saving')continue;
+        if(read){entry.state='done';s.writes.delete(entry.key);}else{entry.state='failed';entry.error='Imported, but its points are not read yet. Retry to read them.';}}
+      if(acked.length&&live())paint();
+    }
   }
   async function loadImages(){
     const pointId=s.selected,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesError='';paintPhotos();paintMap();
@@ -406,8 +414,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(data.edPhoto){const list=visible();openViewer(list,Math.max(0,list.findIndex(image=>image.id===data.edPhoto)));return;}
     if(data.edCam){const list=visible(),index=list.findIndex(image=>image.id===data.edCam);if(index>=0)openViewer(list,index);else{const image=s.images.find(item=>item.id===data.edCam);if(image)openViewer([image],0);}return;}
     if(target.matches('[data-ed-next]')){const list=s.points.filter(point=>point.included!==false);if(!list.length)return;const index=list.findIndex(point=>point.id===s.selected);s.selected=list[(index+1)%list.length].id;paint();void loadImages();return;}
-    if(target.matches('[data-ed-retry]')){for(const entry of s.writes.values())if(entry.state==='failed')void attempt(entry);return;}
-    if(target.matches('[data-ed-reload]')){if(!editsOpen())void load();return;}
+    if(target.matches('[data-ed-retry]')){if(reloading())return;for(const entry of s.writes.values())if(entry.state==='failed')void attempt(entry);return;}
+    if(target.matches('[data-ed-reload]')){if(!reloading()&&!editsOpen())void load();return;}
     if(target.matches('[data-ed-images-retry]')){void loadImages();return;}
     if(target.matches('[data-ed-units-import]'))void importWithUnits();
   });
