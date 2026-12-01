@@ -56,7 +56,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   const $=selector=>dialog.querySelector(selector);
   // Once the session that opened the editor is gone, nothing more is applied or sent, and the editor closes.
   const live=()=>{if(closed||signal.aborted)return false;if(!isCurrent()){queueMicrotask(()=>finish(false));return false;}return true;};
-  const call=(path,options={})=>api(path,{...options,signal});
+  // Checked by the transport immediately before each send, including a send repeated after a session renewal.
+  const notSent=message=>Object.assign(new Error(message),{notSent:true});
+  const guard=write=>async()=>()=>{if(closed||signal.aborted||!isCurrent())throw notSent('The editor closed before this was sent.');if(write&&!writable())throw notSent('Your access no longer allows changes.');};
+  const call=(path,options={})=>api(path,{...options,signal,beforeDispatch:guard(options.method&&options.method!=='GET')});
   const pointById=id=>s.points.find(point=>point.id===id);
   const marksFor=pointId=>s.marks.filter(mark=>mark.pointId===pointId);
   const markAt=(pointId,imageId)=>s.marks.find(mark=>mark.pointId===pointId&&mark.imageFileId===imageId);
@@ -75,8 +78,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // One key per survey file for the life of the editor, so an import whose reply was lost is answered, not repeated.
   const importKeys=new Map(),importKey=id=>{if(!importKeys.has(id))importKeys.set(id,crypto.randomUUID());return importKeys.get(id);};
   async function trackedImport(key,label,run){
-    const entry={key,label,state:'saving',idempotency:importKey(key),run:async idempotency=>{await run(idempotency);await load({importSources:false});}};s.writes.set(key,entry);paintStatus();
-    try{await run(entry.idempotency);if(s.writes.get(key)===entry)s.writes.delete(key);}
+    const entry={key,label,state:'saving',idempotency:importKey(key),run:async idempotency=>{const result=await run(idempotency);if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');await load({importSources:false});}};s.writes.set(key,entry);paintStatus();
+    try{const result=await run(entry.idempotency);if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');if(s.writes.get(key)===entry)s.writes.delete(key);}
     catch(error){entry.state='failed';entry.error=error.message;paintStatus();throw error;}
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
@@ -141,6 +144,9 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
 
   // ---------- writes: one Idempotency-Key per change, reused by its retry ----------
   // reconcile(): re-read what the server holds for this change and show it; used when the change was refused as stale.
+  // A change that failed without a definite answer keeps its key and body; nothing new is accepted on that key until it
+  // is retried and settled, so a later click can never overtake it.
+  function unresolved(key){const entry=s.writes.get(key);if(!entry||entry.state==='done')return false;s.notice=entry.state==='saving'?`${entry.label} is still saving.`:`${entry.label} was not saved. Retry it first.`;paint();return true;}
   function write(key,label,run,{idempotency=crypto.randomUUID(),reconcile=null}={}){
     if(!live()||!writable())return;const entry={key,label,state:'saving',idempotency,run,reconcile};s.writes.set(key,entry);paintStatus();
     return attempt(entry);
@@ -154,13 +160,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(!live())return;
       // A conflict (other than a request still in progress) means the change is stale or already decided: show the
       // server's value and drop it, never send it again under a new key.
-      if(error.status===409&&error.code!=='idempotency_in_progress'&&entry.reconcile){
+      if(error.serverResponse&&error.status===409&&error.code!=='idempotency_in_progress'&&entry.reconcile){
         try{await entry.reconcile();if(!live())return;forget();s.notice=`${entry.label} was changed elsewhere. Showing the saved value.`;}
         catch(readError){if(!live())return;entry.state='failed';entry.error=readError.message;}}
       else{entry.state='failed';entry.error=error.message;
         // A plain refusal (bad input, gone, not allowed) is cached under its key; the user's retry is a new request.
         // With no reply, or a request still in progress, the retry reuses the key so the server answers the original.
-        if([400,403,404,422].includes(error.status))entry.idempotency=crypto.randomUUID();}
+        if(error.serverResponse&&[400,403,404,422].includes(error.status))entry.idempotency=crypto.randomUUID();}
     }
     paint();if(s.closing&&!unsaved())finish(true);
   }
@@ -169,31 +175,50 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const page=await call(`/api/v1/gcp-sets/${enc(point.setId)}`),fresh=page?.points?.find(item=>item.id===point.id);
     if(!fresh)throw new Error('The point could not be read. Try again.');if(live())Object.assign(point,{included:fresh.included!==false,role:fresh.role||'control'});
   }
+  async function observePoint(point){try{await rereadPoint(point);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
   function setInclude(point,included){
-    if(!writable())return;if(s.writes.get(`include:${point.id}`)?.state==='saving'){paint();return;}const previous=point.included;point.included=included;paint();
+    if(!writable()||unresolved(`include:${point.id}`))return;const previous=point.included;point.included=included;paint();
     void write(`include:${point.id}`,`${pointName(point)} include`,async key=>{
-      try{await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});await rereadPoint(point);}
+      try{const result=await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});
+        if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');}
       catch(error){if(live()&&point.included===included)point.included=previous;throw error;}
+      await observePoint(point);
     },{reconcile:()=>rereadPoint(point)});
   }
   function setRole(point,role){
-    if(!writable())return;if(s.writes.get(`role:${point.id}`)?.state==='saving')return;const previous=point.role;point.role=role;paint();
+    if(!writable()||unresolved(`role:${point.id}`))return;const previous=point.role;point.role=role;paint();
     void write(`role:${point.id}`,`${pointName(point)} role`,async key=>{
-      try{await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});await rereadPoint(point);}
+      try{const result=await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});
+        if(!result?.point?.role)throw new Error('The change was not confirmed by the server.');}
       catch(error){if(live()&&point.role===role)point.role=previous;throw error;}
+      await observePoint(point);
     },{reconcile:()=>rereadPoint(point)});
   }
   function placeMark(pointId,image,pixelX,pixelY){
     if(!writable())return;const key=`mark:${pointId}:${image.id}`;if(s.writes.get(key)?.state==='saving')return;
     const existing=markAt(pointId,image.id),local={...(existing||{}),pointId,imageFileId:image.id,pixelX,pixelY,pending:true};
+    if(existing?.create)local.create=existing.create;
     s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
     void write(key,`${pointName(pointById(pointId))} mark`,async idempotency=>{
-      const body=existing?.id?{pixelX,pixelY}:{pointId,imageFileId:image.id,pixelX,pixelY};if(!existing?.id){local.create={key:idempotency,body};}
-      const result=existing?.id?await call(`/api/v1/gcp-correspondences/${enc(existing.id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body})
-        :await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':idempotency},body});
+      let id=existing?.id||await settleCreate(local);
+      if(!id&&!local.create)local.create={key:idempotency,body:{pointId,imageFileId:image.id,pixelX,pixelY}};
+      const result=id?await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body:{pixelX,pixelY}})
+        :await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':local.create.key},body:local.create.body});
+      if(result?.correspondence&&(result.correspondence.pixelX!==pixelX||result.correspondence.pixelY!==pixelY)&&!id){
+        // The earlier create's receipt came back: it holds the earlier position, so move it to this one.
+        result.correspondence=(await call(`/api/v1/gcp-correspondences/${enc(result.correspondence.id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body:{pixelX,pixelY}}))?.correspondence;}
+      if(result?.correspondence)delete local.create;
       if(!result?.correspondence)throw new Error('The mark was not confirmed by the server.');
       if(live())s.marks=s.marks.map(mark=>mark===local?result.correspondence:mark);
     },{reconcile:async()=>{const server=await serverMark(pointId,image.id);if(live())s.marks=[...s.marks.filter(mark=>mark!==local&&!(mark.pointId===pointId&&mark.imageFileId===image.id)),...(server?[server]:[])];}});
+  }
+  // An unanswered create, replayed under its own key: the server answers its receipt, says it is still running (thrown, so
+  // the change stays unsaved), or completes it. Returns the mark id, or null when there was no create to settle.
+  async function settleCreate(mark){
+    if(!mark?.create)return null;
+    try{const result=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':mark.create.key},body:mark.create.body});
+      if(!result?.correspondence?.id)throw new Error('The mark was not confirmed by the server.');delete mark.create;return result.correspondence.id;}
+    catch(error){if(error.serverResponse&&error.status===409&&error.code!=='idempotency_in_progress'){delete mark.create;return (await serverMark(mark.pointId,mark.imageFileId))?.id||null;}throw error;}
   }
   async function serverMark(pointId,imageId){
     const {correspondences}=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`);if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
@@ -206,10 +231,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       try{
         // A create without a reply may be committed, or still running on the server. Settle it under its own key first (the
         // server answers from its receipt, says it is still in progress, or completes it), then remove what is really there.
-        let id=mark.id;
-        if(!id&&mark.create){
-          try{const result=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':mark.create.key},body:mark.create.body});id=result?.correspondence?.id;}
-          catch(error){if(!(error.status===409&&error.code!=='idempotency_in_progress'))throw error;}}
+        let id=mark.id||await settleCreate(mark);
         if(!id)id=(await serverMark(pointId,imageId))?.id;
         if(id)await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});
         if(live())s.marks=s.marks.filter(item=>item!==mark);}
@@ -283,7 +305,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   function pumpThumbs(){
     while(thumbActive<3&&thumbQueue.length){const image=thumbQueue.shift();thumbActive++;
-      (async()=>{try{const blob=await fetchImage(image.id,{signal}),bitmap=await createImageBitmap(blob),small=doc.createElement('canvas');small.width=320;small.height=Math.max(1,Math.round(320*bitmap.height/bitmap.width));small.getContext('2d').drawImage(bitmap,0,0,small.width,small.height);thumbs.set(image.id,{canvas:small,width:bitmap.width,height:bitmap.height});bitmap.close();}
+      (async()=>{try{const blob=await fetchImage(image.id,{signal,beforeDispatch:guard(false)}),bitmap=await createImageBitmap(blob),small=doc.createElement('canvas');small.width=320;small.height=Math.max(1,Math.round(320*bitmap.height/bitmap.width));small.getContext('2d').drawImage(bitmap,0,0,small.width,small.height);const width=bitmap.width,height=bitmap.height;bitmap.close();if(!live())return;thumbs.set(image.id,{canvas:small,width,height});}
       catch{thumbs.set(image.id,{failed:true});}finally{thumbActive--;if(live()){dialog.querySelectorAll(`[data-ed-thumb="${CSS.escape(image.id)}"]`).forEach(canvas=>drawThumb(canvas,image));pumpThumbs();}}})();}
   }
   function crosshair(g,x,y,r){g.save();for(const [width,color] of [[3,'rgba(0,0,0,.65)'],[1.6,'#ff7a35']]){g.lineWidth=width;g.strokeStyle=color;g.beginPath();g.arc(x,y,r,0,Math.PI*2);g.moveTo(x-r-5,y);g.lineTo(x-r*.4,y);g.moveTo(x+r*.4,y);g.lineTo(x+r+5,y);g.moveTo(x,y-r-5);g.lineTo(x,y-r*.4);g.moveTo(x,y+r*.4);g.lineTo(x,y+r+5);g.stroke();}g.restore();}
@@ -404,6 +426,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   async function importFile(form){
     const file=form.elements.file.files[0],format=form.elements.format.value,linearUnit=form.elements.linearUnit.value,say=text=>{const note=form.querySelector('[data-ed-import-note]');if(note)note.textContent=text;};
     if(!file)return say('Choose a file.');
+    const outstanding=[...s.writes.values()].find(entry=>entry.key.startsWith('file:')&&entry.state!=='done');
+    if(outstanding)return say(`${outstanding.label} is not settled yet. Retry it before importing another file.`);
     try{
       const content=await file.text(),draft=s.importDraft;
       if(draft?.preview&&draft.fileName===file.name&&draft.format===format&&draft.content===content){

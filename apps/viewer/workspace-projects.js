@@ -1844,14 +1844,14 @@ function gcpSessionKey(){return state.token&&state.adminSession&&can('viewer.gcp
 
 function openTaskGcpEditor(id){
   const task=state.tasks.find(item=>item.id===id);if(!task||!can('viewer.gcp.read'))return;
-  activeGcpEditor?.dispose();const session=gcpSessionKey();
+  activeGcpEditor?.dispose();const session=gcpSessionKey();if(!session)return;
   activeGcpEditor=mountGcpEditor({task,api,units:state.adminSession?.displayUnits==='metric'?'metric':'imperial',canWrite:()=>can('viewer.gcp.write')&&state.tasks.find(item=>item.id===id)?.status!=='archived',
     fetchImage:(fileId,options)=>privateGcpBlob(task.datasetId,fileId,options),
-    isCurrent:()=>gcpSessionKey()===session,
+    isCurrent:()=>Boolean(session)&&gcpSessionKey()===session,
     onClose:()=>{activeGcpEditor=null;if(state.tasks.some(item=>item.id===id))void refreshTaskDetails(id,true);}});
 }
 // Private source photo bytes for the editor: the staff bearer, never cached.
-async function privateGcpBlob(datasetId,fileId,{signal}={}){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store',signal});if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}if(!(response.headers.get('content-type')||'').toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return response.blob();}
+async function privateGcpBlob(datasetId,fileId,{signal,beforeDispatch}={}){const response=await workspaceFetch(`/api/v1/datasets/${encodeURIComponent(datasetId)}/gcp-images/${encodeURIComponent(fileId)}/content`,{headers:{Authorization:`Bearer ${state.token}`,Accept:'image/*'},cache:'no-store',signal},beforeDispatch);if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}if(response.status===403)throw responseError('Your current Viewer grant does not permit private source-image access',403);if(!response.ok){let payload;try{payload=await response.json()}catch{}throw responseError(payload?.message||payload?.error||`Image request failed (${response.status})`,response.status)}if(!(response.headers.get('content-type')||'').toLocaleLowerCase('en-US').startsWith('image/'))throw Error('The selected file is not a supported source image');return response.blob();}
 function reprocessTask(id,start=null,beforeSubmit,gcpStep){
   const task=state.tasks.find(item=>item.id===id),attempt=start||task?.latestAttempt;if(!task||task.status==='archived'||!can('viewer.processing.write')||!start&&(!attempt?.providerId||!REPROCESSABLE_STATUSES.has(attempt.status)))return;
   const title=start?'Start processing':'Reprocess',dialog=document.createElement('dialog');dialog.className='workspace-modal new-task-modal';dialog.setAttribute('aria-label',start?'Start processing':'Reprocess task');
