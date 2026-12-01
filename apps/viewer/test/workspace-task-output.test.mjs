@@ -9,7 +9,7 @@ function fixture(api){
  const context=vm.createContext({state,api,ACTIVE:new Set(['running']),LIVE_ATTEMPT_STATUSES:new Set(['pending','admitted','initializing','uploading','committed','queued_upstream','running','ingesting','derivatives']),can:()=>true,esc:value=>String(value).replaceAll('<','&lt;'),refreshGcpWorkspace:async()=>{},content:{querySelector:()=>null},render:()=>{},CSS:{escape:x=>x},projectDataGeneration:0});
  for(const name of ['taskOutputStage','logPanel'])vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith(`function ${name}(`)),context);
  vm.runInContext(source.slice(source.indexOf('function patchTaskOutput('),source.indexOf('function patchSelectedTaskDetail(')),context);
- vm.runInContext(source.slice(source.indexOf('const taskDetailRefreshes='),source.indexOf('async function refreshGcpWorkspace(')),context);
+ vm.runInContext(source.slice(source.indexOf('const taskDetailRefreshes='),source.indexOf('function newProjectModal(')),context);
  return{state,context,task};
 }
 test('stage is derived only from recognized processing start markers, with honest fallback',()=>{
@@ -29,7 +29,7 @@ test('output displays bounded source progress and escaped text, and obeys read p
 test('poll is single-flight and retains prior tail on transient failure',async()=>{
  let release,calls=0;const pending=new Promise(resolve=>release=resolve);
  const f=fixture(async path=>{calls++;if(path.includes('/attempts/attempt?'))throw Error('offline');if(path==='/api/v1/tasks/task')return pending;return{}});
- const first=f.context.refreshTaskDetails('task',true);await f.context.refreshTaskDetails('task',true);assert.equal(calls,5);
+ const first=f.context.refreshTaskDetails('task',true);await f.context.refreshTaskDetails('task',true);assert.equal(calls,4,'task, storage, attempts and the attempt; GCP data is read by the editor, not task details');
  release({task:f.task});await first;assert.equal(f.state.taskDetails.task.logs[0].message,'old tail');assert.equal(f.state.taskDetails.task.logsError,true);
 });
 test('new attempt is fetched before displaying logs, never paired with preceding tail',async()=>{

@@ -75,7 +75,7 @@ Viewer starts renewal five minutes before expiry and rechecks on focus, visibili
 
 ### Workspace navigation state and fallback
 
-Current route state is `{ section, selectedProjectId, expandedTaskId, taskPage }`. Dashboard routes use `section`, `project`, `task`, and optional `panel=gcp|settings|files`; route validation checks project/task relationships against newly loaded authorized data. History/back navigation must keep working.
+Current route state is `{ section, selectedProjectId, expandedTaskId, taskPage }`. Dashboard routes use `section`, `project`, `task`, and optional `panel=settings|files` (Ground control points opens the GCP editor over the page, with no route); route validation checks project/task relationships against newly loaded authorized data. History/back navigation must keep working.
 
 Fallback reauthorization stores a one-use random state nonce, creation time, and this navigation state in sessionStorage. Return validation requires exact nonce equality and age within five minutes, consumes the record, and restores validated view state. This is routing/CSRF correlation, not authorization. Do not treat its model/project IDs as permission evidence.
 

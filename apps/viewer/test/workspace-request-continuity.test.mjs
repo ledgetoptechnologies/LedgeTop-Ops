@@ -8,7 +8,7 @@ assert.ok(start>=0&&end>start);
 
 test('private downloads, GCP images and legacy chunks all use the continuity wrapper, not raw authenticated fetch',()=>{
   const lines=source.split(/\r?\n/);
-  for(const name of ['authenticatedDownload','privateGcpImage','performLegacyUpload']){
+  for(const name of ['authenticatedDownload','privateGcpBlob','performLegacyUpload']){
     const line=lines.find(value=>value.startsWith(`async function ${name}(`));
     assert.ok(line,`${name} exists`);
     assert.match(line,/await workspaceFetch\(/,`${name} uses the renewal-aware request path`);

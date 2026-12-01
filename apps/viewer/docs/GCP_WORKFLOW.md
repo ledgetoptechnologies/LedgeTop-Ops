@@ -26,15 +26,33 @@ Ground control is part of the default-off processing platform. It is available o
 
 Choose files, the server-storage browser and folders of either kind carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
 
-When the selection carries a CSV, the saved source has a GCP set or a GCP source (`GET /api/v1/datasets/:id/gcp-sources`, read to the last page), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task with `gcpDecision: true` (`POST /api/v1/tasks`; stored as `metadata.gcpDecisionRequired`) and opens that task's GCP page. Duplicates skip this step. A saved-source CSV that could not be read, or a discovery reply without its collections, stops the submission instead of counting as no survey.
+New task shows a **Ground control points** card next to Start processing:
 
-On a draft task's GCP page, Start processing and Skip GCPs open the run form pre-filled with the New task node, preset and options. They create the first attempt (`POST /api/v1/tasks/:id/attempts`) with `gcpStep`, which the server checks in the same transaction that freezes the run's inputs:
+- A local selection or a server-storage pick that includes a CSV shows **Ground control points found** with the file names at once. A server folder's CSVs are known when its copy finishes (`metadata.gcpSourceCount`), so Start stops there and shows the same card. A saved source is read exactly: its GCP sets, then every `GET /api/v1/datasets/:id/gcp-sources` page. A CSV that could not be read, or a reply without its collections, shows the error with Try again and Skip GCPs, never "no survey".
+- Start is disabled until the card is decided: **Edit GCPs** or **Skip GCPs**. Without a CSV the card offers **Add GCPs** and processing starts as before. Duplicates skip this step.
+- **Edit GCPs** waits for the source to finish, makes the task (`POST /api/v1/tasks` with `gcpDecision: true`, stored as `metadata.gcpDecisionRequired`; nothing runs yet) and opens the GCP editor over New task. **Save** returns to New task with a summary (for example "7 controls, 2 checkpoints, 31 marks"), read fresh from the server. An included point without marks blocks Start and is named; fewer than 3 marks on a point is a warning only.
+- **Start processing** creates the first attempt on that task (`POST /api/v1/tasks/:id/attempts`) with the New task node, preset and options and `gcpStep`, after checking the rule again on fresh reads. A changed task name is saved first. **Skip GCPs** is refused while the task has marks.
+
+The server checks `gcpStep` in the same transaction that freezes the run's inputs:
 
 - `start`: the dataset's sets must have an included control, and every included point in every set must have at least one mark. Control marks become `gcp_list.txt` as described below.
 - `skip`: the task must have no marks. The run sends no GCP list at all: a provider `gcp_list.txt` in the source is left out of the submitted inventory and the upload, and the original file is untouched. The decision is kept in the attempt's submission provenance (`gcpSkipped`).
-- A first start of a GCP draft without `gcpStep` is refused (`gcp_decision_required`).
+- A first start of a task made for the GCP step without `gcpStep` is refused (`gcp_decision_required`).
 
-The page also checks the same rule from fresh server reads when the form opens and again just before submitting; a failed read blocks the start.
+If New task is left after Edit GCPs, the task stays in the project as **not started**, with its marks. Its menu offers **Start processing** and **Start without GCPs**, which open the run form with the same checks.
+
+## GCP editor
+
+The editor is one full-page view, opened from New task or from a task's **Ground control points** menu entry (for changes before a Reprocess). There is no separate GCP page or `panel=gcp` route.
+
+- **Points** lists every point of every set: name, role (Control or Check), mark count and Include. Included and excluded points are listed apart. A point whose nearest camera is more than 100 m away (or beyond that photo's recorded footprint) is flagged as outside the photo area. Survey files that came with the photos and state their units are imported when the editor opens; one that does not state its units asks for metres or US survey feet, then previews and imports with the confirmation token. Another points file (Emlid CSV, generic CSV or GeoJSON) can be imported by hand.
+- **Photos** shows the photos whose camera position is within the radius of the selected point, nearest first. The radius defaults to 50 ft (15.24 m), with 5, 25, 50 and 100 ft presets (2, 8, 15, 30 m for metric users) and a custom value. When no photo is in range, the editor says how far the nearest one is and offers to widen to it.
+- **Map** draws the points, the camera positions (in range, marked) and the radius circle to scale.
+- Clicking a photo opens it large: scroll or the buttons zoom, drag pans, and a click places or moves the selected point's mark at that pixel. Delete removes it. **Next photo after marking** is off by default. Marks show on the thumbnails.
+- Include, role and every mark are saved as they change, each request with its own `Idempotency-Key`; a retry of a failed change reuses its key. **Cancel** (or Escape) warns while a change is saving or could not be saved; **Save** waits for changes in flight and returns.
+- Staff with `viewer.gcp.read` only see the same view without any write control. The editor closes if the session that opened it is replaced or loses GCP access.
+
+When a set is imported, an instant read whose name plus one letter is another point's name (`1` next to its 2-minute average `1a`) starts excluded. Staff can include it.
 
 Later runs:
 
@@ -44,7 +62,7 @@ Later runs:
 
 ## Control points and checkpoints
 
-Every point has a role: `control` (default) or `checkpoint`. Emlid imports set `checkpoint` when the point's Code is CP, CHK, check or checkpoint; generic CSV takes an optional `role` column and GeoJSON an optional `properties.role`. Staff can change a role in the task's GCP panel (`PATCH /api/v1/gcp-points/:id` with `role`).
+Every point has a role: `control` (default) or `checkpoint`. Emlid imports set `checkpoint` when the point's Code is CP, CHK, check or checkpoint; generic CSV takes an optional `role` column and GeoJSON an optional `properties.role`. Staff can change a role in the GCP editor (`PATCH /api/v1/gcp-points/:id` with `role`).
 
 When an attempt is created:
 
@@ -91,7 +109,7 @@ The Emlid Flow CSV export with all columns. Required: Name, Easting, Northing, E
 
 ## Image assistance
 
-Dataset finalization indexes JPEG dimensions, capture time, GPS longitude/latitude, and altitude when those EXIF values exist. Selecting a GCP asks Viewer for up to 200 dataset images ranked by camera-to-GCP great-circle distance. By default the panel lists photos whose camera position is within 50 ft (15.24 m) of the point; staff can change the radius (shown in feet or metres per their display units) or switch to Auto radius or Nearest images. The API keeps metres (`radiusM`) and uses the same 50 ft default when no mode is given. This is only a search suggestion: geographic proximity does not prove that a point is visible in an image. An operator must inspect an image and explicitly save its pixel correspondence.
+Dataset finalization indexes JPEG dimensions, capture time, GPS longitude/latitude, and altitude when those EXIF values exist. Selecting a GCP asks Viewer for up to 200 dataset images ranked by camera-to-GCP great-circle distance. By default the editor lists photos whose camera position is within 50 ft (15.24 m) of the point; staff can change the radius (shown in feet or metres per their display units). The API also offers Auto radius and Nearest images modes. The API keeps metres (`radiusM`) and uses the same 50 ft default when no mode is given. This is only a search suggestion: geographic proximity does not prove that a point is visible in an image. An operator must inspect an image and explicitly save its pixel correspondence.
 
 Raw image bytes flow directly from the Viewer origin to the authenticated Ops browser. They do not pass through the Operations Worker, are sent with private no-store headers, and are never public assets.
 

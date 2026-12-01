@@ -1,50 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {hasUnsavedGcpMark,createWorkspaceNavigationWork,workspaceNavigationState} from '../workspace-navigation-state.mjs';
+import {createWorkspaceNavigationWork,workspaceNavigationState} from '../workspace-navigation-state.mjs';
 import {createLegacyUploader} from './legacy-upload-fixture.mjs';
 const source=readFileSync(new URL('../workspace-projects.js',import.meta.url),'utf8');
-const mark={id:'mark',pointId:'point',imageFileId:'image',pixelX:10,pixelY:20};
-const workspace={pointId:'point',activeImage:{id:'image'},editingId:'mark',draftPixel:{pixelX:10,pixelY:20}};
-const details={task:{gcp:{correspondences:[mark]}}};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
-test('saved GCP seeds and reverted edits are clean; actual changed or new marks are unsaved',()=>{
-  assert.equal(hasUnsavedGcpMark({task:workspace},details),false);
-  for(const axis of ['pixelX','pixelY']){
-    const changed=structuredClone(workspace);changed.draftPixel[axis]++;
-    assert.equal(hasUnsavedGcpMark({task:changed},details),true);
-    changed.draftPixel[axis]=mark[axis];assert.equal(hasUnsavedGcpMark({task:changed},details),false);
-  }
-  assert.equal(hasUnsavedGcpMark({task:{...workspace,editingId:null}},details),false);
-  assert.equal(hasUnsavedGcpMark({task:workspace},{task:{gcp:{correspondences:[]}}}),true);
-  assert.equal(hasUnsavedGcpMark({task:{...workspace,draftPixel:null}},details),false);
-  assert.equal(hasUnsavedGcpMark({task:{...workspace,draftPixel:{pixelX:NaN,pixelY:20}}},details),false);
-});
-test('actual GCP save handler exposes pending only during request, including rejected request finally',async()=>{
-  // The handler spans several lines since #845: take it whole, up to its closing brace.
-  const start=source.indexOf('\nasync function saveGcpMark('),handler=source.slice(start,source.indexOf('\n}\n',start)+2);
-  for(const fail of [false,true]){
-    const w=structuredClone(workspace);w.draftPixel.pixelX=11;
-    const work=createWorkspaceNavigationWork(),wait=deferred(),state={busy:false,taskDetails:structuredClone(details),gcpWorkspaces:{task:w}};
-    // Stored-source authority is current; no mark form or list is mounted, so no repaint runs.
-    const save=new Function('navigationWork','state','gcpWorkspace','api','toast','storedGcpEntry','gcpOperationAuthority','content',handler+';return saveGcpMark;')(
-      work,state,()=>w,()=>wait.promise,()=>{},{taskId:'task'},()=>()=>true,{querySelector:()=>null});
-    const pending=save({preventDefault(){},currentTarget:{dataset:{taskId:'task'},elements:{pixelX:{value:'11'},pixelY:{value:'20'},imageFileId:{value:'image'}}}});
-    assert.equal(work.snapshot().pendingGcpSave,true);assert.equal(state.busy,true);
-    if(fail)wait.reject(new Error('denied'));else wait.resolve({correspondence:{...mark,pixelX:11}});
-    await pending;
-    assert.equal(work.snapshot().pendingGcpSave,false);assert.equal(state.busy,false);
-    if(fail)assert.equal(w.draftPixel.pixelX,11);
-    assert.equal(hasUnsavedGcpMark({task:w},state.taskDetails),fail,'acknowledged save is clean; a rejected save stays unsaved');
-  }
-});
-test('unrelated generic busy is not reported as GCP save; concurrent tracker completions are independent',async()=>{
-  assert.equal(workspaceNavigationState({work:{busy:true}}).pendingGcpSave,false);
-  const work=createWorkspaceNavigationWork(),a=deferred(),b=deferred();
-  const first=work.trackGcpSave(()=>a.promise),second=work.trackGcpSave(()=>b.promise);
-  a.resolve();await first;assert.equal(work.snapshot().pendingGcpSave,true);
-  b.resolve();await second;assert.equal(work.snapshot().pendingGcpSave,false);
-  await assert.rejects(work.trackGcpSave(()=>{throw Error('sync');}));assert.equal(work.snapshot().pendingGcpSave,false);
+test('an open GCP editor reports a change still saving and one that could not be saved; New task reports its own',()=>{
+  assert.deepEqual([false,false],Object.values((({unsavedGcpMark,pendingGcpSave})=>({unsavedGcpMark,pendingGcpSave}))(workspaceNavigationState({}))));
+  let state=workspaceNavigationState({gcpEditor:{saving:true,failed:false}});assert.equal(state.pendingGcpSave,true);assert.equal(state.unsavedGcpMark,false);
+  state=workspaceNavigationState({gcpEditor:{saving:false,failed:true}});assert.equal(state.pendingGcpSave,false);assert.equal(state.unsavedGcpMark,true);
+  state=workspaceNavigationState({newTask:{gcpSaving:true,gcpFailed:true}});assert.equal(state.pendingGcpSave,true);assert.equal(state.unsavedGcpMark,true);
+  assert.equal(workspaceNavigationState({work:{busy:true}}).pendingGcpSave,false,'unrelated generic busy is not a GCP save');
+  assert.match(source,/workspaceNavigationState\(\{newTask:activeNewTask\?\.navigationState,gcpEditor:activeGcpEditor,/);
 });
 test('reachable legacy upload wrapper tracks files and pending state through success and failure',async()=>{
   const wrapper=source.split('\n').find(line=>line.startsWith('function uploadFiles('));
@@ -52,7 +19,7 @@ test('reachable legacy upload wrapper tracks files and pending state through suc
     const work=createWorkspaceNavigationWork(),wait=deferred();
     const upload=new Function('navigationWork','performLegacyUpload',wrapper+';return uploadFiles;')(work,()=>wait.promise);
     const result=upload({elements:{files:{files:{length:4}}}});
-    assert.deepEqual(work.snapshot(),{pendingGcpSave:false,pendingLegacyUpload:true,legacyUploadFileCount:4});
+    assert.deepEqual(work.snapshot(),{pendingLegacyUpload:true,legacyUploadFileCount:4});
     const state=workspaceNavigationState({work:work.snapshot(),legacySelectedFileCount:4});
     assert.equal(state.pendingUpload,true);assert.equal(state.selectedFileCount,4,'same selected files are not double-counted');
     if(fail){wait.reject(Error('failure'));await assert.rejects(result);}else{wait.resolve();await result;}
