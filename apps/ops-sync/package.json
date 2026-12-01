@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@ltds/shared": "file:../../packages/shared",
-    "hono": "^4.12.34",
+    "hono": "^4.13.23",
     "jose": "^6.2.3",
     "zod": "^4.1.11"
   },
