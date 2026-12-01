@@ -106,8 +106,9 @@ test('a retry after an interruption while hashing hashes only the rows that are 
   const f = fixture(t), bodies = {};
   for (let index = 0; index < 8; index++) { bodies[`job/p${index}.jpg`] = `photo ${index}`; f.photo(`job/p${index}.jpg`, bodies[`job/p${index}.jpg`]); }
   const { dataset, selected, operation } = f.serverImport(['job']);
-  // The first hashing progress report (a lease check) fails, as a lost lease would.
-  await assert.rejects(copyTaskPhotos(operation, f, async value => { if (value >= 0.1) throw Object.assign(new Error('lease lost'), { code: 'operation_lease_lost' }); }, new AbortController().signal), { code: 'operation_lease_lost' });
+  // The first hashing progress report (a lease check) fails, as a lost lease would. Hashing starts once the dataset is
+  // finalized; the move's own reports (5%-95%) come before that.
+  await assert.rejects(copyTaskPhotos(operation, f, async () => { if (f.processing.getDataset(dataset.id, true).status === 'finalized') throw Object.assign(new Error('lease lost'), { code: 'operation_lease_lost' }); }, new AbortController().signal), { code: 'operation_lease_lost' });
   const interrupted = f.processing.getDataset(dataset.id, true), pending = interrupted.files.filter(file => file.hashState === 'pending').map(file => file.id).sort();
   assert.equal(interrupted.status, 'finalized'); assert.equal(interrupted.hashState, 'pending');
   assert.ok(pending.length > 0 && pending.length < 8, `${pending.length} rows left pending`);
