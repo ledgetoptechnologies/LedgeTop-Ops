@@ -9,7 +9,7 @@ const path = require('node:path');
 const { StorageManager } = require('../server/storageManager');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
-const { trashAbandonedNewTaskDatasets, restoreContainerTrash } = require('../server/containerLifecycle');
+const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash } = require('../server/containerLifecycle');
 const { purgeExpiredTrash } = require('../server/storageLifecycle');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -132,4 +132,55 @@ test('moved-in photos of an auto-trashed source are never purged by retention; a
   assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
   f.age(copied.id, 48); f.ageTask(task.id, 48);
   assert.deepEqual(f.sweep(), [], 'a restored source is not trashed again');
+});
+
+// Leaves the unit open the way a stopped worker does: the photos moved, the journal not yet completed.
+function interruptCompletion(f) {
+  const complete = f.processing.completeStorageMutation.bind(f.processing);
+  f.processing.completeStorageMutation = () => { throw Object.assign(new Error('worker stopped'), { code: 'SQLITE_BUSY' }); };
+  assert.deepEqual(f.sweep(), []);
+  f.processing.completeStorageMutation = complete;
+}
+
+test('an unfinished unit is hidden from the Recycle Bin and cannot be restored or purged until it settles; then restore works', t => {
+  const f = fixture(t), copied = f.source('Open unit'), task = f.draftTask(copied.id);
+  interruptCompletion(f);
+  const container = f.processing.activeTrashForEntity('task', task.id);
+  assert.ok(container, 'the task item exists while the unit is open');
+  assert.equal(f.processing.listTrash().some(item => item.id === container.id), false, 'not listed');
+  assert.equal(f.processing.listTrashPage({}).items.some(item => item.id === container.id), false, 'not listed (paged)');
+  assert.equal(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), null, 'an ordinary restore is refused');
+  assert.equal(f.processing.getTask(task.id).status, 'archived');
+  assert.equal(purgeContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), null, 'an ordinary purge is refused');
+  assert.equal(f.processing.getTrash(container.id).permanentlyDeletedAt, null);
+  assert.deepEqual(f.sweep(), [copied.id], 'the next pass settles it');
+  assert.ok(f.processing.listTrash().some(item => item.id === container.id), 'listed once complete');
+  assert.ok(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), 'the ordinary restore works');
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
+});
+
+test('a retired or changed task item aborts the unit cleanly: the source stays its own Recycle Bin item', t => {
+  const f = fixture(t);
+  const retired = f.source('Retired container'), retiredTask = f.draftTask(retired.id);
+  const changed = f.source('Changed container'), changedTask = f.draftTask(changed.id);
+  interruptCompletion(f);
+  const retiredItem = f.processing.activeTrashForEntity('task', retiredTask.id), changedItem = f.processing.activeTrashForEntity('task', changedTask.id);
+  // Out-of-band changes while the units are open: one task item retired, another given a foreign member.
+  f.database.prepare('UPDATE storage_trash SET permanently_deleted_at=? WHERE id=?').run(new Date().toISOString(), retiredItem.id);
+  const foreign = f.processing.createDataset({ projectId: f.project.id, displayName: 'Foreign', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets' });
+  const foreignTrash = crypto.randomUUID();
+  f.database.prepare("INSERT INTO storage_trash(id,entity_type,entity_id,root_key,relative_path,byte_size,purge_after,created_by,created_at,original_status) VALUES (?,'dataset',?,'trash','',0,?,?,?,'draft')").run(foreignTrash, foreign.id, hoursAgo(-24 * 30), 'test', new Date().toISOString());
+  f.database.prepare('INSERT INTO container_trash_members(container_trash_id,member_trash_id,entity_type,entity_id,created_at) VALUES (?,?,?,?,?)').run(changedItem.id, foreignTrash, 'dataset', foreign.id, new Date().toISOString());
+  assert.deepEqual(f.sweep(), [], 'neither unit finishes into a retired or changed item');
+  for (const [dataset, item] of [[retired, retiredItem], [changed, changedItem]]) {
+    const own = f.processing.activeTrashForEntity('dataset', dataset.id);
+    assert.ok(own, `${dataset.displayName}: the source is still in the Recycle Bin as its own item`);
+    assert.deepEqual(f.database.prepare('SELECT 1 FROM container_trash_members WHERE member_trash_id=?').all(own.id), [], 'not attached to the task item');
+    assert.equal(f.processing.listTrash().some(entry => entry.id === own.id), true, 'and visible there once the unit is settled');
+    assert.ok(item);
+  }
+  assert.deepEqual(f.audits('dataset.abandoned_new_task_trash_aborted'), [retired.id, changed.id].sort());
+  assert.deepEqual(f.database.prepare('SELECT member_trash_id FROM container_trash_members WHERE container_trash_id=?').all(changedItem.id).map(row => row.member_trash_id), [foreignTrash], 'the foreign member is untouched');
 });
