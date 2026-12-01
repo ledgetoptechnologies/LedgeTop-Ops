@@ -2,11 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { pipeline } = require('node:stream');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
+const storageManager = require('./storageManager');
+const hashFile = (...args) => storageManager.hashFile(...args);
 const { gcpOutputFrame } = require('./gcpOdm');
 const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, gcpHeaderReadable, MAX_SOURCE_BYTES } = require('./gcpImport');
-const { hashFile } = require('./storageManager');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
 
 function onlyKeys(value, allowed) {
@@ -458,16 +460,37 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     try {
       const relative = path.posix.join(image.dataset_relative_path, image.relative_path);
       const absolute = storage.resolve(image.root_key, relative, { mustExist: true });
-      const stat = fs.lstatSync(absolute);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== image.byte_size)
-        return error(res, 409, 'dataset_image_changed');
-      if(await hashFile(absolute)!==image.sha256)return error(res,409,'dataset_image_changed');
-      const filename = path.posix.basename(image.relative_path).replace(/[\r\n]/g, '_');
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('Content-Type', image.mime_type);
-      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      return res.sendFile(absolute, (sendError) => { if (sendError && !res.headersSent) next(sendError); });
+      // An identity check, never a per-request hash: the size, inode and mtime recorded for the file. A row from
+      // before identities were recorded is hashed once, then pinned to its identity. The bytes served come from the
+      // same descriptor that was checked (non-blocking, no-follow open), never from a second open of the path.
+      let descriptor, served = false;
+      try { descriptor = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)); }
+      catch (caught) { if (caught.code === 'ELOOP') return error(res, 409, 'dataset_image_changed'); throw caught; }
+      try {
+        const stat = fs.fstatSync(descriptor);
+        let recorded = null; try { recorded = JSON.parse(image.metadata_json || '{}').identity || null; } catch { /* no recorded identity */ }
+        if (!stat.isFile() || stat.size !== image.byte_size || stat.size === 0 || (recorded && (stat.ino !== recorded.ino || stat.mtimeMs !== recorded.mtimeMs)))
+          return error(res, 409, 'dataset_image_changed');
+        if (!recorded) {
+          if (image.hash_state !== 'verified' || await hashFile(absolute, { fd: descriptor }) !== image.sha256) return error(res, 409, 'dataset_image_changed');
+          const after = fs.fstatSync(descriptor);
+          if (after.ino !== stat.ino || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return error(res, 409, 'dataset_image_changed');
+          processing.database.prepare("UPDATE dataset_files SET metadata_json=json_set(metadata_json,'$.identity',json(?)) WHERE id=? AND dataset_id=?")
+            .run(JSON.stringify({ byteSize: stat.size, ino: stat.ino, mtimeMs: stat.mtimeMs }), image.id, image.dataset_id);
+        }
+        const filename = path.posix.basename(image.relative_path).replace(/[\r\n]/g, '_');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Content-Type', image.mime_type);
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        // A client that went away during a first-request hash gets nothing; the descriptor is closed below.
+        if (req.method === 'HEAD' || res.destroyed) return res.end();
+        const stream = fs.createReadStream(null, { fd: descriptor, start: 0, end: stat.size - 1, autoClose: true });
+        served = true;
+        // pipeline closes the descriptor on end, on a read error and when the client aborts.
+        return pipeline(stream, res, (streamError) => { if (streamError && !res.headersSent) next(streamError); });
+      } finally { if (!served) fs.closeSync(descriptor); }
     } catch (caught) {
       if (caught?.code === 'ENOENT' || caught?.code === 'invalid_storage_location') return error(res, 409, 'dataset_image_unavailable');
       return next(caught);
