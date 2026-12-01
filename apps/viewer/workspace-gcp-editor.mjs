@@ -167,9 +167,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function removeMark(pointId,imageId){
     const mark=markAt(pointId,imageId);if(!canWrite||!mark)return;const key=`mark:${pointId}:${imageId}`;if(s.writes.get(key)?.state==='saving')return;
     s.marks=s.marks.filter(item=>item!==mark);paint();
-    if(!mark.id){s.writes.delete(key);paint();return;}
     void write(key,`${pointName(pointById(pointId))} mark removal`,async idempotency=>{
-      try{await call(`/api/v1/gcp-correspondences/${enc(mark.id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});if(live())s.marks=s.marks.filter(item=>item!==mark);}
+      try{
+        // A create whose reply was lost may still have committed: read the server's marks and remove what is really there.
+        let id=mark.id;
+        if(!id){const {correspondences}=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`);if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
+          id=correspondences.find(item=>item.pointId===pointId&&item.imageFileId===imageId)?.id;}
+        if(id)await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});
+        if(live())s.marks=s.marks.filter(item=>item!==mark);}
       catch(error){if(live()&&!markAt(pointId,imageId))s.marks=[...s.marks,mark];throw error;}
     });
   }

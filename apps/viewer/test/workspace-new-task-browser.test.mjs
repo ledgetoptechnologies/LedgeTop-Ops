@@ -63,7 +63,7 @@ fixture.startRecoveryUpload=()=>{
 };
 // GCP mocks: a synthetic site near 10N 20E with 48 photos on a 12 m grid. Never a real survey.
 const gcpState={sets:[],points:[],marks:[],sources:[],images:[],calls:[],fail:null,nextId:1};
-function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],calls:[],fail:null,images:[]});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
+function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],calls:[],fail:null,loseReply:null,images:[]});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
 function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,dy,role,included)=>({id,setId:'set',label,externalId:label,latitude:10+dy*m,longitude:20+dx*m/c,elevationM:250,easting:1000+dx,northing:2000+dy,role,included});
   gcpState.sets=[{id:'set',displayName:'Site points.csv',sourceFilename:'Site points.csv',pointCount:5}];
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
@@ -78,7 +78,7 @@ async function gcpApi(url,opts={}){
   if(path.endsWith('/gcp-sets'))return{sets:gcpState.sets};
   if(path.startsWith('/api/v1/gcp-sets/'))return{points:gcpState.points.filter(p=>p.setId===path.split('/').pop())};
   if(path.endsWith('/gcp-correspondences')&&method==='GET')return{correspondences:gcpState.marks};
-  if(path.endsWith('/gcp-correspondences')){const c=Object.assign({id:'mark-'+(gcpState.nextId++)},opts.body);gcpState.marks.push(c);return{correspondence:Object.assign({},c)};}
+  if(path.endsWith('/gcp-correspondences')){const c=Object.assign({id:'mark-'+(gcpState.nextId++)},opts.body);gcpState.marks.push(c);if(gcpState.loseReply&&gcpState.loseReply(path,method)){gcpState.loseReply=null;throw new Error('Reply lost');}return{correspondence:Object.assign({},c)};}
   if(path.startsWith('/api/v1/gcp-correspondences/')){const id=path.split('/').pop(),mark=gcpState.marks.find(m=>m.id===id);if(method==='DELETE'){gcpState.marks=gcpState.marks.filter(m=>m!==mark);return{};}Object.assign(mark,opts.body);return{correspondence:Object.assign({},mark)};}
   if(path.endsWith('/inclusion')){const p=gcpState.points.find(x=>x.id===path.split('/').at(-2));p.included=opts.body.included;return{point:Object.assign({},p)};}
   if(path.startsWith('/api/v1/gcp-points/')){const p=gcpState.points.find(x=>x.id===path.split('/').pop());p.role=opts.body.role;return{point:Object.assign({},p)};}
@@ -263,6 +263,13 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-retry]').click()");
       await until(()=>client.eval("document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
       assert.equal(await client.eval('fixture.gcp.marks.length'),0);
+      // A create that committed but lost its reply: Remove reads the server's marks and deletes the one that exists.
+      await client.eval("fixture.gcp.loseReply=(path,method)=>method==='POST'");await realClick(await point('[data-ed-vimg]'));
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      assert.equal(await client.eval('fixture.gcp.marks.length'),1,'the server kept the mark');const lostId=await client.eval('fixture.gcp.marks[0].id');
+      await client.eval("document.querySelector('[data-ed-vremove]').click()");
+      await until(()=>client.eval("fixture.gcp.marks.length===0&&document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      assert.equal((await gcpCalls('DELETE','/gcp-correspondences/'+lostId)).length,1,'the committed mark is deleted on the server');
       // Escape closes the photo; a native close of the dialog (a repeated Escape) still finishes and reports.
       await client.eval("document.querySelector('dialog.gcp-editor').close()");
       await until(()=>client.eval("!!fixture.closed&&document.querySelector('dialog.gcp-editor')===null"));
