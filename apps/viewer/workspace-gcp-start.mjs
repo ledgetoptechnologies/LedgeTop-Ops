@@ -25,7 +25,7 @@ const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
 // itself (a 4xx stored under its Idempotency-Key). Anything else (a 5xx, sign-in or permission checks, the receipt layer's
 // own answers, or a code this list does not know) leaves the request open for an exact retry.
 const TERMINAL={
-  start:['attempt_in_progress','task_unavailable','task_dataset_project_mismatch','invalid_preset','stale_preset_capabilities','provider_not_enabled',
+  start:['attempt_in_progress','dataset_hashes_pending','dataset_hash_failed','task_unavailable','task_dataset_project_mismatch','invalid_preset','stale_preset_capabilities','provider_not_enabled',
     'provider_capabilities_required','provider_image_limit_exceeded','provider_missing_viewer_outputs','required_output_cannot_be_disabled','invalid_gcp_step',
     'gcp_points_untagged','gcp_no_control','gcp_skip_has_marks','gcp_skip_unrecordable','gcp_decision_required','gcp_decision_changed','gcp_step_not_first_start',
     'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed','too_many_gcp_correspondences'],

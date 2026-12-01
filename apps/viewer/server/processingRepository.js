@@ -346,7 +346,7 @@ class ProcessingRepository {
       status: row.status, manifestSha256: row.manifest_sha256, fileCount: row.file_count, byteSize: row.byte_size,
       tags: json(row.tags_json,[]), metadata: json(row.metadata_json), createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
       finalizedAt: row.finalized_at, archivedAt: row.archived_at, trashedAt: row.trashed_at };
-    const hashes=this.datasetHashCounts(row.id);result.hashState=hashes.failed?'failed':hashes.pending?'pending':'verified';
+    const hashes=this.datasetHashCounts(row.id);result.hashState=this.hashStateOf(row,hashes);
     if(result.hashState!=='verified')result.hashVerifiedCount=(Number(row.file_count)||0)-hashes.pending-hashes.failed;
     if (includeFiles) result.files = this.database.prepare('SELECT * FROM dataset_files WHERE dataset_id=? ORDER BY relative_path').all(row.id).map((f) => ({
       id: f.id, relativePath: f.relative_path, byteSize: f.byte_size, sha256: (f.hash_state??'verified')==='verified'?f.sha256:null, hashState: f.hash_state??'verified', contentType: f.content_type,
@@ -407,29 +407,17 @@ class ProcessingRepository {
       return this.getDataset(id, true);
     });
   }
-  // New task sources (server imports, and browser uploads New task marked) that nothing was ever started on.
-  // Recent GCP work, an open upload or a running operation keeps a source.
-  abandonedNewTaskDatasets(cutoff,limit=20){return this.database.prepare(`SELECT d.id FROM datasets d
-    WHERE d.created_at<? AND d.status IN ('draft','finalized')
-      AND (d.source_type='server_import' OR (d.source_type='upload' AND json_extract(d.metadata_json,'$.newTask')=1))
-      AND NOT EXISTS (SELECT 1 FROM processing_attempts a WHERE a.dataset_id=d.id)
-      AND NOT EXISTS (SELECT 1 FROM processing_tasks t JOIN processing_attempts a ON a.task_id=t.id WHERE t.dataset_id=d.id)
-      AND NOT EXISTS (SELECT 1 FROM processing_tasks t WHERE t.dataset_id=d.id AND t.status NOT IN ('draft','archived'))
-      AND NOT EXISTS (SELECT 1 FROM processing_tasks t WHERE t.dataset_id=d.id AND t.status='draft' AND t.updated_at>=?)
-      AND NOT EXISTS (SELECT 1 FROM processing_tasks t JOIN gcp_image_correspondences m ON m.task_id=t.id WHERE t.dataset_id=d.id AND m.updated_at>=?)
-      AND NOT EXISTS (SELECT 1 FROM gcp_sets s WHERE s.dataset_id=d.id AND s.updated_at>=?)
-      AND NOT EXISTS (SELECT 1 FROM dataset_operations o WHERE o.dataset_id=d.id AND o.status IN ('queued','leased'))
-      AND NOT EXISTS (SELECT 1 FROM upload_sessions u WHERE u.dataset_id=d.id AND u.status IN ('open','finalizing') AND u.updated_at>=?)
-    ORDER BY d.created_at,d.id LIMIT ?`).all(cutoff,cutoff,cutoff,cutoff,cutoff,limit).map(row=>row.id);}
   // Before schema 96 (older fixtures and upgrade rehearsals) every row is verified. Only a present column is cached.
   hashStateColumn(){if(!this.hashStateColumnPresent)this.hashStateColumnPresent=this.database.prepare('PRAGMA table_info(dataset_files)').all().some(column=>column.name==='hash_state');return this.hashStateColumnPresent;}
   datasetHashCounts(datasetId){const counts={pending:0,failed:0};if(!this.hashStateColumn())return counts;for(const row of this.database.prepare("SELECT hash_state state,COUNT(*) n FROM dataset_files WHERE dataset_id=? AND hash_state<>'verified' GROUP BY hash_state").all(datasetId))counts[row.state]=Number(row.n);return counts;}
   // 'verified' | 'pending' | 'failed'. Processing, originals downloads and shared originals need 'verified'.
-  datasetHashState(datasetId){const counts=this.datasetHashCounts(datasetId);return counts.failed?'failed':counts.pending?'pending':'verified';}
+  datasetHashState(datasetId){return this.hashStateOf(this.database.prepare('SELECT status,manifest_sha256 FROM datasets WHERE id=?').get(datasetId),this.datasetHashCounts(datasetId));}
+  // Ready only once sealed: a finalized dataset whose rows are all verified but whose manifest is not yet stored is still pending.
+  hashStateOf(row,counts){return counts.failed?'failed':counts.pending||(this.hashStateColumn()&&row?.status==='finalized'&&!row.manifest_sha256)?'pending':'verified';}
   // results: [{id, sha256, hashState: 'verified'|'failed'}]; only pending rows change.
   recordDatasetFileHashes(datasetId,results){return this.transaction(()=>{const update=this.database.prepare("UPDATE dataset_files SET sha256=?,hash_state=? WHERE id=? AND dataset_id=? AND hash_state='pending'");let changed=0;for(const result of results){const verified=result.hashState==='verified';if(verified&&!/^[a-f0-9]{64}$/.test(result.sha256||''))throw Object.assign(new Error('invalid file hash'),{code:'invalid_file_hash'});changed+=update.run(verified?result.sha256:PENDING_SHA256,verified?'verified':'failed',result.id,datasetId).changes;}return changed;});}
   // Every row verified: store the manifest and freeze the provenance of runs that were waiting on these photos.
-  completeDatasetHashes(datasetId,manifestSha256){return this.transaction(()=>{const dataset=this.getDataset(datasetId);if(!dataset||dataset.status!=='finalized'||dataset.hashState!=='verified'||!/^[a-f0-9]{64}$/.test(manifestSha256||''))throw Object.assign(new Error('dataset hashes are incomplete'),{code:'dataset_hashes_pending'});if(dataset.manifestSha256&&dataset.manifestSha256!==manifestSha256)throw Object.assign(new Error('dataset manifest changed'),{code:'dataset_manifest_conflict'});if(!dataset.manifestSha256){const t=now();this.database.prepare('UPDATE datasets SET manifest_sha256=?,updated_at=? WHERE id=? AND manifest_sha256 IS NULL').run(manifestSha256,t,datasetId);this.insertAudit({actorType:'system',actorId:dataset.createdBy,action:'dataset.hashes_verified',entityType:'dataset',entityId:datasetId,details:{fileCount:dataset.fileCount,manifestSha256}});this.captureDeferredSubmissionProvenance(datasetId);}return this.getDataset(datasetId,true);});}
+  completeDatasetHashes(datasetId,manifestSha256){return this.transaction(()=>{const dataset=this.getDataset(datasetId),counts=this.datasetHashCounts(datasetId);if(!dataset||dataset.status!=='finalized'||counts.pending||counts.failed||!/^[a-f0-9]{64}$/.test(manifestSha256||''))throw Object.assign(new Error('dataset hashes are incomplete'),{code:'dataset_hashes_pending'});if(dataset.manifestSha256&&dataset.manifestSha256!==manifestSha256)throw Object.assign(new Error('dataset manifest changed'),{code:'dataset_manifest_conflict'});if(!dataset.manifestSha256){const t=now();this.database.prepare('UPDATE datasets SET manifest_sha256=?,updated_at=? WHERE id=? AND manifest_sha256 IS NULL').run(manifestSha256,t,datasetId);this.insertAudit({actorType:'system',actorId:dataset.createdBy,action:'dataset.hashes_verified',entityType:'dataset',entityId:datasetId,details:{fileCount:dataset.fileCount,manifestSha256}});this.captureDeferredSubmissionProvenance(datasetId);}return this.getDataset(datasetId,true);});}
   // A start path refuses a dataset whose photos are not all hashed.
   requireVerifiedHashes(datasetId){const state=this.datasetHashState(datasetId);if(state==='pending')throw Object.assign(new Error('The photos are still being verified.'),{code:'dataset_hashes_pending'});if(state==='failed')throw Object.assign(new Error('A photo changed after import and could not be verified.'),{code:'dataset_hash_failed'});}
   // Attempts submitted while this dataset was still being prepared freeze their provenance (with the real file
@@ -1045,7 +1033,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     return this.transaction(()=>{ if(this.measurementCalculationActive())return null;const t=now(),expired=t; const row=this.database.prepare(`SELECT j.* FROM processing_jobs j JOIN processing_attempts a ON a.id=j.attempt_id LEFT JOIN processing_providers p ON p.id=a.provider_id LEFT JOIN processing_tasks pt ON pt.id=a.task_id LEFT JOIN datasets sd ON sd.id=COALESCE(a.dataset_id,pt.dataset_id)
         WHERE j.available_at<=? AND (j.status='pending' OR (j.status='leased' AND j.lease_expires_at<=?))
         AND (j.job_type<>'submit' OR sd.status IS NULL OR sd.status NOT IN ('draft','finalizing'))
-        ${this.hashStateColumn()?"AND (j.job_type<>'submit' OR sd.id IS NULL OR NOT EXISTS (SELECT 1 FROM dataset_files hf WHERE hf.dataset_id=sd.id AND hf.hash_state<>'verified'))":''}
+        ${this.hashStateColumn()?"AND (j.job_type<>'submit' OR sd.id IS NULL OR (sd.manifest_sha256 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dataset_files hf WHERE hf.dataset_id=sd.id AND hf.hash_state<>'verified')))":''}
         AND (j.job_type<>'submit' OR (p.enabled=1 AND (SELECT COUNT(*) FROM processing_attempts active WHERE active.provider_id=p.id AND active.id<>a.id AND active.status IN ('admitted','initializing','uploading','committed')) < p.admission_limit))
         ORDER BY j.created_at LIMIT 1`).get(t,expired); if(!row)return null; const until=new Date(Date.now()+leaseSeconds*1000).toISOString();
       const updated=this.database.prepare("UPDATE processing_jobs SET status='leased',lease_owner=?,lease_expires_at=?,heartbeat_at=?,attempt_count=attempt_count+1,updated_at=? WHERE id=? AND (status='pending' OR lease_expires_at<=?)").run(owner,until,t,t,row.id,expired); if(updated.changes!==1)return null;

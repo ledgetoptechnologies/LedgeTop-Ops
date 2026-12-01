@@ -16,7 +16,6 @@ const { ViewerRepository } = require('../server/repository');
 const { createProcessingApi } = require('../server/processingApi');
 const { mountGcpRoutes } = require('../server/gcpApi');
 const { selectPhotos, copyTaskPhotos } = require('../server/taskPhotoImports');
-const { trashAbandonedNewTaskDatasets } = require('../server/containerLifecycle');
 
 const linuxOnly = { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' };
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -194,31 +193,64 @@ test('the GCP image route checks the recorded identity instead of hashing, and r
   assert.equal(hashed, 0);
 });
 
-test('abandoned New task sources go to the Recycle Bin with their not-started tasks after a day; others stay', t => {
-  const f = fixture(t), age = (id, hours) => f.database.prepare('UPDATE datasets SET created_at=? WHERE id=?').run(new Date(Date.now() - hours * 3600_000).toISOString(), id);
-  const source = (displayName, input = {}) => {
-    const dataset = f.processing.createDataset({ projectId: f.project.id, displayName, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', status: 'finalizing', ...input });
-    const absolute = path.join(f.config.datasetsMount, dataset.relativePath, 'a.jpg'); fs.mkdirSync(path.dirname(absolute), { recursive: true }); fs.writeFileSync(absolute, 'photo');
-    return f.processing.finalizeDataset(dataset.id, [{ relativePath: 'a.jpg', byteSize: 5, sha256: sha256('photo') }], sha256(displayName));
-  };
-  const abandoned = source('Abandoned'); age(abandoned.id, 25);
-  const draftTask = f.processing.createTask({ projectId: f.project.id, datasetId: abandoned.id, displayName: 'Never started' });
-  f.database.prepare('UPDATE processing_tasks SET created_at=?,updated_at=? WHERE id=?').run(new Date(Date.now() - 25 * 3600_000).toISOString(), new Date(Date.now() - 25 * 3600_000).toISOString(), draftTask.id);
-  const upload = f.processing.createDataset({ projectId: f.project.id, displayName: 'Abandoned upload', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', metadata: { newTask: true } }); age(upload.id, 25);
-  const recent = source('Recent'); age(recent.id, 1);
-  const started = source('Started'); age(started.id, 25); const run = f.submit(started.id);
-  const outside = f.processing.createDataset({ projectId: f.project.id, displayName: 'Library upload', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets' }); age(outside.id, 25);
+test('a dataset whose rows are all verified is not ready until its manifest and provenance are sealed', t => {
+  const f = fixture(t), { dataset } = pendingDataset(f), submitted = f.submit(dataset.id);
+  // The final row is committed, but the seal (manifest and provenance) has not run yet.
+  f.processing.recordDatasetFileHashes(dataset.id, [{ id: dataset.files[0].id, hashState: 'verified', sha256: sha256('photo one') }]);
+  assert.equal(f.processing.datasetHashState(dataset.id), 'pending');
+  assert.equal(f.processing.getDataset(dataset.id, true).hashState, 'pending');
+  assert.equal(f.processing.getDataset(dataset.id).manifestSha256, null);
+  assert.throws(() => f.processing.requireVerifiedHashes(dataset.id), { code: 'dataset_hashes_pending' });
+  assert.equal(f.processing.claimJob('worker'), null, 'a submission is not claimed before the seal');
+  f.processing.completeDatasetHashes(dataset.id, sha256('manifest'));
+  assert.equal(f.processing.datasetHashState(dataset.id), 'verified');
+  assert.doesNotThrow(() => f.processing.requireVerifiedHashes(dataset.id));
+  assert.equal(f.processing.getAttemptProvenance(submitted.attempt.id)?.submission?.datasetManifestSha256, sha256('manifest'));
+  assert.equal(f.processing.claimJob('worker').attempt_id, submitted.attempt.id);
+});
 
-  const trashed = trashAbandonedNewTaskDatasets(f.processing, f.storage, { actor: 'test-maintenance' });
-  assert.deepEqual(trashed.sort(), [abandoned.id, upload.id].sort());
-  assert.equal(f.processing.getDataset(abandoned.id).status, 'trashed');
-  assert.equal(f.processing.getDataset(upload.id).status, 'trashed');
-  assert.ok(f.processing.activeTrashForEntity('task', draftTask.id), 'the not-started task is in the Recycle Bin');
-  assert.equal(f.processing.getDataset(recent.id).status, 'finalized');
-  assert.equal(f.processing.getDataset(started.id).status, 'finalized');
-  assert.equal(f.processing.getTask(run.task.id).status, 'queued');
-  assert.equal(f.processing.getDataset(outside.id).status, 'draft');
-  const audits = f.database.prepare("SELECT entity_id FROM audit_events WHERE action='dataset.abandoned_new_task_trashed'").all().map(row => row.entity_id).sort();
-  assert.deepEqual(audits, [abandoned.id, upload.id].sort());
-  assert.deepEqual(trashAbandonedNewTaskDatasets(f.processing, f.storage, { actor: 'test-maintenance' }), [], 'a second pass finds nothing');
+test('a crash after the last hash but before the seal is completed by the replay', linuxOnly, async t => {
+  const f = fixture(t), bodies = {};
+  for (let index = 0; index < 4; index++) { bodies[`job/p${index}.jpg`] = `photo ${index}`; f.photo(`job/p${index}.jpg`, bodies[`job/p${index}.jpg`]); }
+  const { dataset, selected, operation } = f.serverImport(['job']);
+  const complete = f.processing.completeDatasetHashes.bind(f.processing);
+  f.processing.completeDatasetHashes = () => { throw Object.assign(new Error('worker stopped before the seal'), { code: 'operation_lease_lost' }); };
+  await assert.rejects(copyTaskPhotos(operation, f, noop, new AbortController().signal), { code: 'operation_lease_lost' });
+  f.processing.completeDatasetHashes = complete;
+  const unsealed = f.processing.getDataset(dataset.id, true);
+  assert.ok(unsealed.files.every(file => file.hashState === 'verified'), 'every row was verified before the crash');
+  assert.equal(unsealed.manifestSha256, null);
+  assert.equal(unsealed.hashState, 'pending', 'an unsealed dataset is not ready');
+  const replay = await copyTaskPhotos(operation, f, noop, new AbortController().signal);
+  assert.equal(replay.dataset.hashState, 'verified');
+  assert.equal(replay.dataset.manifestSha256, serialManifest(selected, bodies));
+});
+
+test('New task settles the recorded hash refusals of a start', async () => {
+  const { settledRefusal } = await import('../workspace-gcp-start.mjs');
+  for (const code of ['dataset_hashes_pending', 'dataset_hash_failed']) assert.equal(settledRefusal({ serverResponse: true, status: 409, code }, 'start'), true, code);
+  assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'dataset_hashes_pending' }, 'start'), false, 'a server fault is never settled');
+});
+
+test('a retry refused for pending or failed hashes answers 409 with its code, not a server fault', async t => {
+  const f = fixture(t), { dataset, verify } = pendingDataset(f), token = 'test-hash-state-retry-000000000000000000';
+  verify();
+  const task = f.processing.createTask({ projectId: f.project.id, datasetId: dataset.id, displayName: 'Retried task' });
+  const previous = f.processing.createAttempt({ taskId: task.id, providerId: f.provider.id });
+  f.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(previous.id); f.database.prepare("UPDATE processing_tasks SET status='failed' WHERE id=?").run(task.id);
+  f.processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:staff', permissions: ['viewer.processing.write'], expiresAt: new Date(Date.now() + 600000).toISOString() });
+  const app = express(); app.use(express.json({ verify: (req, res, bytes) => { req.rawBody = bytes; } }));
+  app.use(createProcessingApi({ repository: f.repository, processing: f.processing, storage: f.storage }));
+  const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const retry = key => fetch(`http://127.0.0.1:${server.address().port}/api/v1/attempts/${previous.id}/retry`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'idempotency-key': key }, body: '{}' });
+  for (const [state, code] of [['pending', 'dataset_hashes_pending'], ['failed', 'dataset_hash_failed']]) {
+    f.database.prepare('UPDATE dataset_files SET hash_state=? WHERE dataset_id=?').run(state, dataset.id);
+    const refused = await retry(`retry-${state}-key`);
+    assert.equal(refused.status, 409, code);
+    assert.equal((await refused.json()).code, code);
+    const replayed = await retry(`retry-${state}-key`);
+    assert.equal(replayed.status, 409, 'the recorded refusal answers the same key again');
+  }
+  assert.equal(f.database.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE task_id=?').get(task.id).n, 1, 'no attempt was created');
 });
