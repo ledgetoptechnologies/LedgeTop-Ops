@@ -36,7 +36,7 @@ async function mock(page: Page, override?: (route: Route, call: Call) => Promise
     if (call.path === "/api/delivery/folders/locations") return route.fulfill({json: {points: [], imageCount: 0, truncated: false}});
     if (call.path === "/api/delivery/shares/active") return route.fulfill({json: {share: null}});
     if (call.path === "/api/delivery/shares") return route.fulfill({json: {shares: []}});
-    if (call.path === "/api/delivery/authenticated-grants") return route.fulfill({json: {folderBindingId: "binding-primary", sourceId: "project-alpha:primary", projectName: null, accessTermsSupported: false, projectEndSupported: false, grants: []}});
+    if (call.path === "/api/delivery/authenticated-grants") return route.fulfill({json: {folderBindingId: "binding-primary", sourceId: "project-alpha:primary", projectName: null, accessTermsSupported: false, projectEndSupported: false, objectPath: null, grants: []}});
     if (call.path === "/api/delivery/client-share-recipients") {const q = (call.query.get("q") || "").toLowerCase(); return route.fulfill({json: found([person(recipientB, targetB), person(recipientC, targetC)].filter(row => row.displayName.toLowerCase().includes(q) || row.email.includes(q)))});}
     if (call.path === "/api/delivery/client-share-recipients/projects") return route.fulfill({json: projectsOf([call.query.get("workspaceId") === targetC.workspaceId ? targetC : targetB])});
     if (call.path === "/api/delivery/native-grants/preview") return route.fulfill({json: {preview: preview(call.body)}});
@@ -262,10 +262,10 @@ test("a folder already linked to a project offers only that project", async ({pa
 });
 
 test("choosing a connected-workspace person ends an open Drone Services restore, so only one form shows", async ({page}) => {
-  const revoked = {id: "grant-primary-v1", grantId: "grant-primary", version: 1, audience: {type: "organization", publicId: "org-acme"}, audienceLabel: "Acme Organization", workspaceLabel: "Acme Workspace",
+  const revoked = {id: "grant-primary-v1", grantId: "grant-primary", version: 1, objectPath: null, audience: {type: "organization", publicId: "org-acme"}, audienceLabel: "Acme Organization", workspaceLabel: "Acme Workspace",
     status: "revoked", expiresAt: null, accessTerms: null, effectiveAccessExpiresAt: null, recipientCount: 0, dynamicAudience: true, updatedAt: "2026-08-26T12:00:00Z"};
   await mock(page, (route, call) => call.path === "/api/delivery/authenticated-grants" && call.method === "GET"
-    ? route.fulfill({json: {folderBindingId: "binding-primary", sourceId: "project-alpha:primary", projectName: null, accessTermsSupported: false, projectEndSupported: false, grants: [revoked]}}) : undefined);
+    ? route.fulfill({json: {folderBindingId: "binding-primary", sourceId: "project-alpha:primary", projectName: null, accessTermsSupported: false, projectEndSupported: false, objectPath: null, grants: [revoked]}}) : undefined);
   await openPanel(page); await page.getByRole("button", {name: "Restore as new version"}).click();
   await expect(page.getByRole("status").filter({hasText: "Reviewing a new version for Acme Organization"})).toBeVisible();
   await pick(page, "casey", /Casey Coastal/);

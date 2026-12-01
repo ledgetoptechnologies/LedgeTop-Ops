@@ -6,9 +6,9 @@ const user = {
   permissions: ["administration.view", "delivery.browse", "delivery.share.create", "delivery.share.revoke"], divisions: [],
 };
 
-const primaryContext = {folderBindingId: "binding-acme", sourceId: "project-alpha:primary", projectName: "Hilly Haven construction documentation", accessTermsSupported: true, projectEndSupported: true};
+const primaryContext = {folderBindingId: "binding-acme", sourceId: "project-alpha:primary", projectName: "Hilly Haven construction documentation", accessTermsSupported: true, projectEndSupported: true, objectPath: null};
 const collaboratorTerms = {kind: "collaborator", mode: "project_end", expiresAt: null};
-function primaryGrant(overrides: Record<string, unknown> = {}) {return {id: "grant-v1", grantId: "grant-logical", version: 1, folderBindingId: "binding-acme", workspaceId: "workspace-acme", audience: {type: "organization", publicId: "org-acme"}, audienceLabel: "Acme Organization", workspaceLabel: "Acme Workspace", status: "active", expiresAt: null, accessTerms: collaboratorTerms, effectiveAccessExpiresAt: null, recipientCount: 0, dynamicAudience: true, updatedAt: "2026-08-26T12:00:00Z", ...overrides};}
+function primaryGrant(overrides: Record<string, unknown> = {}) {return {id: "grant-v1", grantId: "grant-logical", version: 1, folderBindingId: "binding-acme", workspaceId: "workspace-acme", objectPath: null, audience: {type: "organization", publicId: "org-acme"}, audienceLabel: "Acme Organization", workspaceLabel: "Acme Workspace", status: "active", expiresAt: null, accessTerms: collaboratorTerms, effectiveAccessExpiresAt: null, recipientCount: 0, dynamicAudience: true, updatedAt: "2026-08-26T12:00:00Z", ...overrides};}
 function primaryPreview(input: Record<string, any>, context = primaryContext) {const exact=input.audienceType==="principal";return {...context, operation: {...input, accessTerms: input.accessTerms ?? null}, contextVersion: "a".repeat(64), workspaceId: "workspace-acme", workspaceLabel: "Acme Workspace", audienceLabel: exact?"Exact Client":"Acme Organization", recipientCount: exact?1:0, dynamicAudience:!exact, recipientPreview:{mode:exact?"exact":"dynamic",currentAuthorizedCount:exact?1:null,truncated:false}, accessTerms: input.accessTerms ?? null, effectiveAccessExpiresAt: input.expiresAt};}
 type GrantCall = {path: string; method: string; body: any; key?: string};
 type Audience = {type: string; publicId: string; displayName: string; email?: string | null};
@@ -527,10 +527,10 @@ test("creates a distinct authenticated Client Portal grant with keyboard typeahe
     if (url.pathname === "/api/delivery/authenticated-grants/preview") {const input = route.request().postDataJSON(); return route.fulfill({json: {operation: input, contextVersion: "a".repeat(64), folderBindingId: "binding-acme", sourceId: "project-alpha:primary", workspaceId: "workspace-acme", workspaceLabel: "Acme Workspace", projectName: "Hilly Haven", accessTermsSupported: true, projectEndSupported: true, accessTerms: input.accessTerms, effectiveAccessExpiresAt: input.expiresAt, audienceLabel: "Acme Organization", recipientCount: 0,dynamicAudience:true,recipientPreview:{mode:"dynamic",currentAuthorizedCount:null,truncated:false}}});}
     if (url.pathname === "/api/delivery/authenticated-grants" && route.request().method() === "POST") {
       posted = route.request().postDataJSON(); created = true;
-      return route.fulfill({ status: 201, json: { grant: { id: "grant-v1", grantId: "grant-logical", version: 1, status: "active", folderBindingId: "binding-acme", audience: {type: "organization", publicId: "org-acme"}, accessTerms: posted?.accessTerms, effectiveAccessExpiresAt: null }, replayed: false } });
+      return route.fulfill({ status: 201, json: { grant: { id: "grant-v1", grantId: "grant-logical", version: 1, status: "active", folderBindingId: "binding-acme", objectPath: null, audience: {type: "organization", publicId: "org-acme"}, accessTerms: posted?.accessTerms, effectiveAccessExpiresAt: null }, replayed: false } });
     }
     if (url.pathname === "/api/delivery/authenticated-grants") return route.fulfill({ json: {
-      folderBindingId: "binding-acme", sourceId: "project-alpha:primary", projectName: "Hilly Haven", accessTermsSupported: true, projectEndSupported: true, grants: created ? [{ id: "grant-v1", grantId: "grant-logical", version: 1,
+      folderBindingId: "binding-acme", sourceId: "project-alpha:primary", projectName: "Hilly Haven", accessTermsSupported: true, projectEndSupported: true, objectPath: null, grants: created ? [{ id: "grant-v1", grantId: "grant-logical", version: 1, objectPath: null,
         audience: { type: "organization", publicId: "org-acme" }, audienceLabel: "Acme Organization",
         workspaceLabel: "Acme Workspace", status: "active", expiresAt: null, recipientCount: 0,
         dynamicAudience: true, updatedAt: "2026-08-15T12:00:00Z", accessTerms: posted?.accessTerms, effectiveAccessExpiresAt: null }] : [],
