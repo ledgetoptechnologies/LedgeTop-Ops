@@ -21,8 +21,8 @@ const count = Number(arg('count', 3000)), bytes = Math.round(Number(arg('mb', 2)
 const dropCaches = process.argv.includes('--drop-caches'), old = arg('old', null);
 if (!Number.isInteger(count) || count < 1 || !Number.isInteger(bytes) || bytes < 64) throw new Error('invalid --count or --mb');
 
-function setup(label) {
-  const root = fs.mkdtempSync(path.join(base, `bench-import-${label}-`));
+// root is created (and later removed) by the caller, so a failure anywhere in setup still cleans up.
+function setup(root, label) {
   const config = { datasetsMount: path.join(root, 'datasets'), modelsMount: path.join(root, 'models'), cacheMount: path.join(root, 'cache'), trashMount: path.join(root, 'trash'), datasetImportMount: path.join(root, 'imports'), storageReserveBytes: 0, storageReservePercent: 0 };
   for (const dir of Object.values(config)) if (typeof dir === 'string') fs.mkdirSync(dir, { recursive: true });
   const filler = crypto.randomBytes(bytes);
@@ -40,7 +40,7 @@ function setup(label) {
   database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','bench',NULL,?,?,'queued',?,?,?)").run(crypto.randomUUID(), dataset.id, JSON.stringify(payload), t, t, t);
   const operation = processing.claimDatasetOperation('bench-worker');
   if (operation?.dataset_id !== dataset.id || operation.lease_owner !== 'bench-worker') throw new Error('benchmark operation was not claimed');
-  return { root, storage, processing, dataset, selected, operation };
+  return { storage, processing, dataset, selected, operation };
 }
 function drop() {
   if (!dropCaches) return;
@@ -52,14 +52,25 @@ const report = (label, toUsable, toVerified) => console.log(`${label.padEnd(9)} 
 console.log(`${count} photos x ${(bytes / 1048576).toFixed(2)} MiB = ${(count * bytes / 1073741824).toFixed(2)} GiB on ${base}${dropCaches ? ' (page cache dropped before each run)' : ' (page cache warm)'}`);
 
 async function run(label, copy) {
-  const target = setup(label), finalize = target.processing.finalizeDataset.bind(target.processing); let usable;
-  target.processing.finalizeDataset = (...args) => { const result = finalize(...args); usable = process.hrtime.bigint(); return result; };
-  drop();
-  const started = process.hrtime.bigint(), result = await copy(target.operation, { processing: target.processing, storage: target.storage }, async () => {}, new AbortController().signal);
-  const done = process.hrtime.bigint();
-  if (result.dataset.hashState !== 'verified' || !result.dataset.manifestSha256) throw new Error(`${label}: the import did not verify every photo`);
-  report(label, seconds(started, usable), seconds(started, done));
-  fs.rmSync(target.root, { recursive: true, force: true });
+  const root = fs.mkdtempSync(path.join(base, `bench-import-${label}-`));
+  let timing;
+  try {
+    const target = setup(root, label), finalize = target.processing.finalizeDataset.bind(target.processing); let usable;
+    target.processing.finalizeDataset = (...args) => { const result = finalize(...args); usable = process.hrtime.bigint(); return result; };
+    drop();
+    const started = process.hrtime.bigint(), result = await copy(target.operation, { processing: target.processing, storage: target.storage }, async () => {}, new AbortController().signal);
+    const done = process.hrtime.bigint();
+    // Report only a complete import: every selected photo recorded, verified and sealed into the manifest.
+    const saved = target.processing.getDataset(target.dataset.id, true), files = saved?.files || [];
+    const bytesSaved = files.reduce((sum, file) => sum + file.byteSize, 0), expected = target.selected.files.length + target.selected.sources.length;
+    if (files.length !== expected || files.length !== count || bytesSaved !== count * bytes || saved.hashState !== 'verified'
+      || !/^[a-f0-9]{64}$/.test(saved.manifestSha256 || '') || saved.manifestSha256 !== result.dataset.manifestSha256 || files.some(file => file.hashState !== 'verified'))
+      throw new Error(`${label}: the import did not record, verify and seal every photo (${files.length}/${count} files, ${bytesSaved}/${count * bytes} bytes)`);
+    timing = [seconds(started, usable), seconds(started, done)];
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  report(label, ...timing);
 }
 if (old) await run('before', require(path.resolve(old)).copyTaskPhotos);
 await run('after', copyTaskPhotos);
