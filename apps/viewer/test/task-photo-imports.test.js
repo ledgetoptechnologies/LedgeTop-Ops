@@ -228,6 +228,17 @@ test('a copy refused for storage is recorded under its key, and New task treats 
   assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'insufficient_storage' }, 'copy'), false);
 });
 
+test('photos picked one by one bring the survey CSVs of their folder tree, never its other photos', t => {
+  const { storage, photo } = fixture(t);
+  photo('raw/site/a.jpg'); photo('raw/site/b.jpg'); photo('raw/site/points.csv', 'Name,Easting'); photo('raw/site/survey/deep/more.csv', 'Name,Easting');
+  photo('raw/other/elsewhere.csv', 'Name,Easting'); photo('raw/site/huge.csv', 'x'.repeat(2 * 1024 * 1024 + 1));
+  const picked = selectPhotos(storage, ['raw/site/a.jpg']);
+  assert.deepEqual(picked.files.map(file => file.relativePath), ['raw/site/a.jpg']);
+  assert.deepEqual(picked.sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
+  // A folder selection is unchanged, and a photo inside it adds nothing twice.
+  assert.deepEqual(selectPhotos(storage, ['raw/site', 'raw/site/a.jpg']).sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
+});
+
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {
   const { storage, photo } = fixture(t);
   photo('raw/day1/a.jpg'); photo('raw/survey/nested/points.csv', 'Name,Easting\n'); photo('raw/huge.csv', 'x'.repeat(2 * 1024 * 1024 + 1));

@@ -53,7 +53,7 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
   const files = new Map(), sources = new Map();
   let visited = 0, byteSize = 0;
   const deadline = Date.now() + 10000;
-  function walk(relative, explicit = false, depth = 0) {
+  function walk(relative, explicit = false, depth = 0, csvOnly = false) {
     if (++visited > maxFiles * 4 || depth > 64 || Date.now() >= deadline) fail('import_selection_too_large');
     const absolute = locate(storage, relative), stat = fs.lstatSync(absolute);
     if (stat.isDirectory()) {
@@ -61,10 +61,10 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       try { for (let entry; (entry = directory.readSync());) {
         if (Date.now() >= deadline) fail('import_selection_too_large');
         if (entry.name.startsWith('.')) continue;
-        walk(`${relative}/${entry.name}`, false, depth + 1);
+        walk(`${relative}/${entry.name}`, false, depth + 1, csvOnly);
       } } finally { directory.closeSync(); }
     } else if (stat.isFile() && IMAGE.test(relative)) {
-      if (files.has(relative)) return;
+      if (csvOnly || files.has(relative)) return;
       if (files.size + sources.size >= maxFiles) fail('import_selection_too_large');
       if (!Number.isSafeInteger(stat.size) || stat.size <= 0) fail('invalid_image_size');
       byteSize += stat.size;
@@ -77,7 +77,12 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       sources.set(relative, { sourcePath: relative, relativePath: relative, ...identity(stat) });
     } else if (explicit || !stat.isFile()) fail('invalid_raw_image');
   }
-  for (const relative of [...new Set(paths)].sort()) walk(relative, true);
+  const explicitPaths = [...new Set(paths)].sort();
+  for (const relative of explicitPaths) walk(relative, true);
+  // Photos picked one by one inside a folder still bring that folder's survey CSVs, at any depth, without its other photos.
+  const folders = [...new Set(explicitPaths.filter(relative => IMAGE.test(relative)).map(relative => path.posix.dirname(relative)).filter(folder => folder && folder !== '.'))]
+    .filter((folder, index, all) => !all.some(other => other !== folder && folder.startsWith(`${other}/`)) && !explicitPaths.some(selected => folder === selected || folder.startsWith(`${selected}/`)));
+  for (const folder of folders) walk(folder, false, 0, true);
   if (!files.size) fail('no_raw_images');
   if (checkSpace) storage.requireSpace('datasets', byteSize);
   const selected = [...files.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), counts = new Map();
