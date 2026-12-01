@@ -444,6 +444,9 @@ async function api(path,{method='GET',body,headers={},signal,recoveryGuard,befor
   }
   if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}
   if(response.status===403)throw responseError('Your current Viewer grant does not permit this action',403);
+  // Processing waits until every imported photo is checked; say so instead of the code.
+  const photoCheck={dataset_hashes_pending:'Photos are still being checked. Start again when the check finishes.',dataset_hash_failed:'Some photos changed or went missing after import. Import the source again.'}[payload?.code];
+  if(!response.ok&&photoCheck)throw Object.assign(responseError(photoCheck,response.status),{serverResponse:true,code:payload.code});
   if(!response.ok&&payload?.code==='gcp_manual_input_conflict')
     throw Object.assign(responseError('The uploaded gcp_list.txt conflicts with the Viewer point selection. Include and mark a control, or use source files without the manual list.',response.status),{serverResponse:true,code:payload.code});
   if(!response.ok)throw Object.assign(responseError(payload?.message||payload?.error||`Request failed (${response.status})`,response.status),

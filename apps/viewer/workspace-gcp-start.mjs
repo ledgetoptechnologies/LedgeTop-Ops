@@ -28,7 +28,7 @@ const TERMINAL={
   start:['attempt_in_progress','task_unavailable','task_dataset_project_mismatch','invalid_preset','stale_preset_capabilities','provider_not_enabled',
     'provider_capabilities_required','provider_image_limit_exceeded','provider_missing_viewer_outputs','required_output_cannot_be_disabled','invalid_gcp_step',
     'gcp_points_untagged','gcp_no_control','gcp_skip_has_marks','gcp_skip_unrecordable','gcp_decision_required','gcp_decision_changed','gcp_step_not_first_start',
-    'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed','too_many_gcp_correspondences'],
+    'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed','too_many_gcp_correspondences','dataset_hashes_pending','dataset_hash_failed'],
   // New task source preparation: a recorded refusal spends the key, so the next try is a new request.
   copy:['invalid_project','invalid_raw_import','invalid_raw_selection','invalid_import_path','import_selection_too_large','import_directory_too_large',
     'import_mount_unavailable','import_source_changed','no_raw_images','invalid_raw_image','invalid_image_size','dataset_unavailable','dataset_name_conflict',
