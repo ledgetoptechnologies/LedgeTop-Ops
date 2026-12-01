@@ -402,17 +402,18 @@ test('a create whose claim was replaced rolls back and leaves the replacement cl
   assert.equal(claim.response_status, null, 'no receipt is written into the claim that replaced this one');
 });
 
-test('a copy refused for storage is recorded under its key, and New task treats it as settled', async t => {
-  const context = fixture(t); context.photo('raw/day/a.jpg');
-  const storage = Object.create(context.storage); storage.requireSpace = () => { throw Object.assign(new Error('not enough space'), { code: 'insufficient_storage' }); };
-  const { post, project } = await sourceServer(t, storage);
+test('a copy refused at the endpoint is recorded under its key, and New task treats a storage refusal as settled', async t => {
+  // Server imports move their photos, so the endpoint no longer refuses for space (a cross-filesystem fallback
+  // checks space per file in the worker). The recorded-refusal path is exercised with a selection that has no photos.
+  const context = fixture(t); context.photo('raw/day/points.csv', 'Name\n');
+  const { post, project } = await sourceServer(t, context.storage);
   const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
   const refused = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), payload = await refused.json();
-  assert.equal(refused.status, 400); assert.equal(payload.code, 'insufficient_storage');
+  assert.equal(refused.status, 400); assert.equal(payload.code, 'no_raw_images');
   const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body);
   assert.equal(replay.status, 400); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true', 'the endpoint recorded it for this key');
   const { settledRefusal } = await import('../workspace-gcp-start.mjs');
-  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: payload.code }, 'copy'), true);
+  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'insufficient_storage' }, 'copy'), true);
   for (const code of ['something_new', 'idempotency_in_progress', 'authorization_required']) assert.equal(settledRefusal({ serverResponse: true, status: 409, code }, 'copy'), false, code);
   assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'insufficient_storage' }, 'copy'), false);
 });
