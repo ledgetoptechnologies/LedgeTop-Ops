@@ -27,13 +27,18 @@ test('the summary counts included controls, checkpoints and their marks',()=>{
   assert.deepEqual(gcpSummary({points,correspondences:marks}),{controls:2,checkpoints:1,marks:3,text:'2 controls, 1 checkpoint, 3 marks'});
   assert.equal(gcpSummary({points:[],correspondences:[]}).text,'0 controls, 0 checkpoints, 0 marks');
 });
-test('only a refusal the receipt layer recorded settles a request',()=>{
+test('only an outcome the endpoint records for the request settles it',()=>{
   const server=(status,code)=>({serverResponse:true,status,code});
-  for(const settled of [server(400,'invalid_gcp_point'),server(404,'gcp_point_not_found'),server(409,'gcp_inclusion_superseded'),server(409,'attempt_in_progress'),server(422,'gcp_pixel_out_of_bounds')])
-    assert.equal(settledRefusal(settled),true,JSON.stringify(settled));
-  for(const open of [server(503,'processing_worker_unavailable'),server(503,'gcp_inclusion_receipt_unavailable'),server(500,'internal_error'),server(401,'authorization_required'),server(403,'forbidden'),
-    server(409,'idempotency_conflict'),server(409,'idempotency_in_progress'),server(428,'idempotency_key_required'),server(400,'invalid_idempotency_key'),server(409,undefined),{status:409,code:'gcp_inclusion_superseded'},new Error('offline')])
-    assert.equal(settledRefusal(open),false,JSON.stringify(open));
+  for(const [endpoint,error] of [['include',server(409,'gcp_inclusion_superseded')],['include',server(404,'gcp_point_not_found')],['role',server(400,'invalid_gcp_point')],
+    ['start',server(409,'attempt_in_progress')],['start',server(409,'gcp_points_untagged')],['markCreate',server(400,'gcp_pixel_out_of_bounds')],['markCreate',server(409,'correspondence_exists')],
+    ['markDelete',server(404,'gcp_correspondence_not_found')],['importFile',server(409,'gcp_preview_confirmation_required')],['importSource',server(409,'gcp_source_changed')]])
+    assert.equal(settledRefusal(error,endpoint),true,`${endpoint} ${JSON.stringify(error)}`);
+  for(const [endpoint,error] of [['include',server(409,'something_new')],['start',server(409,'something_new')],['markMove',server(400,'something_new')],
+    ['start',server(409,'gcp_inclusion_superseded')],['role',server(409,'gcp_inclusion_superseded')],['start',server(503,'processing_worker_unavailable')],
+    ['include',server(503,'gcp_inclusion_receipt_unavailable')],['include',server(401,'authorization_required')],['include',server(403,'forbidden')],
+    ['include',server(409,'idempotency_conflict')],['start',server(409,'idempotency_in_progress')],['include',{status:409,code:'gcp_inclusion_superseded'}],
+    ['nowhere',server(409,'gcp_inclusion_superseded')],['include',new Error('offline')]])
+    assert.equal(settledRefusal(error,endpoint),false,`${endpoint} ${JSON.stringify(error)}`);
 });
 test('Skip is a real skip: allowed only while the task has no marks',()=>{
   assert.equal(gcpStartBlock({points,correspondences:[]},true),'');

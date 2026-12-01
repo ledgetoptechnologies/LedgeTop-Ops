@@ -175,7 +175,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     catch(error){
       if(error?.name==='AbortError')throw error;
       // Only a refusal the server classified (a code that is not about the key) ends this Start; anything else keeps it.
-      if(settledRefusal(error)){pendingStart=null;attemptKey=crypto.randomUUID();throw error;}
+      if(settledRefusal(error,'start')){pendingStart=null;attemptKey=crypto.randomUUID();throw error;}
       throw new Error(error?.code==='idempotency_in_progress'?'The earlier Start is still being processed. Check it again in a moment.':'Processing may have started, but the reply could not be read. Use Check the earlier Start.');}
     if(!result?.attempt?.id)throw new Error('Processing may have started, but the reply could not be read. Use Check the earlier Start.');
     pendingStart=null;attemptKey=crypto.randomUUID();return result;

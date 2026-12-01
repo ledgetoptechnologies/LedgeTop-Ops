@@ -77,10 +77,24 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // One key per survey file for the life of the editor, so an import whose reply was lost is answered, not repeated.
   const importKeys=new Map(),importKey=id=>{if(!importKeys.has(id))importKeys.set(id,crypto.randomUUID());return importKeys.get(id);};
-  async function trackedImport(key,label,run){
-    const entry={key,label,state:'saving',idempotency:importKey(key),run:async idempotency=>{if(openEdits())throw new Error('Save or retry the open changes first.');const result=await run(idempotency);if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');await load({importSources:false});}};s.writes.set(key,entry);paintStatus();
-    try{const result=await run(entry.idempotency);if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');if(s.writes.get(key)===entry)s.writes.delete(key);}
-    catch(error){entry.state='failed';entry.error=error.message;paintStatus();throw error;}
+  // Every import, first send and Retry alike, is admitted here, after its preview or file read: never while an edit or the
+  // same import is open. It keeps its place in the ledger until its reload has read the new points, so no edit can start in
+  // between and Save never closes on the old summary. A refusal the endpoint records ends it; anything else keeps its key.
+  async function trackedImport(key,label,{endpoint,dispatch,reload}){
+    const owner=s.writes.get(key);if(owner&&owner.state!=='done')throw new Error(`${owner.label} is not settled yet. Retry it first.`);
+    if(openEdits())throw new Error('Save or retry the open changes first.');
+    const entry={key,label,state:'saving',idempotency:importKey(key),endpoint,imported:false};
+    entry.run=async idempotency=>{
+      if(openEdits())throw new Error('Save or retry the open changes first.');
+      if(!entry.imported){
+        let result;try{result=await dispatch(idempotency);}
+        catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);throw Object.assign(error,{settled:true});}
+        if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
+      if(reload){await load({importSources:reload==='sources'});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
+    };
+    s.writes.set(key,entry);paintStatus();
+    try{await entry.run(entry.idempotency);if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
+    catch(error){if(!error.settled){entry.state='failed';entry.error=error.message;}paint();throw error;}
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(){
@@ -90,7 +104,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}}));continue;}
+        if(source.importable===true){await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})});continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -146,7 +160,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Each change is one exact request (method, path, body and Idempotency-Key), kept until it settles; Retry resends exactly
   // that request. It settles only by its own reply, or by a refusal the server classified (a code that is not about the key).
   // While a change is unsettled, nothing new is accepted on its key, so no later click can overtake it.
-  const definite=settledRefusal;
+  const definite=(error,endpoint)=>settledRefusal(error,endpoint);
   // A whole reload or an import and point or mark edits never overlap: edits wait while points load or an import is in
   // flight, and imports and reloads wait while an edit is unsettled. So a reload never brings back a removed mark or
   // replaces a point a change is still writing to.
@@ -159,9 +173,9 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // apply(result): adopt the confirmed reply (throws when the reply does not confirm it). refused(error): show the server's
   // state after a classified refusal.
-  function send(key,label,request,{apply,refused}){
+  function send(key,label,request,{endpoint,apply,refused}){
     if(!live()||!writable())return;
-    const entry={key,label,state:'saving',request:{...request,key:crypto.randomUUID()},apply,refused};s.writes.set(key,entry);paintStatus();
+    const entry={key,label,state:'saving',endpoint,request:{...request,key:crypto.randomUUID()},apply,refused};s.writes.set(key,entry);paintStatus();
     return attempt(entry);
   }
   async function attempt(entry){
@@ -173,11 +187,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       else{const {method,path,body,key}=entry.request;
         let result;
         try{result=await call(path,{method,headers:{'Idempotency-Key':key},...(body?{body}:{})});}
-        catch(error){if(!definite(error)||!entry.refused)throw error;if(!live())return;await entry.refused(error);settle();s.notice=`${entry.label} was refused: ${error.message}`;paint();return;}
+        catch(error){if(!definite(error,entry.endpoint))throw error;if(!live())return;
+          settle();s.notice=`${entry.label} was refused: ${error.message}`;
+          try{await entry.refused?.(error);}catch{if(live())s.notice+=' Its current value could not be read.';}
+          paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);return;}
         if(!live())return;await entry.apply(result);}
       if(!live())return;settle();
-    }catch(error){if(!live())return;entry.state='failed';entry.error=error.message;}
-    paint();if(s.closing&&!unsaved())finish(true);
+    }catch(error){if(!live())return;if(!error.settled){entry.state='failed';entry.error=error.message;}}
+    paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);
   }
   // The server's current value of one field of a point. Each change reads back only its own field, so a slow read for one
   // field can never restore an old value of the other.
@@ -190,13 +207,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Include and role of one point change one at a time.
   function setInclude(point,included){
     if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;paint();
-    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:{included}},{
+    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:{included}},{endpoint:'include',
       apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
       refused:()=>rereadPoint(point,'included')});
   }
   function setRole(point,role){
     if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.role=role;paint();
-    send(`role:${point.id}`,`${pointName(point)} role`,{method:'PATCH',path:`/api/v1/gcp-points/${enc(point.id)}`,body:{role}},{
+    send(`role:${point.id}`,`${pointName(point)} role`,{method:'PATCH',path:`/api/v1/gcp-points/${enc(point.id)}`,body:{role}},{endpoint:'role',
       apply:async result=>{if(!result?.point?.role)throw new Error('The change was not confirmed by the server.');await observePoint(point,'role');},
       refused:()=>rereadPoint(point,'role')});
   }
@@ -212,7 +229,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
     const request=existing?.id?{method:'PATCH',path:`/api/v1/gcp-correspondences/${enc(existing.id)}`,body:{pixelX,pixelY}}
       :{method:'POST',path:`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,body:{pointId,imageFileId:image.id,pixelX,pixelY}};
-    send(key,`${pointName(pointById(pointId))} mark`,request,{
+    send(key,`${pointName(pointById(pointId))} mark`,request,{endpoint:existing?.id?'markMove':'markCreate',
       apply:result=>{if(!result?.correspondence?.id)throw new Error('The mark was not confirmed by the server.');if(live())s.marks=[...s.marks.filter(mark=>mark!==local&&!(mark.pointId===pointId&&mark.imageFileId===image.id)),result.correspondence];},
       refused:()=>adoptServerMark(pointId,image.id)});
   }
@@ -220,7 +237,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const key=`mark:${pointId}:${imageId}`;const mark=markAt(pointId,imageId);if(!writable()||!mark||reloading()||unresolved(key))return;
     s.marks=s.marks.filter(item=>item!==mark);paint();
     if(!mark.id)return;
-    send(key,`${pointName(pointById(pointId))} mark removal`,{method:'DELETE',path:`/api/v1/gcp-correspondences/${enc(mark.id)}`},{
+    send(key,`${pointName(pointById(pointId))} mark removal`,{method:'DELETE',path:`/api/v1/gcp-correspondences/${enc(mark.id)}`},{endpoint:'markDelete',
       apply:()=>{if(live())s.marks=s.marks.filter(item=>item.id!==mark.id);},refused:()=>adoptServerMark(pointId,imageId)});
   }
 
@@ -253,7 +270,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const draft=s.importDraft,importer=writable()?`<details class="gcp-ed-import"${draft?' open':''}><summary>Import a points file</summary><form data-ed-import-form><label for="gcp-ed-import-file">File<input id="gcp-ed-import-file" type="file" name="file" accept=".csv,.geojson,.json" required></label>
       <label for="gcp-ed-import-format">Format<select id="gcp-ed-import-format" name="format"><option value="emlid-all-columns-v1">Emlid CSV</option><option value="generic-csv-v1">Generic CSV</option><option value="generic-geojson-v1">GeoJSON</option></select></label>
       <label for="gcp-ed-import-units" data-ed-import-units ${draft?.needsUnits?'':'hidden'}>Coordinates in<select id="gcp-ed-import-units" name="linearUnit"><option value="">Choose units…</option><option value="m">Metres (m)</option><option value="ftUS">US survey feet (ftUS)</option></select></label>
-      <button type="submit" class="gcp-ed-ghost">${draft?.preview?'Import':'Check file'}</button><p class="gcp-ed-note" data-ed-import-note>${draft?.preview?esc(`${plural(draft.preview.pointCount,'point')}: ${plural(draft.preview.controlCount??draft.preview.pointCount,'control')}, ${plural(draft.preview.checkpointCount||0,'checkpoint')} · ${draft.preview.provenance?.coordinateSystem||'coordinate system not stated'}`):esc(draft?.note||'')}</p></form></details>`:'';
+      <button type="submit" class="gcp-ed-ghost">${draft?.preview?'Import':'Check file'}</button><p class="gcp-ed-note" data-ed-import-note>${draft?.preview?esc(`${plural(draft.preview.pointCount,'point')}: ${plural(draft.preview.controlCount??draft.preview.pointCount,'control')}, ${plural(draft.preview.checkpointCount||0,'checkpoint')} · ${draft.preview.provenance?.coordinateSystem||'coordinate system not stated'}`):esc(draft?.note||s.importMessage||'')}</p></form></details>`:'';
     let body;
     if(s.loading&&!s.points.length)body='<p class="gcp-ed-empty">Loading points…</p>';
     else if(s.error)body=`<p class="gcp-ed-empty" role="alert">${esc(s.error)} <button type="button" class="gcp-ed-link" data-ed-reload>Try again</button></p>`;
@@ -362,7 +379,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     $('[data-ed-leave-text]').textContent=failed?`${plural(failed,'change')} could not be saved. Leave anyway?`:`${plural(saving,'change')} ${saving===1?'is':'are'} still saving. Leave anyway?`;
     $('[data-ed-leave]').hidden=false;$('[data-ed-stay]').focus();}
   function cancel(){if(!$('[data-ed-viewer]').hidden)return closeViewer();if(unsaved())return askLeave();finish(false);}
-  function save(){if([...s.writes.values()].some(write=>write.state==='failed'))return askLeave();if(unsaved()){s.closing=true;paintStatus();return;}finish(true);}
+  function save(){if(s.loading||s.error){s.notice=s.loading?'Wait until the points finish loading.':'The points could not be read. Try again before saving.';paint();return;}if([...s.writes.values()].some(write=>write.state==='failed'))return askLeave();if(unsaved()){s.closing=true;paintStatus();return;}finish(true);}
 
   // ---------- events ----------
   // Chrome may close a modal dialog on a repeated Escape without a cancelable event; finish cleanly either way.
@@ -405,12 +422,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(editsOpen(text=>{note.textContent=text;}))return;
     note.textContent='Checking…';
     try{const declarations={linearUnit},preview=await call(`${base}/gcp-sets/import-source-preview`,{method:'POST',headers:{'X-Viewer-GCP-Frame':'1'},body:{fileId:source.fileId,declarations}});
-      if(!live())return;await trackedImport(`import:${source.fileId}:${linearUnit}`,`${imageName({relativePath:source.name})} import`,key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId,declarations,confirmationToken:preview.confirmationToken}}));
-      if(!live())return;s.unitsSource=null;await load({importSources:true});}
+      if(!live())return;await trackedImport(`import:${source.fileId}:${linearUnit}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:'sources',dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId,declarations,confirmationToken:preview.confirmationToken}})});
+      if(!live())return;s.unitsSource=null;paint();}
     catch(error){if(live()&&$('[data-ed-units-note]'))$('[data-ed-units-note]').textContent=error.message;}
   }
   async function importFile(form){
-    const file=form.elements.file.files[0],format=form.elements.format.value,linearUnit=form.elements.linearUnit.value,say=text=>{const note=form.querySelector('[data-ed-import-note]');if(note)note.textContent=text;};
+    const file=form.elements.file.files[0],format=form.elements.format.value,linearUnit=form.elements.linearUnit.value;
+    // Kept in state, so a repaint of the form while importing still shows it.
+    const say=text=>{s.importMessage=text;const note=dialog.querySelector('[data-ed-import-note]')||form.querySelector?.('[data-ed-import-note]');if(note)note.textContent=text;};
     if(!file)return say('Choose a file.');
     if(editsOpen(say))return;
     const outstanding=[...s.writes.values()].find(entry=>entry.key.startsWith('file:')&&entry.state!=='done');
@@ -418,8 +437,9 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     try{
       const content=await file.text(),draft=s.importDraft;
       if(draft?.preview&&draft.fileName===file.name&&draft.format===format&&draft.content===content){
-        await trackedImport(`file:${draft.key}`,`${file.name} import`,key=>call(`${base}/gcp-sets/import`,{method:'POST',headers:{'Idempotency-Key':key},body:{displayName:file.name.slice(0,160),format,fileName:file.name.slice(0,240),content,...(draft.declarations?{declarations:draft.declarations}:{}),confirmationToken:draft.preview.confirmationToken}}));
-        if(!live())return;s.importDraft=null;await load({importSources:false});return;}
+        try{await trackedImport(`file:${draft.key}`,`${file.name} import`,{endpoint:'importFile',reload:true,dispatch:key=>call(`${base}/gcp-sets/import`,{method:'POST',headers:{'Idempotency-Key':key},body:{displayName:file.name.slice(0,160),format,fileName:file.name.slice(0,240),content,...(draft.declarations?{declarations:draft.declarations}:{}),confirmationToken:draft.preview.confirmationToken}})});}
+        catch(error){if(error.settled&&live())s.importDraft=null;throw error;}
+        if(!live())return;s.importDraft=null;s.importMessage='';paint();return;}
       const declarations=linearUnit?{linearUnit}:undefined;say('Checking…');
       try{const preview=await call(`${base}/gcp-sets/import-preview`,{method:'POST',body:{format,content,...(declarations?{declarations}:{})}});if(!live())return;s.importDraft={fileName:file.name,format,content,declarations,preview,key:crypto.randomUUID()};}
       catch(error){if(!live())return;if(format==='emlid-all-columns-v1'&&!declarations&&/units/i.test(error.message)){s.importDraft={fileName:file.name,format,content,needsUnits:true,note:'This file does not state its units. Choose them, then check again.'};}else throw error;}

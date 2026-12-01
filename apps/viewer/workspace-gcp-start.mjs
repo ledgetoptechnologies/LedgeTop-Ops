@@ -21,12 +21,27 @@ export function gcpStartWarning(gcp){
   return low.length?`${nameList(low)} ${low.length===1?'has':'have'} fewer than 3 marks. Processing can run, but accuracy may suffer.`:'';
 }
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
-// A refusal is the final answer for its Idempotency-Key only when the server's receipt layer recorded it: a 4xx from the
-// endpoint itself. A 5xx, a 401/403 from sign-in or permission checks, and the receipt layer's own answers (key conflict,
-// still in progress, missing or invalid key) come before the receipt and say nothing about the original request.
-const PRE_RECEIPT=new Set(['idempotency_conflict','idempotency_in_progress','idempotency_key_required','invalid_idempotency_key']);
-export function settledRefusal(error){
-  return Boolean(error?.serverResponse&&error.code&&error.status>=400&&error.status<500&&error.status!==401&&error.status!==403&&!PRE_RECEIPT.has(error.code));
+// A refusal is the final answer for a request only when it is one of the outcomes that endpoint records for the request
+// itself (a 4xx stored under its Idempotency-Key). Anything else (a 5xx, sign-in or permission checks, the receipt layer's
+// own answers, or a code this list does not know) leaves the request open for an exact retry.
+const TERMINAL={
+  start:['attempt_in_progress','task_unavailable','task_dataset_project_mismatch','invalid_preset','stale_preset_capabilities','provider_not_enabled',
+    'provider_capabilities_required','provider_image_limit_exceeded','provider_missing_viewer_outputs','required_output_cannot_be_disabled','invalid_gcp_step',
+    'gcp_points_untagged','gcp_no_control','gcp_skip_has_marks','gcp_skip_unrecordable','gcp_decision_required','gcp_decision_changed','gcp_step_not_first_start',
+    'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed'],
+  include:['gcp_inclusion_superseded','gcp_point_not_found','invalid_gcp_point'],
+  role:['gcp_point_not_found','invalid_gcp_point'],
+  markCreate:['correspondence_exists','invalid_correspondence','invalid_gcp_point','invalid_pixel_coordinates','invalid_gcp_image','gcp_pixel_out_of_bounds',
+    'gcp_dataset_mismatch','task_not_found','too_many_gcp_correspondences'],
+  markMove:['gcp_correspondence_not_found','invalid_correspondence','invalid_pixel_coordinates','gcp_pixel_out_of_bounds'],
+  markDelete:['gcp_correspondence_not_found'],
+  importFile:['invalid_gcp_import','invalid_gcp_set_name','invalid_gcp_filename','gcp_preview_confirmation_required','dataset_not_available','dataset_not_found',
+    'invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format','gcp_source_conflict'],
+  importSource:['gcp_source_not_found','gcp_preview_confirmation_required','gcp_source_changed','dataset_not_available','dataset_not_found','gcp_source_conflict',
+    'invalid_source_file','invalid_gcp_import','invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format'],
+};
+export function settledRefusal(error,endpoint){
+  return Boolean(error?.serverResponse&&error.status>=400&&error.status<500&&TERMINAL[endpoint]?.includes(error.code));
 }
 export function gcpSummary(gcp){
   const points=included(gcp),ids=new Set(points.map(point=>point.id)),controls=points.filter(point=>point.role!=='checkpoint').length,
