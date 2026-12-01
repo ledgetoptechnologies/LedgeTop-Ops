@@ -533,6 +533,38 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.equal(await client.eval('fixture.closed.summary.checkpoints'),2,'the role change made while the preview was held is in the saved summary');
     });
+    await t.test('GCP editor: a refusal still being read back blocks imports; discovery during the first load makes a manual import wait, then its own import is counted',async()=>{
+      const pick="{const dt=new DataTransfer();dt.items.add(new File(['id,lat,lon'],'extra.csv',{type:'text/csv'}));document.querySelector('#gcp-ed-import-file').files=dt.files;document.querySelector('#gcp-ed-import-format').value='generic-csv-v1';document.querySelector('[data-ed-import-form]').requestSubmit();}";
+      const note=()=>client.eval("document.querySelector('[data-ed-import-note]')?.textContent");
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')"));
+      // A recorded Include refusal whose read-back is held is still an open edit: no import until the read finishes.
+      await client.eval("fixture.gcp.fail=(path,method)=>path.endsWith('/points/p2a/inclusion')&&fixture.refuse('A newer change was saved.',409,'gcp_inclusion_superseded');fixture.holdDispatch=(url,method)=>method==='GET'&&url.endsWith('/gcp-sets/set');document.querySelector('#gcp-ed-inc-p2a').click()");
+      await until(()=>client.eval('!!fixture.releaseDispatch'));
+      await client.eval("document.querySelector('.gcp-ed-import').open=true;"+pick);await until(async()=>await note()==='Save or retry the open changes first.');
+      assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.url.includes('/gcp-sets/import')).length,0);
+      await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('Saving')"));
+      await client.eval(pick);await until(async()=>(await note())?.startsWith('1 point'));
+      assert.equal((await gcpCalls('PATCH','/points/p2a/inclusion')).length,1,'the refusal was read, never resent');
+      // The same for a refused mark create.
+      await client.eval("document.querySelector('[data-ed-photo]').click()");await until(()=>client.eval("document.querySelector('[data-ed-vimg]').naturalWidth===400&&!document.querySelector('[data-ed-vimg]').hidden"));
+      await client.eval("fixture.gcp.fail=(path,method)=>method==='POST'&&path.endsWith('/gcp-correspondences')&&fixture.refuse('A mark is already there.',409,'correspondence_exists');fixture.holdDispatch=(url,method)=>method==='GET'&&url.endsWith('/gcp-correspondences')");
+      await realClick(await point('[data-ed-vimg]'));await until(()=>client.eval('!!fixture.releaseDispatch'));
+      await client.eval("document.querySelector('[data-ed-vdone]').click();"+pick);await until(async()=>await note()==='Save or retry the open changes first.');
+      await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('Saving')"));
+      assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.method==='POST'&&call.url.endsWith('/gcp-sets/import')).length,0);
+      await client.eval("fixture.editorHandle.dispose()");
+      // The first load's discovery is held: a manual import waits for it; then the stored source is imported and counted.
+      await client.eval("fixture.gcpReset();fixture.gcp.sources=[{fileId:'auto',name:'flight/a/b/Site points.csv',format:'emlid-all-columns-v1',importable:true}];fixture.holdDispatch=(url,method)=>url.includes('/gcp-sources');fixture.editor()");
+      await until(()=>client.eval('!!fixture.releaseDispatch'));
+      await client.eval("document.querySelector('.gcp-ed-import').open=true;"+pick);await until(async()=>await note()==='Wait until the points finish loading.');
+      assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.url.includes('/gcp-sets/import')).length,0,'no manual import during the first load');
+      await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      assert.equal((await gcpCalls('POST','/import-source')).length,1);
+      await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+      assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'2 controls, 1 checkpoint, 0 marks']);
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);

@@ -83,7 +83,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   async function trackedImport(key,label,{endpoint,dispatch,reload}){
     const owner=s.writes.get(key);if(owner&&owner.state!=='done')throw new Error(`${owner.label} is not settled yet. Retry it first.`);
     if(openEdits())throw new Error('Save or retry the open changes first.');
-    const entry={key,label,state:'saving',idempotency:importKey(key),endpoint,imported:false};
+    const entry={key,label,kind:'import',state:'saving',idempotency:importKey(key),endpoint,imported:false};
     entry.run=async(idempotency,first=false)=>{
       if(openEdits())throw new Error('Save or retry the open changes first.');
       if(!entry.imported){
@@ -98,14 +98,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     catch(error){if(!error.settled){entry.state='failed';entry.error=error.message;}paint();throw error;}
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
-  async function importFoundSources(){
+  async function importFoundSources(current=()=>true){
     const problems=[];let unitsSource=null;const seen=new Set();
     for(let cursor=null;;){
-      const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);
+      if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})});continue;}
+        if(source.importable===true){if(!current())return {stale:true};await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})});continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -125,8 +125,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       let data=await readAll();
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
-        let found;try{found=await importFoundSources();}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
-        if(!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
+        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
+        if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
       const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];
@@ -165,8 +165,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // A whole reload or an import and point or mark edits never overlap: edits wait while points load or an import is in
   // flight, and imports and reloads wait while an edit is unsettled. So a reload never brings back a removed mark or
   // replaces a point a change is still writing to.
-  const openEdits=()=>[...s.writes.values()].some(entry=>!entry.run&&entry.state!=='done');
-  function reloading(){if(!s.loading&&![...s.writes.values()].some(entry=>entry.run&&entry.state==='saving'))return false;s.notice='Wait until the points finish loading.';paint();return true;}
+  const openEdits=()=>[...s.writes.values()].some(entry=>entry.kind!=='import'&&entry.state!=='done');
+  function reloading(){if(!s.loading&&![...s.writes.values()].some(entry=>entry.kind==='import'&&entry.state==='saving'))return false;s.notice='Wait until the points finish loading.';paint();return true;}
   function editsOpen(say=text=>{s.notice=text;paint();}){if(!openEdits())return false;say('Save or retry the open changes first.');return true;}
   function unresolved(...keys){
     const entry=keys.map(key=>s.writes.get(key)).find(item=>item&&item.state!=='done');if(!entry)return false;
@@ -434,6 +434,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     // Kept in state, so a repaint of the form while importing still shows it.
     const say=text=>{s.importMessage=text;const note=dialog.querySelector('[data-ed-import-note]')||form.querySelector?.('[data-ed-import-note]');if(note)note.textContent=text;};
     if(!file)return say('Choose a file.');
+    if(s.loading)return say('Wait until the points finish loading.');
     if(editsOpen(say))return;
     const outstanding=[...s.writes.values()].find(entry=>entry.key.startsWith('file:')&&entry.state!=='done');
     if(outstanding)return say(`${outstanding.label} is not settled yet. Retry it before importing another file.`);
