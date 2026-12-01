@@ -1,5 +1,5 @@
 // Staff-only upload orchestration. Authorization and dataset admission remain server-owned.
-export const TASK_PHOTO_ACCEPT = '.jpg,.jpeg,.png,.tif,.tiff';
+export const TASK_PHOTO_ACCEPT = '.jpg,.jpeg,.png,.tif,.tiff,.csv';
 export const TASK_PHOTO_LIMITS = Object.freeze({maxFiles:20000,maxFileBytes:64*1024**2,maxTotalBytes:128*1024**3,maxManifestBytes:2*1024**2});
 const photo = /\.(?:jpe?g|png|tiff?)$/i, csv = /\.csv$/i;
 // A CSV may be a survey export: it rides along for GCP discovery. The server never sends gcp_source files to the node.

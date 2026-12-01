@@ -329,7 +329,9 @@ test('changed, oversized, missing, nonregular and symlink inputs fail safely', a
     assert.doesNotMatch((await response.json()).error, /ENOENT|EISDIR|ELOOP|\/home|ltds|outside\.csv/);
   }
   assert.equal(sources.find((s) => s.fileId === 'digest').errorCode, 'gcp_source_changed');
-  assert.equal(sources.find((s) => s.fileId === 'oversized').errorCode, 'gcp_input_too_large');
+  // A file that grew past its recorded size changed after upload; only a manifest-known oversize is "too large".
+  assert.equal(sources.find((s) => s.fileId === 'oversized').errorCode, 'gcp_source_changed');
+  assert.equal(sources.find((s) => s.fileId === 'declared').errorCode, 'gcp_input_too_large');
   assert.equal(sources.find((s) => s.fileId === 'symlink').errorCode, 'gcp_source_unavailable');
 });
 
@@ -350,7 +352,7 @@ test('descriptor reads stop at the cap if a regular file grows after stat and al
   });
   const source = (await c.sources())[0];
   assert.equal(source.importable, false);
-  assert.equal(source.errorCode, 'gcp_input_too_large');
+  assert.equal(source.errorCode, 'gcp_source_changed', 'a file that grew past its upload size changed; it is not a known oversize survey');
   assert.equal(records.length, 1);
   assert.ok(records.every((r) => r.closed && r.bytes <= MAX_SOURCE_BYTES + 1));
   assert.equal(records[0].bytes, MAX_SOURCE_BYTES + 1);
@@ -417,4 +419,23 @@ test('descriptor close errors cannot expose filesystem details on source import'
   assert.equal(body.code, 'gcp_source_unavailable');
   assert.doesNotMatch(body.error, /private|descriptor|\/home|ltds/);
   assert.equal(closed, 1);
+});
+
+test('discovery reports an unreadable CSV header as uncertain, and a readable non-survey CSV as a clean negative', async (t) => {
+  const broken = 'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name,"notes\r\nGCP1,,1,2,3,,-89.5,44.5,4,x\r\n';
+  const c = await fixture(t, [['broken', 'survey.csv', broken, 'text/csv'], ['log', 'flight-log.csv', 'time,battery\r\n1,90\r\n', 'text/csv']]);
+  const sources = await c.sources(), row = (id) => sources.find((source) => source.fileId === id);
+  assert.equal(row('broken').importable, false);
+  assert.equal(row('broken').errorCode, 'gcp_header_unreadable', 'a header that cannot be parsed is not evidence of "no survey"');
+  assert.deepEqual([row('log').format, row('log').importable, row('log').error, row('log').errorCode], [null, false, null, undefined]);
+});
+
+test('discovery finds an Emlid export behind leading blank records, as the importer reads it', async (t) => {
+  const c = await fixture(t, [['blank', 'survey.csv', '\r\n,,,\r\n' + EMLID, 'text/csv'], ['log', 'flight-log.csv', '\r\ntime,battery\r\n1,90\r\n', 'text/csv']]);
+  const sources = await c.sources(), row = (id) => sources.find((source) => source.fileId === id);
+  assert.equal(row('blank').format, 'emlid-all-columns-v1');
+  assert.equal(row('blank').importable, true, 'the same file the importer accepts is offered');
+  assert.deepEqual([row('log').format, row('log').importable, row('log').error, row('log').errorCode], [null, false, null, undefined]);
+  const imported = await c.post('blank');
+  assert.ok([200, 201].includes(imported.status), 'and it imports');
 });

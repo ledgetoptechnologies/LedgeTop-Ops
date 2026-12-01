@@ -698,7 +698,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   }); }
   task(row) { return row && { id:row.id,projectId:row.project_id,folderId:row.folder_id??null,...(row.folder_revision===undefined?{}:{folderRevision:row.folder_revision}),datasetId:row.dataset_id,displayName:row.display_name,description:row.description,status:row.status,activeAttemptId:row.active_attempt_id,publishedModelId:row.published_model_id,metadata:json(row.metadata_json),createdBy:row.created_by,createdAt:row.created_at,updatedAt:row.updated_at,archivedAt:row.archived_at,purgedAt:row.purged_at }; }
   createTask(input) { const project=this.getProject(input.projectId),dataset=this.getDataset(input.datasetId);if(!project||project.status!=='active'||!dataset||dataset.status!=='finalized'||dataset.projectId!==project.id)throw Object.assign(new Error('task project and finalized dataset must match'),{code:'invalid_project_or_dataset'});const id=input.id||crypto.randomUUID(),t=now();this.database.prepare(`INSERT INTO processing_tasks(id,project_id,dataset_id,display_name,description,status,metadata_json,created_by,created_at,updated_at) VALUES (?,?,?,?,?,'draft',?,?,?,?)`).run(id,input.projectId,input.datasetId,bounded(input.displayName),bounded(input.description,4000)||null,JSON.stringify(input.metadata||{}),input.createdBy||null,t,t);return this.getTask(id); }
-  createTaskDraft({subject,submissionId,requestHash,projectId,datasetId,displayName}){return this.transaction(()=>{const existing=this.database.prepare('SELECT * FROM task_draft_requests WHERE subject=? AND submission_id=?').get(subject,submissionId);if(existing)return existing.request_hash===requestHash?{task:this.getTask(existing.task_id),replayed:true}:{conflict:true};const task=this.createTask({projectId,datasetId,displayName,createdBy:subject}),t=now();this.database.prepare('INSERT INTO task_draft_requests(subject,submission_id,request_hash,task_id,created_at) VALUES (?,?,?,?,?)').run(subject,submissionId,requestHash,task.id,t);this.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)').run(crypto.randomUUID(),'admin',subject,'processing_task.created','processing_task',task.id,JSON.stringify({submissionId,projectId,datasetId}),t);return{task,replayed:false};});}
+  createTaskDraft({subject,submissionId,requestHash,projectId,datasetId,displayName,gcpDecision=false}){return this.transaction(()=>{const existing=this.database.prepare('SELECT * FROM task_draft_requests WHERE subject=? AND submission_id=?').get(subject,submissionId);if(existing)return existing.request_hash===requestHash?{task:this.getTask(existing.task_id),replayed:true}:{conflict:true};const task=this.createTask({projectId,datasetId,displayName,createdBy:subject,...(gcpDecision?{metadata:{gcpDecisionRequired:true}}:{})}),t=now();this.database.prepare('INSERT INTO task_draft_requests(subject,submission_id,request_hash,task_id,created_at) VALUES (?,?,?,?,?)').run(subject,submissionId,requestHash,task.id,t);this.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)').run(crypto.randomUUID(),'admin',subject,'processing_task.created','processing_task',task.id,JSON.stringify({submissionId,projectId,datasetId}),t);return{task,replayed:false};});}
   getTask(id) { const task=this.task(this.database.prepare(`SELECT processing_tasks.*, ${FOLDER_MOVE_REVISION} AS folder_revision FROM processing_tasks WHERE id=?`).get(id));return task?.purgedAt?null:(task||null); }
   listTasksPage({projectId=null,limit=50,cursor=null}={}) { const n=pageLimit(limit),c=decodeCursor(cursor),where=["status<>'archived'","purged_at IS NULL"],args=[];if(projectId){where.push('project_id=?');args.push(projectId);}if(c){where.push('(created_at<? OR (created_at=? AND id<?))');args.push(c.createdAt,c.createdAt,c.id);}const rows=this.database.prepare(`SELECT processing_tasks.*, ${FOLDER_MOVE_REVISION} AS folder_revision FROM processing_tasks WHERE ${where.join(' AND ')} ORDER BY created_at DESC,id DESC LIMIT ?`).all(...args,n+1),more=rows.length>n,items=rows.slice(0,n),latest=new Map(),byId=new Map();if(items.length){const attempts=this.database.prepare(`SELECT * FROM processing_attempts WHERE task_id IN (${items.map(()=>'?').join(',')}) ORDER BY task_id,attempt_number DESC`).all(...items.map((r)=>r.id));for(const row of attempts){const value=this.attempt(row);byId.set(row.id,value);if(!latest.has(row.task_id))latest.set(row.task_id,value);}}return{items:items.map((r)=>{const task=this.task(r);return{...task,latestAttempt:byId.get(task.activeAttemptId)||latest.get(r.id)||null};}),nextCursor:more?encodeCursor(items.at(-1)):null}; }
   listTasks(projectId) { return this.listTasksPage({projectId,limit:100}).items; }
@@ -729,13 +729,37 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         WHERE marks.task_id=? ${hasInclusion?'AND points.included=1':''} ORDER BY points.external_id,files.relative_path,marks.id`).all(task.id);
       if(marks.some(mark=>mark.imageDatasetId!==dataset.id||mark.setDatasetId!==dataset.id))
         throw Object.assign(new Error('Included GCP marks belong to a different dataset than this attempt.'),{code:'gcp_dataset_mismatch'});
+      // New task GCP step: only the first start of a draft task names it, so ordinary runs and Reprocess are unchanged.
+      // Start needs every included point of every set of this dataset marked (the same marks frozen below) and a control;
+      // Skip needs no marks and is recorded, so the worker omits any manual gcp_list.txt for this run.
+      // A draft saved by New task for its GCP step records that its first start needs this decision. Retry keeps a Skip.
+      const gcpStep=input.gcpStep,retainSkip=input.retainGcpSkip===true;
+      const refuse=(code,message)=>{throw Object.assign(new Error(message),{code});};
+      if(gcpStep===undefined&&!retainSkip&&n===1&&task.metadata?.gcpDecisionRequired===true)refuse('gcp_decision_required','Start or skip ground control points on the task page first.');
+      if(retainSkip&&markCount)refuse('gcp_decision_changed','Marks were added after GCPs were skipped. Reprocess to use them.');
+      if(gcpStep!==undefined){
+        if(gcpStep!=='start'&&gcpStep!=='skip')refuse('invalid_gcp_step','Unknown GCP step.');
+        if(task.status!=='draft'||n!==1)refuse('gcp_step_not_first_start','The GCP step applies only to the first start of a new task.');
+        if(gcpStep==='skip'){
+          if(markCount)refuse('gcp_skip_has_marks','This task has saved marks. Delete them to skip GCPs.');
+          if(!this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_attempt_provenance'").get())refuse('gcp_skip_unrecordable','Skipping GCPs needs a newer Viewer database.');
+        }else{
+          const points=this.database.prepare(`SELECT points.id,${roleColumn} role FROM gcp_points points JOIN gcp_sets sets ON sets.id=points.set_id
+            WHERE sets.dataset_id=? ${hasInclusion?'AND points.included=1':''}`).all(dataset.id);
+          if(!points.some(point=>point.role!=='checkpoint'))refuse('gcp_no_control','Include at least one control point.');
+          const marked=new Set(this.database.prepare('SELECT DISTINCT gcp_point_id id FROM gcp_image_correspondences WHERE task_id=?').all(task.id).map(row=>row.id));
+          const open=points.filter(point=>!marked.has(point.id)).length;
+          if(open)refuse('gcp_points_untagged',`${open} included ${open===1?'point needs':'points need'} a mark.`);
+        }
+      }
       // Controls go to ODM; checkpoints stay out of the solve and are frozen for the accuracy report.
       const controls=marks.filter(mark=>mark.role!=='checkpoint'),checkpointMarks=marks.filter(mark=>mark.role==='checkpoint');
       const {content:gcpList,...generatedGcp}=buildOdmGcpInput(controls)||{};
       // Without a generated list the worker would forward a manual list verbatim.
       // Refuse contradictory input here, while the Viewer selection is being frozen;
       // delayed submissions must not revisit live points or change earlier decisions.
-      if(hasInclusion&&!gcpList&&(markCount||this.database.prepare(`SELECT 1 FROM gcp_points points
+      const gcpSkipped=gcpStep==='skip'||retainSkip;
+      if(!gcpSkipped&&hasInclusion&&!gcpList&&(markCount||this.database.prepare(`SELECT 1 FROM gcp_points points
         JOIN gcp_sets sets ON sets.id=points.set_id WHERE sets.dataset_id IN (?,?)
         AND (points.included=0 OR points.role='checkpoint') LIMIT 1`).get(task.datasetId,datasetId))&&
         this.getDataset(datasetId,true).files.some(file=>file.processingRole==='provider_input'&&path.basename(file.relativePath).toLowerCase()==='gcp_list.txt'))
@@ -763,7 +787,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         this.database.prepare(`INSERT INTO processing_attempt_gcp_checkpoints(attempt_id,sha256,content_json,checkpoint_count,created_at) VALUES (?,?,?,?,?)`)
           .run(id,crypto.createHash('sha256').update(content).digest('hex'),content,points.size,t);
       }
-      this.captureNewAttemptProvenance(id,provider,t,{generatedGcp:gcpList?generatedGcp:null});
+      this.captureNewAttemptProvenance(id,provider,t,{generatedGcp:gcpList?generatedGcp:null,gcpSkipped});
       this.database.prepare(`INSERT INTO processing_jobs(id,attempt_id,job_type,status,available_at,created_at,updated_at) VALUES (?,?,'submit','pending',?,?,?)`).run(crypto.randomUUID(),id,t,t,t);
       this.database.prepare("UPDATE processing_tasks SET active_attempt_id=?,status='queued',updated_at=? WHERE id=?").run(id,t,task.id);
       this.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)').run(crypto.randomUUID(),'admin',input.createdBy||null,input.auditAction||'processing_attempt.created','processing_attempt',id,JSON.stringify({taskId:task.id,...(input.auditDetails||{})}),t);
@@ -845,12 +869,12 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
         processing_attempt_engine_timing.provider_task_id<>excluded.provider_task_id
     `).run(attempt.id, attempt.providerTaskId, elapsed, Number(terminal));
   }
-  captureNewAttemptProvenance(id,provider,createdAt,{capturedAt=createdAt,generatedGcp=null}={}){
+  captureNewAttemptProvenance(id,provider,createdAt,{capturedAt=createdAt,generatedGcp=null,gcpSkipped=false}={}){
     // Only called inside new-attempt transactions. Historical rows stay unknown;
     // a later provider probe must never reconstruct an earlier producer.
     if(!this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='processing_attempt_provenance'").get())return null;
     const attempt=this.getAttempt(id);if(!attempt||attempt.createdAt!==createdAt||attempt.providerId!==provider.id)return null;
-    const snapshot=submissionProvenance(attempt,provider,capturedAt,{dataset:this.getDataset(attempt.datasetId,true),gcpSnapshot:this.getAttemptGcpSnapshot(id)});
+    const snapshot=submissionProvenance(attempt,provider,capturedAt,{dataset:this.getDataset(attempt.datasetId,true),gcpSnapshot:this.getAttemptGcpSnapshot(id),gcpSkipped});
     if(generatedGcp){
       const {snapshotSha256,...payload}=snapshot;
       snapshot.generatedGcp=generatedGcp;
@@ -881,7 +905,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   validateAttemptInputInventory(jobId,owner,datasetFiles,actualInputFiles){
     const job=this.provenanceJob(jobId,owner,'submit');if(!job)return false;
     const snapshot=this.getAttemptProvenance(job.attempt_id)?.submission;if(!snapshot?.inputFiles)return true;
-    const current=inputInventory(datasetFiles,this.getAttemptGcpSnapshot(job.attempt_id));
+    const current=inputInventory(datasetFiles,this.getAttemptGcpSnapshot(job.attempt_id),{gcpSkipped:snapshot.gcpSkipped===true});
     if(current.sourceFilesSha256!==snapshot.sourceFilesSha256||current.inputManifestSha256!==snapshot.inputManifestSha256||JSON.stringify(actualInputFiles)!==JSON.stringify(snapshot.inputFiles))throw Object.assign(new Error('submitted inventory changed after attempt creation'),{code:'dataset_source_changed'});
     return true;
   }
@@ -960,7 +984,10 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   derivativeStorageReservation(jobId){const row=this.database.prepare('SELECT j.reserved_byte_size,j.accounted_byte_size,j.state,s.total_byte_size,s.manifest_sha256,s.file_count FROM derivative_storage_journal j LEFT JOIN derivative_input_snapshots s ON s.job_id=j.job_id WHERE j.job_id=?').get(jobId);return row&&{reservedByteSize:Number(row.reserved_byte_size),accountedByteSize:Number(row.accounted_byte_size),state:row.state,inputByteSize:row.total_byte_size==null?null:Number(row.total_byte_size),inputManifestSha256:row.manifest_sha256||null,inputFileCount:row.file_count==null?null:Number(row.file_count)};}
   latestAttempt(taskId){const row=this.database.prepare('SELECT * FROM processing_attempts WHERE task_id=? ORDER BY attempt_number DESC LIMIT 1').get(taskId);return this.attempt(row);}
   listAttemptsPage(taskId,{limit=50,cursor=null}={}){if(!this.getTask(taskId))return null;const n=pageLimit(limit),c=decodeCursor(cursor),rows=c?this.database.prepare('SELECT * FROM processing_attempts WHERE task_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?').all(taskId,c.createdAt,c.createdAt,c.id,n+1):this.database.prepare('SELECT * FROM processing_attempts WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT ?').all(taskId,n+1),items=rows.slice(0,n);return{items:items.map((row)=>this.attempt(row)),nextCursor:rows.length>n?encodeCursor(items.at(-1)):null};}
-  updateTaskMetadata(id,input){const current=this.getTask(id);if(!current||current.status==='archived')return null;const displayName=bounded(input.displayName??current.displayName),t=now();this.database.prepare('UPDATE processing_tasks SET display_name=?,description=?,metadata_json=?,updated_at=? WHERE id=?').run(displayName,bounded(input.description??current.description,4000)||null,JSON.stringify(input.metadata??current.metadata),t,id);for(const row of this.database.prepare('SELECT DISTINCT models.id,models.metadata_json FROM models JOIN model_outputs outputs ON outputs.model_id=models.id WHERE outputs.task_id=?').all(id)){const metadata=json(row.metadata_json);this.database.prepare('UPDATE models SET display_name=?,metadata_json=?,updated_at=? WHERE id=?').run(displayName,JSON.stringify({...metadata,taskName:displayName}),t,row.id);}return this.getTask(id);}
+  // gcpDecisionRequired is server-owned: only New task's GCP draft sets it, and a metadata update can neither clear nor set it.
+  updateTaskMetadata(id,input){const current=this.getTask(id);if(!current||current.status==='archived')return null;const displayName=bounded(input.displayName??current.displayName),t=now();
+    const pending=current.metadata?.gcpDecisionRequired===true;let metadata=input.metadata??current.metadata;
+    if(metadata&&typeof metadata==='object'&&!Array.isArray(metadata)){const {gcpDecisionRequired:_ignored,...rest}=metadata;metadata={...rest,...(pending?{gcpDecisionRequired:true}:{})};}else if(pending)metadata={gcpDecisionRequired:true};this.database.prepare('UPDATE processing_tasks SET display_name=?,description=?,metadata_json=?,updated_at=? WHERE id=?').run(displayName,bounded(input.description??current.description,4000)||null,JSON.stringify(metadata),t,id);for(const row of this.database.prepare('SELECT DISTINCT models.id,models.metadata_json FROM models JOIN model_outputs outputs ON outputs.model_id=models.id WHERE outputs.task_id=?').all(id)){const metadata=json(row.metadata_json);this.database.prepare('UPDATE models SET display_name=?,metadata_json=?,updated_at=? WHERE id=?').run(displayName,JSON.stringify({...metadata,taskName:displayName}),t,row.id);}return this.getTask(id);}
   archiveTask(id){const task=this.getTask(id);if(!task)return null;const active=task.activeAttemptId&&this.getAttempt(task.activeAttemptId);if(active&&!['failed','cancelled','published'].includes(active.status))return null;const t=now(),changed=this.database.prepare("UPDATE processing_tasks SET status='archived',archived_at=?,updated_at=? WHERE id=? AND status<>'archived'").run(t,t,id);return changed.changes?this.getTask(id):null;}
   // A task of an archived (read-only) project is not trashed on its own; only trashing the whole
   // project (withinProjectTrash) moves its tasks to the Recycle Bin.
@@ -1498,7 +1525,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     this.completeAdminIdempotency(sessionId,receipt.key,202,response);
     return response;
   });}
-  retryAttempt(id,actor) { const previous=this.getAttempt(id),provider=previous?.providerId&&this.getProvider(previous.providerId); if(!previous||!['failed','cancelled'].includes(previous.status)||!provider?.enabled) return null; return this.createAttempt({taskId:previous.taskId,datasetId:previous.datasetId,providerId:previous.providerId,presetId:previous.presetId,options:viewerOutputOptions(previous.options),capabilityFingerprint:previous.capabilityFingerprint,createdBy:actor,auditAction:'processing_attempt.retried',auditDetails:{previousAttemptId:id}}); }
+  retryAttempt(id,actor) { const previous=this.getAttempt(id),provider=previous?.providerId&&this.getProvider(previous.providerId); if(!previous||!['failed','cancelled'].includes(previous.status)||!provider?.enabled) return null; return this.createAttempt({taskId:previous.taskId,datasetId:previous.datasetId,providerId:previous.providerId,presetId:previous.presetId,options:viewerOutputOptions(previous.options),capabilityFingerprint:previous.capabilityFingerprint,createdBy:actor,...(this.getAttemptProvenance(id)?.submission?.gcpSkipped===true?{retainGcpSkip:true}:{}),auditAction:'processing_attempt.retried',auditDetails:{previousAttemptId:id}}); }
   appendLog(attemptId,level,message) { return this.appendLogs(attemptId,level,[message])>0; }
   // Reads the attempt's stored log size once per batch. Summing it once per line made a large
   // ODM output batch hold the shared write lock for seconds, failing Viewer API writes meanwhile.

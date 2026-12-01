@@ -91,3 +91,75 @@ test('delayed manual-only submission still uploads its original input after subs
   assert.equal(uploads[1][0].absolutePath,manual);
   assert.equal(fs.readFileSync(manual,'utf8'),MANUAL);
 });
+
+// New task GCP step: the first start of a draft task carries gcpStep, enforced where the run is frozen.
+function extraSet(c,draft,role='control'){
+  const source=`point_id,label,latitude,longitude,elevation_m\nB-${role},B,44.5,-88.1,251\n`;
+  return c.gcp.importSet({datasetId:draft.id,displayName:`Second ${role}`,sourceFormat:'generic-csv-v1',sourceSha256:crypto.createHash('sha256').update(source).digest('hex'),sourceContent:source,
+    crs:'EPSG:4326',elevationUnits:'m',points:[{externalId:`B-${role}`,label:'B',latitude:44.5,longitude:-88.1,elevationM:251,description:null,role}]}).points[0];
+}
+test('Skip GCPs on a first start truly omits a manual GCP_LIST.TXT and records the decision',async t=>{
+  const c=fixture(t),{task,provider,manual}=flight(c);
+  const attempt=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'});
+  const submission=c.processing.getAttemptProvenance(attempt.id).submission;
+  assert.equal(submission.gcpSkipped,true);
+  assert.deepEqual(submission.inputFiles.map(file=>file.relativePath),['photo.jpg']);
+  const uploads=await submit(c);
+  assert.deepEqual(uploads.flat().map(file=>file.relativePath),['photo.jpg'],'the node gets no GCP list at all');
+  assert.equal(fs.readFileSync(manual,'utf8'),MANUAL,'the original stays untouched');
+});
+test('Skip GCPs is refused once the task has marks',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'control');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'}),error=>error.code==='gcp_skip_has_marks');
+  assert.equal(c.processing.claimJob('worker-gcp'),null);
+});
+test('Start on a first start needs every included point of every set marked and an included control',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'control');
+  const other=extraSet(c,draft);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_points_untagged','set B is frozen too');
+  c.gcp.setPointInclusion({datasetId:draft.id,setId:other.setId,pointId:other.id,included:false});
+  const attempt=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'});
+  assert.match(c.processing.getAttemptGcpSnapshot(attempt.id).content,/photo\.jpg A/);
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(attempt.id);c.database.prepare("UPDATE processing_tasks SET status='failed' WHERE id=?").run(task.id);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_step_not_first_start');
+  assert.ok(c.processing.createAttempt({taskId:task.id,providerId:provider.id}).id,'Reprocess without gcpStep is unchanged');
+});
+test('Start refuses a checkpoint-only selection; ordinary Reprocess without gcpStep is unchanged',t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);mark(c,draft,task,'checkpoint');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'start'}),error=>error.code==='gcp_no_control');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_manual_input_conflict','the existing manual-list rule still applies without gcpStep');
+});
+
+test('a GCP draft needs a decision at its first start; plain tasks are unchanged',t=>{
+  const c=fixture(t),{draft,provider}=flight(c);
+  const {task}=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h',projectId:draft.projectId,datasetId:draft.id,displayName:'GCP draft',gcpDecision:true});
+  assert.equal(task.metadata.gcpDecisionRequired,true);
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_decision_required','no bypass by leaving gcpStep out');
+  assert.ok(c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'}).id);
+  const plain=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h2',projectId:draft.projectId,datasetId:draft.id,displayName:'Plain draft'}).task;
+  assert.equal(plain.metadata.gcpDecisionRequired,undefined);
+});
+test('Retry keeps a Skip decision, and refuses once marks were added after it',async t=>{
+  const c=fixture(t),{draft,task,provider}=flight(c);
+  const skipped=c.processing.createAttempt({taskId:task.id,providerId:provider.id,gcpStep:'skip'});
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(skipped.id);c.database.prepare("UPDATE processing_tasks SET status='failed' WHERE id=?").run(task.id);
+  const retried=c.processing.retryAttempt(skipped.id,'ops:1');
+  const submission=c.processing.getAttemptProvenance(retried.id).submission;
+  assert.equal(submission.gcpSkipped,true);assert.deepEqual(submission.inputFiles.map(file=>file.relativePath),['photo.jpg']);
+  c.database.prepare("UPDATE processing_attempts SET status='failed' WHERE id=?").run(retried.id);
+  mark(c,draft,task,'control');
+  assert.throws(()=>c.processing.retryAttempt(retried.id,'ops:1'),error=>error.code==='gcp_decision_changed');
+});
+
+test('an ordinary metadata update cannot clear a GCP draft\'s pending decision',t=>{
+  const c=fixture(t),{draft,provider}=flight(c);
+  const {task}=c.processing.createTaskDraft({subject:'ops:1',submissionId:crypto.randomUUID(),requestHash:'h',projectId:draft.projectId,datasetId:draft.id,displayName:'GCP draft',gcpDecision:true});
+  c.processing.updateTaskMetadata(task.id,{metadata:{note:'renamed in Ops'}});
+  c.processing.updateTaskMetadata(task.id,{metadata:{gcpDecisionRequired:false}});
+  const updated=c.processing.getTask(task.id);
+  assert.equal(updated.metadata.gcpDecisionRequired,true);assert.equal(updated.metadata.note,undefined,'other metadata is replaced as before');
+  assert.throws(()=>c.processing.createAttempt({taskId:task.id,providerId:provider.id}),error=>error.code==='gcp_decision_required');
+  const plain=c.processing.createTask({projectId:draft.projectId,datasetId:draft.id,displayName:'Plain'});
+  c.processing.updateTaskMetadata(plain.id,{metadata:{gcpDecisionRequired:true}});
+  assert.equal(c.processing.getTask(plain.id).metadata.gcpDecisionRequired,undefined,'only New task sets it');
+});

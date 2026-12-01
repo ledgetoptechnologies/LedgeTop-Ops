@@ -156,3 +156,9 @@ test('copy writes CSV sources with the gcp_source role', { skip: process.platfor
   assert.deepEqual(saved.files.map(file => [file.relativePath, file.processingRole]), [['raw/a.jpg', 'image'], ['raw/gcp/points.csv', 'gcp_source']]);
   assert.equal(fs.readFileSync(storage.resolve('datasets', 'gcp-one/raw/gcp/points.csv'), 'utf8'), 'Name\n');
 });
+
+test('the server browser lists CSVs so one can be picked on its own next to photos', t => {
+  const { storage, photo } = fixture(t); photo('raw/a.jpg'); photo('raw/points.csv', 'Name'); photo('raw/notes.txt');
+  assert.deepEqual(browsePhotos(storage, { relativePath: 'raw' }).entries.map(entry => [entry.name, entry.kind]), [['a.jpg', 'image'], ['points.csv', 'source']]);
+  assert.deepEqual(selectPhotos(storage, ['raw/a.jpg', 'raw/points.csv']).sources.map(file => file.relativePath), ['raw/points.csv']);
+});

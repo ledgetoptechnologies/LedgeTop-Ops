@@ -12,23 +12,35 @@ Ground control is part of the default-off processing platform. It is available o
 - Database triggers reject task, GCP, or image combinations from different datasets.
 - Dataset CSV/GCP source files are finalized with the private `gcp_source`
   processing role. They are retained for administrative provenance but never
-  uploaded to ODM. Each attempt instead snapshots a deterministic private ODM
-  `gcp_list.txt` from its saved correspondences. Restart/replay of that same
-  attempt reuses its checksum-bound snapshot; retry creates a new Attempt and
-  freezes a new snapshot from the correspondences current at retry time.
+  uploaded to ODM. An attempt whose included control marks exist snapshots a
+  deterministic private ODM `gcp_list.txt` from them, replacing any provider
+  `gcp_list.txt` in the source. Without one, a provider `gcp_list.txt` in the
+  source is forwarded as uploaded, unless the run skipped GCPs (see below); an
+  attempt that has excluded or checkpoint-only points and a provider list is
+  refused (`gcp_manual_input_conflict`). Restart/replay of that same attempt
+  reuses its frozen inputs; retry creates a new Attempt and freezes a new
+  snapshot from the correspondences current at retry time (a skipped run's
+  retry stays skipped).
 
 ## GCPs in New task
 
-Local files and folders and server-storage copies carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
+Choose files, the server-storage browser and folders of either kind carry every CSV of up to 2 MB, at any folder depth, into the dataset as `gcp_source`. A server copy records how many it carried in the dataset's `metadata.gcpSourceCount`.
 
-When the selection carries a CSV, the saved source has a GCP source (`GET /api/v1/datasets/:id/gcp-sources`), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task (`POST /api/v1/tasks`), and opens that task's GCP page. Duplicates skip this step.
+When the selection carries a CSV, the saved source has a GCP set or a GCP source (`GET /api/v1/datasets/:id/gcp-sources`, read to the last page), or the Ground control points box is ticked, New task does not start processing. It waits for the source to finish, saves a draft task with `gcpDecision: true` (`POST /api/v1/tasks`; stored as `metadata.gcpDecisionRequired`) and opens that task's GCP page. Duplicates skip this step. A saved-source CSV that could not be read, or a discovery reply without its collections, stops the submission instead of counting as no survey.
 
-On a draft task's GCP page:
+On a draft task's GCP page, Start processing and Skip GCPs open the run form pre-filled with the New task node, preset and options. They create the first attempt (`POST /api/v1/tasks/:id/attempts`) with `gcpStep`, which the server checks in the same transaction that freezes the run's inputs:
 
-- **Start processing** is allowed when the selected set has an included control and every included point has at least one mark.
-- **Skip GCPs** is allowed only while the task has no marks.
+- `start`: the dataset's sets must have an included control, and every included point in every set must have at least one mark. Control marks become `gcp_list.txt` as described below.
+- `skip`: the task must have no marks. The run sends no GCP list at all: a provider `gcp_list.txt` in the source is left out of the submitted inventory and the upload, and the original file is untouched. The decision is kept in the attempt's submission provenance (`gcpSkipped`).
+- A first start of a GCP draft without `gcpStep` is refused (`gcp_decision_required`).
 
-Both open the run form pre-filled with the New task node, preset and options, and create the first attempt (`POST /api/v1/tasks/:id/attempts`), which writes `gcp_list.txt` as described below.
+The page also checks the same rule from fresh server reads when the form opens and again just before submitting; a failed read blocks the start.
+
+Later runs:
+
+- A replay of the same attempt reuses its frozen inputs.
+- **Retry** of a skipped run stays skipped, and is refused (`gcp_decision_changed`) once marks were added. Use Reprocess to run with them.
+- **Reprocess** creates an ordinary run without `gcpStep`: included control marks become the generated `gcp_list.txt`. Without them, a provider `gcp_list.txt` in the source is forwarded as uploaded, unless the dataset has excluded or checkpoint-only points, which is refused (`gcp_manual_input_conflict`).
 
 ## Control points and checkpoints
 
@@ -36,9 +48,9 @@ Every point has a role: `control` (default) or `checkpoint`. Emlid imports set `
 
 When an attempt is created:
 
-- Control marks become `gcp_list.txt`. Checkpoint marks never reach ODM.
+- Included control marks become the generated `gcp_list.txt`. Checkpoint marks never reach ODM. A skipped run has no generated list.
 - Checkpoint marks are frozen with their surveyed position, Elevation and ellipsoidal height in the immutable `processing_attempt_gcp_checkpoints` row for the accuracy report.
-- If the attempt has a `gcp_list.txt`, its options get `use-exif: false`. ODM georeferences from photo GPS and ignores the GCP file when `use-exif` is on, and the Large 3D and High-Res presets set it.
+- If the attempt has a generated `gcp_list.txt`, its options get `use-exif: false` (a provider list forwarded from the source does not change options). ODM georeferences from photo GPS and ignores the GCP file when `use-exif` is on, and the Large 3D and High-Res presets set it.
 
 ## Checkpoint accuracy
 
