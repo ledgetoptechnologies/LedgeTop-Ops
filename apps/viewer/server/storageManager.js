@@ -27,10 +27,10 @@ function descriptorMountId(fd) {
   return value;
 }
 
-function hashFile(filePath,{signal=null}={}) {
+function hashFile(filePath,{signal=null,fd}={}) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, fd === undefined ? undefined : { fd, start: 0, autoClose: false });
     const abort=()=>stream.destroy(Object.assign(new Error('file operation cancelled'),{code:'lease_lost'}));if(signal?.aborted){abort();return;}signal?.addEventListener('abort',abort,{once:true});stream.on('data',(chunk)=>hash.update(chunk));stream.on('error',(error)=>{signal?.removeEventListener('abort',abort);reject(error);});stream.on('end',()=>{signal?.removeEventListener('abort',abort);resolve(hash.digest('hex'));});
   });
 }

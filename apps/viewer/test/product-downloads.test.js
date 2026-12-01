@@ -215,7 +215,7 @@ test('a staff link offers the original photos only when it allows them and stops
   const photos=path.join(c.root,'datasets'),body=Buffer.from('original photo bytes');
   fs.mkdirSync(path.join(photos,'dataset-one','flight'),{recursive:true});fs.writeFileSync(path.join(photos,'dataset-one','flight','DJI_0001.JPG'),body);
   config.datasetsMount=photos;t.after(()=>{config.datasetsMount=previous;});
-  const dataset={id:'dataset-one',displayName:'Example flight',sourceType:'server_import',rootKey:'datasets',relativePath:'dataset-one',status:'finalized',manifestSha256:'m',
+  const dataset={id:'dataset-one',displayName:'Example flight',sourceType:'server_import',rootKey:'datasets',relativePath:'dataset-one',status:'finalized',hashState:'verified',manifestSha256:'m',
     files:[{relativePath:'flight/DJI_0001.JPG',byteSize:body.length,sha256:crypto.createHash('sha256').update(body).digest('hex'),processingRole:'image'}]};
   c.output.attemptId='attempt';c.processing.getAttempt=id=>id==='attempt'?{id,datasetId:'dataset-one'}:null;c.processing.getDataset=id=>id==='dataset-one'?dataset:null;
   const share={id:'share',modelId:'model',permissions:{view:true,download:false,originals:false},versionPolicy:'active'};

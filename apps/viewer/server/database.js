@@ -2372,6 +2372,14 @@ const MIGRATIONS = [
     const included=database.prepare('PRAGMA table_info(gcp_points)').all().find(column=>column.name==='included');
     return included?.type==='INTEGER'&&included.notnull===1&&included.dflt_value==='1';
   }},
+  // 95 is taken by another branch. A server import finalizes before its photos are hashed; rows wait as 'pending'.
+  {version:96,name:'dataset_file_hash_state',sql:`
+    ALTER TABLE dataset_files ADD COLUMN hash_state TEXT NOT NULL DEFAULT 'verified' CHECK(hash_state IN ('pending','verified','failed'));
+    CREATE INDEX IF NOT EXISTS dataset_files_hash_pending ON dataset_files(dataset_id, hash_state);
+  `,verify(database){
+    const column=database.prepare('PRAGMA table_info(dataset_files)').all().find(item=>item.name==='hash_state');
+    return column?.notnull===1&&column.dflt_value==="'verified'"&&Boolean(database.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='dataset_files_hash_pending'").get());
+  }},
 ];
 
 const LEDGER_CHECKED_FROM_VERSION = 43;

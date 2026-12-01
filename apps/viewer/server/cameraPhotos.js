@@ -173,7 +173,7 @@ function reconcileImportedCameraPhotoLinks({ repository, processing, storage, li
   const jpegRows = database.prepare(`
     SELECT relative_path,byte_size,sha256
     FROM dataset_files
-    WHERE dataset_id=? AND (LOWER(relative_path) LIKE '%.jpg' OR LOWER(relative_path) LIKE '%.jpeg')
+    WHERE dataset_id=? AND hash_state='verified' AND (LOWER(relative_path) LIKE '%.jpg' OR LOWER(relative_path) LIKE '%.jpeg')
     ORDER BY relative_path
     LIMIT ?
   `);

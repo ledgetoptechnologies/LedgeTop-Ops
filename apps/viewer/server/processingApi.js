@@ -389,7 +389,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       if(!onlyKeys(req.body,['folder']))return error(res,400,'invalid_request');
       const folder=originalsFolder(req.body?.folder);if(folder===null)return error(res,400,'invalid_folder');
       const id=req.params.id,dataset=processing.getDataset(id,true);
-      if(dataset?.status!=='finalized'||!originalFiles(dataset,folder).length)return error(res,404,'originals_not_found');
+      if(dataset?.status!=='finalized'||!originalFiles(dataset,folder).length)return error(res,404,'originals_not_found');if(dataset.hashState!=='verified')return error(res,409,dataset.hashState==='failed'?'dataset_hash_failed':'dataset_hashes_pending');
       const sessionHash=auth.hashToken(presentedAdmin(req).token),manifest=dataset.manifestSha256;
       const ticket=productTickets.issue(()=>{
         const session=processing.getAdminSessionByHash(sessionHash);
@@ -667,7 +667,7 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
     try{
       attempt=processing.retryAttempt(req.params.id,req.actorId);
     }catch(e){
-      if(['gcp_dataset_mismatch','gcp_unsupported_frame','gcp_incompatible_frames'].includes(e?.code))return error(res,409,e.code);
+      if(['gcp_dataset_mismatch','gcp_unsupported_frame','gcp_incompatible_frames','dataset_hashes_pending','dataset_hash_failed'].includes(e?.code))return error(res,409,e.code);
       if(e?.code==='gcp_decision_changed')return error(res,409,e.code,e.message);
       return next(e);
     }
