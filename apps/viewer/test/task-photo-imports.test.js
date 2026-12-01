@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { StorageManager } = require('../server/storageManager');
 const { browsePhotos, selectPhotos, previewPhotos, copyTaskPhotos } = require('../server/taskPhotoImports');
 const { openDatabase } = require('../server/database');
@@ -211,6 +212,28 @@ test('a create whose claim was replaced rolls back and leaves the replacement cl
   assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 0, 'the create rolled back');
   const claim = database.prepare('SELECT response_status,response_json FROM admin_idempotency WHERE idempotency_key=?').get(key);
   assert.equal(claim.response_status, null, 'no receipt is written into the claim that replaced this one');
+});
+
+test('the same photos as an earlier finalized copy reuse that dataset; changed photos are copied', async t => {
+  const context = fixture(t); context.photo('raw/site/a.jpg'); context.photo('raw/site/b.jpg'); context.photo('raw/site/points.csv', 'Name,Easting');
+  const { database, processing, project, post } = await sourceServer(t, context.storage);
+  // An earlier copy of raw/site, finished: its operation records the photos it copied.
+  const earlier = processing.createDataset({ projectId: project.id, displayName: 'Site photos', status: 'finalizing', sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets' });
+  processing.finalizeDataset(earlier.id, [], 'a'.repeat(64));
+  const selected = selectPhotos(context.storage, ['raw/site']), at = new Date().toISOString(), operationId = crypto.randomUUID();
+  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:receipt',NULL,?,?,'succeeded',?,?,?)")
+    .run(operationId, earlier.id, JSON.stringify({ rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: [], byteSize: selected.byteSize }), at, at, at);
+  const datasets = () => database.prepare('SELECT COUNT(*) n FROM datasets').get().n;
+  const reused = await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] }), body = await reused.json();
+  assert.equal(reused.status, 202); assert.equal(body.dataset.id, earlier.id); assert.equal(body.operation.id, operationId); assert.equal(body.reused, true);
+  assert.equal(datasets(), 1, 'nothing copied again');
+  const replay = await (await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json();
+  assert.equal(replay.operation.id, operationId);
+  // One photo picked, or a photo changed since: a real copy.
+  assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000002', { projectId: project.id, displayName: 'One photo', paths: ['raw/site/a.jpg'] })).json()).dataset.id, earlier.id);
+  const later = new Date(Date.now() + 60000); fs.utimesSync(path.join(context.config.datasetImportMount, 'raw/site/b.jpg'), later, later);
+  assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000003', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json()).dataset.id, earlier.id);
+  assert.equal(datasets(), 3);
 });
 
 test('a copy refused for storage is recorded under its key, and New task treats it as settled', async t => {

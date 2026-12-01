@@ -163,7 +163,10 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       return dataset;
   }
   // Marking needs the finished source, so the GCP path waits for the copy or upload instead of handing it to the server.
-  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say('Preparing source photos…');await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}return dataset;}
+  // A server copy reports how far it is: the worker moves progress from 5% to 95% over its files.
+  function preparingText(){const source=sourceOperation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
+    const share=Math.min(1,Math.max(0,((Number(sourceOperation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Copying photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}return dataset;}
   // GCP marks belong to a task, so the GCP step makes the task now; nothing runs until Start. If New task is left, the task
   // stays in the project as not started, with its marks, and can be started from its menu.
   async function createGcpTask(name,dataset){

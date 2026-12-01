@@ -620,6 +620,18 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.equal(await client.eval('fixture.closed.saved'),true);
     });
+    await t.test('GCP editor: several survey files each get a switch, all on; turning one off excludes only its points',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcp.sources=[{fileId:'a',name:'flight/a/A.csv',format:'emlid-all-columns-v1',importable:true},{fileId:'b',name:'flight/b/B.csv',format:'emlid-all-columns-v1',importable:true}];fixture.editor()");
+      await until(()=>client.eval("document.querySelectorAll('[data-ed-set-include]').length===2&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      assert.deepEqual(await client.eval("[...document.querySelectorAll('[data-ed-set-include]')].map(x=>x.checked)"),[true,true]);
+      await client.eval("const b=document.querySelector('[data-ed-set-include=set-b]');b.checked=false;b.dispatchEvent(new Event('change',{bubbles:true}))");
+      await until(async()=>(await gcpCalls('PATCH','/inclusion')).length===1&&!(await client.eval("document.querySelector('[data-ed-status]').textContent")).includes('Saving'));
+      const patches=await gcpCalls('PATCH','/inclusion');assert.ok(patches[0].url.includes('/gcp-sets/set-b/points/pb1/inclusion'));assert.deepEqual(patches[0].body,{included:false});
+      assert.equal(await client.eval("document.querySelector('[data-ed-set-include=set-b]').checked"),false);
+      assert.equal(await client.eval("document.querySelector('#gcp-ed-inc-pb1').checked"),false);
+      assert.equal(await client.eval("document.querySelector('[data-ed-set-include]:not([data-ed-set-include=set-b])').checked"),true,'the other file stays on');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);
@@ -850,6 +862,11 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
       assert.equal(copies.length,2,'no new copy for the same request');assert.equal(await client.eval('fixture.copyCommits'),1);
       assert.ok((await client.eval('fixture.calls')).some(x=>x.url==='/api/v1/task-submissions'&&x.body.datasetId==='dataset'),'the recovered operation named the dataset');
+    });
+    await t.test('while a server copy runs, New task shows how many photos are copied',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.nextOperation={id:'copy',status:'leased',progress:0.5,source:{kind:'server_photos',fileCount:100}};document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Copying photos: 50 of 100 (50%)'"));
     });
     await t.test('failed source operation stays failed without task submission or automatic duplicate copy',async()=>{
       await client.eval("fixture.mount('failed');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Copy validation failed')"));await client.eval('fixture.submit()');await delay(100);assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions')"),false);

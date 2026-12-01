@@ -283,6 +283,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       <span class="gcp-ed-marks ${markClass}" title="${esc(plural(marks,'mark'))}">${marks}</span>
       <input type="checkbox" class="gcp-ed-switch" id="gcp-ed-inc-${esc(point.id)}" data-ed-include="${esc(point.id)}" ${included?'checked':''} ${writable()?'':'disabled'} aria-label="Include ${esc(pointName(point))}"></li>`;
   }
+  // With several survey files, one switch per file: off excludes that file's points (each through its own Include change).
+  function fileSwitches(){
+    if(s.sets.length<2)return '';
+    return `<ul class="gcp-ed-files">${s.sets.map(set=>{const on=s.points.some(point=>point.setId===set.id&&point.included!==false);
+      return `<li><label><input type="checkbox" class="gcp-ed-switch" data-ed-set-include="${esc(set.id)}" ${on?'checked':''} ${writable()?'':'disabled'}>${esc(set.sourceFilename||set.displayName||'Survey file')}</label></li>`;}).join('')}</ul>`;
+  }
   function paintPoints(){
     const host=$('[data-ed-points]'),included=s.points.filter(point=>point.included!==false),excluded=s.points.filter(point=>point.included===false);
     $('[data-ed-point-count]').textContent=s.points.length?`${included.length} of ${s.points.length} included`:'';
@@ -296,7 +302,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(s.loading&&!s.points.length)body='<p class="gcp-ed-empty">Loading points…</p>';
     else if(s.error)body=`<p class="gcp-ed-empty" role="alert">${esc(s.error)} <button type="button" class="gcp-ed-link" data-ed-reload>Try again</button></p>`;
     else if(!s.points.length)body=`<p class="gcp-ed-empty">${s.unitsSource?'':'No survey points yet.'}</p>`;
-    else body=`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
+    else body=fileSwitches()+`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
     const focus=doc.activeElement&&dialog.contains(doc.activeElement)?doc.activeElement.getAttribute('data-ed-select')||doc.activeElement.getAttribute('data-ed-role')||doc.activeElement.id:null;
     host.innerHTML=problems+unitsPrompt+body+importer+gcpCheckpointSection(s.checkpoints,units);
     if(focus)(host.querySelector(`[data-ed-select="${CSS.escape(focus)}"]`)||host.querySelector(`[data-ed-role="${CSS.escape(focus)}"]`)||doc.getElementById(focus))?.focus();
@@ -431,6 +437,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   });
   dialog.addEventListener('change',event=>{
     const include=event.target.closest('[data-ed-include]');if(include){const point=pointById(include.dataset.edInclude);if(point)setInclude(point,include.checked);}
+    const file=event.target.closest('[data-ed-set-include]');if(file){for(const point of s.points.filter(point=>point.setId===file.dataset.edSetInclude&&(point.included!==false)!==file.checked))setInclude(point,file.checked);}
     if(event.target.matches('[data-ed-import-form] input[type=file],[data-ed-import-form] select[name=format]')){s.importDraft=null;}
   });
   $('[data-ed-radius-custom]').addEventListener('input',event=>{try{s.radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');paintPhotos();paintMap();}catch{event.target.setAttribute('aria-invalid','true');}});

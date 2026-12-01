@@ -126,6 +126,22 @@ async function previewPhotos(storage, paths, maxFiles = 20000) {
   return { photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
 }
 
+// A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
+// times): New task uses it again instead of copying the same folder a second time.
+function earlierCopy(processing, projectId, files) {
+  const wanted = new Map(files.map((file) => [file.sourcePath, file]));
+  const rows = processing.database.prepare(`SELECT operations.id,operations.dataset_id,operations.payload_json FROM dataset_operations operations
+    JOIN datasets ON datasets.id=operations.dataset_id WHERE datasets.project_id=? AND datasets.status='finalized' AND operations.status='succeeded'
+    AND json_extract(operations.payload_json,'$.rawPhotoCopy')=1 AND json_array_length(operations.payload_json,'$.files')=?
+    ORDER BY operations.created_at DESC`).all(projectId, files.length);
+  for (const row of rows) {
+    const recorded = JSON.parse(row.payload_json).files || [];
+    if (recorded.every((file) => { const now = wanted.get(file.sourcePath); return now && now.byteSize === file.byteSize && now.mtimeMs === file.mtimeMs; }))
+      return { operationId: row.id, datasetId: row.dataset_id };
+  }
+  return null;
+}
+
 function mountTaskPhotoImports(router, { processing, storage, authorize, mutate, subjectReceipt, config }) {
   router.post('/api/v1/dataset-imports/photo-preview', authorize('viewer.datasets.import'), async (req, res) => {
     try {
@@ -142,8 +158,15 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       const body = req.body || {}, project = processing.getProject(body.projectId);
       if (!project || project.status !== 'active') fail('invalid_project');
       if (Object.keys(body).some(key => !['projectId', 'displayName', 'paths'].includes(key)) || typeof body.displayName !== 'string' || !body.displayName.trim() || body.displayName.length > 240) fail('invalid_raw_import');
-      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000);
+      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000, { checkSpace: false });
       const result = processing.transaction(() => {
+        const earlier = earlierCopy(processing, project.id, selected.files);
+        if (earlier) {
+          processing.attachSubjectOperationReceipt(subjectReceipt(req), earlier.operationId);
+          processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: earlier.operationId, fileCount: selected.files.length } });
+          return { dataset: processing.getDataset(earlier.datasetId), operation: processing.getDatasetOperation(earlier.operationId), reused: true };
+        }
+        storage.requireSpace('datasets', selected.byteSize);
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, originalsPreserved: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
         const payload = { rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
