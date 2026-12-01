@@ -9,7 +9,7 @@ const path = require('node:path');
 const { StorageManager } = require('../server/storageManager');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
-const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash } = require('../server/containerLifecycle');
+const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash, trashProjectTree } = require('../server/containerLifecycle');
 const { purgeExpiredTrash } = require('../server/storageLifecycle');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -204,4 +204,23 @@ test('moved-in photos stay out of retention for an older Viewer too (downgrade)'
   assert.deepEqual(olderRetention.all(new Date(Date.now() + 60 * 86400_000).toISOString()), [], 'nothing auto-trashed is due for an older worker');
   const container = f.processing.activeTrashForEntity('task', task.id);
   assert.ok(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), 'a person can still restore it');
+});
+
+test('a project with an open unit is not trashed and its items are not re-parented until the unit settles', t => {
+  const f = fixture(t), copied = f.source('Open in project'), task = f.draftTask(copied.id);
+  interruptCompletion(f);
+  const taskItem = f.processing.activeTrashForEntity('task', task.id);
+  assert.throws(() => trashProjectTree(f.processing, f.storage, f.project.id, 'ops:staff'), { code: 'project_not_trashable' }, 'whole-project trash waits');
+  assert.equal(f.processing.getProject(f.project.id).status, 'active');
+  assert.equal(f.processing.activeTrashForEntity('project', f.project.id), null);
+  const other = f.processing.createDataset({ projectId: f.project.id, displayName: 'Other', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets' });
+  const otherItem = crypto.randomUUID();
+  f.database.prepare("INSERT INTO storage_trash(id,entity_type,entity_id,root_key,relative_path,byte_size,purge_after,created_by,created_at,original_status) VALUES (?,'dataset',?,'trash','',0,?,?,?,'draft')").run(otherItem, other.id, hoursAgo(-24 * 30), 'test', new Date().toISOString());
+  assert.equal(f.processing.addContainerTrashMember(taskItem.id, otherItem), null, 'nothing joins the open task item');
+  assert.equal(f.processing.addContainerTrashMember(otherItem, taskItem.id), null, 'the open task item joins nothing');
+  assert.deepEqual(f.database.prepare('SELECT * FROM container_trash_members').all(), []);
+  assert.deepEqual(f.sweep(), [copied.id], 'the unit settles');
+  const projectItem = trashProjectTree(f.processing, f.storage, f.project.id, 'ops:staff');
+  assert.ok(projectItem, 'whole-project trash works once settled');
+  assert.equal(f.processing.getProject(f.project.id).status, 'archived');
 });
