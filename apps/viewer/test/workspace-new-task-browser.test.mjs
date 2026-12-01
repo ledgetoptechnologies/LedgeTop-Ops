@@ -248,6 +248,26 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.method!=='GET').length,0,'read-only clicks never write');
       await client.eval("fixture.editorHandle.dispose()");
     });
+    await t.test('GCP editor: set names are text, a failed removal retried clears the mark, a second Escape still closes cleanly',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.sets.push({id:'set2',displayName:'<img src=x onerror=window.__xss=1>',pointCount:1});fixture.gcp.points.push(Object.assign({},fixture.gcp.points[1],{id:'q1',setId:'set2',label:'Q1',externalId:'Q1'}));fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')"));
+      assert.equal(await client.eval("document.querySelector('[data-ed-point=q1] small').textContent"),'<img src=x onerror=window.__xss=1>');
+      assert.equal(await client.eval("document.querySelectorAll('.gcp-editor img[src=x]').length"),0);assert.equal(await client.eval('window.__xss'),undefined);
+      await client.eval("document.querySelector('[data-ed-photo]').click()");
+      await until(()=>client.eval("document.querySelector('[data-ed-vimg]').naturalWidth===400&&!document.querySelector('[data-ed-vimg]').hidden"));
+      await realClick(await point('[data-ed-vimg]'));await until(async()=>(await gcpCalls('POST','/gcp-correspondences')).length===1);
+      await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('Saving')"));
+      await client.eval("fixture.gcp.fail=(path,method)=>method==='DELETE';document.querySelector('[data-ed-vremove]').click()");
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      assert.match(await client.eval("document.querySelector('[data-ed-vcoord]').textContent"),/^x /,'a failed removal puts the mark back');
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      assert.equal(await client.eval('fixture.gcp.marks.length'),0);
+      // Escape closes the photo; a native close of the dialog (a repeated Escape) still finishes and reports.
+      await client.eval("document.querySelector('dialog.gcp-editor').close()");
+      await until(()=>client.eval("!!fixture.closed&&document.querySelector('dialog.gcp-editor')===null"));
+      assert.equal(await client.eval('fixture.closed.saved'),false);
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);

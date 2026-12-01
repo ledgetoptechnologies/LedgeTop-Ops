@@ -52,7 +52,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       <p class="gcp-ed-vhint">${canWrite?'Click the target to place the mark · drag to pan · scroll to zoom · ← → photos':'Drag to pan · scroll to zoom · ← → photos'}</p></div>`;
   doc.body.append(dialog);dialog.showModal();
   const $=selector=>dialog.querySelector(selector);
-  const live=()=>!closed&&!signal.aborted&&isCurrent();
+  // Once the session that opened the editor is gone, nothing more is applied or sent, and the editor closes.
+  const live=()=>{if(closed||signal.aborted)return false;if(!isCurrent()){queueMicrotask(()=>finish(false));return false;}return true;};
   const call=(path,options={})=>api(path,{...options,signal});
   const pointById=id=>s.points.find(point=>point.id===id);
   const marksFor=pointId=>s.marks.filter(mark=>mark.pointId===pointId);
@@ -100,6 +101,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         let found;try{found=await importFoundSources();}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
         if(!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
       if(!live()||generation!==readGeneration)return;
+      // Marks still saving stay as placed; the read may not include them yet.
+      const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];
       Object.assign(s,data);
       const nearest=await Promise.all(s.points.map(point=>nearestFor(point).catch(()=>({distanceM:null,outside:false,unknown:true}))));
       if(!live()||generation!==readGeneration)return;
@@ -125,24 +128,25 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
 
   // ---------- writes: one Idempotency-Key per change, reused by its retry ----------
   function write(key,label,run){
-    const entry={key,label,state:'saving',idempotency:crypto.randomUUID(),run};s.writes.set(key,entry);paintStatus();
+    if(!live())return;const entry={key,label,state:'saving',idempotency:crypto.randomUUID(),run};s.writes.set(key,entry);paintStatus();
     return attempt(entry);
   }
   async function attempt(entry){
     entry.state='saving';paintStatus();
-    try{await entry.run(entry.idempotency);if(!live())return;entry.state='done';s.writes.delete(entry.key);}
-    catch(error){if(!live())return;entry.state='failed';entry.error=error.message;}
+    try{await entry.run(entry.idempotency);if(!live())return;entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);}
+    // A definite refusal is cached under its key, so a retry needs a new one; with no reply, the retry reuses it.
+    catch(error){if(!live())return;entry.state='failed';entry.error=error.message;if(error.status>=400&&error.status<500)entry.idempotency=crypto.randomUUID();}
     paint();if(s.closing&&!unsaved())finish(true);
   }
   function setInclude(point,included){
-    if(!canWrite)return;const previous=point.included;point.included=included;paint();
+    if(!canWrite)return;if(s.writes.get(`include:${point.id}`)?.state==='saving'){paint();return;}const previous=point.included;point.included=included;paint();
     void write(`include:${point.id}`,`${pointName(point)} include`,async key=>{
       try{const result=await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});if(live()&&result?.point)Object.assign(point,{included:result.point.included});}
       catch(error){if(live()&&point.included===included)point.included=previous;throw error;}
     });
   }
   function setRole(point,role){
-    if(!canWrite)return;const previous=point.role;point.role=role;paint();
+    if(!canWrite)return;if(s.writes.get(`role:${point.id}`)?.state==='saving')return;const previous=point.role;point.role=role;paint();
     void write(`role:${point.id}`,`${pointName(point)} role`,async key=>{
       try{const result=await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});if(live()&&result?.point)point.role=result.point.role;}
       catch(error){if(live()&&point.role===role)point.role=previous;throw error;}
@@ -165,7 +169,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     s.marks=s.marks.filter(item=>item!==mark);paint();
     if(!mark.id){s.writes.delete(key);paint();return;}
     void write(key,`${pointName(pointById(pointId))} mark removal`,async idempotency=>{
-      try{await call(`/api/v1/gcp-correspondences/${enc(mark.id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});}
+      try{await call(`/api/v1/gcp-correspondences/${enc(mark.id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});if(live())s.marks=s.marks.filter(item=>item!==mark);}
       catch(error){if(live()&&!markAt(pointId,imageId))s.marks=[...s.marks,mark];throw error;}
     });
   }
@@ -184,7 +188,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function pointRow(point){
     const marks=marksFor(point.id).length,included=point.included!==false,near=s.nearest.get(point.id),role=point.role==='checkpoint'?'checkpoint':'control';
     const markClass=!included?'':marks===0?'zero':marks<3?'low':'good',sets=s.sets.length>1?s.sets.find(set=>set.id===point.setId)?.displayName:'';
-    const note=[sets,near?.outside?'<span class="gcp-ed-out">outside photo area</span>':''].filter(Boolean).join(' · ');
+    const note=[esc(sets||''),near?.outside?'<span class="gcp-ed-out">outside photo area</span>':''].filter(Boolean).join(' · ');
     return`<li class="gcp-ed-pt${point.id===s.selected?' sel':''}${included?'':' off'}" data-ed-point="${esc(point.id)}"><span class="gcp-ed-glyph ${role}" aria-hidden="true"></span>
       <button type="button" class="gcp-ed-ptname" data-ed-select="${esc(point.id)}" aria-pressed="${point.id===s.selected}">${esc(pointName(point))}${note?`<small>${note}</small>`:''}</button>
       ${canWrite?`<button type="button" class="gcp-ed-role ${role}" data-ed-role="${esc(point.id)}" aria-label="${esc(pointName(point))} role: ${role==='control'?'Control':'Checkpoint'}">${role==='control'?'Control':'Check'}</button>`:`<span class="gcp-ed-role ${role}">${role==='control'?'Control':'Check'}</span>`}
@@ -307,6 +311,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function save(){if([...s.writes.values()].some(write=>write.state==='failed'))return askLeave();if(unsaved()){s.closing=true;paintStatus();return;}finish(true);}
 
   // ---------- events ----------
+  // Chrome may close a modal dialog on a repeated Escape without a cancelable event; finish cleanly either way.
+  dialog.addEventListener('close',()=>{if(!closed)finish(false);});
   dialog.addEventListener('cancel',event=>{event.preventDefault();cancel();});
   $('[data-ed-cancel]').onclick=cancel;$('[data-ed-save]').onclick=save;
   $('[data-ed-stay]').onclick=()=>{$('[data-ed-leave]').hidden=true;s.closing=false;paintStatus();};

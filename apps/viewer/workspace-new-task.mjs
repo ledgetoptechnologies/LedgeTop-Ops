@@ -143,7 +143,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     gcp.task={id:result.task.id,datasetId,displayName:name};return gcp.task;
   }
   // ---------- Ground control points card ----------
-  function resetGcp(){gcp.editor?.dispose();savedCheck++;gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null};paintGcp();}
+  function resetGcp(){gcp.editor?.dispose();savedCheck++;attemptKey=crypto.randomUUID();gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null};paintGcp();}
   const hasSelection=()=>source==='pc'?files.length>0:source==='server'?selectedPaths.size>0:Boolean(form.elements.existingDataset.value);
   function gcpBlock(){
     if(!canGcp||duplicate)return '';
@@ -245,7 +245,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
         const carriesCsv=source==='pc'?inspectTaskPhotos(files).items.some(item=>item.role==='gcp_source'):source==='server'&&dataset?.metadata?.gcpSourceCount>0;
         const found=gcp.found||(carriesCsv?{names:[],count:dataset?.metadata?.gcpSourceCount||1}:source==='existing'?await savedSourceHasGcp(datasetId):false);
         if(signal.aborted)return;
-        if(found){gcp.found=typeof found==='string'?{names:[found]}:found;setBusy(false);say('Ground control points found. Edit them or skip them before starting.');gcpCard?.scrollIntoView?.({block:'nearest'});return;}
+        if(found){gcp.found=typeof found==='string'?{names:[found]}:found;setBusy(false);reopen();say('Ground control points found. Edit them or skip them before starting.');gcpCard?.scrollIntoView?.({block:'nearest'});return;}
       }
       // Start or Skip on the task made for the GCP step. The server checks the same rule (gcpStep) where it freezes the run.
       if(gcp.decision){
@@ -256,8 +256,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
         const result=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/attempts`,{method:'POST',headers:{'Idempotency-Key':attemptKey},body:{providerId,...(presetId?{presetId}:{}),options,gcpStep:skip?'skip':'start'},signal});
         if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:task.id}});}return;}
       say('Submitting processing task…');const result=await api('/api/v1/task-submissions',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,taskDisplayName:name,providerId,...(presetId?{presetId}:{}),options,...(duplicate?.folderId?{folderId:duplicate.folderId}:{}),...(duplicate?{duplicateOfTaskId:duplicate.sourceTaskId}:{})},signal});if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete(result);}
-    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
-  function dispose(){if(disposed)return;disposed=true;gcp.editor?.dispose();controller.abort();clearPhotoPreview();taskOptions.dispose();view.removeEventListener('beforeunload',leaveWarning);transferPanel?.remove();dialog.classList.remove('new-task-modal');dialog.removeEventListener('close',close);onDispose();}
+    }catch(error){if(error?.status>=400&&error.status<500)attemptKey=crypto.randomUUID();if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
+  function dispose(){if(disposed)return;disposed=true;controller.abort();gcp.editor?.dispose();clearPhotoPreview();taskOptions.dispose();view.removeEventListener('beforeunload',leaveWarning);transferPanel?.remove();dialog.classList.remove('new-task-modal');dialog.removeEventListener('close',close);onDispose();}
   const close=()=>{if(allowBackground&&!completed&&!presetSaving&&(busy||transferPanel)){updateTransfer();return;}dispose();};dialog.addEventListener('close',close);providerOptions();
   // The original run's options are its preset plus one-time changes; restore only the changes on top of that preset.
   if(duplicate){const inherited=presets.find(item=>item.id===duplicate.presetId)?.options||{};taskOptions.setOverrides(Object.fromEntries(Object.entries(duplicate.options||{}).filter(([name,value])=>!(Object.hasOwn(inherited,name)&&JSON.stringify(inherited[name])===JSON.stringify(value)))));}
