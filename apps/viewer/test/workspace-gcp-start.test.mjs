@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {gcpStartBlock,gcpStartWarning,gcpSummary} from '../workspace-gcp-start.mjs';
+import {gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from '../workspace-gcp-start.mjs';
 
 const points=[{id:'c1',label:'1a',role:'control'},{id:'c2',label:'2a',role:'control'},{id:'k1',label:'8a',role:'checkpoint'},{id:'off',label:'1',role:'control',included:false}];
 test('Start waits until every included point has a mark, and names the ones without',()=>{
@@ -26,6 +26,14 @@ test('the summary counts included controls, checkpoints and their marks',()=>{
   const marks=[{pointId:'c1'},{pointId:'c2'},{pointId:'k1'},{pointId:'off'}];
   assert.deepEqual(gcpSummary({points,correspondences:marks}),{controls:2,checkpoints:1,marks:3,text:'2 controls, 1 checkpoint, 3 marks'});
   assert.equal(gcpSummary({points:[],correspondences:[]}).text,'0 controls, 0 checkpoints, 0 marks');
+});
+test('only a refusal the receipt layer recorded settles a request',()=>{
+  const server=(status,code)=>({serverResponse:true,status,code});
+  for(const settled of [server(400,'invalid_gcp_point'),server(404,'gcp_point_not_found'),server(409,'gcp_inclusion_superseded'),server(409,'attempt_in_progress'),server(422,'gcp_pixel_out_of_bounds')])
+    assert.equal(settledRefusal(settled),true,JSON.stringify(settled));
+  for(const open of [server(503,'processing_worker_unavailable'),server(503,'gcp_inclusion_receipt_unavailable'),server(500,'internal_error'),server(401,'authorization_required'),server(403,'forbidden'),
+    server(409,'idempotency_conflict'),server(409,'idempotency_in_progress'),server(428,'idempotency_key_required'),server(400,'invalid_idempotency_key'),server(409,undefined),{status:409,code:'gcp_inclusion_superseded'},new Error('offline')])
+    assert.equal(settledRefusal(open),false,JSON.stringify(open));
 });
 test('Skip is a real skip: allowed only while the task has no marks',()=>{
   assert.equal(gcpStartBlock({points,correspondences:[]},true),'');

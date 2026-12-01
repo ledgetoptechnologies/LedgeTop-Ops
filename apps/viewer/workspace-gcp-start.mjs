@@ -21,6 +21,13 @@ export function gcpStartWarning(gcp){
   return low.length?`${nameList(low)} ${low.length===1?'has':'have'} fewer than 3 marks. Processing can run, but accuracy may suffer.`:'';
 }
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
+// A refusal is the final answer for its Idempotency-Key only when the server's receipt layer recorded it: a 4xx from the
+// endpoint itself. A 5xx, a 401/403 from sign-in or permission checks, and the receipt layer's own answers (key conflict,
+// still in progress, missing or invalid key) come before the receipt and say nothing about the original request.
+const PRE_RECEIPT=new Set(['idempotency_conflict','idempotency_in_progress','idempotency_key_required','invalid_idempotency_key']);
+export function settledRefusal(error){
+  return Boolean(error?.serverResponse&&error.code&&error.status>=400&&error.status<500&&error.status!==401&&error.status!==403&&!PRE_RECEIPT.has(error.code));
+}
 export function gcpSummary(gcp){
   const points=included(gcp),ids=new Set(points.map(point=>point.id)),controls=points.filter(point=>point.role!=='checkpoint').length,
     checkpoints=points.length-controls,marks=(gcp?.correspondences||[]).filter(mark=>ids.has(mark.pointId)).length;

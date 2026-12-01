@@ -4,7 +4,7 @@ import {mountPhotoMap} from './workspace-task-photo-map.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
 import {presetOptionGroups,presetSaveRequest} from './workspace-preset-request.mjs';
 import {mountGcpEditor} from './workspace-gcp-editor.mjs';
-import {gcpStartBlock,gcpStartWarning,gcpSummary,readGcpStartState} from './workspace-gcp-start.mjs';
+import {gcpStartBlock,gcpStartWarning,gcpSummary,readGcpStartState,settledRefusal} from './workspace-gcp-start.mjs';
 import './workspace-task-workflow.css';
 
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -175,7 +175,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     catch(error){
       if(error?.name==='AbortError')throw error;
       // Only a refusal the server classified (a code that is not about the key) ends this Start; anything else keeps it.
-      if(error?.serverResponse&&error.code&&!['idempotency_in_progress','idempotency_conflict'].includes(error.code)){pendingStart=null;attemptKey=crypto.randomUUID();throw error;}
+      if(settledRefusal(error)){pendingStart=null;attemptKey=crypto.randomUUID();throw error;}
       throw new Error(error?.code==='idempotency_in_progress'?'The earlier Start is still being processed. Check it again in a moment.':'Processing may have started, but the reply could not be read. Use Check the earlier Start.');}
     if(!result?.attempt?.id)throw new Error('Processing may have started, but the reply could not be read. Use Check the earlier Start.');
     pendingStart=null;attemptKey=crypto.randomUUID();return result;
