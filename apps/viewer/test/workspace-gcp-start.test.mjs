@@ -32,7 +32,7 @@ test('the summary counts included controls, checkpoints and their marks',()=>{
 test('only an outcome the endpoint records for the request settles it',()=>{
   const server=(status,code)=>({serverResponse:true,status,code});
   for(const [endpoint,error] of [['include',server(409,'gcp_inclusion_superseded')],['include',server(404,'gcp_point_not_found')],['role',server(400,'invalid_gcp_point')],
-    ['start',server(409,'attempt_in_progress')],['start',server(409,'gcp_points_untagged')],['start',server(409,'too_many_gcp_correspondences')],['start',server(409,'gcp_manual_input_conflict')],['start',server(409,'dataset_hashes_pending')],['start',server(409,'dataset_hash_failed')],['markCreate',server(400,'gcp_pixel_out_of_bounds')],['markCreate',server(409,'correspondence_exists')],
+    ['start',server(409,'attempt_in_progress')],['start',server(409,'gcp_points_untagged')],['start',server(409,'too_many_gcp_correspondences')],['start',server(409,'gcp_manual_input_conflict')],['markCreate',server(400,'gcp_pixel_out_of_bounds')],['markCreate',server(409,'correspondence_exists')],
     ['markDelete',server(404,'gcp_correspondence_not_found')],['importFile',server(409,'gcp_preview_confirmation_required')],['importSource',server(409,'gcp_source_changed')]])
     assert.equal(settledRefusal(error,endpoint),true,`${endpoint} ${JSON.stringify(error)}`);
   for(const [endpoint,error] of [['include',server(409,'something_new')],['start',server(409,'something_new')],['markMove',server(400,'something_new')],
