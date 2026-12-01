@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded, restartable local Resolve proxy generation. Python standard library only."""
 import argparse
+import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -24,6 +25,7 @@ SKIP = frozenset(("proxy", "avata raw", "avata_raw", "avataraw", ".previews", "_
     "edited vs nonedited", "edited vs. nonedited", "deliverables", "deliverable", "exports",
     "export", "final", "finals", "output", "outputs", "rendered", "renders"))
 STOP = threading.Event()
+PROBE_OUTPUT_LIMIT = 1024 * 1024
 
 
 class JobError(Exception):
@@ -114,11 +116,91 @@ def safe_path(root, path):
     return True
 
 
+class ProbeCapture(asyncio.SubprocessProtocol):
+    def __init__(self):
+        self.output = bytearray()
+        self.ready = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.too_large = False
+        self.error = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def pipe_data_received(self, fd, data):
+        if self.too_large:
+            return
+        if len(self.output) + len(data) > PROBE_OUTPUT_LIMIT:
+            self.too_large = True
+            self.transport.get_pipe_transport(fd).pause_reading()
+            self.ready.set()
+            return
+        self.output.extend(data)
+
+    def pipe_connection_lost(self, fd, exc):
+        if exc is not None:
+            self.error = exc
+            self.ready.set()
+
+    def connection_lost(self, exc):
+        self.finished.set()
+        self.ready.set()
+
+
+def signal_probe(transport, force=False):
+    with contextlib.suppress(ProcessLookupError):
+        if os.name == "posix":
+            os.killpg(transport.get_pid(), signal.SIGKILL if force else signal.SIGTERM)
+        elif transport.get_returncode() is None:
+            if force:
+                transport.kill()
+            else:
+                transport.terminate()
+
+
+async def run_probe_capture(args, timeout):
+    transport, capture = await asyncio.get_running_loop().subprocess_exec(
+        ProbeCapture, *args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while not capture.ready.is_set():
+            if STOP.is_set() or time.monotonic() >= deadline:
+                raise JobError("stopped" if STOP.is_set() else "process_timeout")
+            try:
+                await asyncio.wait_for(capture.ready.wait(), min(0.5, max(0.01, deadline - time.monotonic())))
+            except TimeoutError:
+                continue
+        if capture.too_large:
+            raise JobError("probe_too_large")
+        if capture.error is not None:
+            raise capture.error
+        if transport.get_returncode():
+            raise JobError("process_failed")
+        return bytes(capture.output)
+    finally:
+        try:
+            if not capture.finished.is_set():
+                pipe = transport.get_pipe_transport(1)
+                if pipe is not None:
+                    pipe.close()
+                signal_probe(transport)
+                try:
+                    await asyncio.wait_for(capture.finished.wait(), 2)
+                except TimeoutError:
+                    signal_probe(transport, force=True)
+                    await asyncio.wait_for(capture.finished.wait(), 5)
+        finally:
+            transport.close()
+
+
 def run_process(args, timeout, capture=False):
     if STOP.is_set():
         raise JobError("stopped")
+    if capture:
+        return asyncio.run(run_probe_capture(args, timeout))
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True)
     deadline = time.monotonic() + timeout
     try:
@@ -129,8 +211,6 @@ def run_process(args, timeout, capture=False):
                 output, _ = process.communicate(timeout=min(0.5, max(0.01, deadline - time.monotonic())))
                 if process.returncode:
                     raise JobError("process_failed")
-                if capture and len(output) > 1024 * 1024:
-                    raise JobError("probe_too_large")
                 return output
             except subprocess.TimeoutExpired:
                 continue

@@ -189,6 +189,53 @@ class RuntimeTests(unittest.TestCase):
         row = self.generator.store.observe(key, app.identity(self.path), 2004)
         self.assertEqual(row[6], 0)
 
+    def test_capture_returns_metadata_and_discards_stderr(self):
+        script = "import sys; sys.stderr.write('metadata diagnostic'); print('{\"streams\": []}')"
+        result = app.run_process([sys.executable, "-c", script], 5, capture=True)
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(json.loads(result), {"streams": []})
+
+    def test_capture_accepts_exact_limit(self):
+        script = f"import sys; sys.stdout.buffer.write(b'x' * {app.PROBE_OUTPUT_LIMIT})"
+        result = app.run_process([sys.executable, "-c", script], 5, capture=True)
+        self.assertEqual(len(result), app.PROBE_OUTPUT_LIMIT)
+
+    def test_capture_stops_at_output_limit(self):
+        script = f"import sys, time; sys.stdout.buffer.write(b'x' * {app.PROBE_OUTPUT_LIMIT + 1}); sys.stdout.flush(); time.sleep(10)"
+        with self.assertRaisesRegex(app.JobError, "^probe_too_large$"):
+            app.run_process([sys.executable, "-c", script], 5, capture=True)
+
+    def test_capture_preserves_failure_timeout_and_stop(self):
+        with self.assertRaisesRegex(app.JobError, "^process_failed$"):
+            app.run_process([sys.executable, "-c", "print('{}'); raise SystemExit(3)"], 5, capture=True)
+        with self.assertRaisesRegex(app.JobError, "^process_timeout$"):
+            app.run_process([sys.executable, "-c", "import time; time.sleep(10)"], 0.1, capture=True)
+        app.STOP.set()
+        self.addCleanup(app.STOP.clear)
+        with self.assertRaisesRegex(app.JobError, "^stopped$"):
+            app.run_process([sys.executable, "-c", "raise SystemExit(0)"], 5, capture=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process groups and procfs required")
+    def test_capture_timeout_releases_stdout_inherited_by_child(self):
+        pid_file = pathlib.Path(self.tmp.name) / "capture-child-pid"
+        script = ("import pathlib, subprocess, sys; "
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+            "pathlib.Path(sys.argv[1]).write_text(str(child.pid))")
+        with self.assertRaisesRegex(app.JobError, "^process_timeout$"):
+            app.run_process([sys.executable, "-c", script, str(pid_file)], 0.5, capture=True)
+        status = pathlib.Path(f"/proc/{int(pid_file.read_text())}/status")
+        # The group leader exited before the child released the captured pipe.
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            try:
+                state = next(line for line in status.read_text().splitlines() if line.startswith("State:"))
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if "Z" in state:
+                return
+            time.sleep(0.01)
+        self.fail("capture left the subprocess group running")
+
     @unittest.skipIf(os.name == "nt", "process groups require Linux")
     def test_hung_process_timeout_and_shutdown(self):
         start = time.monotonic()
