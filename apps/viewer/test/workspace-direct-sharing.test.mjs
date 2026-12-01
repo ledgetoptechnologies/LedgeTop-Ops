@@ -1019,7 +1019,7 @@ test('cancelled exposure confirmation sends nothing; accepted confirmation carri
 
 // The row actions a task shows in the project tree, as shipped.
 function rowActions(f){
-  for(const [name,value] of Object.entries({LIVE_ATTEMPT_STATUSES:new Set(),MENU_SEPARATOR:'',folderCache:new Map(),menuItem:()=>'',treeMenu:()=>''}))f.context[name]=value;
+  for(const [name,value] of Object.entries({LIVE_ATTEMPT_STATUSES:new Set(),MENU_SEPARATOR:'',folderCache:new Map(),menuItem:()=>'',treeMenu:()=>'',gcpNotStarted:()=>false}))f.context[name]=value;
   vm.runInContext(declaration('taskQuickActions'),f.context);
   return [...f.context.taskQuickActions(f.state.tasks[0]).matchAll(/data-action="([^"]+)" data-id="[^"]*">([^<]+)</g)].map(match=>`${match[2]}:${match[1]}`);
 }

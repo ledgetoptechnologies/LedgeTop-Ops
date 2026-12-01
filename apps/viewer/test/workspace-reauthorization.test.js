@@ -34,7 +34,7 @@ test('known expiry pauses without disposing uploads; unknown authorization loss 
       invalidatePublicationAuthority:()=>calls.push(['invalidate-publication']),
       invalidateFolderAuthorization:()=>calls.push(['invalidate-folders']),
       reviewSessionController:{suspend:options=>calls.push(['suspend',options.preserve])},
-      storageUsagePoll:{stop(){}},workspaceRenewal:{dispose(){}},releaseAllGcpImages(){},
+      storageUsagePoll:{stop(){}},workspaceRenewal:{dispose(){}},activeGcpEditor:null,
       sessionStorage:{removeItem(){}},TOKEN_KEY:'token',clearInterval(){},clearTimeout(){},
       beginWorkspaceReauthorization:()=>{calls.push(['pause']);return true;},renderNav(){},access(){}
     });

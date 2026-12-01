@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const test=require('node:test');
 const root=path.join(__dirname,'..');
-const source=fs.readFileSync(path.join(root,'workspace-projects.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'workspace-new-task.mjs'),'utf8');
+const source=fs.readFileSync(path.join(root,'workspace-projects.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'workspace-new-task.mjs'),'utf8')+'\n'+fs.readFileSync(path.join(root,'workspace-gcp-editor.mjs'),'utf8');
 const processingApi=fs.readFileSync(path.join(root,'server','processingApi.js'),'utf8');
 const html=fs.readFileSync(path.join(root,'workspace.html'),'utf8');
 const sidebar=fs.readFileSync(path.join(root,'workspace-sidebar.mjs'),'utf8');
@@ -42,7 +42,7 @@ test('workspace route preserves the section project and expanded task across his
 });
 
 test('project detail owns import processing GCP outputs review and sharing',()=>{
-  for(const value of ['project-import','project-process','project-share','gcp-import-form','Model files','Create public link','client-grant-form','share-form'])assert.ok(source.includes(value),value);
+  for(const value of ['project-import','project-process','project-share','task-gcp','Model files','Create public link','client-grant-form','share-form'])assert.ok(source.includes(value),value);
   assert.doesNotMatch(source,/Review & publish/);
   for(const permission of ['viewer.shares.create','viewer.shares.read','viewer.shares.revoke','viewer.client_grants.manage'])assert.match(source,new RegExp(`'${permission.replaceAll('.','\\.')}'`));
   assert.match(source,/\['viewer\.shares\.create','viewer\.shares\.read','viewer\.shares\.revoke','viewer\.client_grants\.manage'\]\.some\(can\)/);
