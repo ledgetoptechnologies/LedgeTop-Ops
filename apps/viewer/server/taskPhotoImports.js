@@ -168,12 +168,26 @@ function evidencePath(evidenceDir, file) { return path.join(evidenceDir, `${cryp
 function readEvidence(target) {
   try { return JSON.parse(fs.readFileSync(target, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
-function writeEvidence(target, evidence) {
+// fsync dir and every parent up to and including root, so newly created folders survive a crash.
+function syncUpTo(dir, root) {
+  for (let current = dir; ; current = path.dirname(current)) {
+    fsyncDirectory(current, { code: 'import_durability_failed' });
+    if (path.relative(root, current) === '' || path.dirname(current) === current) return;
+  }
+}
+// Like syncUpTo for the import side, where emptied folders may already be gone.
+function syncExistingUpTo(dir, root) {
+  for (let current = dir; ; current = path.dirname(current)) {
+    if (fs.existsSync(current)) fsyncDirectory(current, { code: 'import_durability_failed' });
+    if (path.relative(root, current) === '' || path.dirname(current) === current) return;
+  }
+}
+function writeEvidence(target, evidence, root) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temp = `${target}.${crypto.randomUUID()}.tmp`, fd = fs.openSync(temp, 'wx');
   try { fs.writeSync(fd, JSON.stringify(evidence)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(temp, target);
-  fsyncDirectory(path.dirname(target), { code: 'import_durability_failed' });
+  syncUpTo(path.dirname(target), root);
 }
 // Same filesystem: an atomic rename, no second copy. Otherwise copy, make the copy durable and
 // record it, then remove the source.
@@ -209,9 +223,9 @@ async function moveIntoDataset(storage, file, destination, signal, evidenceDir) 
     const sha256 = hash.digest('hex');
     if (!sameIdentity(file, identity(await handle.stat())) || fs.statSync(temp).size !== file.byteSize) fail('import_source_changed');
     fs.renameSync(temp, destination);
-    fsyncDirectory(path.dirname(destination), { code: 'import_durability_failed' });
+    syncUpTo(path.dirname(destination), storage.roots.datasets);
     if (await sha256File(destination, signal) !== sha256) fail('import_copy_mismatch');
-    writeEvidence(evidenceFile, { ...identity(fs.lstatSync(destination)), sourcePath: file.sourcePath, relativePath: file.relativePath, sha256 });
+    writeEvidence(evidenceFile, { ...identity(fs.lstatSync(destination)), sourcePath: file.sourcePath, relativePath: file.relativePath, sha256 }, storage.roots.cache);
     if (locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.lstatSync(source)))) fail('import_source_changed');
     fs.unlinkSync(source);
     return sha256;
@@ -248,6 +262,10 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
   fsyncDirectory(storage.roots.datasets, { code: 'import_durability_failed' });
   removeEmptiedFolders(storage, moves);
+  // The renames, unlinks and folder removals on the import side are durable before the dataset is finalized.
+  const importRoot = fs.realpathSync.native(storage.roots.dataset_import);
+  for (const folder of new Set(moves.map(file => path.posix.dirname(file.sourcePath))))
+    syncExistingUpTo(folder === '.' ? importRoot : path.join(importRoot, ...folder.split('/')), importRoot);
   await updateProgress(0.99);
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
   const finalized = processing.finalizeDataset(dataset.id, files, manifestHash);

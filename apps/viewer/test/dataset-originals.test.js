@@ -13,7 +13,7 @@ const { ViewerRepository } = require('../server/repository');
 const { StorageManager } = require('../server/storageManager');
 const { createProcessingApi } = require('../server/processingApi');
 const { extractZipDescriptor } = require('../server/safeZip');
-const { originalFiles, zipEntries, zipLength } = require('../server/datasetOriginals');
+const { originalFiles, sendOriginalsZip, zipEntries, zipLength } = require('../server/datasetOriginals');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const PHOTOS = { 'flight-a/DJI_0001.JPG': 'first photo', 'flight-a/DJI_0002.JPG': 'second photo', 'flight-b/DJI_0003.JPG': 'third photo' };
@@ -61,6 +61,22 @@ test('a photo whose bytes no longer match its SHA-256 aborts the archive', async
   const c = fixture(t);
   fs.writeFileSync(path.join(c.datasetRoot, 'flight-a/DJI_0002.JPG'), 'SECOND PHOTO');
   await assert.rejects(collect(zipEntries(c.datasetRoot, originalFiles(c.dataset))), /original photo changed/);
+});
+
+test('a revalidation that throws closes the opened photo, keeps its error and sends nothing', async t => {
+  const c = fixture(t), open = fs.promises.open, fault = new Error('synthetic resolver fault');
+  let closed = 0, headers = 0;
+  fs.promises.open = async (...args) => { const handle = await open(...args), close = handle.close.bind(handle); handle.close = async () => { closed++; return close(); }; return handle; };
+  t.after(() => { fs.promises.open = open; });
+  const res = { status() { headers++; return this; }, set() { headers++; return this; } };
+  for (const [beforeSend, expected] of [[async () => { throw fault; }, fault], [async () => false, undefined]]) {
+    closed = 0;
+    let observed;
+    try { await sendOriginalsZip(res, { root: c.datasetRoot, dataset: c.dataset, files: originalFiles(c.dataset), beforeSend }); } catch (error) { observed = error; }
+    assert.equal(observed, expected);
+    assert.equal(closed, 1, 'the first photo is closed exactly once');
+  }
+  assert.equal(headers, 0, 'no status or headers were set');
 });
 
 test('WebODM datasets offer only their root photos, never their products', () => {

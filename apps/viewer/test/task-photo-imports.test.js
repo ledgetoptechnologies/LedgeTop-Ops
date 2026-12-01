@@ -129,6 +129,24 @@ test('a cross-filesystem copy interrupted after its source was removed resumes f
   assert.equal(fs.existsSync(path.join(storage.roots.cache, 'raw-photo-moves', 'cross-retry')), false, 'the recovery evidence is removed once finalized');
 });
 
+test('a cross-filesystem move makes new destination and evidence folders durable before the unlink, and the import side before finalizing', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t), source = photo('job/raw/a.jpg'); photo('job/raw/notes.txt');
+  const selected = selectPhotos(storage, ['job']);
+  const synced = new Set(), openSync = fs.openSync, rename = fs.renameSync, unlink = fs.unlinkSync;
+  t.after(() => { fs.openSync = openSync; fs.renameSync = rename; fs.unlinkSync = unlink; });
+  fs.openSync = (target, flags, ...rest) => { if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) synced.add(path.resolve(String(target))); return openSync(target, flags, ...rest); };
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  const datasets = path.resolve(config.datasetsMount), cache = path.resolve(config.cacheMount), imports = fs.realpathSync.native(config.datasetImportMount);
+  let atUnlink, atFinalize;
+  fs.unlinkSync = target => { if (target === source) atUnlink = new Set(synced); return unlink(target); };
+  const dataset = { id: 'durable', relativePath: 'durable', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => { atFinalize = new Set(synced); return { ...dataset, status: 'finalized', files }; } };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
+  for (const dir of [path.join(datasets, 'durable', 'job', 'raw'), path.join(datasets, 'durable', 'job'), path.join(datasets, 'durable'), datasets,
+    path.join(cache, 'raw-photo-moves', 'durable'), path.join(cache, 'raw-photo-moves'), cache]) assert.ok(atUnlink.has(dir), `${dir} synced before the source is removed`);
+  for (const dir of [path.join(imports, 'job', 'raw'), path.join(imports, 'job'), imports]) assert.ok(atFinalize.has(dir), `${dir} synced before finalizing`);
+});
+
 test('a recorded copy whose bytes changed afterwards is refused on retry', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
   const { storage, photo } = fixture(t), first = photo('raw/a.jpg', 'first');
   const selected = selectPhotos(storage, ['raw']);

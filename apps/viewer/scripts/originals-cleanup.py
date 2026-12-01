@@ -71,6 +71,10 @@ def walk_files(root):
             yield os.path.join(directory, name)
 
 
+def is_zip(path):
+    return path.lower().endswith('.zip')
+
+
 def regular(stat):
     return stat_module.S_ISREG(stat.st_mode)
 
@@ -116,7 +120,7 @@ def leftovers_plan(storage, index, log=print):
         if not (regular(top) or stat_module.S_ISDIR(top.st_mode)):
             plan['keep'].append({'path': entry, 'kind': 'not-regular', 'size': top.st_size, 'mtimeNs': top.st_mtime_ns})
             continue
-        if regular(top) and name.lower().endswith('.zip'):
+        if regular(top) and is_zip(entry):
             # ZIPs are only reported, never deleted: their per-entry witnesses cannot be rechecked at apply time.
             log(f'zip {name}')
             complete, unmatched = check_zip(index, entry)
@@ -130,6 +134,9 @@ def leftovers_plan(storage, index, log=print):
             stat = os.lstat(path)
             if not regular(stat):
                 plan['keep'].append({'path': path, 'kind': 'not-regular', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns})
+                continue
+            if is_zip(path):  # nested ZIPs are report-only too, even with a whole-file witness
+                plan['keep'].append({'path': path, 'kind': 'zip', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns})
                 continue
             if os.path.basename(path).lower() in JUNK:
                 plan['remove'].append({'path': path, 'kind': 'os-cache', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns})
@@ -158,7 +165,8 @@ def apply_plan(plan, log=print):
         except FileNotFoundError:
             continue
         stored = item.get('stored')
-        ok = (item['kind'] in ('file', 'os-cache') and regular(stat) and inside(path, drop)
+        ok = (item['kind'] in ('file', 'os-cache') and not is_zip(path) and regular(stat) and inside(path, drop)
+              and (item['kind'] != 'os-cache' or os.path.basename(path).lower() in JUNK)
               and stat.st_size == item['size'] and stat.st_mtime_ns == item['mtimeNs'])
         if item['kind'] == 'file':
             ok = ok and bool(stored)
@@ -356,6 +364,30 @@ def self_test():
         assert [os.path.relpath(item['path'], source) for item in report['fullyDuplicated']] == [os.path.join('Client A', 'Job 1')], report['fullyDuplicated']
         assert [os.path.relpath(item['path'], source) for item in report['partlyDuplicated']] == ['Client A', os.path.join('Client A', 'Job 2')], report['partlyDuplicated']
         assert os.path.exists(os.path.join(source, 'Client A', 'Job 1', 'flight', 'a.jpg')), 'the report never deletes'
+        # A nested ZIP is report-only even when the Viewer holds the same whole file (review reproducer).
+        nested = os.path.join(root, 'nested')
+        write(os.path.join(nested, 'Storage', 'imports', 'datasets', 'job', 'backup.zip'), b'zip bytes')
+        write(os.path.join(nested, 'Storage', 'datasets', 'd1', 'backup.zip'), b'zip bytes')
+        ndb = os.path.join(nested, 'viewer.sqlite'); connection = sqlite3.connect(ndb)
+        connection.executescript("""CREATE TABLE datasets(id TEXT, display_name TEXT, status TEXT, root_key TEXT, relative_path TEXT);
+            CREATE TABLE dataset_files(dataset_id TEXT, relative_path TEXT, byte_size INTEGER, sha256 TEXT);
+            INSERT INTO datasets VALUES('d1','Example','finalized','datasets','d1');""")
+        connection.execute('INSERT INTO dataset_files VALUES(?,?,?,?)', ('d1', 'backup.zip', 9, hashlib.sha256(b'zip bytes').hexdigest()))
+        connection.commit(); connection.close()
+        nested_storage = os.path.join(nested, 'Storage')
+        nested_plan = leftovers_plan(nested_storage, ViewerIndex(ndb, nested_storage), log=lambda *_: None)
+        assert not nested_plan['remove'] and [item['kind'] for item in nested_plan['keep']] == ['zip'], nested_plan
+        forced = {**nested_plan['keep'][0], 'kind': 'file', 'stored': {'path': os.path.join(nested_storage, 'datasets', 'd1', 'backup.zip'), 'storedSize': 9,
+                  'storedMtimeNs': os.stat(os.path.join(nested_storage, 'datasets', 'd1', 'backup.zip')).st_mtime_ns}}
+        assert apply_plan({**nested_plan, 'remove': [forced]}, log=lambda *_: None) == (0, [forced['path']])
+        assert os.path.exists(forced['path']), 'a ZIP is never deleted, even from an edited plan'
+
+        # An edited plan cannot call a unique photo an OS cache file to skip its witness (review reproducer).
+        unique = os.path.join(drop, 'photo.jpg'); write(unique, b'unique photo, no witness')
+        st = os.stat(unique)
+        assert apply_plan({'storage': storage, 'remove': [{'path': unique, 'kind': 'os-cache', 'size': st.st_size, 'mtimeNs': st.st_mtime_ns}], 'emptyFolders': []},
+                          log=lambda *_: None) == (0, [unique])
+        assert os.path.exists(unique)
         print('self-test passed')
     finally:
         shutil.rmtree(root, ignore_errors=True)

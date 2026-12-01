@@ -92,7 +92,9 @@ function zipLength(files) {
 // so a revocation while that file was opened still stops the download.
 async function sendOriginalsZip(res, { root, dataset, files, folder = '', signal = null, beforeSend = null }) {
   const entries = zipEntries(root, files, signal), first = await entries.next();
-  if (beforeSend && !(await beforeSend())) { await entries.return(); return; }
+  let allowed;
+  try { allowed = !beforeSend || await beforeSend(); } catch (error) { await entries.return(); throw error; }
+  if (!allowed) { await entries.return(); return; }
   res.status(200).set({
     'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
     'Content-Type': 'application/zip', 'Content-Length': String(zipLength(files)),
