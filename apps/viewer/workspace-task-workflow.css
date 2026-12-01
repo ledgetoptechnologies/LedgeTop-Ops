@@ -30,11 +30,11 @@
 .tree-menu.menu-up>.project-more-menu{top:auto;bottom:calc(100% + 6px)}
 .tree-menu>.project-more-menu[data-max-height]{overflow:auto;overscroll-behavior:contain}
 .reprocess-form>.row-actions:last-child{position:sticky;bottom:0;z-index:2;justify-content:flex-end;margin:0;padding:12px 0 4px;background:#111216;border-top:1px solid var(--border,#292b32)}
-.gcp-card{display:grid;gap:10px;padding:14px 16px;border:1px solid var(--border,#444);border-radius:10px}
+.gcp-card{display:grid;gap:8px;padding:10px 12px;border:1px solid var(--border,#444);border-radius:10px}
 .gcp-card[hidden]{display:none}
 .gcp-card.found{border-color:var(--orange,#ee5007);box-shadow:0 0 0 3px #ee500733}
 .gcp-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
-.gcp-card-head h3{margin:0;font-size:16px}
+.gcp-card-head h3{margin:0;font-size:14px}
 .gcp-card-file{padding:2px 10px;border-radius:999px;background:#252932;font-size:13px;overflow-wrap:anywhere}
 .gcp-card-summary{margin:0;font-size:15px;font-variant-numeric:tabular-nums}
 .gcp-card-msg{margin:0;padding:8px 10px;border-radius:8px;font-size:13.5px;line-height:1.45;color:var(--muted,#c0c5cf)}

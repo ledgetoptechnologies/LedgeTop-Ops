@@ -9,7 +9,7 @@
 .gcp-editor :focus-visible{outline:2px solid var(--orange,#ee5007);outline-offset:2px}
 .gcp-editor [hidden]{display:none!important}
 .gcp-ed-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px max(16px,env(safe-area-inset-right,0px)) 10px max(16px,env(safe-area-inset-left,0px));padding-top:calc(10px + env(safe-area-inset-top,0px));border-bottom:1px solid var(--border,#2e3238);border-top:3px solid var(--orange,#ee5007);background:#171a1f}
-.gcp-ed-bar h2{margin:0;font-size:18px;font-weight:600}
+.gcp-ed-bar h2{margin:0;font-size:15px;font-weight:600}
 .gcp-ed-spacer{flex:1}
 .gcp-ed-sources{color:var(--muted,#aab1bb);font-size:13px;overflow-wrap:anywhere}
 .gcp-ed-ghost{min-height:34px;padding:5px 12px;border:1px solid var(--border,#3a3f47);border-radius:8px;background:#22262d}
@@ -61,23 +61,23 @@
 .gcp-ed-units label,.gcp-ed-import label{display:grid;gap:4px;color:var(--muted,#aab1bb)}
 .gcp-ed-units select,.gcp-ed-import select,.gcp-ed-import input{min-height:32px;border:1px solid var(--border,#3a3f47);border-radius:6px;background:#1d2126;padding:4px 6px}
 .gcp-ed-note{color:var(--muted,#aab1bb)}
-.gcp-ed-empty{display:grid;gap:10px;justify-items:start;max-width:52ch;margin:0;padding:24px 16px;color:var(--muted,#aab1bb)}
-.gcp-ed-empty b{color:var(--text,#fff)}
+.gcp-ed-empty{margin:0;padding:10px 12px;color:var(--muted,#aab1bb);font-size:13px}
+.gcp-ed-link{padding:0;border:0;background:none;color:var(--orange-bright,#ff7a35);text-decoration:underline;font-size:inherit}
 .gcp-ed-radius{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-left:auto}
 .gcp-ed-radius span{margin-right:2px;color:var(--muted,#aab1bb);font-size:12px}
 .gcp-ed-radius button{padding:3px 10px;border:1px solid var(--border,#3a3f47);border-radius:999px;background:#22262d;font-size:13px;font-variant-numeric:tabular-nums}
 .gcp-ed-radius button[aria-pressed=true]{background:var(--orange,#ee5007);border-color:var(--orange,#ee5007);color:#fff;font-weight:600}
 .gcp-ed-radius input{width:72px;padding:3px 8px;border:1px solid var(--border,#3a3f47);border-radius:999px;background:#22262d;font-size:13px;text-align:right}
 .gcp-ed-radius input[aria-invalid=true]{border-color:#f28b82}
-.gcp-ed-photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;padding:12px}
-.gcp-ed-photo{position:relative;display:grid;gap:4px;padding:6px;border:1px solid var(--border,#2e3238);border-radius:8px;background:#181b20;text-align:left}
+.gcp-ed-photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;padding:8px}
+.gcp-ed-photo{position:relative;display:grid;gap:3px;padding:4px;border:1px solid var(--border,#2e3238);border-radius:8px;background:#181b20;text-align:left}
 .gcp-ed-photo:hover{border-color:var(--orange,#ee5007)}
 .gcp-ed-photo.marked{border-color:var(--orange,#ee5007);box-shadow:0 0 0 2px #ee500740}
 .gcp-ed-photo canvas{display:block;width:100%;max-width:100%;height:auto;aspect-ratio:4/3;border-radius:4px;background:#22262d}
 .gcp-ed-photo-row{display:flex;justify-content:space-between;gap:6px;font-size:12px;min-width:0}
 .gcp-ed-photo-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
 .gcp-ed-photo-d{flex:none;color:var(--muted,#aab1bb);font-variant-numeric:tabular-nums}
-.gcp-ed-badge{position:absolute;top:10px;right:10px;padding:1px 7px;border-radius:999px;background:var(--orange,#ee5007);color:#fff;font-size:11px;font-weight:700}
+.gcp-ed-badge{position:absolute;top:8px;right:8px;padding:1px 7px;border-radius:999px;background:var(--orange,#ee5007);color:#fff;font-size:11px;font-weight:700}
 .gcp-ed-map{position:relative;border-left:1px solid var(--border,#2e3238);background:#1b1f22}
 .gcp-ed-map svg{display:block;width:100%;height:100%}
 .gcp-ed-map-info{position:absolute;top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:4px 12px;padding:6px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;font:12px ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums;pointer-events:none}

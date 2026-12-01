@@ -151,7 +151,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await client.eval("document.querySelector('[data-ed-radius=\"50\"]').getAttribute('aria-pressed')"),'true','50 ft by default');
       assert.equal(distances.length,await within(50));assert.ok(distances.length>0);assert.deepEqual(distances,[...distances].sort((x,y)=>x-y),'nearest first');assert.ok(distances.every(value=>value<=50));
       await client.eval("document.querySelector('[data-ed-radius=\"5\"]').click()");
-      assert.match(await client.eval("document.querySelector('[data-ed-photos]').textContent"),/No photos within 5\.0 ft\..*The nearest photo is [0-9.]+ ft away\./);
+      assert.match(await client.eval("document.querySelector('[data-ed-photos]').textContent"),/^No photos within 5\.0 ft \(nearest [0-9.]+ ft\)\. Show [0-9]+ ft$/);
       await client.eval("document.querySelector('[data-ed-widen]').click()");
       const widened=Number(await client.eval("document.querySelector('[data-ed-radius-custom]').value"));assert.ok(widened>5&&widened%5===0);assert.equal((await shown()).length,await within(widened));
       await client.eval("{const input=document.querySelector('[data-ed-radius-custom]');input.focus();input.value='100';input.dispatchEvent(new Event('input',{bubbles:true}));input.blur();}");
@@ -161,7 +161,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(Number(await client.eval("document.querySelector('.gcp-ed-ring').getAttribute('r')")),30.48,'the radius circle is drawn to scale in metres');
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam].on').length"),await within(100));
       await client.eval("document.querySelector('[data-ed-select=pbase]').click()");
-      await until(()=>client.eval("document.querySelector('[data-ed-photos]').textContent.includes('BASE is outside the photo area.')"));
+      await until(()=>client.eval("document.querySelector('[data-ed-photos]').textContent.startsWith('BASE is outside the photo area (nearest photo ')"));
       await client.eval("document.querySelector('[data-ed-radius=\"50\"]').click();document.querySelector('[data-ed-select=p1a]').click()");
       await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')"));
       const first=await client.eval("document.querySelector('[data-ed-photo]').dataset.edPhoto");

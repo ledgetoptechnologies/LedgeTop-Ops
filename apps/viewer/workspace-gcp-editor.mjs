@@ -202,7 +202,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       <button type="submit" class="gcp-ed-ghost">${draft?.preview?'Import':'Check file'}</button><p class="gcp-ed-note" data-ed-import-note>${draft?.preview?esc(`${plural(draft.preview.pointCount,'point')}: ${plural(draft.preview.controlCount??draft.preview.pointCount,'control')}, ${plural(draft.preview.checkpointCount||0,'checkpoint')} · ${draft.preview.provenance?.coordinateSystem||'coordinate system not stated'}`):esc(draft?.note||'')}</p></form></details>`:'';
     let body;
     if(s.loading&&!s.points.length)body='<p class="gcp-ed-empty">Loading points…</p>';
-    else if(s.error)body=`<div class="gcp-ed-empty" role="alert"><b>${esc(s.error)}</b><button type="button" class="gcp-ed-ghost" data-ed-reload>Try again</button></div>`;
+    else if(s.error)body=`<p class="gcp-ed-empty" role="alert">${esc(s.error)} <button type="button" class="gcp-ed-link" data-ed-reload>Try again</button></p>`;
     else if(!s.points.length)body=`<p class="gcp-ed-empty">${s.unitsSource?'':'No survey points yet.'}</p>`;
     else body=`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
     const focus=doc.activeElement&&dialog.contains(doc.activeElement)?doc.activeElement.getAttribute('data-ed-select')||doc.activeElement.getAttribute('data-ed-role')||doc.activeElement.id:null;
@@ -218,12 +218,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     $('[data-ed-next]').disabled=!s.points.some(item=>item.included!==false);
     if(!point){host.innerHTML=`<p class="gcp-ed-empty">${s.loading?'':'Select a point.'}</p>`;return;}
     const near=s.nearest.get(point.id);
-    if(s.imagesError){host.innerHTML=`<div class="gcp-ed-empty" role="alert"><b>${esc(s.imagesError)}</b><button type="button" class="gcp-ed-ghost" data-ed-images-retry>Try again</button></div>`;return;}
+    if(s.imagesError){host.innerHTML=`<p class="gcp-ed-empty" role="alert">${esc(s.imagesError)} <button type="button" class="gcp-ed-link" data-ed-images-retry>Try again</button></p>`;return;}
     if(s.imagesFor!==point.id){host.innerHTML='<p class="gcp-ed-empty">Loading photos…</p>';return;}
-    if(!s.images.length){host.innerHTML='<p class="gcp-ed-empty"><b>No photos with GPS positions were found.</b></p>';return;}
-    if(near?.outside){host.innerHTML=`<div class="gcp-ed-empty"><b>${esc(pointName(point))} is outside the photo area.</b><span>The nearest photo is ${esc(formatGcpDistance(s.images[0].distanceM,units))} away.</span>${canWrite&&point.included!==false?`<button type="button" class="gcp-ed-ghost" data-ed-exclude="${esc(point.id)}">Exclude ${esc(pointName(point))}</button>`:''}</div>`;return;}
+    if(!s.images.length){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
+    if(near?.outside){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(s.images[0].distanceM,units))}).${canWrite&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
-      host.innerHTML=`<div class="gcp-ed-empty"><b>No photos within ${esc(formatGcpDistance(s.radiusM,units))}.</b><span>The nearest photo is ${esc(formatGcpDistance(s.images[0].distanceM,units))} away.</span><button type="button" class="gcp-ed-ghost" data-ed-widen="${next}">Show photos within ${next} ${unit}</button></div>`;return;}
+      host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(s.images[0].distanceM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
     host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
     host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});
   }
