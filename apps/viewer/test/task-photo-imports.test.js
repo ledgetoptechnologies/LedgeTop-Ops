@@ -199,6 +199,20 @@ test('an upload source create and its receipt commit together: an expired claim 
   assert.deepEqual(database.prepare('SELECT display_name FROM datasets').all().map(row => row.display_name), ['Flight photos']);
 });
 
+test('a create whose claim was replaced rolls back and leaves the replacement claim unanswered', async t => {
+  const { database, processing, project, post } = await sourceServer(t, fixture(t).storage);
+  const create = processing.createDataset.bind(processing), key = 'dataset-replaced-claim-01';
+  processing.createDataset = input => { // another request takes over the expired claim while this one is creating
+    database.prepare("UPDATE admin_idempotency SET created_at=? WHERE idempotency_key=?").run(new Date(Date.now() + 1000).toISOString(), key);
+    return create(input);
+  };
+  const response = await post('/datasets', key, { projectId: project.id, displayName: 'Flight photos', uniqueName: true });
+  assert.equal(response.status, 409); assert.equal((await response.json()).code, 'idempotency_in_progress');
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 0, 'the create rolled back');
+  const claim = database.prepare('SELECT response_status,response_json FROM admin_idempotency WHERE idempotency_key=?').get(key);
+  assert.equal(claim.response_status, null, 'no receipt is written into the claim that replaced this one');
+});
+
 test('a copy refused for storage is recorded under its key, and New task treats it as settled', async t => {
   const context = fixture(t); context.photo('raw/day/a.jpg');
   const storage = Object.create(context.storage); storage.requireSpace = () => { throw Object.assign(new Error('not enough space'), { code: 'insufficient_storage' }); };

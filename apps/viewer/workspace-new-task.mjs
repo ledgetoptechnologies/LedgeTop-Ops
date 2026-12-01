@@ -129,15 +129,18 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   // the next copy request is exactly the same, so the same folder is never copied twice.
   const copyBody=()=>({projectId:project.id,displayName:form.elements.taskDisplayName.value.trim(),paths:[...selectedPaths]});
   let settledCopy=null;
+  // A success counts only when it names its dataset: a recovered copy receipt answers with its operation only, and the
+  // operation names it. Anything else (an unreadable 2xx) leaves the request to be resent exactly.
+  const sourceDataset=result=>result?.dataset?.id||result?.operation?.datasetId||'';
   function adoptSource(endpoint,result){
-    // A recovered copy receipt answers with its operation only; the operation names the dataset.
-    datasetId=result?.dataset?.id||result?.operation?.datasetId||'';if(!datasetId)throw new Error('Source preparation did not return a dataset. Try again.');
+    datasetId=sourceDataset(result);
     if(result.operation){sourceOperation=result.operation;if(endpoint==='copy')setUploading(true);}
   }
   async function settleSource(){
     const pending=pendingSource;if(!pending)return;let result;
     try{result=await api(pending.path,{method:'POST',headers:{'Idempotency-Key':pending.key},body:pending.body,signal});}
     catch(error){if(!settledRefusal(error,pending.endpoint))throw error;if(pendingSource===pending)pendingSource=null;if(pending.generation===sourceGeneration)throw error;return;}
+    if(!sourceDataset(result))throw new Error('Source preparation did not return a dataset. Try again.');
     if(pendingSource===pending)pendingSource=null;if(signal.aborted)return;
     if(pending.generation===sourceGeneration)return adoptSource(pending.endpoint,result);
     if(pending.endpoint==='copy')settledCopy={print:JSON.stringify(pending.body),result};
