@@ -10,6 +10,7 @@ const { StorageManager } = require('../server/storageManager');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
 const { trashAbandonedNewTaskDatasets, restoreContainerTrash } = require('../server/containerLifecycle');
+const { purgeExpiredTrash } = require('../server/storageLifecycle');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const hoursAgo = hours => new Date(Date.now() - hours * 3600_000).toISOString();
@@ -26,92 +27,109 @@ function fixture(t) {
   t.after(() => { database.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const age = (id, hours) => database.prepare('UPDATE datasets SET created_at=?,updated_at=? WHERE id=?').run(hoursAgo(hours), hoursAgo(hours), id);
   const ageTask = (id, hours) => database.prepare('UPDATE processing_tasks SET created_at=?,updated_at=? WHERE id=?').run(hoursAgo(hours), hoursAgo(hours), id);
-  // A finalized managed source with one photo, as a New task server import leaves it.
-  const source = (displayName, input = {}) => {
+  const photoPath = dataset => path.join(config.datasetsMount, dataset.relativePath, 'a.jpg');
+  // A finalized managed source with one photo. payload: the import operation that created it (null: none).
+  const source = (displayName, { payload = { rawPhotoCopy: true, moveSources: true, newTaskSource: true }, input = {} } = {}) => {
     const dataset = processing.createDataset({ projectId: project.id, displayName, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', status: 'finalizing', ...input });
-    if (dataset.storageMode === 'managed') { const file = path.join(config.datasetsMount, dataset.relativePath, 'a.jpg'); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'photo'); }
-    return processing.finalizeDataset(dataset.id, [{ relativePath: 'a.jpg', byteSize: 5, sha256: sha256('photo') }], sha256(displayName));
+    if (dataset.storageMode === 'managed') { fs.mkdirSync(path.dirname(photoPath(dataset)), { recursive: true }); fs.writeFileSync(photoPath(dataset), 'photo'); }
+    const finalized = processing.finalizeDataset(dataset.id, [{ relativePath: 'a.jpg', byteSize: 5, sha256: sha256('photo') }], sha256(displayName));
+    if (payload) { const t0 = hoursAgo(30); database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:test',NULL,?,?,'succeeded',?,?,?)").run(crypto.randomUUID(), dataset.id, JSON.stringify(payload), t0, t0, t0); }
+    // The metadata flag the held 74824e92 relied on, as its copy endpoint wrote it. Eligibility must not depend on it.
+    if (payload?.newTaskSource) database.prepare("UPDATE datasets SET metadata_json=json_set(metadata_json,'$.createdByNewTask',json('true')) WHERE id=?").run(dataset.id);
+    age(dataset.id, 25);
+    return finalized;
   };
   const draftTask = (datasetId, hours = 25) => { const task = processing.createTask({ projectId: project.id, datasetId, displayName: `Task ${crypto.randomUUID().slice(0, 6)}` }); ageTask(task.id, hours); return task; };
   const submit = datasetId => processing.createTaskSubmission({ subject: 'ops:test', submissionId: crypto.randomUUID(), requestHash: crypto.randomBytes(32).toString('hex'), projectId: project.id, datasetId, taskDisplayName: 'Started task', providerId: provider.id, options: { dsm: true }, capabilityFingerprint: 'fp' });
-  const sweep = () => trashAbandonedNewTaskDatasets(processing, storage, { actor: 'test-maintenance' });
-  return { database, processing, storage, project, age, ageTask, source, draftTask, submit, sweep };
+  const sweep = (options = {}) => trashAbandonedNewTaskDatasets(processing, storage, { actor: 'test-maintenance', ...options });
+  const audits = action => database.prepare('SELECT entity_id FROM audit_events WHERE action=? ORDER BY entity_id').all(action).map(row => row.entity_id);
+  const trashRows = () => database.prepare('SELECT entity_type,entity_id FROM storage_trash').all();
+  return { config, database, processing, storage, project, age, ageTask, photoPath, source, draftTask, submit, sweep, audits, trashRows };
 }
 
-test('only the server sets or keeps the New task marker; dataset metadata cannot set or clear it', t => {
+test('only sources the New task copy workflow created are eligible; legacy and uncertain records stay', t => {
   const f = fixture(t);
-  const forged = f.processing.createDataset({ projectId: f.project.id, displayName: 'Forged', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', metadata: { createdByNewTask: true, note: 'kept' } });
-  assert.deepEqual(f.processing.getDataset(forged.id).metadata, { note: 'kept' }, 'metadata cannot carry the marker');
-  const marked = f.processing.createDataset({ projectId: f.project.id, displayName: 'Marked', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', createdByNewTask: true });
-  assert.equal(f.processing.getDataset(marked.id).metadata.createdByNewTask, true);
-  f.processing.updateDatasetMetadata(forged.id, { metadata: { createdByNewTask: true } });
-  assert.equal(f.processing.getDataset(forged.id).metadata.createdByNewTask, undefined, 'a PATCH cannot set it');
-  f.processing.updateDatasetMetadata(marked.id, { metadata: { other: 1 } });
-  assert.deepEqual(f.processing.getDataset(marked.id).metadata, { other: 1, createdByNewTask: true }, 'a PATCH cannot clear it');
+  const current = f.source('Current New task source'); f.draftTask(current.id);
+  // Legacy raw copy from before the marker, generic metadata claiming New task, an ordinary external adoption, an upload.
+  const legacy = f.source('Legacy raw copy', { payload: { rawPhotoCopy: true, moveSources: true } });
+  // An existing row whose generic metadata says New task (written before any guard, e.g. by an old metadata PATCH).
+  const claimed = f.source('Metadata claim', { payload: null });
+  f.database.prepare('UPDATE datasets SET metadata_json=? WHERE id=?').run(JSON.stringify({ createdByNewTask: true, newTask: true, rawPhotoCopy: true }), claimed.id);
+  const external = f.source('Adopted external', { payload: { rootKey: 'dataset_import', relativePath: 'flight' }, input: { metadata: {}, storageMode: 'external_reference', rootKey: 'dataset_import' } });
+  const upload = f.processing.createDataset({ projectId: f.project.id, displayName: 'Upload', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', metadata: { newTask: true } }); f.age(upload.id, 48);
+  assert.deepEqual(f.sweep(), [current.id]);
+  for (const dataset of [legacy, claimed, external]) assert.equal(f.processing.getDataset(dataset.id).status, 'finalized', dataset.displayName);
+  assert.equal(f.processing.getDataset(upload.id).status, 'draft');
 });
 
-test('a New task source unused for a day goes to the Recycle Bin with its never-started draft task', t => {
-  const f = fixture(t);
-  const copied = f.source('Copied source', { createdByNewTask: true }); f.age(copied.id, 25);
-  const task = f.draftTask(copied.id);
-  const upload = f.processing.createDataset({ projectId: f.project.id, displayName: 'New task upload', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', createdByNewTask: true }); f.age(upload.id, 25);
-  assert.deepEqual(f.sweep().sort(), [copied.id, upload.id].sort());
+test('a New task source and its draft task go to the Recycle Bin as one item', t => {
+  const f = fixture(t), copied = f.source('Copied source'), task = f.draftTask(copied.id);
+  assert.deepEqual(f.sweep(), [copied.id]);
+  const container = f.processing.activeTrashForEntity('task', task.id), member = f.processing.activeTrashForEntity('dataset', copied.id);
   assert.equal(f.processing.getDataset(copied.id).status, 'trashed');
-  assert.ok(f.processing.activeTrashForEntity('task', task.id), 'the draft task is in the Recycle Bin');
-  assert.equal(f.processing.getDataset(upload.id).status, 'trashed');
-  const audits = f.database.prepare("SELECT entity_id FROM audit_events WHERE action='dataset.abandoned_new_task_trashed'").all().map(row => row.entity_id).sort();
-  assert.deepEqual(audits, [copied.id, upload.id].sort());
+  assert.deepEqual(f.processing.listContainerTrashMembers(container.id).map(item => item.id), [member.id], 'the dataset is inside the task item');
+  assert.deepEqual(f.audits('dataset.abandoned_new_task_trashed'), [copied.id]);
   assert.deepEqual(f.sweep(), [], 'a second pass finds nothing');
-});
-
-test('ordinary adoptions, external references and uploads outside New task are never auto-trashed', t => {
-  const f = fixture(t);
-  // Hermes's probe: an ordinary server import referencing its source in place, empty metadata, no New task operation.
-  const external = f.source('Adopted external', { metadata: {}, storageMode: 'external_reference', rootKey: 'dataset_import' }); f.age(external.id, 48);
-  const adopted = f.source('Adopted managed', { metadata: { rawPhotoCopy: true } }); f.age(adopted.id, 48);
-  const library = f.processing.createDataset({ projectId: f.project.id, displayName: 'Library upload', sourceType: 'upload', storageMode: 'managed', rootKey: 'datasets', metadata: { newTask: true } }); f.age(library.id, 48);
-  assert.deepEqual(f.sweep(), []);
-  for (const dataset of [external, adopted]) assert.equal(f.processing.getDataset(dataset.id).status, 'finalized');
-  assert.equal(f.processing.getDataset(library.id).status, 'draft');
 });
 
 test('recent, started, edited or shared New task sources stay', t => {
   const f = fixture(t);
-  const recent = f.source('Recent', { createdByNewTask: true }); f.age(recent.id, 2);
-  const started = f.source('Started', { createdByNewTask: true }); f.age(started.id, 25); f.submit(started.id);
-  const touched = f.source('Draft edited today', { createdByNewTask: true }); f.age(touched.id, 25); f.draftTask(touched.id, 1);
-  const shared = f.source('Two tasks', { createdByNewTask: true }); f.age(shared.id, 25); f.draftTask(shared.id); f.draftTask(shared.id);
+  const recent = f.source('Recent'); f.age(recent.id, 2);
+  const started = f.source('Started'); f.submit(started.id);
+  const touched = f.source('Draft edited today'); f.draftTask(touched.id, 1);
+  const shared = f.source('Two tasks'); f.draftTask(shared.id); f.draftTask(shared.id);
   assert.deepEqual(f.sweep(), []);
   for (const dataset of [recent, started, touched, shared]) assert.equal(f.processing.getDataset(dataset.id).status, 'finalized');
 });
 
-test('eligibility is rechecked when the trash is committed: work started after the selection keeps the source', t => {
-  const f = fixture(t);
-  const lone = f.source('Lone', { createdByNewTask: true }); f.age(lone.id, 25);
-  const withTask = f.source('With task', { createdByNewTask: true }); f.age(withTask.id, 25); const task = f.draftTask(withTask.id);
-  // The selection saw both as abandoned; before the trash commits, someone edits their draft tasks.
-  const select = f.processing.abandonedNewTaskDatasets.bind(f.processing);
-  f.processing.abandonedNewTaskDatasets = (...args) => {
-    const ids = select(...args);
-    f.draftTask(lone.id, 0);
-    f.database.prepare('UPDATE processing_tasks SET updated_at=? WHERE id=?').run(new Date().toISOString(), task.id);
-    return ids;
-  };
+test('a failed move of the photos leaves no partial state: the task is back, nothing is in the Recycle Bin', t => {
+  const f = fixture(t), copied = f.source('Move fails'), task = f.draftTask(copied.id);
+  const move = f.storage.moveExact.bind(f.storage);
+  f.storage.moveExact = () => { throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' }); };
   assert.deepEqual(f.sweep(), []);
-  assert.equal(f.processing.getDataset(lone.id).status, 'finalized');
-  assert.equal(f.processing.getDataset(withTask.id).status, 'finalized');
-  assert.equal(f.processing.getTask(task.id).status, 'draft', 'no half-trashed task tree');
+  f.storage.moveExact = move;
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.deepEqual(f.trashRows(), [], 'no Recycle Bin item for the task or the dataset');
+  assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
+  assert.deepEqual(f.audits('dataset.abandoned_new_task_trash_cancelled'), [copied.id]);
+  assert.deepEqual(f.processing.pendingStorageMutations(), [], 'no intent left for reconciliation to apply later');
+  assert.deepEqual(f.sweep(), [], 'a cancelled source is not tried again');
 });
 
-test('a source restored from the Recycle Bin is not auto-trashed again', t => {
-  const f = fixture(t);
-  const copied = f.source('Restored', { createdByNewTask: true }); f.age(copied.id, 25);
-  const task = f.draftTask(copied.id);
+test('a unit interrupted after the photos moved is finished on the next pass', t => {
+  const f = fixture(t), copied = f.source('Interrupted'), task = f.draftTask(copied.id);
+  const complete = f.processing.completeStorageMutation.bind(f.processing);
+  f.processing.completeStorageMutation = () => { throw Object.assign(new Error('worker stopped'), { code: 'SQLITE_BUSY' }); };
+  assert.deepEqual(f.sweep(), []);
+  f.processing.completeStorageMutation = complete;
+  assert.equal(f.processing.getTask(task.id).status, 'archived', 'the unit is open, not undone, because the photos moved');
+  assert.deepEqual(f.sweep(), [copied.id], 'the next pass finishes it');
+  const container = f.processing.activeTrashForEntity('task', task.id);
+  assert.deepEqual(f.processing.listContainerTrashMembers(container.id).map(item => item.entityId), [copied.id]);
+});
+
+test('work started after the selection keeps the source: the recheck runs in the committing transaction', t => {
+  const f = fixture(t), copied = f.source('Raced'), task = f.draftTask(copied.id);
+  const select = f.processing.abandonedNewTaskDatasets.bind(f.processing);
+  f.processing.abandonedNewTaskDatasets = (...args) => { const ids = select(...args); f.database.prepare('UPDATE processing_tasks SET updated_at=? WHERE id=?').run(new Date().toISOString(), task.id); return ids; };
+  assert.deepEqual(f.sweep(), []);
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  assert.deepEqual(f.trashRows(), []);
+});
+
+test('moved-in photos of an auto-trashed source are never purged by retention; a restored source stays', t => {
+  const f = fixture(t), copied = f.source('Only copy'), task = f.draftTask(copied.id);
   assert.deepEqual(f.sweep(), [copied.id]);
-  const trash = f.processing.activeTrashForEntity('task', task.id);
-  assert.ok(restoreContainerTrash(f.processing, f.storage, trash.id, 'ops:staff'), 'restored');
-  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  const container = f.processing.activeTrashForEntity('task', task.id);
+  f.database.prepare('UPDATE storage_trash SET purge_after=? WHERE permanently_deleted_at IS NULL').run(hoursAgo(1));
+  assert.equal(f.processing.expiredTrash().some(item => item.id === container.id), false, 'retention does not select it');
+  purgeExpiredTrash(f.processing, f.storage, { actor: 'test-retention' });
+  const kept = f.processing.getTrash(f.processing.activeTrashForEntity('dataset', copied.id).id);
+  assert.equal(kept.permanentlyDeletedAt, null);
+  assert.equal(fs.readFileSync(path.join(f.config.trashMount, kept.relativePath, 'a.jpg'), 'utf8'), 'photo', 'the only copy is still in the Recycle Bin');
+  assert.ok(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), 'a person can restore it');
+  assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
   f.age(copied.id, 48); f.ageTask(task.id, 48);
-  assert.deepEqual(f.sweep(), [], 'a restored source stays');
-  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.deepEqual(f.sweep(), [], 'a restored source is not trashed again');
 });
