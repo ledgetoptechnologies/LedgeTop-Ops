@@ -149,7 +149,6 @@ const config = {
 
   webodmMediaMount: process.env.WEBODM_MEDIA_MOUNT || '',
   derivativesMount: process.env.DERIVATIVES_MOUNT || '',
-  terraImportMount: process.env.TERRA_IMPORT_MOUNT || '',
 
   // When set, authorized files are handed to an internal Nginx location via
   // X-Accel-Redirect. When absent, Express sendFile remains available for

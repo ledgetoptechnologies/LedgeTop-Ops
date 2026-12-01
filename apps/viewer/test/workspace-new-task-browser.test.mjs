@@ -874,10 +874,10 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(copies.length,2,'no new copy for the same request');assert.equal(await client.eval('fixture.copyCommits'),1);
       assert.ok((await client.eval('fixture.calls')).some(x=>x.url==='/api/v1/task-submissions'&&x.body.datasetId==='dataset'),'the recovered operation named the dataset');
     });
-    await t.test('while a server copy runs, New task shows how many photos are copied',async()=>{
+    await t.test('while a server import runs, New task shows how many photos are in',async()=>{
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.nextOperation={id:'copy',status:'leased',progress:0.5,source:{kind:'server_photos',fileCount:100}};document.querySelector('[data-source=server]').click()");
       await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
-      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Copying photos: 50 of 100 (50%)'"));
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Importing photos: 50 of 100 (50%)'"));
     });
     await t.test('a selection that holds the same photos twice stops before any copy and offers one side or the other',async()=>{
       await delay(80);await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.duplicates={count:3,repeated:'Map All',choices:[{label:'Map All',paths:['raw/flight/Map All']},{label:'The other 2 folders',paths:['raw/flight/DJI_1','raw/flight/DJI_2']}]};document.querySelector('[data-source=server]').click()");

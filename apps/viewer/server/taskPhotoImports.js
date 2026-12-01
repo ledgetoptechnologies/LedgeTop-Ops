@@ -1,7 +1,7 @@
 'use strict';
 
-// Raw-photo copies intentionally never use adoption: the mounted originals belong
-// to the operator and must survive both successful imports and failed retries.
+// Server photo imports move the selected photos out of the import folder into the
+// dataset store, so the Viewer holds the only copy.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -78,11 +78,23 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
     } else if (explicit || !stat.isFile()) fail('invalid_raw_image');
   }
   const explicitPaths = [...new Set(paths)].sort();
-  for (const relative of explicitPaths) walk(relative, true);
+  const walkSelected = (relative, ...rest) => {
+    try { walk(relative, ...rest); }
+    catch (error) {
+      // A selected file or folder that vanished while the import root is still there is a settled source change;
+      // a missing root, mount or any other fault keeps its own code.
+      if (error.code !== 'ENOENT') throw error;
+      let rootPresent = false;
+      try { rootPresent = fs.statSync(fs.realpathSync.native(storage.roots.dataset_import)).isDirectory(); } catch { /* root fault: keep ENOENT */ }
+      if (rootPresent) fail('import_source_changed');
+      throw error;
+    }
+  };
+  for (const relative of explicitPaths) walkSelected(relative, true);
   // Photos picked one by one inside a folder still bring that folder's survey CSVs, at any depth, without its other photos.
   const folders = [...new Set(explicitPaths.filter(relative => IMAGE.test(relative)).map(relative => path.posix.dirname(relative)).filter(folder => folder && folder !== '.'))]
     .filter((folder, index, all) => !all.some(other => other !== folder && folder.startsWith(`${other}/`)) && !explicitPaths.some(selected => folder === selected || folder.startsWith(`${selected}/`)));
-  for (const folder of folders) walk(folder, false, 0, true);
+  for (const folder of folders) walkSelected(folder, false, 0, true);
   if (!files.size) fail('no_raw_images');
   if (checkSpace) storage.requireSpace('datasets', byteSize);
   const selected = [...files.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), counts = new Map();
@@ -161,16 +173,18 @@ function duplicatePhotos(paths, files) {
 }
 
 // A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
-// times): New task uses it again instead of copying the same folder a second time.
-function earlierCopy(processing, projectId, files) {
+// times), and every survey CSV of this selection too: New task uses it again instead of copying the same folder a second
+// time. A selection that brings a CSV the earlier copy lacks is copied, so the new CSV is never dropped.
+function earlierCopy(processing, projectId, files, sources = []) {
   const wanted = new Map(files.map((file) => [file.sourcePath, file]));
   const rows = processing.database.prepare(`SELECT operations.id,operations.dataset_id,operations.payload_json FROM dataset_operations operations
     JOIN datasets ON datasets.id=operations.dataset_id WHERE datasets.project_id=? AND datasets.status='finalized' AND operations.status='succeeded'
     AND json_extract(operations.payload_json,'$.rawPhotoCopy')=1 AND json_array_length(operations.payload_json,'$.files')=?
     ORDER BY operations.created_at DESC`).all(projectId, files.length);
   for (const row of rows) {
-    const recorded = JSON.parse(row.payload_json).files || [];
-    if (recorded.every((file) => { const now = wanted.get(file.sourcePath); return now && now.byteSize === file.byteSize && now.mtimeMs === file.mtimeMs; }))
+    const payload = JSON.parse(row.payload_json), recorded = payload.files || [], recordedSources = new Map((payload.sources || []).map((file) => [file.sourcePath, file]));
+    const same = (a, b) => a && b && a.byteSize === b.byteSize && a.mtimeMs === b.mtimeMs;
+    if (recorded.every((file) => same(wanted.get(file.sourcePath), file)) && sources.every((file) => same(recordedSources.get(file.sourcePath), file)))
       return { operationId: row.id, datasetId: row.dataset_id };
   }
   return null;
@@ -198,19 +212,18 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       const body = req.body || {}, project = processing.getProject(body.projectId);
       if (!project || project.status !== 'active') fail('invalid_project');
       if (Object.keys(body).some(key => !['projectId', 'displayName', 'paths'].includes(key)) || typeof body.displayName !== 'string' || !body.displayName.trim() || body.displayName.length > 240) fail('invalid_raw_import');
-      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000, { checkSpace: false });
+      const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000, { checkSpace: false }); // a move needs no extra space
       const result = processing.transaction(() => {
-        const earlier = earlierCopy(processing, project.id, selected.files);
+        const earlier = earlierCopy(processing, project.id, selected.files, selected.sources);
         if (earlier) {
           processing.attachSubjectOperationReceipt(subjectReceipt(req), earlier.operationId);
           processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: earlier.operationId, fileCount: selected.files.length } });
           return { dataset: processing.getDataset(earlier.datasetId), operation: processing.getDatasetOperation(earlier.operationId), reused: true };
         }
-        storage.requireSpace('datasets', selected.byteSize);
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
-        const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, originalsPreserved: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
+        const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
         // Each photo's dataset file id is chosen here, so a retried finalize keeps the same ids.
-        const payload = { rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files.map((file) => ({ ...file, id: crypto.randomUUID() })), sources: selected.sources.map((file) => ({ ...file, id: crypto.randomUUID() })), byteSize: selected.byteSize };
+        const payload = { rawPhotoCopy: true, moveSources: true, request: { projectId: project.id }, files: selected.files.map((file) => ({ ...file, id: crypto.randomUUID() })), sources: selected.sources.map((file) => ({ ...file, id: crypto.randomUUID() })), byteSize: selected.byteSize };
         processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt',?,?,?,?,'queued',?,?,?)").run(id, req.actorId, req.adminPrincipal?.id || null, datasetId, JSON.stringify(payload), timestamp, timestamp, timestamp);
         processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
         processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_enqueued', entityType: 'dataset_operation', entityId: id, details: { datasetId, fileCount: selected.files.length } });
@@ -221,36 +234,150 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
   });
 }
 
+// A moved photo keeps its inode, size and mtime (rename only changes ctime).
+function sameMovedFile(file, stat) { return ['byteSize', 'dev', 'ino', 'mtimeMs'].every(key => file[key] === identity(stat)[key]); }
+async function sha256File(target, signal) {
+  const hash = crypto.createHash('sha256');
+  await pipeline(fs.createReadStream(target), new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(); } }), { signal });
+  return hash.digest('hex');
+}
+function locateOptional(storage, relative) {
+  try { return locate(storage, relative); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+// Evidence of a verified cross-filesystem copy, written durably before its source is removed,
+// so a retry after that removal can accept the copy (its inode differs from the source's).
+function evidencePath(evidenceDir, file) { return path.join(evidenceDir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`); }
+// Read without following a link and with a size bound: a record is a small regular file inside the cache.
+function readEvidence(target) {
+  let fd;
+  // Non-blocking so a FIFO at the record path cannot stall the open before the regular-file check below.
+  try { fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)); }
+  catch (error) { if (error.code === 'ENOENT') return null; if (error.code === 'ELOOP') fail('import_source_changed'); throw error; }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 64 * 1024) fail('import_source_changed');
+    const bytes = Buffer.alloc(stat.size), length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return JSON.parse(bytes.subarray(0, length).toString('utf8'));
+  } finally { fs.closeSync(fd); }
+}
+// fsync dir and every parent up to and including root, so newly created folders survive a crash.
+// The walk is bounded by the canonical root (a configured root may be a symlink); a dir outside it is refused.
+function syncUpTo(dir, root) {
+  const stop = fs.realpathSync.native(root), inside = path.relative(stop, dir);
+  if (inside.startsWith('..') || path.isAbsolute(inside)) throw Object.assign(new Error('durability walk is outside its storage root'), { code: 'import_durability_failed' });
+  for (let current = dir; ; current = path.dirname(current)) {
+    fsyncDirectory(current, { code: 'import_durability_failed' });
+    if (current === stop) return;
+  }
+}
+// Like syncUpTo for the import side, where emptied folders are gone. Only a folder that is
+// really absent is skipped; any other fault while opening or syncing one fails the import.
+function syncExistingUpTo(dir, root) {
+  const stop = fs.realpathSync.native(root), inside = path.relative(stop, dir);
+  if (inside.startsWith('..') || path.isAbsolute(inside)) throw Object.assign(new Error('durability walk is outside its storage root'), { code: 'import_durability_failed' });
+  for (let current = dir; ; current = path.dirname(current)) {
+    try { fsyncDirectory(current, { code: 'import_durability_failed' }); }
+    catch (error) { if (error.cause?.code !== 'ENOENT' || current === stop) throw error; }
+    if (current === stop) return;
+  }
+}
+function writeEvidence(target, evidence, root) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const temp = `${target}.${crypto.randomUUID()}.tmp`, fd = fs.openSync(temp, 'wx');
+  try { fs.writeSync(fd, JSON.stringify(evidence)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, target);
+  syncUpTo(path.dirname(target), root);
+}
+// Same filesystem: an atomic rename, no second copy. Otherwise copy, make the copy durable and
+// record it, then remove the source.
+async function moveIntoDataset(storage, file, destination, signal, evidenceDir) {
+  const source = locateOptional(storage, file.sourcePath), evidenceFile = evidencePath(evidenceDir, file);
+  if (!source) {
+    // A retry after this file already moved: accept only the exact file that was moved or the recorded copy.
+    if (!fs.existsSync(destination)) fail('import_source_changed');
+    const stat = fs.lstatSync(destination);
+    if (sameMovedFile(file, stat)) return sha256File(destination, signal);
+    const evidence = readEvidence(evidenceFile);
+    if (!evidence || evidence.sourcePath !== file.sourcePath || evidence.relativePath !== file.relativePath || !sameMovedFile(evidence, stat)) fail('import_source_changed');
+    const sha256 = await sha256File(destination, signal);
+    if (sha256 !== evidence.sha256) fail('import_source_changed');
+    return sha256;
+  }
+  if (!sameIdentity(file, identity(fs.lstatSync(source)))) fail('import_source_changed');
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.rmSync(destination, { force: true }); // an earlier attempt's copy, never the source itself
+  try {
+    fs.renameSync(source, destination);
+    if (!sameMovedFile(file, fs.lstatSync(destination))) fail('import_source_changed');
+    return sha256File(destination, signal);
+  } catch (error) { if (error.code !== 'EXDEV') throw error; }
+  storage.requireSpace('datasets', file.byteSize); // the move became a copy, which needs room
+  const temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
+  const handle = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    if (!sameIdentity(file, identity(await handle.stat()))) fail('import_source_changed');
+    const hash = crypto.createHash('sha256');
+    const digest = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
+    await pipeline(handle.createReadStream({ autoClose: false }), digest, fs.createWriteStream(temp, { flags: 'wx', flush: true }), { signal });
+    const sha256 = hash.digest('hex');
+    if (!sameIdentity(file, identity(await handle.stat())) || fs.statSync(temp).size !== file.byteSize) fail('import_source_changed');
+    fs.renameSync(temp, destination);
+    syncUpTo(path.dirname(destination), storage.roots.datasets);
+    if (await sha256File(destination, signal) !== sha256) fail('import_copy_mismatch');
+    writeEvidence(evidenceFile, { ...identity(fs.lstatSync(destination)), sourcePath: file.sourcePath, relativePath: file.relativePath, sha256 }, storage.roots.cache);
+    if (locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.lstatSync(source)))) fail('import_source_changed');
+    fs.unlinkSync(source);
+    return sha256;
+  } finally { await handle.close(); fs.rmSync(temp, { force: true }); }
+}
+// Remove folders the import emptied, up to (never including) the import root.
+function removeEmptiedFolders(storage, files) {
+  const root = fs.realpathSync.native(storage.roots.dataset_import);
+  const folders = new Set(files.map(file => path.posix.dirname(file.sourcePath)).filter(folder => folder !== '.'));
+  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
+    for (let current = folder; current && current !== '.'; current = path.posix.dirname(current)) {
+      try { fs.rmdirSync(path.join(root, ...current.split('/'))); }
+      catch (error) { if (error.code === 'ENOENT') continue; if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') break; throw error; }
+    }
+  }
+}
+
+// The recovery-evidence folder, resolved inside the canonical cache root; a linked component that
+// leads out of it, or a linked evidence folder itself, is refused before anything is read, written or removed.
+function evidenceFolder(storage, dataset) {
+  const dir = storage.resolve('cache', `raw-photo-moves/${dataset.relativePath}`);
+  try { if (fs.lstatSync(dir).isSymbolicLink()) fail('invalid_storage_location'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return dir;
+}
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
-  if (dataset?.status === 'finalized') return { dataset };
+  if (dataset?.status === 'finalized') { fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true }); return { dataset }; }
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
-  storage.requireSpace('datasets', payload.byteSize);
-  const files = [], copies = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
-  for (let index = 0; index < copies.length; index++) {
+  // Queued before imports moved their sources: those were promised a copy, so refuse instead of moving.
+  if (payload.moveSources !== true) fail('raw_copy_predates_move');
+  const evidenceDir = evidenceFolder(storage, dataset);
+  // Every durability barrier this import needs must work before the first photo moves.
+  for (const root of [storage.roots.datasets, storage.roots.cache, storage.roots.dataset_import]) fsyncDirectory(fs.realpathSync.native(root), { code: 'import_durability_failed' });
+  // Survey CSVs move with the photos, so the import folder keeps nothing that was imported.
+  const files = [], moves = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
+  for (let index = 0; index < moves.length; index++) {
     if (signal?.aborted) fail('operation_lease_lost');
-    const file = copies[index], source = locate(storage, file.sourcePath);
-    const destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`), temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
-    const handle = await fs.promises.open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    try {
-      if (locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(await handle.stat())) || !sameIdentity(file, identity(fs.statSync(source)))) fail('import_source_changed');
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      const hash = crypto.createHash('sha256');
-      const digest = new Transform({ transform(chunk, encoding, done) { hash.update(chunk); done(null, chunk); } });
-      await pipeline(handle.createReadStream({ autoClose: false }), digest, fs.createWriteStream(temp, { flags: 'w' }), { signal });
-      if (!sameIdentity(file, identity(await handle.stat())) || locate(storage, file.sourcePath) !== source || !sameIdentity(file, identity(fs.statSync(source)))) fail('import_source_changed');
-      const copied = fs.statSync(temp);
-      if (copied.size !== file.byteSize) fail('import_source_changed');
-      await updateProgress(0.05 + 0.9 * index / copies.length);
-      fs.renameSync(temp, destination);
-      files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256: hash.digest('hex'), processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
-    } finally { await handle.close(); if (fs.existsSync(temp)) fs.unlinkSync(temp); }
-    await updateProgress(0.05 + 0.9 * (index + 1) / copies.length);
+    const file = moves[index], destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`);
+    const sha256 = await moveIntoDataset(storage, file, destination, signal, evidenceDir);
+    files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
+    await updateProgress(0.05 + 0.9 * (index + 1) / moves.length);
   }
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
-  fsyncDirectory(storage.roots.datasets, { code: 'import_durability_failed' });
+  fsyncDirectory(fs.realpathSync.native(storage.roots.datasets), { code: 'import_durability_failed' });
+  removeEmptiedFolders(storage, moves);
+  // The renames, unlinks and folder removals on the import side are durable before the dataset is finalized.
+  const importRoot = fs.realpathSync.native(storage.roots.dataset_import);
+  for (const folder of new Set(moves.map(file => path.posix.dirname(file.sourcePath))))
+    syncExistingUpTo(folder === '.' ? importRoot : path.join(importRoot, ...folder.split('/')), importRoot);
   await updateProgress(0.99);
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
-  return { dataset: processing.finalizeDataset(dataset.id, files, manifestHash) };
+  const finalized = processing.finalizeDataset(dataset.id, files, manifestHash);
+  fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
+  return { dataset: finalized };
 }
 module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate, duplicatePhotos };

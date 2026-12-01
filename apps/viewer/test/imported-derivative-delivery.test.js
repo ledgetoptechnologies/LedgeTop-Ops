@@ -171,20 +171,21 @@ test('storage resolves exact version-scoped provider aliases without accepting m
     modelsMount: path.join(root, 'models'),
     cacheMount: path.join(root, 'cache'),
     trashMount: path.join(root, 'trash'),
-    terraImportMount: path.join(root, 'terra'),
+    webodmMediaMount: path.join(root, 'webodm'),
   };
   for (const directory of Object.values(paths)) fs.mkdirSync(directory, { recursive: true });
   const storage = new StorageManager({ ...paths, storageReserveBytes: 0, storageReservePercent: 0 });
   const relativePath = 'capture/entwine_pointcloud/ept.json';
-  const absolute = path.join(paths.terraImportMount, ...relativePath.split('/'));
+  const absolute = path.join(paths.webodmMediaMount, ...relativePath.split('/'));
   fs.mkdirSync(path.dirname(absolute), { recursive: true });
   fs.writeFileSync(absolute, '{}');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const versionId = crypto.randomUUID();
-  assert.equal(storage.resolve(`terra@${versionId}`, relativePath, { mustExist: true }), absolute);
+  assert.equal(storage.resolve(`webodm@${versionId}`, relativePath, { mustExist: true }), absolute);
+  assert.throws(() => storage.resolve(`terra@${versionId}`, relativePath));
   assert.throws(
-    () => storage.resolve('terra@------------------------------------', relativePath, { mustExist: true }),
+    () => storage.resolve('webodm@------------------------------------', relativePath, { mustExist: true }),
     { code: 'invalid_storage_location' },
   );
 });

@@ -62,14 +62,13 @@ already-published viewing.
      /mnt/Plugins/App_Data/Model-Viewer/Storage/cache \
      /mnt/Plugins/App_Data/Model-Viewer/Storage/trash \
      /mnt/Plugins/App_Data/Model-Viewer/Storage/imports \
-     /mnt/Plugins/App_Data/Model-Viewer/Storage/imports/datasets \
-     /mnt/Plugins/App_Data/Model-Viewer/Storage/imports/terra
+     /mnt/Plugins/App_Data/Model-Viewer/Storage/imports/datasets
    sudo install -o 568 -g 568 -m 0600 /dev/null \
      /mnt/Plugins/App_Data/Model-Viewer/Storage/.ltds-viewer-storage-root
    ```
 
    `/mnt/Plugins/App_Data/Model-Viewer/Storage` is mounted at `/app/storage` and
-   contains the database, browser imports, adopted datasets, Terra imports,
+   contains the database, browser imports, adopted datasets,
    models, cache, and trash on one filesystem. API and worker run as `568:568`.
    Neither Compose nor the guarded updater creates the bind root, migrates the
    former volume, deletes managed bytes, or changes host ownership.
@@ -476,10 +475,8 @@ empty.
 - **WebODM migration is file-based.** Direct WebODM media import reads the
   mounted tree without credentials and never moves or deletes it. Exported
   task ZIPs and task folders can be adopted into Viewer-managed storage.
-  The durable catalog scanner also discovers supported models under the
-  approved Terra drop root. Administrators map each candidate to an existing
-  or new LTDS project and either keep an explicit external reference or adopt
-  the verified tree into managed storage. Repeat scans are fingerprinted and
+  Administrators map each WebODM catalog candidate to an existing or new LTDS
+  project as an explicit external reference. Repeat scans are fingerprinted and
   do not duplicate an unchanged mapping.
 - **Existing published legacy models remain deliverable.** Removing live
   WebODM synchronization does not delete registry rows or mounted assets.

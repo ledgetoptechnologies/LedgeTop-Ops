@@ -35,7 +35,6 @@ x-runtime: &runtime
     CACHE_MOUNT: /app/storage/cache
     TRASH_MOUNT: /app/storage/trash
     DATASET_IMPORT_MOUNT: /app/storage/imports/datasets
-    TERRA_IMPORT_MOUNT: /app/storage/imports/terra
     WEBODM_MEDIA_MOUNT: /imports/webodm
     X_ACCEL_REDIRECT_PREFIX: ""
   volumes: &runtime-volumes

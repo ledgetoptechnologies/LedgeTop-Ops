@@ -19,12 +19,12 @@ function assetAllowed(share,kind){
 // staff link unless turned off, and on a client's link only when chosen. Reading an older link keeps its meaning (assetAllowed above).
 function newSharePermissions(value,shareClass='staff'){
   const input=value&&typeof value==='object'&&!Array.isArray(value)?value:{};
-  return {view:input.view!==false,measure:input.measure!==false,cameras:input.cameras===true,download:input.download===true,report:input.report===true,marks:shareClass==='staff'?input.marks!==false:input.marks===true};
+  return {view:input.view!==false,measure:input.measure!==false,cameras:input.cameras===true,download:input.download===true,report:input.report===true,marks:shareClass==='staff'?input.marks!==false:input.marks===true,originals:shareClass==='staff'&&input.originals===true};
 }
 // What a stored link allows, whatever its record leaves out. A link from before marks could be shown does not show them.
 function effectiveSharePermissions(value){
   const input=value&&typeof value==='object'&&!Array.isArray(value)?value:{};
-  return {view:input.view!==false,measure:input.measure!==false,cameras:input.cameras!==false,download:input.download===true,report:reportAllowed(input),marks:input.marks===true};
+  return {view:input.view!==false,measure:input.measure!==false,cameras:input.cameras!==false,download:input.download===true,report:reportAllowed(input),marks:input.marks===true,originals:input.originals===true};
 }
 const NEW_SHARE_DAYS=30;
 // Left out: 30 days. No end is an explicit null. Anything else must be a future instant; undefined means refuse.

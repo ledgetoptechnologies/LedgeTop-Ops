@@ -33,7 +33,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       ${ready.length?'<button type="button" data-source="existing">Use saved source</button>':''}
     </div>
     <section data-source-panel="pc"${duplicate?' hidden':''}><input data-files type="file" multiple accept="${escape(TASK_PHOTO_ACCEPT)}" hidden><input data-folder type="file" multiple webkitdirectory hidden><p class="form-note">Choose individual photos or a folder including its subfolders. Originals stay unchanged.</p></section>
-    <section data-source-panel="server" hidden><div data-server-browser aria-live="polite"></div><p class="form-note">Select photos or folders from the import mount, including raw/. Selected folders include all nested photos. Originals remain in place.</p></section>
+    <section data-source-panel="server" hidden><div data-server-browser aria-live="polite"></div><p class="form-note">Select photos or folders from the import mount, including raw/. Selected folders include all nested photos. Photos move into the Viewer and leave the import folder.</p></section>
     <section data-source-panel="existing"${duplicate?'':' hidden'}><label>Saved source<select name="existingDataset">${duplicate?'':'<option value="">Choose saved source</option>'}${ready.map(item=>`<option value="${escape(item.id)}">${escape(item.displayName)}</option>`).join('')}</select></label></section>
     <p data-selection role="status">${duplicate?'Uses the same source photos as the original task. Nothing is copied.':'No photos selected.'}</p><div class="row-actions" data-duplicates hidden></div>${duplicate?'<p class="form-note" data-shared-source-note>Tasks that share source photos can’t be moved to another project.</p>':''}<div data-photo-map hidden></div></fieldset>
     <label>Processing node<select name="providerId" required></select></label><p data-provider-note class="form-note"></p>
@@ -168,6 +168,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     throw new Error(`This selection has ${found.count.toLocaleString()} duplicate photos${found.repeated&&other?` (${found.repeated} repeats ${other})`:''}. Choose which to use.`);
   }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
+  // A server import moves photos into the dataset as it goes; uploads and existing datasets touch no import folder.
+  const keptSourceNote=()=>source==='server'?' The Viewer dataset is kept: photos already moved are in it, and any not yet moved are still in the import folder.':' The Viewer dataset is kept.';
   async function prepareSource(name){
       await settleSource();
       if(source==='existing')datasetId=form.elements.existingDataset.value;
@@ -178,9 +180,9 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       return dataset;
   }
   // Marking needs the finished source, so the GCP path waits for the copy or upload instead of handing it to the server.
-  // A server copy reports how far it is: the worker moves progress from 5% to 95% over its files.
+  // A server import reports how far it is: the worker moves progress from 5% to 95% over its files.
   function preparingText(){const source=sourceOperation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
-    const share=Math.min(1,Math.max(0,((Number(sourceOperation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Copying photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+    const share=Math.min(1,Math.max(0,((Number(sourceOperation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Importing photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
   // A dataset opens for GCP editing as soon as its photos are in place; processing waits until every photo is checked.
   // A server without photo checks sends no hashState, and nothing waits.
   async function waitVerified(){
@@ -271,7 +273,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       const session=gcpSession();if(!session)return say('Ground control points are not available for this session.');
       gcp.editor=mountGcpEditor({task,api,units,canWrite:()=>gcpCanWrite(),fetchImage:(fileId,options)=>gcpImage(task.datasetId,fileId,options),isCurrent:()=>!signal.aborted&&gcp.task===task&&gcpSession()===session,
         onClose:()=>{gcp.editor=null;if(signal.aborted||gcp.task!==task)return;gcp.decision='edit';void refreshGcpResult();gcpCard.querySelector('[data-gcp-edit]')?.focus();}});
-    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}
+    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?keptSourceNote():''}`);}
     finally{if(!signal.aborted&&busy)setBusy(false);}
   }
   gcpCard?.addEventListener('click',event=>{const button=event.target.closest('button');if(!button||busy)return;
@@ -357,7 +359,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
         const result=await sendStart(pendingStart);if(signal.aborted)return;
         return finishStart(result);}
       say('Submitting processing task…');const result=await api('/api/v1/task-submissions',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,taskDisplayName:name,providerId,...(presetId?{presetId}:{}),options,...(duplicate?.folderId?{folderId:duplicate.folderId}:{}),...(duplicate?{duplicateOfTaskId:duplicate.sourceTaskId}:{})},signal});if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete(result);}
-    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
+    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?keptSourceNote():''}`);}finally{if(!signal.aborted)setBusy(false);}};
   function dispose(){if(disposed)return;disposed=true;controller.abort();gcp.editor?.dispose();clearPhotoPreview();taskOptions.dispose();view.removeEventListener('beforeunload',leaveWarning);transferPanel?.remove();dialog.classList.remove('new-task-modal');dialog.removeEventListener('close',close);onDispose();}
   const close=()=>{if(allowBackground&&!completed&&!presetSaving&&(busy||transferPanel)){updateTransfer();return;}dispose();};dialog.addEventListener('close',close);providerOptions();
   // The original run's options are its preset plus one-time changes; restore only the changes on top of that preset.
