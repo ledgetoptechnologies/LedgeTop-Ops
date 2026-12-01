@@ -55,7 +55,26 @@ const report = {
 };
 
 const mode = (window as Window & { websiteMode?: string }).websiteMode;
+const longRecommendations = ["Confirm seasonal service coverage", "Review the project estimate checklist", "Supply a recent project example",
+  "Verify equipment and access details", "Check technical terminology", "Confirm who handles estimate requests"].map(title => ({
+  title, priority: "medium", state: "proposed",
+  ownerInput: "Provide the latest approved wording, explain exceptions for regional projects, and confirm who can verify this information before the next review.",
+}));
 const data = mode === "empty" ? { ...snapshot, pages: [], edges: [] }
+  : mode === "review" ? {
+    ...snapshot, sourceRevision: "synthetic-drilldown-review",
+    pages: [
+      ...snapshot.pages.map(page => page.id === "home" ? { ...page, title: "Juniper Studio | Regional Concrete Specialists" }
+        : page.id === "services" || page.id === "work" ? { ...page, recommendations: longRecommendations } : page),
+      ...["site-preparation", "surface-repair", "project-planning", "drainage"].map(path => ({
+        id: path, title: path === "drainage" ? "Water Management for Agricultural Facilities" : path,
+        url: `${root}/services/${path}`, http: { status: 200, checkedAt },
+      })),
+    ],
+    edges: [...snapshot.edges, ...["site-preparation", "surface-repair", "project-planning", "drainage"].map(target => ({
+      kind: "hyperlink", source: "services", target, checkedAt,
+    }))],
+  }
   : mode === "large" || mode === "focused-large" ? {
     ...snapshot, sourceRevision: mode === "large" ? "synthetic-same-depth-120" : "synthetic-focus-expansion-120",
     pages: Array.from({ length: 120 }, (_, index) => {

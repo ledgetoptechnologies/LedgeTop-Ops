@@ -110,6 +110,80 @@ test("opens a hierarchy-only overview with services descendants collapsed", asyn
   await expectFits(page, viewport!.width);
 });
 
+test("routes a wrapped six-child section without crossing unrelated cards", async ({ page, viewport }) => {
+  await render(page, "review");
+  const map = page.getByRole("region", { name: "Site graph" });
+  await map.getByRole("button", { name: "Open section: Services" }).click();
+  await expect(map.getByRole("button", { name: /^Inspect / })).toHaveCount(7);
+  await expect(map.locator(".react-flow__edge")).toHaveCount(6);
+  const geometry = await map.evaluate(canvas => {
+    const cards = [...canvas.querySelectorAll(".ww-card")].map(card => ({
+      id: card.querySelector("[data-website-page]")!.getAttribute("data-website-page"), rect: card.getBoundingClientRect(),
+    }));
+    const crossings = [...canvas.querySelectorAll<SVGPathElement>(".ww-edge--hierarchy .react-flow__edge-path")].flatMap(path => {
+      const id = path.closest("[data-id]")!.getAttribute("data-id")!;
+      const [, source, target] = id.split(":");
+      const matrix = path.getScreenCTM()!;
+      const length = path.getTotalLength();
+      const points = Array.from({ length: Math.ceil(length) + 1 }, (_, i) => path.getPointAtLength(i).matrixTransform(matrix));
+      return cards.filter(({ id, rect }) => id !== source && id !== target && points.some(({ x, y }) =>
+        x > rect.left && x < rect.right && y > rect.top && y < rect.bottom)).map(card => `${id} crosses ${card.id}`);
+    });
+    const children = cards.filter(card => card.id !== "services");
+    return { crossings, columns: new Set(children.map(card => card.rect.left)).size,
+      minCardWidth: Math.min(...children.map(card => card.rect.width)) };
+  });
+  expect(geometry.columns).toBeGreaterThan(1);
+  expect(geometry.minCardWidth).toBeGreaterThan(viewport!.width === 390 ? 65 : 125);
+  expect(geometry.crossings).toEqual([]);
+  await expectFits(page, viewport!.width);
+  await shot(page, "r2-wrapped-section");
+});
+
+test("reveals the new title and URL after a relationship selection in a long inspector", async ({ page, viewport, isMobile }) => {
+  await render(page, "review");
+  const map = page.getByRole("region", { name: "Site graph" });
+  await map.getByRole("button", { name: "Inspect Services", exact: true }).click();
+  const inspector = page.getByRole("region", { name: "Page inspector" });
+  await inspector.getByText("Technical evidence", { exact: true }).click();
+  await inspector.getByText(/^Relationships \(/).click();
+  const target = inspector.getByRole("list", { name: "Page relationships" })
+    .getByRole("listitem").filter({ hasText: "Canonical · Observed" })
+    .getByRole("button", { name: "Inspect Project gallery", exact: true });
+  await target.scrollIntoViewIfNeeded();
+  await expect(target).toBeInViewport();
+  await expect(inspector.getByRole("heading", { name: "Services", exact: true })).not.toBeInViewport();
+  const oldScroll = await inspector.evaluate(element => element.scrollTop);
+  if (!isMobile) expect(oldScroll).toBeGreaterThan(400);
+  else expect(oldScroll).toBe(0);
+  await target.click();
+  await expect(inspector).toBeFocused();
+  await expect(inspector.getByRole("heading", { name: "Project gallery", exact: true })).toBeInViewport({ ratio: 1, timeout: 1500 });
+  await expect(inspector.getByText("https://studio.example/services/gallery", { exact: true })).toBeInViewport({ ratio: 1 });
+  expect(await inspector.evaluate(element => element.scrollTop)).toBe(0);
+  await expect(inspector.locator("details[open]")).toHaveCount(0);
+  await expectFits(page, viewport!.width);
+  await shot(page, "r2-revealed-inspector");
+});
+
+test("includes compact path labels and source titles in the graph inspect names", async ({ page }) => {
+  await render(page, "review");
+  const map = page.getByRole("region", { name: "Site graph" });
+  const home = map.getByRole("button", { name: /Juniper Studio \| Regional Concrete Specialists/ });
+  await expect(home.locator("strong")).toHaveText("Home");
+  await expect.soft(home).toHaveAccessibleName(/Home/, { timeout: 1500 });
+  await expect(home).toHaveAttribute("title", "Juniper Studio | Regional Concrete Specialists\nhttps://studio.example/");
+  await map.getByRole("button", { name: "Open section: Services" }).click();
+  const drainage = map.getByRole("button", { name: /Water Management for Agricultural Facilities/ });
+  await expect(drainage.locator("strong")).toHaveText("Drainage");
+  await expect.soft(drainage).toHaveAccessibleName(/Drainage/, { timeout: 1500 });
+  await expect(drainage).toHaveAttribute("title", "Water Management for Agricultural Facilities\nhttps://studio.example/services/drainage");
+  await map.getByRole("button", { name: "Inspect Services", exact: true }).click();
+  await page.getByText("Connections", { exact: true }).click();
+  await page.getByRole("checkbox", { name: "Hyperlink", exact: true }).check();
+  await expect.soft(home).toHaveAccessibleDescription(/Outside section.*https:\/\/studio\.example\//, { timeout: 1500 });
+});
+
 test("selects graph pages, inspects dated evidence and filters captured relationships", async ({ page, viewport, isMobile }) => {
   await render(page);
   await expect(page.getByText("Offline synthetic fixture · not live or production-authenticated")).toBeVisible();

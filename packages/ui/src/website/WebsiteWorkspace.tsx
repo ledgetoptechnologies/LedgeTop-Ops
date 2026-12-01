@@ -20,6 +20,8 @@ const canvasLabels = { "controls.fitView.ariaLabel": "fit view", "controls.zoomI
 const compactOverviewThreshold = 24;
 const connectionKinds = ["hyperlink", "redirect", "canonical"] as const;
 const inspectName = (page: WebsitePage) => `Inspect ${page.title}`;
+const cardWidth = 178, cardHeight = 90, columnPitch = 218, rowPitch = 110;
+const hierarchyPortY = 17;
 type Sections = ReturnType<typeof websiteSections>;
 type OpenSection = (id?: string) => void;
 
@@ -38,18 +40,21 @@ function SectionButton({ page, count, openSection, containing = false }: {
 }
 
 function PageNodeCard({ data: { page, active, outside, count, select, openSection } }: NodeProps<PageNode>) {
+  const label = websitePageName(page);
+  const name = page.title.toLowerCase().includes(label.toLowerCase()) ? inspectName(page) : `${inspectName(page)} (${label})`;
   return <>
-    {websiteEdgeKinds.map((kind, i) => <Handle key={`in-${kind}`} type="target" position={Position.Left} id={kind} style={{ top: 17 + i * 14 }} />)}
+    {websiteEdgeKinds.map((kind, i) => <Handle key={`in-${kind}`} type="target" position={Position.Left} id={kind} style={{ top: hierarchyPortY + i * 14 }} />)}
     <div className="ww-card" data-selected={active}>
-      <button type="button" className="ww-node nopan" data-website-page={page.id} aria-label={inspectName(page)} aria-pressed={active}
+      <button type="button" className="ww-node nopan" data-website-page={page.id} aria-label={name} aria-pressed={active}
+        aria-description={`${outside ? "Outside section. " : ""}${page.url}`}
         title={`${page.title}\n${page.url}`} onClick={event => select(page.id, event.detail === 0 && document.activeElement === event.currentTarget)}>
-        <strong>{websitePageName(page)}</strong>
+        <strong>{label}</strong>
         <span className="ww-node__type">{outside && "Outside section · "}{page.kind === "external" ? "External" : page.http ? `HTTP ${page.http.status}` : "HTTP not observed"}</span>
         {page.kind === "external" && <small>{new URL(page.url).hostname}</small>}
       </button>
       {count > 0 && <SectionButton page={page} count={count} openSection={openSection} />}
     </div>
-    {websiteEdgeKinds.map((kind, i) => <Handle key={`out-${kind}`} type="source" position={Position.Right} id={kind} style={{ top: 17 + i * 14 }} />)}
+    {websiteEdgeKinds.map((kind, i) => <Handle key={`out-${kind}`} type="source" position={Position.Right} id={kind} style={{ top: hierarchyPortY + i * 14 }} />)}
   </>;
 }
 
@@ -60,8 +65,20 @@ function SelfEdge({ sourceX, sourceY, targetX, targetY, style, markerEnd }: Edge
   return <BaseEdge path={path} style={style} markerEnd={markerEnd} />;
 }
 
+function WrappedHierarchyEdge({ sourceX, sourceY, targetX, targetY, style }: EdgeProps) {
+  // Inferred edges are a star from the scope anchor. Branch from its shared
+  // spine; farther columns use the lane above the row and the target's gutter.
+  const gutter = (columnPitch - cardWidth) / 2;
+  const spine = sourceX + gutter;
+  const lane = targetY - hierarchyPortY - (rowPitch - cardHeight) / 2;
+  const path = targetX - sourceX < columnPitch
+    ? `M ${sourceX} ${sourceY} H ${spine} V ${targetY} H ${targetX}`
+    : `M ${sourceX} ${sourceY} H ${spine} V ${lane} H ${targetX - gutter} V ${targetY} H ${targetX}`;
+  return <BaseEdge path={path} style={style} />;
+}
+
 const nodeTypes = { websitePage: PageNodeCard };
-const edgeTypes = { self: SelfEdge };
+const edgeTypes = { self: SelfEdge, wrappedHierarchy: WrappedHierarchyEdge };
 type ParsedSnapshot = Extract<ReturnType<typeof parseWebsiteSnapshot>, { ok: true }>["snapshot"];
 type Projection = ReturnType<typeof projectWebsiteGraph>;
 
@@ -70,6 +87,7 @@ function SiteGraph({ graph, sections, selectedId, select, openSection }: {
 }) {
   const canvas = useRef<HTMLElement>(null);
   const focusRequest = useRef<string | null>(null);
+  const wrappedHierarchy = graph.pages.length > 6;
   const canvasKey = `${graph.anchor ?? ""}:${graph.pages.map(page => page.id).join(",")}`;
   const selectNode = useCallback((id: string, returnFocus: boolean) => {
     if (id !== selectedId) focusRequest.current = returnFocus ? id : null;
@@ -89,31 +107,32 @@ function SiteGraph({ graph, sections, selectedId, select, openSection }: {
     const outside = graph.pages.filter(page => !graph.scope.has(page.id));
     const anchor = local.find(page => page.id === graph.anchor);
     const peers = local.filter(page => page !== anchor);
-    const columns = graph.pages.length > compactOverviewThreshold ? 7 : graph.pages.length > 12 ? 3 : !anchor || graph.pages.length > 6 ? 2 : 1;
-    const grid = (i: number, left: number, top = 0) => ({ x: left + (i % columns) * 218, y: top + Math.floor(i / columns) * 110 });
+    const columns = graph.pages.length > compactOverviewThreshold ? 7 : graph.pages.length > 12 ? 3 : !anchor || wrappedHierarchy ? 2 : 1;
+    const grid = (i: number, left: number, top = 0) => ({ x: left + (i % columns) * columnPitch, y: top + Math.floor(i / columns) * rowPitch });
     const left = anchor ? 238 : 0;
     const makeNode = (page: WebsitePage, position: { x: number; y: number }, outside: boolean): PageNode => {
       const count = page.id === graph.anchor || page.id === sections.home ? 0 : sections.children.get(page.id)?.length ?? 0;
       return { id: page.id, type: "websitePage", position,
-        width: 178, height: 90, selected: page.id === selectedId,
+        width: cardWidth, height: cardHeight, selected: page.id === selectedId,
         data: { page, active: page.id === selectedId, outside, count, select: selectNode, openSection } };
     };
     const peerRows = Math.ceil(peers.length / columns);
     return [
-      ...(anchor ? [makeNode(anchor, { x: 0, y: Math.max(0, peerRows - 1) * 55 }, false)] : []),
+      ...(anchor ? [makeNode(anchor, { x: 0, y: Math.max(0, peerRows - 1) * rowPitch / 2 }, false)] : []),
       ...peers.map((page, i) => makeNode(page, grid(i, left), false)),
-      ...outside.map((page, i) => makeNode(page, grid(i, left, Math.max(anchor ? 1 : 0, peerRows) * 110 + (local.length ? 22 : 0)), true)),
+      ...outside.map((page, i) => makeNode(page, grid(i, left, Math.max(anchor ? 1 : 0, peerRows) * rowPitch + (local.length ? 22 : 0)), true)),
     ];
-  }, [graph, sections, selectedId, selectNode, openSection]);
+  }, [graph, sections, selectedId, selectNode, openSection, wrappedHierarchy]);
   const edges = useMemo(() => graph.edges.map((edge): Edge => {
     const { kind, source, target } = edge;
     const { color, dash } = edgeStyle[kind];
     const active = selectedId === source || selectedId === target;
     return { id: `${kind}:${source}:${target}`, source, target, sourceHandle: kind, targetHandle: kind,
-      type: source === target ? "self" : "default", className: `ww-edge--${kind}`, animated: false,
+      type: source === target ? "self" : kind === "hierarchy" && wrappedHierarchy ? "wrappedHierarchy" : "default",
+      className: `ww-edge--${kind}`, animated: false,
       markerEnd: kind === "hierarchy" ? undefined : { type: MarkerType.ArrowClosed, color },
       style: { stroke: color, strokeWidth: active ? 2.6 : 1.8, strokeDasharray: dash } };
-  }), [graph.edges, selectedId]);
+  }), [graph.edges, selectedId, wrappedHierarchy]);
   return <section ref={canvas} className="ww-canvas" aria-label="Site graph" data-theme="dark">
     <ReactFlow key={canvasKey} nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
       fitView fitViewOptions={fitOptions} minZoom={0.08} maxZoom={2.5} ariaLabelConfig={canvasLabels}
@@ -204,7 +223,7 @@ function SnapshotExplorer({ snapshot }: { snapshot: ParsedSnapshot }) {
     if (!element) return;
     element.scrollTop = 0;
     element.focus({ preventScroll: true });
-    element.scrollIntoView({ block: "nearest" });
+    element.scrollIntoView({ block: "start", behavior: "instant" });
   }, []);
   const inspectFromList = (id: string) => {
     // Reselecting the current row does not cause a new selection commit.
