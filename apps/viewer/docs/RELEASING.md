@@ -160,6 +160,20 @@ schema; check that before rolling back. The
 attestation must still exist, so this works for 90 days after that candidate
 was built. For older images, pin the digest on the host instead (section 2).
 
+Rolling back to an image older than the New task auto-trash release (#882):
+the moved-in photos of every settled auto-trashed source are kept with
+`purge_after` 9999-12-31, which older retention never reaches, so nothing more
+is needed for them. A sweep unit still in progress is not protected that way
+yet. Before rolling back, check that none is open, and if one is, let the
+current image run one maintenance pass and check again:
+
+```sql
+SELECT s.entity_id FROM audit_events s
+WHERE s.action='dataset.abandoned_new_task_trash_started'
+  AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_type='dataset' AND e.entity_id=s.entity_id
+    AND e.action IN ('dataset.abandoned_new_task_trashed','dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted'));
+```
+
 ## Updating the production host
 
 After `latest` moves, update with the guarded helper as before:

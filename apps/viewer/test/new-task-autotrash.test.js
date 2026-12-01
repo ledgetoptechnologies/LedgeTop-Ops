@@ -184,3 +184,24 @@ test('a retired or changed task item aborts the unit cleanly: the source stays i
   assert.deepEqual(f.audits('dataset.abandoned_new_task_trash_aborted'), [retired.id, changed.id].sort());
   assert.deepEqual(f.database.prepare('SELECT member_trash_id FROM container_trash_members WHERE container_trash_id=?').all(changedItem.id).map(row => row.member_trash_id), [foreignTrash], 'the foreign member is untouched');
 });
+
+test('a new run on a source whose unit is still open is refused, so an accepted source stays available', t => {
+  const f = fixture(t), copied = f.source('Open source'); f.draftTask(copied.id);
+  interruptCompletion(f);
+  assert.throws(() => f.submit(copied.id), /submission dependencies are unavailable/, 'no submission while the source is being moved to the Recycle Bin');
+  assert.equal(f.database.prepare('SELECT COUNT(*) n FROM processing_attempts WHERE dataset_id=?').get(copied.id).n, 0);
+});
+
+test('moved-in photos stay out of retention for an older Viewer too (downgrade)', t => {
+  const f = fixture(t);
+  const grouped = f.source('With task'), task = f.draftTask(grouped.id);
+  const alone = f.source('Without task');
+  interruptCompletion(f);
+  // The second source has no task, so it becomes its own Recycle Bin item; both units resume from the interruption.
+  assert.deepEqual(f.sweep().sort(), [grouped.id, alone.id].sort());
+  // The retention query of the Viewer before #882 (main 96ddaaf6), verbatim, run 60 days from now.
+  const olderRetention = f.database.prepare('SELECT * FROM storage_trash t WHERE permanently_deleted_at IS NULL AND (purge_after<=? OR purge_started_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id)');
+  assert.deepEqual(olderRetention.all(new Date(Date.now() + 60 * 86400_000).toISOString()), [], 'nothing auto-trashed is due for an older worker');
+  const container = f.processing.activeTrashForEntity('task', task.id);
+  assert.ok(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), 'a person can still restore it');
+});
