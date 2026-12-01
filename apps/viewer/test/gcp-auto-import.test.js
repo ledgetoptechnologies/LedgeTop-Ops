@@ -420,3 +420,12 @@ test('descriptor close errors cannot expose filesystem details on source import'
   assert.doesNotMatch(body.error, /private|descriptor|\/home|ltds/);
   assert.equal(closed, 1);
 });
+
+test('discovery reports an unreadable CSV header as uncertain, and a readable non-survey CSV as a clean negative', async (t) => {
+  const broken = 'Name,Code,Easting,Northing,Elevation,Description,Longitude,Latitude,Ellipsoidal height,CS name,"notes\r\nGCP1,,1,2,3,,-89.5,44.5,4,x\r\n';
+  const c = await fixture(t, [['broken', 'survey.csv', broken, 'text/csv'], ['log', 'flight-log.csv', 'time,battery\r\n1,90\r\n', 'text/csv']]);
+  const sources = await c.sources(), row = (id) => sources.find((source) => source.fileId === id);
+  assert.equal(row('broken').importable, false);
+  assert.equal(row('broken').errorCode, 'gcp_header_unreadable', 'a header that cannot be parsed is not evidence of "no survey"');
+  assert.deepEqual([row('log').format, row('log').importable, row('log').error, row('log').errorCode], [null, false, null, undefined]);
+});

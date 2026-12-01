@@ -40,7 +40,7 @@ Later runs:
 
 - A replay of the same attempt reuses its frozen inputs.
 - **Retry** of a skipped run stays skipped, and is refused (`gcp_decision_changed`) once marks were added. Use Reprocess to run with them.
-- **Reprocess** creates an ordinary run without `gcpStep`: control marks become `gcp_list.txt`; with no marks, a provider `gcp_list.txt` in the source is used as before.
+- **Reprocess** creates an ordinary run without `gcpStep`: included control marks become the generated `gcp_list.txt`. Without them, a provider `gcp_list.txt` in the source is forwarded as uploaded, unless the dataset has excluded or checkpoint-only points, which is refused (`gcp_manual_input_conflict`).
 
 ## Control points and checkpoints
 

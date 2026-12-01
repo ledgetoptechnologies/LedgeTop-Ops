@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
 const { gcpOutputFrame } = require('./gcpOdm');
-const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, MAX_SOURCE_BYTES } = require('./gcpImport');
+const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, gcpHeaderReadable, MAX_SOURCE_BYTES } = require('./gcpImport');
 const { hashFile } = require('./storageManager');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
 
@@ -62,6 +62,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     invalid_gcp_input: 'GCP coordinates or units are invalid or ambiguous.',
     gcp_units_required: 'GCP units are not explicit; preview and confirm linearUnit.',
     unsupported_gcp_format: 'This CSV is not an Emlid export or a GCP CSV.',
+    gcp_header_unreadable: 'The CSV header could not be read.',
   };
   const sourceError = (caught) => {
     const code = Object.hasOwn(sourceMessages, caught?.code) ? caught.code : 'gcp_source_unavailable';
@@ -171,6 +172,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
           linearUnit: null, importable: false, error: null, importedSetId: importedSetId(req.params.datasetId, file.id) };
         try {
           const content = await readCsv(file), format = detectGcpFormat(content);
+          // An unparsable header is uncertain, not a non-survey CSV.
+          if (!format && !gcpHeaderReadable(content)) throw sourceError({ code: 'gcp_header_unreadable' });
           source.format = format;
           if (format) {
             const parsed = parseGcpInterchange({ format, content });

@@ -240,6 +240,13 @@ function detectGcpFormat(content) {
   return null;
 }
 
+// False when the first row cannot be parsed as CSV, so "no supported layout" cannot be told apart from "unreadable".
+function gcpHeaderReadable(content) {
+  const firstLine = typeof content === 'string' ? content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] : '';
+  if (!firstLine) return true;
+  try { parseCsvRows(firstLine); return true; } catch { return false; }
+}
+
 function confirmationToken(parsed) {
   return crypto.createHash('sha256').update(JSON.stringify({ sourceSha256: parsed.sourceSha256, provenance: parsed.provenance, pointCount: parsed.points.length })).digest('hex');
 }
@@ -257,6 +264,7 @@ module.exports = {
   CSV_REQUIRED,
   MAX_POINTS,
   MAX_SOURCE_BYTES,
+  gcpHeaderReadable,
   EMLID_REQUIRED,
   parseGcpInterchange,
   confirmationToken,
