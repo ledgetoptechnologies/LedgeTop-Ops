@@ -33,6 +33,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url==='/api/v1/processing/presets'){if(!opts.method||opts.method==='GET')return{presets:currentPresets};if(window.fixture.failPreset){window.fixture.failPreset=false;throw new Error('Preset connection interrupted');}const preset={...opts.body,id:'saved-preset',providerType:'nodeodm',capabilityFingerprint:'fp'};currentPresets=[...currentPresets.filter(item=>item.id!==preset.id),preset];return{preset};}
  if(url.startsWith('/api/v1/dataset-imports/browse')){if(window.fixture?.holdBrowse)await new Promise(resolve=>window.fixture.releaseBrowse=resolve);return{path:'raw',parentPath:'',entries:[{name:'flight',relativePath:'raw/flight',kind:'folder'}],nextOffset:null};}
  if(url==='/api/v1/dataset-imports/photo-preview'){if(window.fixture?.holdPreview){window.fixture.previewSignal=opts.signal;await new Promise(resolve=>window.fixture.releasePreview=resolve);}return{points:[{latitude:45.5,longitude:-90.25,name:'Server photo'}],missingGpsCount:0,unscannedCount:0};}
+ if(url==='/api/v1/dataset-imports/duplicates')return window.fixture.duplicates||{count:0,choices:[]};
  if(url==='/api/v1/dataset-imports/copy'){const key=opts.headers?.['Idempotency-Key'],print=JSON.stringify(opts.body),receipts=window.fixture.copyReceipts??=new Map(),prior=receipts.get(key);
   // Like the server: a reused key with another body conflicts, a recorded refusal replays, and a copy committed without a
   // recorded reply answers with its operation only, which names the dataset.
@@ -867,6 +868,18 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.nextOperation={id:'copy',status:'leased',progress:0.5,source:{kind:'server_photos',fileCount:100}};document.querySelector('[data-source=server]').click()");
       await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Copying photos: 50 of 100 (50%)'"));
+    });
+    await t.test('a selection that holds the same photos twice stops before any copy and offers one side or the other',async()=>{
+      await delay(80);await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.duplicates={count:3,repeated:'Map All',choices:[{label:'Map All',paths:['raw/flight/Map All']},{label:'The other 2 folders',paths:['raw/flight/DJI_1','raw/flight/DJI_2']}]};document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='This selection has 3 duplicate photos (Map All repeats the other folders). Choose which to use.'"));
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),0,'nothing copied');
+      assert.deepEqual(await client.eval("[...document.querySelectorAll('[data-duplicate-choice]')].map(x=>x.textContent)"),['Use Map All','Use The other 2 folders']);
+      await client.eval("fixture.duplicates=null;document.querySelectorAll('[data-duplicate-choice]')[1].click()");
+      assert.equal(await client.eval("document.querySelector('[data-duplicates]').hidden"),true);
+      await client.eval('fixture.submit()');await until(()=>client.eval('!!fixture.done()'));
+      const copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
+      assert.equal(copies.length,1);assert.deepEqual(copies[0].body.paths,['raw/flight/DJI_1','raw/flight/DJI_2']);
     });
     await t.test('failed source operation stays failed without task submission or automatic duplicate copy',async()=>{
       await client.eval("fixture.mount('failed');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Copy validation failed')"));await client.eval('fixture.submit()');await delay(100);assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions')"),false);

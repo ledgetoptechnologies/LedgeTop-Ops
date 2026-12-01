@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { StorageManager } = require('../server/storageManager');
-const { browsePhotos, selectPhotos, previewPhotos, copyTaskPhotos } = require('../server/taskPhotoImports');
+const { browsePhotos, selectPhotos, previewPhotos, copyTaskPhotos, duplicatePhotos } = require('../server/taskPhotoImports');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
 const { ViewerRepository } = require('../server/repository');
@@ -260,6 +260,26 @@ test('photos picked one by one bring the survey CSVs of their folder tree, never
   assert.deepEqual(picked.sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
   // A folder selection is unchanged, and a photo inside it adds nothing twice.
   assert.deepEqual(selectPhotos(storage, ['raw/site', 'raw/site/a.jpg']).sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
+});
+
+test('a folder that repeats others is found before any copy, with one choice per side', async t => {
+  const context = fixture(t), at = new Date('2026-08-04T12:00:00Z');
+  const twin = (a, b, bytes) => { context.photo(a, bytes); context.photo(b, bytes); for (const file of [a, b]) fs.utimesSync(path.join(context.config.datasetImportMount, file), at, at); };
+  twin('raw/site/DJI_1/one.jpg', 'raw/site/Map All/0001.jpg', 'one');
+  twin('raw/site/DJI_1/two.jpg', 'raw/site/Map All/0002.jpg', 'two-two');
+  twin('raw/site/DJI_2/three.jpg', 'raw/site/Map All/0003.jpg', 'three-three-three');
+  context.photo('raw/site/notes/extra.jpg', 'extra photo');
+  const found = duplicatePhotos(['raw/site'], selectPhotos(context.storage, ['raw/site']).files);
+  assert.equal(found.count, 3); assert.equal(found.repeated, 'Map All');
+  assert.deepEqual(found.choices.map((choice) => [choice.label, choice.paths]), [
+    ['Map All', ['raw/site/Map All', 'raw/site/notes']],
+    ['The other 2 folders', ['raw/site/DJI_1', 'raw/site/DJI_2', 'raw/site/notes']]]);
+  assert.deepEqual(duplicatePhotos(['raw/site/DJI_1', 'raw/site/DJI_2'], selectPhotos(context.storage, ['raw/site/DJI_1', 'raw/site/DJI_2']).files), { count: 0, choices: [] });
+  // Through the route: a read, no copy, no receipt.
+  const { post, database } = await sourceServer(t, context.storage);
+  const response = await post('/dataset-imports/duplicates', 'not-used-0000000001', { paths: ['raw/site'] });
+  assert.equal(response.status, 200); assert.equal((await response.json()).count, 3);
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 0);
 });
 
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {

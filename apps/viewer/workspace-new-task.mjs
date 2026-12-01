@@ -35,7 +35,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     <section data-source-panel="pc"${duplicate?' hidden':''}><input data-files type="file" multiple accept="${escape(TASK_PHOTO_ACCEPT)}" hidden><input data-folder type="file" multiple webkitdirectory hidden><p class="form-note">Choose individual photos or a folder including its subfolders. Originals stay unchanged.</p></section>
     <section data-source-panel="server" hidden><div data-server-browser aria-live="polite"></div><p class="form-note">Select photos or folders from the import mount, including raw/. Selected folders include all nested photos. Originals remain in place.</p></section>
     <section data-source-panel="existing"${duplicate?'':' hidden'}><label>Saved source<select name="existingDataset">${duplicate?'':'<option value="">Choose saved source</option>'}${ready.map(item=>`<option value="${escape(item.id)}">${escape(item.displayName)}</option>`).join('')}</select></label></section>
-    <p data-selection role="status">${duplicate?'Uses the same source photos as the original task. Nothing is copied.':'No photos selected.'}</p>${duplicate?'<p class="form-note" data-shared-source-note>Tasks that share source photos can’t be moved to another project.</p>':''}<div data-photo-map hidden></div></fieldset>
+    <p data-selection role="status">${duplicate?'Uses the same source photos as the original task. Nothing is copied.':'No photos selected.'}</p><div class="row-actions" data-duplicates hidden></div>${duplicate?'<p class="form-note" data-shared-source-note>Tasks that share source photos can’t be moved to another project.</p>':''}<div data-photo-map hidden></div></fieldset>
     <label>Processing node<select name="providerId" required></select></label><p data-provider-note class="form-note"></p>
     <label>Processing preset (optional)<select name="presetId"><option value="">Node defaults</option></select></label>
     <div class="row-actions"><button type="button" data-edit-options>Edit task options</button>${canManagePresets?'<button type="button" data-preset-open>Save as preset…</button>':''}</div>
@@ -152,13 +152,27 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     if(endpoint==='copy'&&settledCopy?.print===JSON.stringify(body)){const {result}=settledCopy;settledCopy=null;return adoptSource(endpoint,result);}
     pendingSource={endpoint,path,body,key:crypto.randomUUID(),generation:sourceGeneration};return settleSource();
   }
+  // The same photos twice in a server selection (a folder of renamed copies beside the originals) stop the copy before it
+  // starts, with one choice per side; the choice becomes the selection. Without a clean split, Use all keeps the selection.
+  let duplicatesAccepted='';
+  async function checkDuplicates(){
+    const print=JSON.stringify([...selectedPaths].sort());if(duplicatesAccepted===print)return;
+    const found=await api('/api/v1/dataset-imports/duplicates',{method:'POST',body:{paths:[...selectedPaths]},signal});if(signal.aborted||!found?.count)return;
+    const host=form.querySelector('[data-duplicates]'),choices=Array.isArray(found.choices)?found.choices:[];
+    host.innerHTML=(choices.length?choices.map((choice,index)=>`<button type="button" data-duplicate-choice="${index}">Use ${escape(choice.label)}</button>`):[`<button type="button" data-duplicate-all>Use all photos</button>`]).join('');host.hidden=false;
+    host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(busy)return;const choice=choices[Number(button.dataset.duplicateChoice)];resetSource();selectedPaths=new Set(choice.paths);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});
+    host.querySelector('[data-duplicate-all]')?.addEventListener('click',()=>{if(busy)return;duplicatesAccepted=print;host.hidden=true;host.innerHTML='';say('');});
+    const other=choices[1]?.label?.startsWith('The other')?'the other folders':choices[1]?.label;
+    reopen();host.scrollIntoView?.({block:"nearest"});
+    throw new Error(`This selection has ${found.count.toLocaleString()} duplicate photos${found.repeated&&other?` (${found.repeated} repeats ${other})`:''}. Choose which to use.`);
+  }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
   async function prepareSource(name){
       await settleSource();
       if(source==='existing')datasetId=form.elements.existingDataset.value;
       else if(source==='pc'){const existing=datasetId?(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset:null;if(existing?.status!=='finalized'&&!sourceOperation){setUploading(true);{prepared??=await prepareTaskPhotos(files,{signal,onProgress:showProgress});if(!datasetId&&pendingPhotoResume){if(JSON.stringify(prepared.manifest)===pendingPhotoResume.manifest)datasetId=pendingPhotoResume.datasetId;pendingPhotoResume=null;}if(!datasetId)await sourceRequest('datasetCreate','/api/v1/datasets',{projectId:project.id,displayName:name,uniqueName:true});
         const result=await uploadTaskPhotos({datasetId,prepared,api,token,fetcher,signal,onProgress:showProgress});sourceOperation=result.operation;}}
-      }else if(!datasetId)await sourceRequest('copy','/api/v1/dataset-imports/copy',{...copyBody(),displayName:name});
+      }else if(!datasetId){await checkDuplicates();await sourceRequest('copy','/api/v1/dataset-imports/copy',{...copyBody(),displayName:name});}
       let dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(dataset?.status!=='finalized'){if(!sourceOperation)throw new Error('Source is still preparing. Check Background work, then use this saved source when ready.');await checkOperation(sourceOperation);}
       return dataset;
   }

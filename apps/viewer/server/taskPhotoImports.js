@@ -126,6 +126,38 @@ async function previewPhotos(storage, paths, maxFiles = 20000) {
   return { photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
 }
 
+// The same photo twice in one selection (a folder that repeats others, as renamed copies): same byte size and modified
+// time, which a file copy keeps. When one folder under a selected path repeats other folders, the two choices keep one
+// side each, plus everything that is not repeated.
+function duplicatePhotos(paths, files) {
+  const groups = new Map();
+  for (const file of files) { const key = `${file.byteSize}:${file.mtimeMs}`; groups.set(key, [...(groups.get(key) || []), file]); }
+  const twins = new Map();
+  let count = 0;
+  for (const group of groups.values()) if (group.length > 1) { count += group.length - 1; for (const file of group) twins.set(file.sourcePath, group); }
+  if (!count) return { count: 0, choices: [] };
+  const roots = [...new Set(paths)].sort((a, b) => b.length - a.length);
+  const folderOf = (file) => {
+    const root = roots.find((candidate) => file.sourcePath === candidate || file.sourcePath.startsWith(`${candidate}/`));
+    const rest = file.sourcePath.slice(root.length + 1), child = rest.includes('/') ? rest.split('/')[0] : '';
+    return child ? `${root}/${child}` : root;
+  };
+  const folders = new Map();
+  for (const file of files) { const folder = folderOf(file); folders.set(folder, [...(folders.get(folder) || []), file]); }
+  const repeated = [...folders].filter(([folder, list]) => !roots.includes(folder) && list.every((file) => twins.has(file.sourcePath)))
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  if (!repeated.length) return { count, choices: [] };
+  const [one, list] = repeated[0], others = new Set();
+  for (const file of list) for (const twin of twins.get(file.sourcePath)) if (folderOf(twin) !== one) others.add(folderOf(twin));
+  if (!others.size || [...others].some((folder) => roots.includes(folder))) return { count, choices: [] };
+  const rest = [...folders.keys()].filter((folder) => folder !== one && !others.has(folder)).sort();
+  const name = (folder) => path.posix.basename(folder);
+  return { count, repeated: name(one), choices: [
+    { label: name(one), paths: [one, ...rest] },
+    { label: others.size === 1 ? name([...others][0]) : `The other ${others.size} folders`, folders: [...others].sort().map(name), paths: [...[...others].sort(), ...rest] },
+  ] };
+}
+
 // A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
 // times): New task uses it again instead of copying the same folder a second time.
 function earlierCopy(processing, projectId, files) {
@@ -148,6 +180,12 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       if (Object.keys(req.body || {}).some(key => key !== 'paths')) fail('invalid_raw_selection');
       res.json(await previewPhotos(storage, req.body?.paths, config.uploadMaxFiles || 20000));
     } catch (error) { res.status(400).json({ code: error.code || 'photo_preview_failed', error: 'Photo locations could not be inspected.' }); }
+  });
+  router.post('/api/v1/dataset-imports/duplicates', authorize('viewer.datasets.import'), (req, res) => {
+    try {
+      if (Object.keys(req.body || {}).some(key => key !== 'paths')) fail('invalid_raw_selection');
+      res.json(duplicatePhotos(req.body.paths, selectPhotos(storage, req.body?.paths, config.uploadMaxFiles || 20000, { checkSpace: false }).files));
+    } catch (error) { res.status(error.code === 'import_mount_unavailable' ? 503 : 400).json({ code: error.code || 'duplicate_check_failed', error: 'The selection could not be checked.' }); }
   });
   router.get('/api/v1/dataset-imports/browse', authorize('viewer.datasets.import'), (req, res) => {
     try { res.json(browsePhotos(storage, { relativePath: req.query.path || '', offset: Number(req.query.offset || 0), limit: Number(req.query.limit || 100) })); }
@@ -212,4 +250,4 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
   return { dataset: processing.finalizeDataset(dataset.id, files, manifestHash) };
 }
-module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate };
+module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate, duplicatePhotos };
