@@ -84,16 +84,17 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const owner=s.writes.get(key);if(owner&&owner.state!=='done')throw new Error(`${owner.label} is not settled yet. Retry it first.`);
     if(openEdits())throw new Error('Save or retry the open changes first.');
     const entry={key,label,state:'saving',idempotency:importKey(key),endpoint,imported:false};
-    entry.run=async idempotency=>{
+    entry.run=async(idempotency,first=false)=>{
       if(openEdits())throw new Error('Save or retry the open changes first.');
       if(!entry.imported){
         let result;try{result=await dispatch(idempotency);}
         catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);throw Object.assign(error,{settled:true});}
         if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
-      if(reload){await load({importSources:reload==='sources'});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
+      // A first send inside the initial load is read by that load; any other send, and every Retry, reads the points again.
+      if(reload||!first){await load({importSources:reload==='sources'});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
     };
     s.writes.set(key,entry);paintStatus();
-    try{await entry.run(entry.idempotency);if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
+    try{await entry.run(entry.idempotency,true);if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
     catch(error){if(!error.settled){entry.state='failed';entry.error=error.message;}paint();throw error;}
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
@@ -188,9 +189,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         let result;
         try{result=await call(path,{method,headers:{'Idempotency-Key':key},...(body?{body}:{})});}
         catch(error){if(!definite(error,entry.endpoint))throw error;if(!live())return;
-          settle();s.notice=`${entry.label} was refused: ${error.message}`;
-          try{await entry.refused?.(error);}catch{if(live())s.notice+=' Its current value could not be read.';}
-          paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);return;}
+          // The change is settled and never sent again; reading what the server holds keeps its place in the ledger, so
+          // no new edit of the same thing and no Save can pass a read that is still to come. Retry only reads.
+          s.notice=`${entry.label} was refused: ${error.message}`;const observe=entry.refused;entry.request=null;entry.run=async()=>{await observe?.(error);};
+          try{await entry.run();}catch{if(!live())return;entry.state='failed';entry.error='Refused; its current value could not be read.';s.notice=`${entry.label} was refused: ${error.message} Its current value could not be read; Retry to read it.`;paint();return;}
+          if(!live())return;settle();paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);return;}
         if(!live())return;await entry.apply(result);}
       if(!live())return;settle();
     }catch(error){if(!live())return;if(!error.settled){entry.state='failed';entry.error=error.message;}}

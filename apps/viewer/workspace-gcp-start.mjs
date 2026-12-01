@@ -28,7 +28,7 @@ const TERMINAL={
   start:['attempt_in_progress','task_unavailable','task_dataset_project_mismatch','invalid_preset','stale_preset_capabilities','provider_not_enabled',
     'provider_capabilities_required','provider_image_limit_exceeded','provider_missing_viewer_outputs','required_output_cannot_be_disabled','invalid_gcp_step',
     'gcp_points_untagged','gcp_no_control','gcp_skip_has_marks','gcp_skip_unrecordable','gcp_decision_required','gcp_decision_changed','gcp_step_not_first_start',
-    'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed'],
+    'gcp_manual_input_conflict','gcp_snapshot_too_large','gcp_checkpoints_changed','too_many_gcp_correspondences'],
   include:['gcp_inclusion_superseded','gcp_point_not_found','invalid_gcp_point'],
   role:['gcp_point_not_found','invalid_gcp_point'],
   markCreate:['correspondence_exists','invalid_correspondence','invalid_gcp_point','invalid_pixel_coordinates','invalid_gcp_image','gcp_pixel_out_of_bounds',

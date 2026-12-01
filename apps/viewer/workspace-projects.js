@@ -445,7 +445,7 @@ async function api(path,{method='GET',body,headers={},signal,recoveryGuard,befor
   if(response.status===401){clearWorkspaceAuthorization();throw responseError('authorization_required',401)}
   if(response.status===403)throw responseError('Your current Viewer grant does not permit this action',403);
   if(!response.ok&&payload?.code==='gcp_manual_input_conflict')
-    throw responseError('The uploaded gcp_list.txt conflicts with the Viewer point selection. Include and mark a control, or use source files without the manual list.',response.status);
+    throw Object.assign(responseError('The uploaded gcp_list.txt conflicts with the Viewer point selection. Include and mark a control, or use source files without the manual list.',response.status),{serverResponse:true,code:payload.code});
   if(!response.ok)throw Object.assign(responseError(payload?.message||payload?.error||`Request failed (${response.status})`,response.status),
     {serverResponse:true,...(payload?.code?{code:payload.code,grantId:payload.grantId}:{})});
   if(publicShareCreate&&response.status!==201)throw new Error('The link request outcome could not be read. Retry to check it.');

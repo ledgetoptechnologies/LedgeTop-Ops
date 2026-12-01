@@ -91,7 +91,7 @@ async function gcpApi(url,opts={}){
   if(gcpState.emptyReply&&gcpState.emptyReply(path,method)){gcpState.emptyReply=null;return null;}
   return result;}
 function gcpHandle(method,u,path,opts){
-  if(gcpState.failGet&&method==='GET'&&path.startsWith('/api/v1/gcp-sets/')){gcpState.failGet=false;throw fixture.refuse('Not found',404,'gcp_set_not_found');}
+  if(gcpState.failGet&&method==='GET'&&path.includes(gcpState.failGet===true?'/api/v1/gcp-sets/':gcpState.failGet)){gcpState.failGet=false;throw fixture.refuse('Not found',404,'gcp_set_not_found');}
   if(path.endsWith('/gcp-sets'))return{sets:gcpState.sets};
   if(path.startsWith('/api/v1/gcp-sets/'))return{points:gcpState.points.filter(p=>p.setId===path.split('/').pop())};
   if(path.endsWith('/gcp-correspondences')&&method==='GET')return{correspondences:gcpState.marks};
@@ -460,11 +460,26 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
       await client.eval("document.querySelector('[data-ed-retry]').click()");await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
       const p2a=await gcpCalls('PATCH','/points/p2a/inclusion');assert.equal(p2a.length,2);assert.equal(p2a[1].headers['Idempotency-Key'],p2a[0].headers['Idempotency-Key']);
-      // A recorded 404 settles at once, even when reading the point back then fails: nothing left to resend.
+      // A recorded 404 is never resent; while reading the point back fails, the change keeps its place: no new Include of
+      // that point and no clean Save. Retry only reads.
       await client.eval("fixture.gcp.fail=(path,method)=>path.endsWith('/points/p8a/inclusion')&&fixture.refuse('The point is gone.',404,'gcp_point_not_found');fixture.gcp.failGet=true;document.querySelector('#gcp-ed-inc-p8a').click()");
-      await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('was refused: The point is gone. Its current value could not be read.')"));
-      assert.doesNotMatch(await client.eval("document.querySelector('[data-ed-status]').textContent"),/not saved/);assert.equal(await client.eval("document.querySelector('[data-ed-retry]')"),null);
-      assert.equal((await gcpCalls('PATCH','/points/p8a/inclusion')).length,1);
+      await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('was refused: The point is gone. Its current value could not be read; Retry to read it.')"));
+      assert.match(await client.eval("document.querySelector('[data-ed-status]').textContent"),/^1 change not saved/);
+      await client.eval("document.querySelector('#gcp-ed-inc-p8a').click()");assert.match(await client.eval("document.querySelector('.gcp-ed-points').textContent"),/include was not saved\. Retry it first/);
+      await client.eval("document.querySelector('[data-ed-save]').click()");assert.equal(await client.eval("document.querySelector('[data-ed-leave]').hidden"),false,'no clean Save before the read');await client.eval("document.querySelector('[data-ed-stay]').click()");
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      assert.equal((await gcpCalls('PATCH','/points/p8a/inclusion')).length,1,'the refused change is never resent');
+      assert.equal(await client.eval("document.querySelector('#gcp-ed-inc-p8a').checked"),true,'the read shows what the server holds');
+      // The same for a refused mark create: its read-back keeps the place; Retry reads, never creates again.
+      await client.eval("document.querySelector('[data-ed-photo]').click()");await until(()=>client.eval("document.querySelector('[data-ed-vimg]').naturalWidth===400&&!document.querySelector('[data-ed-vimg]').hidden"));
+      const createsBefore=(await gcpCalls('POST','/gcp-correspondences')).length;
+      await client.eval("fixture.gcp.fail=(path,method)=>method==='POST'&&path.endsWith('/gcp-correspondences')&&fixture.refuse('A mark is already there.',409,'correspondence_exists');fixture.gcp.failGet='/gcp-correspondences'");
+      await realClick(await point('[data-ed-vimg]'));
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      await client.eval("document.querySelector('[data-ed-retry]').click()");await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      assert.equal((await gcpCalls('POST','/gcp-correspondences')).length,createsBefore+1,'the refused create is never sent again');
+      await client.eval("document.querySelector('[data-ed-vdone]').click()");
       // A manual import the endpoint refuses (recorded 409) ends; the corrected import then runs.
       const pick="{const dt=new DataTransfer();dt.items.add(new File(['id,lat,lon'],'extra.csv',{type:'text/csv'}));document.querySelector('#gcp-ed-import-file').files=dt.files;document.querySelector('#gcp-ed-import-format').value='generic-csv-v1';document.querySelector('[data-ed-import-form]').requestSubmit();}";
       await client.eval("document.querySelector('.gcp-ed-import').open=true;"+pick);await until(()=>client.eval("document.querySelector('[data-ed-import-note]')?.textContent.startsWith('1 point')"));
@@ -491,6 +506,17 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await gcpCalls('POST','/gcp-sets/import')).length,importsBefore,'Retry reads again; it does not import again');
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.equal(await client.eval('fixture.closed.saved'),true);
+      // A stored source imported while the editor first loads, whose reply is lost before it commits: once it lands, Retry
+      // reads the new points (without importing again) and Save counts them.
+      await client.eval("fixture.gcpReset();fixture.gcp.sources=[{fileId:'auto',name:'flight/a/b/Site points.csv',format:'emlid-all-columns-v1',importable:true}];fixture.gcp.holdCommit=(path,method)=>path.endsWith('/import-source');fixture.editor()");
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      assert.equal(await client.eval("document.querySelectorAll('.gcp-ed-pt').length"),0);
+      assert.equal(await client.eval('fixture.commitHeld()'),true);
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      const stored=await gcpCalls('POST','/import-source');assert.equal(stored.length,2);assert.equal(stored[1].headers['Idempotency-Key'],stored[0].headers['Idempotency-Key']);
+      await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+      assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'2 controls, 1 checkpoint, 0 marks']);
       // Units import: an edit opened while the preview was held keeps the import from being sent; after it settles, the import runs.
       await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.sources=[{fileId:'csv',name:'flight/nested/deep/Local.csv',format:'emlid-all-columns-v1',importable:false,errorCode:'gcp_units_required'}];fixture.editor()");
       await until(()=>client.eval("!!document.querySelector('[data-ed-units-select]')&&!!document.querySelector('.gcp-ed-ptlist')"));

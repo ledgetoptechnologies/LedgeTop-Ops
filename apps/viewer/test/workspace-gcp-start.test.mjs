@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import {gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from '../workspace-gcp-start.mjs';
 
 const points=[{id:'c1',label:'1a',role:'control'},{id:'c2',label:'2a',role:'control'},{id:'k1',label:'8a',role:'checkpoint'},{id:'off',label:'1',role:'control',included:false}];
@@ -30,7 +32,7 @@ test('the summary counts included controls, checkpoints and their marks',()=>{
 test('only an outcome the endpoint records for the request settles it',()=>{
   const server=(status,code)=>({serverResponse:true,status,code});
   for(const [endpoint,error] of [['include',server(409,'gcp_inclusion_superseded')],['include',server(404,'gcp_point_not_found')],['role',server(400,'invalid_gcp_point')],
-    ['start',server(409,'attempt_in_progress')],['start',server(409,'gcp_points_untagged')],['markCreate',server(400,'gcp_pixel_out_of_bounds')],['markCreate',server(409,'correspondence_exists')],
+    ['start',server(409,'attempt_in_progress')],['start',server(409,'gcp_points_untagged')],['start',server(409,'too_many_gcp_correspondences')],['start',server(409,'gcp_manual_input_conflict')],['markCreate',server(400,'gcp_pixel_out_of_bounds')],['markCreate',server(409,'correspondence_exists')],
     ['markDelete',server(404,'gcp_correspondence_not_found')],['importFile',server(409,'gcp_preview_confirmation_required')],['importSource',server(409,'gcp_source_changed')]])
     assert.equal(settledRefusal(error,endpoint),true,`${endpoint} ${JSON.stringify(error)}`);
   for(const [endpoint,error] of [['include',server(409,'something_new')],['start',server(409,'something_new')],['markMove',server(400,'something_new')],
@@ -40,6 +42,23 @@ test('only an outcome the endpoint records for the request settles it',()=>{
     ['nowhere',server(409,'gcp_inclusion_superseded')],['include',new Error('offline')]])
     assert.equal(settledRefusal(error,endpoint),false,`${endpoint} ${JSON.stringify(error)}`);
 });
+// The shipped api() and New task sendStart() together: a refusal api() rewrites for display keeps the code sendStart needs.
+test('the real api() keeps the server code of a rewritten Start refusal, so sendStart ends it; a pre-receipt 503 keeps it',async()=>{
+  const projects=fs.readFileSync(new URL('../workspace-projects.js',import.meta.url),'utf8'),newTask=fs.readFileSync(new URL('../workspace-new-task.mjs',import.meta.url),'utf8');
+  const apiAt=projects.indexOf('async function api('),apiSource=projects.slice(apiAt,projects.indexOf('\n}\n',apiAt)+2);
+  const errorLine=projects.split('\n').find(line=>line.startsWith('function responseError('));
+  const at=newTask.indexOf('async function sendStart(');let i=newTask.indexOf('{',newTask.indexOf(')',at)),depth=0;
+  for(;i<newTask.length;i++){if(newTask[i]==='{')depth++;else if(newTask[i]==='}'&&--depth===0)break;}
+  const sendStartSource=newTask.slice(at,i+1);
+  for(const [status,payload,ends] of [[409,{code:'gcp_manual_input_conflict',error:'gcp_manual_input_conflict'},true],[503,{code:'processing_worker_unavailable',error:'processing_worker_unavailable'},false]]){
+    const context=vm.createContext({settledRefusal,state:{token:'t',adminSession:{id:'session'}},crypto:{randomUUID:()=>'new-key'},workspaceRenewal:null,clearWorkspaceAuthorization(){},clientAccessDiagnostic:()=>({}),signal:{aborted:false},
+      workspaceFetch:async()=>({ok:false,status,json:async()=>payload,headers:{get:()=>null}})});
+    const controller=vm.runInContext(`${errorLine}\n${apiSource}\nlet pendingStart=null,attemptKey='original-key';\n${sendStartSource}\n({sendStart,set:value=>{pendingStart=value;},get:()=>({pendingStart,attemptKey})})`,context);
+    const request={taskId:'task',key:'original-key',body:{providerId:'node',gcpStep:'start'}};controller.set(request);
+    await assert.rejects(controller.sendStart(request),ends?/gcp_list\.txt conflicts/:/reply could not be read/);
+    assert.equal(JSON.stringify(controller.get()),JSON.stringify(ends?{pendingStart:null,attemptKey:'new-key'}:{pendingStart:request,attemptKey:'original-key'}),`${status} ${payload.code}`);
+  }
+});
 test('Skip is a real skip: allowed only while the task has no marks',()=>{
   assert.equal(gcpStartBlock({points,correspondences:[]},true),'');
   assert.match(gcpStartBlock(undefined,true),/loading/);
@@ -47,8 +66,6 @@ test('Skip is a real skip: allowed only while the task has no marks',()=>{
   assert.equal(gcpStartBlock({sets:[]},true),'','no set imported means no marks');assert.match(gcpStartBlock({sets:[{id:'s'}]},true),/loading/);
 });
 
-import fs from 'node:fs';
-import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../workspace-projects.js',import.meta.url),'utf8');
 function workspace({task,gcp,permissions=['viewer.processing.write','viewer.gcp.write']}){
   // gcp is what the server holds; startGcpTask reads it fresh through readGcpStartState.
