@@ -609,17 +609,21 @@ test('the server browser lists CSVs so one can be picked on its own next to phot
   assert.deepEqual(selectPhotos(storage, ['raw/a.jpg', 'raw/points.csv']).sources.map(file => file.relativePath), ['raw/points.csv']);
 });
 
+// Hermes's probe at 949c0966 (reviews/pr878-949c0966-progress-evidence, progress-probe.cjs): 1, 50 and 100 of 100 moved all
+// showed "Importing photos: 0 of 100 (0%)". Here the same three points run through the real move, the operation DTO and the text.
 test('import progress from the real move reaches New task as photos moved: emitter, operation DTO, then the text', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
-  const { storage, photo } = fixture(t); for (const name of ['a', 'b', 'c', 'd']) photo(`raw/${name}.jpg`, name);
+  const { storage, photo } = fixture(t); for (let n = 0; n < 100; n++) photo(`raw/p${String(n).padStart(3, '0')}.jpg`, `photo ${n}`);
   const selected = selectPhotos(storage, ['raw']), payload = { ...selected, moveSources: true, rawPhotoCopy: true };
   const dataset = { id: 'progress-one', relativePath: 'progress-one', status: 'finalizing', storageMode: 'managed' };
+  // The move reports at most every 2 s; a clock that jumps 2 s per read makes it report after every file.
+  const realNow = Date.now; let clock = realNow(); Date.now = () => (clock += 2001); t.after(() => { Date.now = realNow; });
   const reported = [];
   await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify(payload) }, { storage, processing: fakeProcessing(dataset) }, async value => { reported.push(value); }, new AbortController().signal);
-  // The first report comes right after the first of four files moved (later ones are throttled to every 2 s).
-  const dto = ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: reported[0], payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' });
+  Date.now = realNow;
+  const { serverImportText } = await import('../workspace-task-upload.mjs');
+  const shown = moved => serverImportText(ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: reported[moved - 1], payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' }));
+  const dto = ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: 0, payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' });
   assert.equal(dto.source.kind, 'server_photos');
   assert.equal(dto.source.fileCount, selected.files.length + (selected.sources?.length || 0), 'the count is every moved file: photos plus survey CSVs');
-  const { serverImportText } = await import('../workspace-task-upload.mjs');
-  assert.equal(serverImportText(dto), 'Importing photos: 1 of 4 (25%)');
-  assert.equal(serverImportText({ ...dto, progress: 0.95 }), 'Importing photos: 4 of 4 (100%)');
+  assert.deepEqual([1, 50, 100].map(shown), ['Importing photos: 1 of 100 (1%)', 'Importing photos: 50 of 100 (50%)', 'Importing photos: 100 of 100 (100%)']);
 });
