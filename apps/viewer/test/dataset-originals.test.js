@@ -102,4 +102,16 @@ test('staff download grant streams the originals; a missing permission or sessio
   assert.equal(folder.fileName, 'Example-flight-flight-a-originals.zip');
   assert.deepEqual(Object.keys(await unzip(t, Buffer.from(await (await fetch(new URL(folder.url, base))).arrayBuffer()))), ['flight-a/DJI_0001.JPG', 'flight-a/DJI_0002.JPG']);
   assert.equal((await fetch(`${base}/api/v1/processing/product-downloads/${'x'.repeat(43)}`)).status, 403);
+
+  // Revoked while the first photo is being opened (after the ticket was admitted): no archive bytes.
+  const late = await (await grant(token)).json(), open = fs.promises.open;
+  fs.promises.open = async (...args) => {
+    if (String(args[0]).endsWith('DJI_0001.JPG')) c.processing.revokeAdminSession(c.processing.getAdminSessionByHash(auth.hashToken(token)).id);
+    return open(...args);
+  };
+  t.after(() => { fs.promises.open = open; });
+  const refused = await fetch(new URL(late.url, base));
+  fs.promises.open = open;
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).code, 'download_authorization_expired');
 });

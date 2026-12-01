@@ -240,4 +240,12 @@ test('a staff link offers the original photos only when it allows them and stops
   const again=await(await fetch(`${base}/originals/download-grants`,{method:'POST'})).json();
   share.revokedAt=new Date().toISOString();
   assert.equal((await fetch(c.base+again.url)).status,403);
+  // Revoked while the first photo is being opened, after the ticket was admitted: no archive bytes.
+  delete share.revokedAt;
+  const late=await(await fetch(`${base}/originals/download-grants`,{method:'POST'})).json(),open=fs.promises.open;
+  fs.promises.open=async(...args)=>{if(String(args[0]).endsWith('DJI_0001.JPG'))share.revokedAt=new Date().toISOString();return open(...args);};
+  t.after(()=>{fs.promises.open=open;});
+  const refused=await fetch(c.base+late.url);fs.promises.open=open;
+  assert.equal(refused.status,403);
+  assert.equal(refused.headers.get('content-type')?.startsWith('application/zip'),false);
 });

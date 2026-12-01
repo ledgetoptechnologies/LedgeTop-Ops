@@ -408,7 +408,8 @@ function createProcessingApi({ repository, processing, storage, providerCredenti
       if(selected.originals){
         const dataset=selected.originals,controller=new AbortController();res.on('close',()=>controller.abort());
         let root;try{root=storage.resolve(dataset.rootKey,dataset.relativePath,{mustExist:true});}catch{return error(res,404,'originals_not_found');}
-        return await sendOriginalsZip(res,{root,dataset,files:originalFiles(dataset,selected.folder),folder:selected.folder,signal:controller.signal}).catch(sendError=>{if(!res.headersSent)next(sendError);else res.destroy(sendError);});
+        return await sendOriginalsZip(res,{root,dataset,files:originalFiles(dataset,selected.folder),folder:selected.folder,signal:controller.signal,
+          beforeSend:async()=>{if(await admitted.revalidate())return true;error(res,403,'download_authorization_expired');return false;}}).catch(sendError=>{if(!res.headersSent)next(sendError);else res.destroy(sendError);});
       }
       const {asset,model,product}=selected;
       let absolute;try{absolute=storage.resolve(asset.rootKey,asset.relativePath,{mustExist:true});}catch{return error(res,404,'download_product_not_found');}

@@ -505,7 +505,8 @@ router.get('/session-product-downloads/:token',async(req,res,next)=>{
     if(!selected)return res.status(403).json({error:'Download expired or access revoked. Open Downloads to try again.'});
     if(selected.originals){
       const dataset=selected.originals,controller=new AbortController();res.on('close',()=>controller.abort());
-      return await sendOriginalsZip(res,{root:path.join(config.datasetsMount,dataset.relativePath),dataset,files:originalFiles(dataset),signal:controller.signal})
+      return await sendOriginalsZip(res,{root:path.join(config.datasetsMount,dataset.relativePath),dataset,files:originalFiles(dataset),signal:controller.signal,
+        beforeSend:async()=>{if(await admitted.revalidate())return true;res.status(403).json({error:'Download expired or access revoked. Open Downloads to try again.'});return false;}})
         .catch(error=>{if(!res.headersSent)next(error);else res.destroy(error);});
     }
     const {model,asset,product}=selected,root=canonicalAssetRoot(model,asset.rootKey),absolute=root&&safeExistingFile(root,asset.relativePath);

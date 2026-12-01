@@ -88,13 +88,17 @@ function zipLength(files) {
   return files.reduce((sum, file) => { const name = Buffer.byteLength(file.relativePath); return sum + 30 + name + 20 + file.byteSize + 24 + 46 + name + 28; }, 0) + 56 + 20 + 22;
 }
 
-async function sendOriginalsZip(res, { root, dataset, files, folder = '', signal = null }) {
+// beforeSend runs after the first photo is opened and checked, right before any byte is sent,
+// so a revocation while that file was opened still stops the download.
+async function sendOriginalsZip(res, { root, dataset, files, folder = '', signal = null, beforeSend = null }) {
+  const entries = zipEntries(root, files, signal), first = await entries.next();
+  if (beforeSend && !(await beforeSend())) { await entries.return(); return; }
   res.status(200).set({
     'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
     'Content-Type': 'application/zip', 'Content-Length': String(zipLength(files)),
     'Content-Disposition': `attachment; filename="${originalsFileName(dataset, folder)}"`,
   });
-  await pipeline(Readable.from(zipEntries(root, files, signal)), res);
+  await pipeline(Readable.from((async function* () { if (!first.done) yield first.value; yield* entries; })()), res);
 }
 
 module.exports = { originalFiles, originalsFolder, originalsFileName, sendOriginalsZip, zipEntries, zipLength };
