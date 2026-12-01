@@ -353,9 +353,12 @@ class ProcessingRepository {
     return result;
   }
   createDataset(input) {
-    const id = input.id || crypto.randomUUID(); const timestamp = now(),displayName=bounded(input.displayName),tags=normalizedTags(input.tags);
+    const id = input.id || crypto.randomUUID(); const timestamp = now(),tags=normalizedTags(input.tags);let displayName=bounded(input.displayName);
     if(!displayName)throw Object.assign(new Error('display name is required'),{code:'display_name_required'});
-    if(input.projectId&&this.database.prepare("SELECT 1 FROM datasets WHERE project_id=? AND status<>'trashed' AND display_name=? COLLATE NOCASE").get(input.projectId,displayName))throw Object.assign(new Error('the project already has a dataset with this name'),{code:'dataset_name_conflict'});
+    const taken=name=>input.projectId&&this.database.prepare("SELECT 1 FROM datasets WHERE project_id=? AND status<>'trashed' AND display_name=? COLLATE NOCASE").get(input.projectId,name);
+    // A New task source is named after its task; a second task with the same name gets "Name (2)" instead of a refusal.
+    if(taken(displayName)&&input.uniqueName===true)for(let n=2;;n++){const suffix=` (${n})`,name=`${displayName.slice(0,240-suffix.length)}${suffix}`;if(!taken(name)){displayName=name;break;}}
+    if(taken(displayName))throw Object.assign(new Error('the project already has a dataset with this name'),{code:'dataset_name_conflict'});
     this.database.prepare(`INSERT INTO datasets(id,project_id,display_name,description,source_type,storage_mode,root_key,relative_path,status,metadata_json,created_by,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.projectId || null, displayName, bounded(input.description, 4000) || null,
       bounded(input.sourceType || 'upload', 40), input.storageMode || 'managed', bounded(input.rootKey, 40),
@@ -1571,14 +1574,18 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     }
     if(existing)return {created:false,record:existing};
     try{
+      const claimedAt=now();
       this.database.prepare('INSERT INTO admin_idempotency(session_id,idempotency_key,method,path,request_hash,created_at,expires_at) VALUES (?,?,?,?,?,?,?)')
-        .run(sessionId,key,method,route,requestHash,now(),new Date(Date.now()+24*3600_000).toISOString());
-      return {created:true};
+        .run(sessionId,key,method,route,requestHash,claimedAt,new Date(Date.now()+24*3600_000).toISOString());
+      return {created:true,claimedAt};
     }catch(error){
       if(!String(error.message).includes('UNIQUE constraint failed'))throw error;
       return {created:false,record:this.getAdminIdempotency(sessionId,key)};
     }
   }
+  // Records the response inside the caller's transaction, only for the claim this request still holds: a create and its
+  // receipt commit together, so a lost receipt can never let an expired claim run the create a second time.
+  completeAdminIdempotencyClaim({sessionId,key,requestHash,claimedAt},status,response){return this.database.prepare('UPDATE admin_idempotency SET response_status=?,response_json=? WHERE session_id=? AND idempotency_key=? AND request_hash=? AND created_at=? AND response_status IS NULL').run(status,JSON.stringify(response),sessionId,key,requestHash,claimedAt).changes===1;}
   completeAdminIdempotency(sessionId,key,status,response) { this.database.prepare('UPDATE admin_idempotency SET response_status=?,response_json=? WHERE session_id=? AND idempotency_key=?').run(status,JSON.stringify(response),sessionId,key); }
   getAdminIdempotency(sessionId,key) {
     return this.database.prepare('SELECT * FROM admin_idempotency WHERE session_id=? AND idempotency_key=?').get(sessionId,key);
