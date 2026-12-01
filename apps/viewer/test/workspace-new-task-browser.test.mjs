@@ -32,7 +32,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url.startsWith('/api/v1/processing/providers'))return{providers:[window.fixture?.changeCapabilities&&(datasetStatus==='finalized'||window.fixture.changeNow)?{...provider,capabilityFingerprint:'changed'}:provider]};
  if(url==='/api/v1/processing/presets'){if(!opts.method||opts.method==='GET')return{presets:currentPresets};if(window.fixture.failPreset){window.fixture.failPreset=false;throw new Error('Preset connection interrupted');}const preset={...opts.body,id:'saved-preset',providerType:'nodeodm',capabilityFingerprint:'fp'};currentPresets=[...currentPresets.filter(item=>item.id!==preset.id),preset];return{preset};}
  if(url.startsWith('/api/v1/dataset-imports/browse')){if(window.fixture?.holdBrowse)await new Promise(resolve=>window.fixture.releaseBrowse=resolve);return{path:'raw',parentPath:'',entries:[{name:'flight',relativePath:'raw/flight',kind:'folder'}],nextOffset:null};}
- if(url==='/api/v1/dataset-imports/photo-preview'){if(window.fixture?.holdPreview){window.fixture.previewSignal=opts.signal;await new Promise(resolve=>window.fixture.releasePreview=resolve);}return{points:[{latitude:45.5,longitude:-90.25,name:'Server photo'}],missingGpsCount:0,unscannedCount:0};}
+ if(url==='/api/v1/dataset-imports/photo-preview'){if(window.fixture?.holdPreview){window.fixture.previewSignal=opts.signal;await new Promise(resolve=>window.fixture.releasePreview=resolve);}return{points:[{latitude:45.5,longitude:-90.25,name:'Server photo'}],missingGpsCount:0,unscannedCount:0,...(window.fixture?.previewDuplicates?{duplicates:window.fixture.previewDuplicates}:{})};}
  if(url==='/api/v1/dataset-imports/duplicates')return window.fixture.duplicates||{count:0,choices:[]};
  if(url==='/api/v1/dataset-imports/copy'){const key=opts.headers?.['Idempotency-Key'],print=JSON.stringify(opts.body),receipts=window.fixture.copyReceipts??=new Map(),prior=receipts.get(key);
   // Like the server: a reused key with another body conflicts, a recorded refusal replays, and a copy committed without a
@@ -633,6 +633,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await client.eval("document.querySelector('[data-ed-set-include]:not([data-ed-set-include=set-b])').checked"),true,'the other file stays on');
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
+    await t.test('GCP editor: a load with nothing to import reads the points once',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      assert.equal((await gcpCalls('GET','/gcp-sets')).length,1);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);
@@ -880,6 +886,17 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval('fixture.submit()');await until(()=>client.eval('!!fixture.done()'));
       const copies=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy')");
       assert.equal(copies.length,1);assert.deepEqual(copies[0].body.paths,['raw/flight/DJI_1','raw/flight/DJI_2']);
+    });
+    await t.test('the location preview of the same selection answers the duplicate check: no second walk of the folder',async()=>{
+      await delay(80);await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.duplicates=null;fixture.previewDuplicates={count:2,choices:[]};document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click()");
+      await until(()=>client.eval("fixture.calls.some(x=>x.url==='/api/v1/dataset-imports/photo-preview')"));await delay(120);
+      await client.eval('fixture.submit()');
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='This selection has 2 duplicate photos. Choose which to use.'"));
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/duplicates').length"),0);
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),0);
+      await client.eval("fixture.previewDuplicates=null;document.querySelector('[data-duplicate-all]').click();fixture.submit()");await until(()=>client.eval('!!fixture.done()'));
+      assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1,'Use all photos keeps the selection');
     });
     await t.test('failed source operation stays failed without task submission or automatic duplicate copy',async()=>{
       await client.eval("fixture.mount('failed');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Copy validation failed')"));await client.eval('fixture.submit()');await delay(100);assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions')"),false);

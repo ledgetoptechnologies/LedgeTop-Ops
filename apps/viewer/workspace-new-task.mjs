@@ -66,7 +66,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     const current=()=>!local.signal.aborted&&!signal.aborted&&generation===previewGeneration;
     try{photoMapHost.hidden=false;photoMap=mountPhotoMap(photoMapHost);const map=photoMap;
       if(source==='pc')await map.setFiles(inspectTaskPhotos(files).items.filter(item=>item.role==='image').map(item=>item.file),{signal:local.signal});
-      else{const result=await api('/api/v1/dataset-imports/photo-preview',{method:'POST',body:{paths:[...selectedPaths]},signal:local.signal});if(current())await map.setLocations(result,{signal:local.signal});}
+      else{const print=JSON.stringify([...selectedPaths].sort()),result=await api('/api/v1/dataset-imports/photo-preview',{method:'POST',body:{paths:[...selectedPaths]},signal:local.signal});if(current()&&result?.duplicates)previewDuplicates={print,found:result.duplicates};if(current())await map.setLocations(result,{signal:local.signal});}
     }catch(error){if(current()){photoMap?.dispose();photoMap=null;photoMapHost.textContent='Photo locations could not be previewed. Your selection is unchanged.';}}
     finally{signal.removeEventListener('abort',abort);if(previewAbort===local)previewAbort=null;}
   }
@@ -154,10 +154,11 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   }
   // The same photos twice in a server selection (a folder of renamed copies beside the originals) stop the copy before it
   // starts, with one choice per side; the choice becomes the selection. Without a clean split, Use all keeps the selection.
-  let duplicatesAccepted='';
+  let duplicatesAccepted='',previewDuplicates=null;
   async function checkDuplicates(){
     const print=JSON.stringify([...selectedPaths].sort());if(duplicatesAccepted===print)return;
-    const found=await api('/api/v1/dataset-imports/duplicates',{method:'POST',body:{paths:[...selectedPaths]},signal});if(signal.aborted||!found?.count)return;
+    // The location preview of this exact selection already answered it; otherwise ask.
+    const found=previewDuplicates?.print===print?previewDuplicates.found:await api('/api/v1/dataset-imports/duplicates',{method:'POST',body:{paths:[...selectedPaths]},signal});if(signal.aborted||!found?.count)return;
     const host=form.querySelector('[data-duplicates]'),choices=Array.isArray(found.choices)?found.choices:[];
     host.innerHTML=(choices.length?choices.map((choice,index)=>`<button type="button" data-duplicate-choice="${index}">Use ${escape(choice.label)}</button>`):[`<button type="button" data-duplicate-all>Use all photos</button>`]).join('');host.hidden=false;
     host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(busy)return;const choice=choices[Number(button.dataset.duplicateChoice)];resetSource();selectedPaths=new Set(choice.paths);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});

@@ -139,7 +139,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
         let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
-        if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
+        if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
       const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];

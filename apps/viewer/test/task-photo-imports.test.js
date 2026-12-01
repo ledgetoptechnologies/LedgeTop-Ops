@@ -275,6 +275,7 @@ test('a folder that repeats others is found before any copy, with one choice per
     ['Map All', ['raw/site/Map All', 'raw/site/notes']],
     ['The other 2 folders', ['raw/site/DJI_1', 'raw/site/DJI_2', 'raw/site/notes']]]);
   assert.deepEqual(duplicatePhotos(['raw/site/DJI_1', 'raw/site/DJI_2'], selectPhotos(context.storage, ['raw/site/DJI_1', 'raw/site/DJI_2']).files), { count: 0, choices: [] });
+  assert.deepEqual((await previewPhotos(context.storage, ['raw/site'])).duplicates, found, 'the location preview carries the same answer');
   // Through the route: a read, no copy, no receipt.
   const { post, database } = await sourceServer(t, context.storage);
   const response = await post('/dataset-imports/duplicates', 'not-used-0000000001', { paths: ['raw/site'] });

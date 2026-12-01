@@ -102,6 +102,8 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
 
 async function previewPhotos(storage, paths, maxFiles = 20000) {
   const selected = selectPhotos(storage, paths, maxFiles, { checkSpace: false });
+  // One walk answers both: where the photos are, and whether the selection holds the same photos twice.
+  const duplicates = duplicatePhotos(paths, selected.files);
   const deadline = Date.now() + 10000, points = [];
   let scannedCount = 0, missingGpsCount = 0;
   // Read at most 2,048 bounded EXIF headers (512 MiB), never full image pixels.
@@ -123,7 +125,7 @@ async function previewPhotos(storage, paths, maxFiles = 20000) {
     else missingGpsCount++;
     if (scannedCount % 32 === 0) await new Promise(resolve => setImmediate(resolve));
   }
-  return { photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
+  return { duplicates, photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
 }
 
 // The same photo twice in one selection (a folder that repeats others, as renamed copies): same byte size and modified
