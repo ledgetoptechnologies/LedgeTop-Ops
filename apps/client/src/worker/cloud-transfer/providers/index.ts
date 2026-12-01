@@ -63,6 +63,7 @@ function dropboxAdapter(env: CloudTransferEnv): CloudProviderAdapter {
       const savedState = saved?.state as { provider?: string; sessionId?: string } | undefined;
       const canResume = savedState?.provider === "dropbox" && typeof savedState.sessionId === "string" && savedState.sessionId.length > 0
         && Number.isSafeInteger(saved?.uploadedBytes) && saved!.uploadedBytes >= 0 && saved!.uploadedBytes <= input.item.source_size;
+      if (!canResume) await input.assertShareActive();
       let sessionId = canResume ? savedState.sessionId! : await client.uploadSessionStart();
       let offset = canResume ? saved!.uploadedBytes : 0;
       if (!canResume) await input.saveUploadState({ provider: "dropbox", sessionId }, offset);
@@ -71,12 +72,14 @@ function dropboxAdapter(env: CloudTransferEnv): CloudProviderAdapter {
         if (await input.signalCancelled()) throw new Error("cancelled");
         const length = Math.min(CHUNK_SIZE, input.item.source_size - offset);
         const chunk = await sourceChunk(env, input.item, offset, length);
+        await input.assertShareActive();
         try {
           const nextOffset = await client.uploadSessionAppend(sessionId, offset, chunk);
           if (nextOffset > input.item.source_size) throw new Error("source-changed");
           offset = nextOffset;
         } catch (error) {
           if (!restarted && isDropboxSessionUnavailable(error)) {
+            await input.assertShareActive();
             sessionId = await client.uploadSessionStart();
             offset = 0;
             restarted = true;
@@ -87,6 +90,7 @@ function dropboxAdapter(env: CloudTransferEnv): CloudProviderAdapter {
         }
         await input.saveUploadState({ provider: "dropbox", sessionId }, offset);
       }
+      await input.assertShareActive();
       try {
         const result = await client.uploadSessionFinish(
           sessionId, offset, path, new Uint8Array(), input.conflictMode === "autorename",
@@ -116,6 +120,7 @@ function googleAdapter(env: CloudTransferEnv): CloudProviderAdapter {
       const savedState = saved?.state as { provider?: string; sessionUrl?: string } | undefined;
       const canResume = savedState?.provider === "google" && typeof savedState.sessionUrl === "string"
         && /^https:\/\/(?:www\.)?googleapis\.com\//.test(savedState.sessionUrl);
+      if (!canResume) await input.assertShareActive();
       let sessionUrl = canResume
         ? savedState.sessionUrl!
         : await client.startResumableUpload({
@@ -127,6 +132,7 @@ function googleAdapter(env: CloudTransferEnv): CloudProviderAdapter {
         });
       let offset = 0;
       if (canResume) {
+        await input.assertShareActive();
         const status = await client.queryUploadStatus(sessionUrl, input.item.source_size);
         if (status.complete) return { status: "completed", providerFileId: status.fileId, uploadedBytes: status.committedBytes };
         offset = status.committedBytes;
@@ -137,6 +143,7 @@ function googleAdapter(env: CloudTransferEnv): CloudProviderAdapter {
         if (await input.signalCancelled()) throw new Error("cancelled");
         const length = Math.min(CHUNK_SIZE, input.item.source_size - offset);
         const chunk = await sourceChunk(env, input.item, offset, length);
+        await input.assertShareActive();
         const status = await client.uploadChunk(sessionUrl, offset, input.item.source_size, chunk);
         offset = status.committedBytes;
         await input.saveUploadState({ provider: "google", sessionUrl }, offset);
@@ -144,6 +151,7 @@ function googleAdapter(env: CloudTransferEnv): CloudProviderAdapter {
           return { status: "completed", providerFileId: status.fileId, uploadedBytes: offset };
         }
       }
+      await input.assertShareActive();
       const status = await client.queryUploadStatus(sessionUrl, input.item.source_size);
       if (!status.complete) throw new Error("provider-unavailable");
       return { status: "completed", providerFileId: status.fileId, uploadedBytes: status.committedBytes };

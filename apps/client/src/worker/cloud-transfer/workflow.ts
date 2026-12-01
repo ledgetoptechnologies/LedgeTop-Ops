@@ -2,7 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import { snapshot } from "../workflow";
 import { classifyCloudFailure } from "./errors";
 import { decryptCloudSecret, decryptWithRotation, encryptCloudSecret } from "./grants";
-import { cloudDb, cloudJobCancelled, finalizeCloudJob, getCloudJob, listCloudItems, markCloudItemFailure, markCloudItemResult, markCloudItemRunning, replaceCloudItems } from "./repository";
+import { cloudDb, cloudJobCancelled, finalizeCloudJob, getCloudJob, listCloudItems, markCloudItemFailure, markCloudItemResult, markCloudItemRunning, replaceCloudItems, requestCloudCancellation } from "./repository";
 import { createCloudProviderAdapter } from "./providers";
 import { refreshDropboxToken, refreshGoogleToken } from "./oauth";
 import type { CloudCredential, CloudTransferEnv, CloudTransferItem, CloudTransferJob, TransferSource } from "./types";
@@ -36,6 +36,11 @@ export async function runCloudTransferJob(env:CloudTransferEnv,jobId:string,step
   if(initial.status==="queued"){const sources=await step.do("snapshot-selection",async()=>snapshotCloudTransfer(env,initial));await step.do("persist-selection",async()=>{await replaceCloudItems(env,initial,sources);return{count:sources.length};});}
   const job=await getCloudJob(env,jobId);if(!job||!["running","cancelling"].includes(job.status))return;
   const adapter=createCloudProviderAdapter(job.provider,env);const destination=JSON.parse(job.destination_json) as unknown;
+  const assertShareActive=async()=>{
+   if(await shareActive(env,job))return;
+   await requestCloudCancellation(env,job.id,job.share_id,job.share_version);
+   throw new Error("share-revoked");
+  };
   for(const item of await listCloudItems(env,job.id)){
    if(!["queued","retrying"].includes(item.status))continue;
    if(await cloudJobCancelled(env,job.id)||!(await shareActive(env,job))){await cloudDb(env).prepare("UPDATE cloud_transfer_jobs SET status='cancelling',cancel_requested_at=COALESCE(cancel_requested_at,datetime('now')) WHERE id=?").bind(job.id).run();break;}
@@ -43,8 +48,29 @@ export async function runCloudTransferJob(env:CloudTransferEnv,jobId:string,step
    for(let attempt=current.attempts;attempt<4;attempt+=1){
     const outcome=await step.do(`transfer-${item.ordinal}-${attempt}`,async()=>{
      await markCloudItemRunning(env,item.id);current=(await cloudDb(env).prepare("SELECT * FROM cloud_transfer_items WHERE id=?").bind(item.id).first<typeof item>())!;
-     try{const credential=await loadCredential(env,job);const result=await adapter.transfer({env,job,item:current,credential,destination,conflictMode:job.conflict_mode,signalCancelled:()=>cloudJobCancelled(env,job.id),loadUploadState:()=>loadUploadState<unknown>(env,job,current),saveUploadState:async(state,bytes)=>{const encrypted=await encryptCloudSecret(state,env.CLOUD_TRANSFER_TOKEN_SECRET,`upload-state:${item.id}:${job.provider}`);await cloudDb(env).prepare("UPDATE cloud_transfer_items SET upload_state_ciphertext=?,upload_state_iv=?,uploaded_bytes=?,updated_at=datetime('now') WHERE id=?").bind(encrypted.ciphertext,encrypted.iv,bytes,item.id).run();}});await markCloudItemResult(env,current,result);return{terminal:true};}
-     catch(error){const failure=classifyCloudFailure(error);await markCloudItemFailure(env,current,failure);console.error(JSON.stringify({event:"cloud-transfer.item-failed",jobId,itemId:item.id,provider:job.provider,code:failure.code,error:error instanceof Error?error.message:String(error)}));return{terminal:!failure.retryable};}
+     try {
+      const credential=await loadCredential(env,job);
+      const result=await adapter.transfer({
+       env,job,item:current,credential,destination,conflictMode:job.conflict_mode,
+       signalCancelled:()=>cloudJobCancelled(env,job.id),
+       assertShareActive,
+       loadUploadState:()=>loadUploadState<unknown>(env,job,current),
+       saveUploadState:async(state,bytes)=>{
+        const encrypted=await encryptCloudSecret(state,env.CLOUD_TRANSFER_TOKEN_SECRET,`upload-state:${item.id}:${job.provider}`);
+        await cloudDb(env).prepare("UPDATE cloud_transfer_items SET upload_state_ciphertext=?,upload_state_iv=?,uploaded_bytes=?,updated_at=datetime('now') WHERE id=?")
+         .bind(encrypted.ciphertext,encrypted.iv,bytes,item.id).run();
+       },
+      });
+      await markCloudItemResult(env,current,result);
+      return{terminal:true};
+     } catch(error) {
+      const failure=classifyCloudFailure(error);
+      // The cancellation finalizer clears the running item's upload state.
+      if(failure.code==="share-revoked")return{terminal:true};
+      await markCloudItemFailure(env,current,failure);
+      console.error(JSON.stringify({event:"cloud-transfer.item-failed",jobId,itemId:item.id,provider:job.provider,code:failure.code,error:error instanceof Error?error.message:String(error)}));
+      return{terminal:!failure.retryable};
+     }
     });
     if(outcome.terminal)break;
     await step.sleep(`retry-wait-${item.ordinal}-${attempt}`,`${Math.min(300,5*2**attempt)} seconds`);
