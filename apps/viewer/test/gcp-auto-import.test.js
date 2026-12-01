@@ -440,15 +440,14 @@ test('discovery finds an Emlid export behind leading blank records, as the impor
   assert.ok([200, 201].includes(imported.status), 'and it imports');
 });
 
-test('an instant read is excluded by default when its 2-minute average shares the base name', async (t) => {
+test('every imported point starts included, instant reads and averages alike; staff exclude what they do not use', async (t) => {
   const rows = [['1a', 1000], ['1', 1000.2], ['2a', 1100], ['3', 1200], ['10a', 1300], ['10', 1300.1], ['1ab', 1400]];
   const csv = [EMLID.split('\r\n')[0], ...rows.map(([name, easting], index) =>
     `${name},,${easting},2000,820,,${-89.5 + index * 0.0003},44.5,706.6,${CS}`)].join('\r\n') + '\r\n';
   const c = await fixture(t, [['emlid', 'nested/deep/points.csv', csv, 'text/csv']]);
   const created = await (await c.post('emlid')).json();
   const included = Object.fromEntries(created.points.map((point) => [point.externalId, point.included]));
-  // 1 and 10 have averages (1a, 10a): excluded. 3 has none and 1ab is not an average of 1a: both stay included.
-  assert.deepEqual(included, { '1a': true, 1: false, '2a': true, 3: true, '10a': true, 10: false, '1ab': true });
+  assert.deepEqual(included, { '1a': true, 1: true, '2a': true, 3: true, '10a': true, 10: true, '1ab': true });
 });
 
 test('a saved copy finds the survey CSVs beside its photos on the import mount and imports only those, by path', async (t) => {
