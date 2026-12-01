@@ -227,24 +227,36 @@ function parseGcpInterchange({ format, content, declarations }) {
   };
 }
 
-// Which supported CSV layout a file uses, from its header row alone; null if none.
+// The importer's header: parseCsvRows drops blank records, so it is the first non-blank record, not the first
+// physical line. Leading blank lines are skipped one by one; a first record that spans lines is parsed with the rest.
+// Returns null for content with no records; throws when that record cannot be parsed.
+function logicalHeader(content) {
+  const text = typeof content === 'string' ? content.replace(/^﻿/, '') : '';
+  for (let start = 0; start < text.length;) {
+    const newline = text.indexOf('\n', start), end = newline < 0 ? text.length : newline + 1;
+    let rows;
+    try { rows = parseCsvRows(text.slice(start, end)); } catch { return parseCsvRows(text.slice(start))[0] || null; }
+    if (rows.length) return rows[0];
+    start = end;
+  }
+  return null;
+}
+
+// Which supported CSV layout a file uses, from its logical header row alone; null if none.
 function detectGcpFormat(content) {
   if (typeof content !== 'string') return null;
-  const firstLine = content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0];
-  if (!firstLine) return null;
   let headers;
-  try { headers = normalizedHeaders(parseCsvRows(firstLine)[0] || []); } catch { return null; }
+  try { headers = normalizedHeaders(logicalHeader(content) || []); } catch { return null; }
+  if (!headers.length) return null;
   if (EMLID_REQUIRED.every((column) => headers.includes(column))) return 'emlid-all-columns-v1';
   const generic = new Set([...CSV_REQUIRED, 'description', 'role']);
   if (CSV_REQUIRED.every((column) => headers.includes(column)) && headers.every((column) => generic.has(column))) return 'generic-csv-v1';
   return null;
 }
 
-// False when the first row cannot be parsed as CSV, so "no supported layout" cannot be told apart from "unreadable".
+// False when the logical header cannot be parsed, so "no supported layout" is not mistaken for "unreadable".
 function gcpHeaderReadable(content) {
-  const firstLine = typeof content === 'string' ? content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] : '';
-  if (!firstLine) return true;
-  try { parseCsvRows(firstLine); return true; } catch { return false; }
+  try { logicalHeader(content); return true; } catch { return false; }
 }
 
 function confirmationToken(parsed) {

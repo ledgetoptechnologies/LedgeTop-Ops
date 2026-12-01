@@ -429,3 +429,13 @@ test('discovery reports an unreadable CSV header as uncertain, and a readable no
   assert.equal(row('broken').errorCode, 'gcp_header_unreadable', 'a header that cannot be parsed is not evidence of "no survey"');
   assert.deepEqual([row('log').format, row('log').importable, row('log').error, row('log').errorCode], [null, false, null, undefined]);
 });
+
+test('discovery finds an Emlid export behind leading blank records, as the importer reads it', async (t) => {
+  const c = await fixture(t, [['blank', 'survey.csv', '\r\n,,,\r\n' + EMLID, 'text/csv'], ['log', 'flight-log.csv', '\r\ntime,battery\r\n1,90\r\n', 'text/csv']]);
+  const sources = await c.sources(), row = (id) => sources.find((source) => source.fileId === id);
+  assert.equal(row('blank').format, 'emlid-all-columns-v1');
+  assert.equal(row('blank').importable, true, 'the same file the importer accepts is offered');
+  assert.deepEqual([row('log').format, row('log').importable, row('log').error, row('log').errorCode], [null, false, null, undefined]);
+  const imported = await c.post('blank');
+  assert.ok([200, 201].includes(imported.status), 'and it imports');
+});
