@@ -78,7 +78,7 @@ function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,d
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
 function haversine(a,b){const r=6371008.8,t=x=>x*Math.PI/180,dl=t(b.latitude-a.latitude),dn=t(b.longitude-a.longitude),h=Math.sin(dl/2)**2+Math.cos(t(a.latitude))*Math.cos(t(b.latitude))*Math.sin(dn/2)**2;return 2*r*Math.asin(Math.sqrt(h));}
 // Every photo shows one target centred at pixel (200,150) of 400x300.
-async function gcpPhoto(){const c=new OffscreenCanvas(400,300),g=c.getContext('2d');g.fillStyle='#8a8478';g.fillRect(0,0,400,300);g.fillStyle='#fff';g.fillRect(194,144,12,12);g.fillStyle='#000';g.fillRect(194,150,6,6);g.fillRect(200,144,6,6);return c.convertToBlob({type:'image/png'});}
+async function gcpPhoto(fileId){window.fixture.thumbCalls=[...(window.fixture.thumbCalls||[]),fileId];if(window.fixture.failThumbOnce?.has(fileId)){window.fixture.failThumbOnce.delete(fileId);throw new Error('The photo could not be read');}const c=new OffscreenCanvas(400,300),g=c.getContext('2d');g.fillStyle='#8a8478';g.fillRect(0,0,400,300);g.fillStyle='#fff';g.fillRect(194,144,12,12);g.fillStyle='#000';g.fillRect(194,150,6,6);g.fillRect(200,144,6,6);return c.convertToBlob({type:'image/png'});}
 // Like the server: a mutation's result is kept under its Idempotency-Key and replayed; loseReply commits, then loses the reply.
 async function gcpApi(url,opts={}){
   const method=opts.method||'GET',u=new URL(url,location.origin),path=u.pathname;
@@ -123,7 +123,7 @@ function gcpHandle(method,u,path,opts){
 Object.assign(fixture,{gcp:gcpState,gcpReset,gcpSite,haversine,closed:null,refuse:(message,status,code)=>Object.assign(new Error(message),{status,code,serverResponse:true}),transport409:message=>Object.assign(new Error(message),{status:409}),
   commitHeld(){const held=gcpState.held;gcpState.held=null;if(!held)return false;const result=gcpHandle(held.method,held.u,held.path,held.opts);if(held.key)gcpState.receipts.set(held.key,{signature:held.signature,result:structuredClone(result)});return true;},
   photoCalls:[],
-  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:async(id,options={})=>{if(options.beforeDispatch){if(fixture.holdPhoto){fixture.holdPhoto=false;await new Promise(resolve=>fixture.releasePhoto=resolve);}(await options.beforeDispatch())();}fixture.photoCalls.push(id);return gcpPhoto();},canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
+  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:async(id,options={})=>{if(options.beforeDispatch){if(fixture.holdPhoto){fixture.holdPhoto=false;await new Promise(resolve=>fixture.releasePhoto=resolve);}(await options.beforeDispatch())();}fixture.photoCalls.push(id);return gcpPhoto(id);},canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
 fixture.mount();document.body.dataset.ready='true';
 </script>`;
 
@@ -190,7 +190,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await shown()).length,await within(100),'a custom radius in feet');
       assert.equal(await client.eval("document.querySelector('[data-ed-radius=\"100\"]').getAttribute('aria-pressed')"),'true');
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),48,'every camera position is on the map');
-      assert.equal(Number(await client.eval("document.querySelector('.gcp-ed-ring').getAttribute('r')")),30.48,'the radius circle is drawn to scale in metres');
+      assert.equal(Number(await client.eval("document.querySelector('[data-ed-map]').dataset.radiusM")),30.48,'the radius circle is drawn to scale in metres');assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .gcp-ed-ring')"));
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam].on').length"),await within(100));
       await client.eval("document.querySelector('[data-ed-select=pbase]').click()");
       await until(()=>client.eval("document.querySelector('[data-ed-photos]').textContent.startsWith('BASE is outside the photo area (nearest photo ')"));
@@ -607,6 +607,33 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
         assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'3 controls, 1 checkpoint, 0 marks'],order);
       }
+    });
+    await t.test('GCP editor map: satellite imagery, zoom, Fit all and a scale bar; a point on the map selects it',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-map] .leaflet-control-zoom-in')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===5"));
+      assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .leaflet-tile-pane')"),'imagery layer');
+      assert.ok(await client.eval("!!document.querySelector('[data-ed-map] [data-ed-map-fit]')"),'Fit all');
+      const scale=()=>client.eval("document.querySelector('[data-ed-map] .leaflet-control-scale-line')?.textContent||''");
+      const before=await scale();assert.match(before,/ft|mi/,'scale in the editor units');
+      await client.eval("document.querySelector('[data-ed-map] .leaflet-control-zoom-in').click()");
+      await until(async()=>(await scale())!==before);
+      await client.eval("document.querySelector('[data-ed-map] [data-ed-map-fit]').click()");
+      const target=await client.eval("document.querySelectorAll('[data-ed-map] [data-ed-map-point]')[1].dataset.edMapPoint");
+      await client.eval(`document.querySelector('[data-ed-map] [data-ed-map-point="${target}"]').click()`);
+      await until(()=>client.eval(`document.querySelector('[data-ed-map] [data-ed-map-point="${target}"]').classList.contains('sel')`));
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: a thumbnail that fails to load says so and is tried again, then shows the photo',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-thumb]')"));
+      const id=await client.eval("document.querySelector('[data-ed-thumb]').dataset.edThumb");
+      await client.eval(`document.querySelector('[data-ed-cancel]')?.click();fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.failThumbOnce=new Set([${JSON.stringify(id)}]);fixture.editor()`);
+      await until(()=>client.eval(`fixture.thumbCalls.filter(x=>x===${JSON.stringify(id)}).length>=1`));
+      // Placeholder pixels while retrying, then the photo: the photo's centre is white, a placeholder is not.
+      const centre=()=>client.eval(`(()=>{const c=document.querySelector('[data-ed-thumb="${id}"]');const d=c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data;return [d[0],d[1],d[2]];})()`);
+      await until(async()=>(await client.eval(`fixture.thumbCalls.filter(x=>x===${JSON.stringify(id)}).length`))===2,8000);
+      await until(async()=>(await centre())[0]>200,4000);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");

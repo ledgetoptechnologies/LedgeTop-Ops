@@ -22,14 +22,6 @@ function haversineMeters(latitude1, longitude1, latitude2, longitude2) {
   return 6371008.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-// Surveyors read a point twice: an instant read named like "1" and a 2-minute average named "1a". The average is the one
-// to use, so an instant read whose name plus one letter is another point's name starts excluded; staff can include it.
-function instantReads(points) {
-  const names = new Set(points.map((point) => String(point.externalId ?? point.label ?? '')));
-  return new Set(points.filter((point) => { const name = String(point.externalId ?? point.label ?? '');
-    return name && /[0-9]$/.test(name) && [...'abcdefghijklmnopqrstuvwxyz'].some((letter) => names.has(name + letter) || names.has(name + letter.toUpperCase())); }));
-}
-
 class GcpRepository {
   constructor(database) { this.database = database; }
 
@@ -155,8 +147,7 @@ class GcpRepository {
       for (const point of points)
         insert.run(pointId(id, point.externalId), id, point.externalId, point.label, point.latitude, point.longitude,
           point.elevationM, point.description, timestamp, timestamp, point.easting ?? null, point.northing ?? null, point.ellipsoidalHeightM ?? null, point.role || 'control');
-      const instant = instantReads(points);
-      if (instant.size) { const exclude = this.database.prepare('UPDATE gcp_points SET included=0 WHERE id=?'); for (const point of instant) exclude.run(pointId(id, point.externalId)); }
+      // Every imported point starts included; staff exclude the ones they do not use.
       const set = this.getSet(id, true);
       if (auditImport) auditImport(set);
       return { set, reused: false };

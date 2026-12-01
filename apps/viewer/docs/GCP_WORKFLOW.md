@@ -47,12 +47,13 @@ The editor is one full-page view, opened from New task or from a task's **Ground
 
 - **Points** lists every point of every set: name, role (Control or Check), mark count and Include. Included and excluded points are listed apart. A point whose nearest camera is more than 100 m away (or beyond that photo's recorded footprint) is flagged as outside the photo area. Survey files that came with the photos and state their units are imported when the editor opens; one that does not state its units asks for metres or US survey feet, then previews and imports with the confirmation token. Another points file (Emlid CSV, generic CSV or GeoJSON) can be imported by hand.
 - **Photos** shows the photos whose camera position is within the radius of the selected point, nearest first. The radius defaults to 50 ft (15.24 m), with 5, 25, 50 and 100 ft presets (2, 8, 15, 30 m for metric users) and a custom value. When no photo is in range, the editor says how far the nearest one is and offers to widen to it.
-- **Map** draws the points, the camera positions (in range, marked) and the radius circle to scale.
+- **Map** shows the points, the camera positions (in range, marked) and the radius circle over the Viewer's satellite imagery (the same Esri layer as New task's photo preview). Drag, wheel or pinch to move; +/− and **Fit all**; the scale bar uses the editor's units. Clicking a point selects it; clicking a camera opens its photo.
+- **Photos** load as thumbnails three at a time, only while shown. A thumbnail says when it is loading, and one that fails is tried again before it shows **Not loaded**.
 - Clicking a photo opens it large: scroll or the buttons zoom, drag pans, and a click places or moves the selected point's mark at that pixel. Delete removes it. **Next photo after marking** is off by default. Marks show on the thumbnails.
 - Include, role and every mark are saved as they change, each request with its own `Idempotency-Key`; a retry of a failed change reuses its key. **Cancel** (or Escape) warns while a change is saving or could not be saved; **Save** waits for changes in flight and returns.
 - Staff with `viewer.gcp.read` only see the same view without any write control. The editor closes if the session that opened it is replaced or loses GCP access.
 
-When a set is imported, an instant read whose name plus one letter is another point's name (`1` next to its 2-minute average `1a`) starts excluded. Staff can include it.
+Every imported point starts included, instant reads (`1`) and their 2-minute averages (`1a`) alike. Staff exclude the points they do not use.
 
 Later runs:
 
