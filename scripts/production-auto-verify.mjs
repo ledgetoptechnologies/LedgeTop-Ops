@@ -115,12 +115,19 @@ try{
 }catch{return deny(502,'upstream-exception');}}};\n`;
 }
 
-// A refused verifier read keeps only its fixed method and status (e.g. GET:verifier_asset:502), never path or body.
-const refuse = (method, status) => { throw markProductionAutoProviderFailure(Error("static_asset_verification_refused"),
-  { method, endpoint: "verifier_asset", status }); };
+// A refused verifier read keeps only its fixed method, the verifier's own allowlisted stage and a status
+// (e.g. HEAD:verifier_upstream_status:503), never path, body or other header text. Unknown stages stay generic.
+const VERIFIER_STAGES = new Set(["upstream-status", "upstream-transfer", "upstream-mime", "upstream-length", "upstream-exception"]);
+const refuse = (method, status, endpoint = "verifier_asset") => { throw markProductionAutoProviderFailure(
+  Error("static_asset_verification_refused"), { method, endpoint, status }); };
+function refuseStatus(response, method) {
+  const stage = response.headers.get("X-Ops-Static-Check"), upstream = response.headers.get("X-Ops-Upstream-Status") ?? "";
+  if (!VERIFIER_STAGES.has(stage)) refuse(method, response.status);
+  refuse(method, /^[1-5][0-9]{2}$/u.test(upstream) ? Number(upstream) : response.status, `verifier_${stage.replace("-", "_")}`);
+}
 function responseMetadata(response, entry, method) {
   need(response instanceof Response);
-  if (response.status !== 200) refuse(method, response.status);
+  if (response.status !== 200) refuseStatus(response, method);
   const actualMime = mime(response.headers.get("Content-Type"));
   if (!(!response.redirected
     && !response.headers.has("Location") && !response.headers.has("Content-Range") && !response.headers.get("Content-Encoding")

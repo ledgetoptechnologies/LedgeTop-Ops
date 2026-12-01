@@ -65,7 +65,8 @@ const failures = new WeakMap();
  * method, one of these names, the HTTP status number and whether it timed out: never a path, id, body or text. */
 export const PRODUCTION_AUTO_PROVIDER_ENDPOINTS = Object.freeze(['deployments','versions_list','version_upload','version',
   'version_modules','settings','schedules','script_subdomain','account_subdomain','asset_session','asset_upload','script',
-  'verifier_asset','other']);
+  'verifier_asset','verifier_upstream_status','verifier_upstream_transfer','verifier_upstream_mime',
+  'verifier_upstream_length','verifier_upstream_exception','other']);
 const PROVIDER_ENDPOINTS = new Set(PRODUCTION_AUTO_PROVIDER_ENDPOINTS);
 const PROVIDER_METHODS = new Set(['GET','HEAD','POST','PUT','DELETE']);
 const ENDPOINT_PATTERNS = Object.freeze([
