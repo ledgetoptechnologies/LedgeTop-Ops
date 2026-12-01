@@ -5,7 +5,8 @@
              against finalized Viewer dataset files by SHA-256, hashing the stored copy too.
              Dry run by default: writes plan.json + report.md. With --apply --plan <plan.json> it
              deletes only what that reviewed plan marked removable, after confirming size and mtime
-             of both the leftover and the stored copy are unchanged since the dry run.
+             of both the leftover and the stored copy are unchanged since the dry run and, right
+             before each delete, that both still hash to the same SHA-256.
   y-report   Read-only: which folders under a source tree (for example Y:/Drone_Jobs) have every
              file checksum-matched in the Viewer. It never deletes anything.
   self-test  Builds a throwaway store and checks both commands.
@@ -124,8 +125,10 @@ def leftovers_plan(storage, index, log=print):
 
 
 def apply_plan(plan, log=print):
-    removed, refused = 0, []
-    for item in plan['remove']:
+    removed, removed_bytes, refused = 0, 0, []
+    for number, item in enumerate(plan['remove'], 1):
+        if number % 200 == 0:
+            log(f'{number}/{len(plan["remove"])}: removed {removed}, refused {len(refused)}')
         path = item['path']
         try:
             stat = os.stat(path)
@@ -139,11 +142,14 @@ def apply_plan(plan, log=print):
                 unchanged = unchanged and kept.st_size == stored['storedSize'] and kept.st_mtime_ns == stored['storedMtimeNs']
             except FileNotFoundError:
                 unchanged = False
+            # Re-hash both right before the delete: equal size and mtime do not prove equal bytes.
+            unchanged = unchanged and sha256_file(path) == sha256_file(stored['path'])
         if not unchanged:
             refused.append(path)
             continue
         os.remove(path)
         removed += 1
+        removed_bytes += item['size']
     # Folders: only ones now empty, deepest first; the drop folder itself stays.
     for root in plan['emptyFolders']:
         for directory, _, _ in sorted(os.walk(root, topdown=False), key=lambda item: -len(item[0])):
@@ -151,7 +157,9 @@ def apply_plan(plan, log=print):
                 os.rmdir(directory)
             except OSError:
                 pass
-    log(f'removed {removed} files; refused {len(refused)} changed since the dry run')
+    log(f'removed {removed} files ({removed_bytes} bytes); refused {len(refused)} changed since the dry run')
+    for path in refused:
+        log(f'refused: {path}')
     return removed, refused
 
 
@@ -283,11 +291,17 @@ def self_test():
         assert kept == {os.path.join('job', 'flight', 'c.jpg'), os.path.join('changed', 'a.jpg'), 'partial.zip'}, kept
         assert len(os.listdir(drop)) == 4, 'the dry run deletes nothing'
 
-        # A leftover that changes after the dry run is refused at apply time.
+        # A leftover that changes after the dry run is refused at apply time, and so is one whose
+        # Viewer copy changed bytes while keeping its size and mtime.
         write(os.path.join(drop, 'job', 'flight', 'b.jpg'), b'photo B!')
+        stored_a = os.path.join(storage, 'datasets', 'd1', 'job', 'flight', 'a.jpg')
+        before = os.stat(stored_a)
+        write(stored_a, b'photo A')
+        os.utime(stored_a, ns=(before.st_atime_ns, before.st_mtime_ns))
         removed, refused = apply_plan(plan, log=lambda *_: None)
-        assert removed == 3 and refused == [os.path.join(drop, 'job', 'flight', 'b.jpg')], (removed, refused)
-        assert sorted(os.listdir(os.path.join(drop, 'job', 'flight'))) == ['b.jpg', 'c.jpg']
+        assert removed == 2 and sorted(refused) == sorted([os.path.join(drop, 'job', 'flight', 'a.jpg'), os.path.join(drop, 'job', 'flight', 'b.jpg')]), (removed, refused)
+        assert sorted(os.listdir(os.path.join(drop, 'job', 'flight'))) == ['a.jpg', 'b.jpg', 'c.jpg']
+        write(stored_a, b'photo a')
         assert not os.path.exists(os.path.join(drop, 'backup.zip')) and os.path.exists(os.path.join(drop, 'partial.zip'))
         assert sorted(os.listdir(os.path.join(storage, 'datasets', 'd1', 'job', 'flight'))) == ['a.jpg', 'b.jpg'], 'the Viewer copies are untouched'
 
