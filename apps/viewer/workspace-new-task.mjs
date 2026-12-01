@@ -45,7 +45,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     <p class="form-note">Photos keep their original size. Changes apply only to this task unless you save a new preset.</p>
     <progress data-progress aria-label="Photo preparation and upload progress" max="100" value="0" hidden></progress><p data-status role="status" aria-live="polite"></p>
     ${canGcp&&!duplicate?'<section class="gcp-card" data-gcp-card aria-label="Ground control points" hidden></section>':''}
-    <div class="new-task-start"><p class="form-note" data-gcp-start-note role="status"></p><button class="primary-button" type="submit">Start processing</button></div>
+    <div class="new-task-start"><p class="form-note" data-gcp-start-note role="status"></p><button type="button" data-start-check hidden>Check the earlier Start</button><button class="primary-button" type="submit">Start processing</button></div>
   </form>`);
   let gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null},attemptKey=crypto.randomUUID(),savedCheck=0,pendingStart=null,gcpCard=null,gcpNote=null,startButton=null;
   const form=container.querySelector('.new-task-form'),status=form.querySelector('[data-status]'),selection=form.querySelector('[data-selection]'),node=form.elements.providerId,progress=form.querySelector('progress');
@@ -154,6 +154,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     return '';
   }
   function paintGcp(){
+    const check=form.querySelector('[data-start-check]');if(check){check.hidden=!pendingStart;check.disabled=busy;}
     if(!gcpCard)return;const found=gcp.found,names=found?.names?.length?found.names.join(', '):found?`${found.count||1} survey ${found.count>1?'files':'file'}`:'';
     const chip=names?`<span class="gcp-card-file">${escape(names)}</span>`:'';let body;
     if(gcp.decision==='skip')body=`<div class="gcp-card-head"><h3>Ground control points skipped</h3>${chip}</div><div class="row-actions"><button type="button" data-gcp-use>Use GCPs</button></div>`;
@@ -171,9 +172,12 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   async function sendStart(request){
     let result;
     try{result=await api(`/api/v1/tasks/${encodeURIComponent(request.taskId)}/attempts`,{method:'POST',headers:{'Idempotency-Key':request.key},body:request.body,signal});}
-    catch(error){if(error?.serverResponse&&error.status>=400&&error.status<500){if(error.code!=='idempotency_in_progress'){pendingStart=null;attemptKey=crypto.randomUUID();}throw error;}
-      if(error?.name==='AbortError')throw error;throw new Error('Processing may have started, but the reply could not be read. Press Start processing again to check.');}
-    if(!result?.attempt?.id)throw new Error('Processing may have started, but the reply could not be read. Press Start processing again to check.');
+    catch(error){
+      if(error?.name==='AbortError')throw error;
+      // Only a refusal the server classified (a code that is not about the key) ends this Start; anything else keeps it.
+      if(error?.serverResponse&&error.code&&!['idempotency_in_progress','idempotency_conflict'].includes(error.code)){pendingStart=null;attemptKey=crypto.randomUUID();throw error;}
+      throw new Error(error?.code==='idempotency_in_progress'?'The earlier Start is still being processed. Check it again in a moment.':'Processing may have started, but the reply could not be read. Use Check the earlier Start.');}
+    if(!result?.attempt?.id)throw new Error('Processing may have started, but the reply could not be read. Use Check the earlier Start.');
     pendingStart=null;attemptKey=crypto.randomUUID();return result;
   }
   // The frozen request is replayed exactly (same task, key and body) before any new form input is looked at. Only its own
@@ -247,10 +251,15 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   function chooseSource(next){const changed=source!==next;source=next;if(changed){resetSource();files=[];selectedPaths.clear();selection.textContent='Select photos or a source folder.';}form.querySelectorAll('[data-source-panel]').forEach(panel=>panel.hidden=panel.dataset.sourcePanel!==source);form.querySelectorAll('[data-source]').forEach(item=>item.setAttribute('aria-pressed',String(item.dataset.source===source)));}
   form.querySelector('[data-choose-folder]')?.addEventListener('click',()=>{if(busy)return;chooseSource('pc');openPicker('[data-folder]');});
   form.querySelectorAll('[data-source]').forEach(button=>button.onclick=()=>{if(busy)return;chooseSource(button.dataset.source);if(source==='server')void browse();else if(source==='pc')openPicker('[data-files]');});
+  // Settling an earlier Start needs nothing from the form: it works with the name empty or the GCP card undecided.
+  async function checkEarlierStart(){
+    if(busy||!pendingStart)return;setBusy(true);say('Checking the earlier Start…');
+    try{const {result,taskId}=await settleStart();if(signal.aborted)return;completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:taskId}});}
+    catch(error){if(!signal.aborted)say(error.message);}finally{if(!signal.aborted&&!completed)setBusy(false);}
+  }
+  form.querySelector('[data-start-check]').onclick=()=>void checkEarlierStart();
   form.onsubmit=async event=>{event.preventDefault();if(busy)return;
-    if(pendingStart){setBusy(true);say('Checking the earlier Start…');
-      try{const {result,taskId}=await settleStart();if(signal.aborted)return;completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:taskId}});}
-      catch(error){if(!signal.aborted)say(error.message);}finally{if(!signal.aborted&&!completed)setBusy(false);}return;}const name=form.elements.taskDisplayName.value.trim(),providerId=node.value;if(!name||!providerId)return say('Enter a task name and choose an available processing node.');
+    if(pendingStart)return checkEarlierStart();const name=form.elements.taskDisplayName.value.trim(),providerId=node.value;if(!name||!providerId)return say('Enter a task name and choose an available processing node.');
     if(source==='pc'&&!files.length||source==='server'&&!selectedPaths.size||source==='existing'&&!form.elements.existingDataset.value)return say('Select source photos first.');
     if(!taskOptions.validate().valid)return say('Check the highlighted processing options before starting.');
     let options;try{options=taskOptions.getOptions();}catch(error){return say(error.message);}

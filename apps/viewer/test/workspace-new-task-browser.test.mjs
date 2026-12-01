@@ -76,11 +76,16 @@ async function gcpApi(url,opts={}){
   if(!(path.includes('/gcp-')||path.endsWith('/inclusion')||path.startsWith('/api/v1/tasks/draft-task')))return undefined;
   gcpState.calls.push({url,method,body:opts.body,headers:opts.headers||{}});
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
-  const key=method!=='GET'&&opts.headers&&opts.headers['Idempotency-Key'],receipt=key?method+' '+path+' '+key:null;
-  if(receipt&&gcpState.receipts.has(receipt))return structuredClone(gcpState.receipts.get(receipt));
-  // holdCommit: the reply is lost before the server has committed; fixture.commitHeld() lands the original later.
-  if(gcpState.holdCommit&&gcpState.holdCommit(path,method)){gcpState.holdCommit=null;gcpState.held={method,u,path,opts,receipt};throw new Error('Reply lost');}
-  const result=gcpHandle(method,u,path,opts);if(receipt)gcpState.receipts.set(receipt,structuredClone(result));
+  // Like the server middleware, a key belongs to one request: the same method, path and body. Another request under it is
+  // a conflict; the same one while the first is still running is in progress; after that, its stored reply is replayed.
+  const key=method!=='GET'&&opts.headers&&opts.headers['Idempotency-Key'],signature=method+' '+path+' '+JSON.stringify(opts.body??null);
+  if(key&&gcpState.receipts.has(key)){const prior=gcpState.receipts.get(key);
+    if(prior.signature!==signature)throw fixture.refuse('This key was used for a different request.',409,'idempotency_conflict');
+    if(prior.inProgress)throw fixture.refuse('The original request is still in progress.',409,'idempotency_in_progress');
+    return structuredClone(prior.result);}
+  // holdCommit: the reply is lost while the server is still working; fixture.commitHeld() completes the original later.
+  if(gcpState.holdCommit&&gcpState.holdCommit(path,method)){gcpState.holdCommit=null;gcpState.held={method,u,path,opts,key,signature};if(key)gcpState.receipts.set(key,{signature,inProgress:true});throw new Error('Reply lost');}
+  const result=gcpHandle(method,u,path,opts);if(key)gcpState.receipts.set(key,{signature,result:structuredClone(result)});
   if(gcpState.loseReply&&gcpState.loseReply(path,method)){gcpState.loseReply=null;throw new Error('Reply lost');}
   if(gcpState.emptyReply&&gcpState.emptyReply(path,method)){gcpState.emptyReply=null;return null;}
   return result;}
@@ -104,8 +109,9 @@ function gcpHandle(method,u,path,opts){
   if(path==='/api/v1/tasks/draft-task')return{task:{id:'draft-task',displayName:opts.body.displayName}};
   throw new Error('Unexpected GCP '+method+' '+path);}
 Object.assign(fixture,{gcp:gcpState,gcpReset,gcpSite,haversine,closed:null,refuse:(message,status,code)=>Object.assign(new Error(message),{status,code,serverResponse:true}),transport409:message=>Object.assign(new Error(message),{status:409}),
-  commitHeld(){const held=gcpState.held;gcpState.held=null;if(!held||gcpState.receipts.has(held.receipt))return false;gcpState.receipts.set(held.receipt,structuredClone(gcpHandle(held.method,held.u,held.path,held.opts)));return true;},
-  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:gcpPhoto,canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
+  commitHeld(){const held=gcpState.held;gcpState.held=null;if(!held)return false;const result=gcpHandle(held.method,held.u,held.path,held.opts);if(held.key)gcpState.receipts.set(held.key,{signature:held.signature,result:structuredClone(result)});return true;},
+  photoCalls:[],
+  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:async(id,options={})=>{if(options.beforeDispatch){if(fixture.holdPhoto){fixture.holdPhoto=false;await new Promise(resolve=>fixture.releasePhoto=resolve);}(await options.beforeDispatch())();}fixture.photoCalls.push(id);return gcpPhoto();},canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
 fixture.mount();document.body.dataset.ready='true';
 </script>`;
 
@@ -276,26 +282,45 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('Saving')"));
       await client.eval("fixture.gcp.fail=(path,method)=>method==='DELETE';document.querySelector('[data-ed-vremove]').click()");
       await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
-      assert.match(await client.eval("document.querySelector('[data-ed-vcoord]').textContent"),/^x /,'a failed removal puts the mark back');
+      assert.equal(await client.eval("document.querySelector('[data-ed-vcoord]').textContent"),'No mark yet','an unsettled removal stays pending, not undone');
       await client.eval("document.querySelector('[data-ed-retry]').click()");
       await until(()=>client.eval("document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
       assert.equal(await client.eval('fixture.gcp.marks.length'),0);
-      // A create that committed but lost its reply: Remove reads the server's marks and deletes the one that exists.
+      // A create that committed but lost its reply: Remove waits for it; Retry gets its receipt; then Remove deletes it.
       await client.eval("fixture.gcp.loseReply=(path,method)=>method==='POST'");await realClick(await point('[data-ed-vimg]'));
       await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
-      assert.equal(await client.eval('fixture.gcp.marks.length'),1,'the server kept the mark');const lostId=await client.eval('fixture.gcp.marks[0].id');
+      const deletesBefore=(await client.eval('fixture.gcp.calls')).filter(call=>call.method==='DELETE').length;
       await client.eval("document.querySelector('[data-ed-vremove]').click()");
-      await until(()=>client.eval("fixture.gcp.marks.length===0&&document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
-      assert.equal((await gcpCalls('DELETE','/gcp-correspondences/'+lostId)).length,1,'the committed mark is deleted on the server');
-      // The create is still in flight on the server when its reply is lost: Remove settles that create first, so a late
-      // commit cannot leave a mark behind.
+      await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('was not saved. Retry it first')"));
+      assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.method==='DELETE').length,deletesBefore,'no removal while the create is unsettled');
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')&&/^x /.test(document.querySelector('[data-ed-vcoord]').textContent)"));
+      let creates=await gcpCalls('POST','/gcp-correspondences');assert.equal(creates.at(-1).headers['Idempotency-Key'],creates.at(-2).headers['Idempotency-Key']);assert.deepEqual(creates.at(-1).body,creates.at(-2).body);
+      const lostId=await client.eval('fixture.gcp.marks[0].id');
+      await client.eval("document.querySelector('[data-ed-vremove]').click()");
+      await until(async()=>(await gcpCalls('DELETE','/gcp-correspondences/'+lostId)).length===1&&await client.eval('fixture.gcp.marks.length===0'));
+      // A create still running on the server when its reply is lost: Retry is told it is in progress, then gets its receipt.
       await client.eval("fixture.gcp.holdCommit=(path,method)=>path.endsWith('/gcp-correspondences')&&method==='POST'");await realClick(await point('[data-ed-vimg]'));
       await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
-      assert.equal(await client.eval('fixture.gcp.marks.length'),0,'not committed yet');
-      await client.eval("document.querySelector('[data-ed-vremove]').click()");
-      await until(()=>client.eval("document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
-      assert.equal(await client.eval('fixture.commitHeld()'),false,'the original create was already answered under its key');
-      assert.equal(await client.eval('fixture.gcp.marks.length'),0,'no mark is left once the original lands');
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(async()=>(await gcpCalls('POST','/gcp-correspondences')).length===creates.length+2);
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      assert.equal(await client.eval('fixture.gcp.marks.length'),0,'still running');
+      assert.equal(await client.eval('fixture.commitHeld()'),true);
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')&&/^x /.test(document.querySelector('[data-ed-vcoord]').textContent)"));
+      creates=await gcpCalls('POST','/gcp-correspondences');assert.equal(new Set(creates.slice(-3).map(call=>call.headers['Idempotency-Key'])).size,1,'one create, one key');
+      // A move whose reply is lost is retried as exactly that move, never as a create under its key.
+      const movedId=await client.eval('fixture.gcp.marks[0].id');
+      await client.eval("fixture.gcp.loseReply=(path,method)=>method==='PATCH'");await realClick(await point('[data-ed-vimg]',0.6,0.6));
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      await realClick(await point('[data-ed-vimg]',0.3,0.3));await delay(100);
+      assert.equal((await gcpCalls('PATCH','/gcp-correspondences/'+movedId)).length,1,'a new placement waits for the unsettled move');
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      const moves=await gcpCalls('PATCH','/gcp-correspondences/'+movedId);assert.equal(moves.length,2);assert.equal(moves[1].headers['Idempotency-Key'],moves[0].headers['Idempotency-Key']);assert.deepEqual(moves[1].body,moves[0].body);
+      assert.equal((await client.eval('fixture.gcp.calls')).filter(call=>call.method==='POST'&&call.headers['Idempotency-Key']===moves[0].headers['Idempotency-Key']).length,0,'no create under the move key');
+      await client.eval("document.querySelector('[data-ed-vremove]').click()");await until(()=>client.eval('fixture.gcp.marks.length===0'));
       // Escape closes the photo; a native close of the dialog (a repeated Escape) still finishes and reports.
       await client.eval("document.querySelector('dialog.gcp-editor').close()");
       await until(()=>client.eval("!!fixture.closed&&document.querySelector('dialog.gcp-editor')===null"));
@@ -306,7 +331,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')"));
       // An Include the server reports as superseded is reconciled: the saved value shows, nothing is sent again.
       await client.eval("fixture.gcp.fail=(path,method)=>path.endsWith('/inclusion')&&fixture.refuse('A newer change was saved.',409,'gcp_inclusion_superseded');document.querySelector('#gcp-ed-inc-p1').click()");
-      await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('was changed elsewhere')"));
+      await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('1 include was refused: A newer change was saved.')"));
       assert.equal(await client.eval("document.querySelector('#gcp-ed-inc-p1').checked"),false);assert.equal((await gcpCalls('PATCH','/points/p1/inclusion')).length,1);
       assert.doesNotMatch(await client.eval("document.querySelector('[data-ed-status]').textContent"),/not saved/);
       // A manual import whose reply was lost is retried under its key and answered, not imported twice.
@@ -333,10 +358,14 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await gcpCalls('PATCH','/gcp-correspondences/nogps-mark')).length,0,'no writes after a downgrade');
       await client.eval('window.__write=true');await until(()=>client.eval("!document.querySelector('[data-ed-vremove]').hidden"));
       await client.eval("document.querySelector('[data-ed-vremove]').click()");await until(async()=>(await gcpCalls('DELETE','/gcp-correspondences/nogps-mark')).length===1);
+      // A full photo held in the transport when the session goes is never fetched.
+      await client.eval("document.querySelector('[data-ed-vdone]').click();document.querySelector('[data-ed-radius=\"100\"]').click()");await delay(1500);
+      await client.eval("fixture.photoCalls.length=0;fixture.holdPhoto=true;document.querySelector('[data-ed-photo]').click()");
+      await until(()=>client.eval('!!fixture.releasePhoto'));await client.eval('window.__session=false;fixture.releasePhoto();fixture.releasePhoto=null');
       // Session loss closes the editor and releases the private photo.
-      await client.eval('window.__session=false');
       await until(()=>client.eval("!!fixture.closed&&document.querySelector('dialog.gcp-editor')===null"));
       assert.equal(await client.eval('fixture.closed.saved'),false);
+      assert.equal((await client.eval('fixture.photoCalls')).filter(id=>id!=='nogps-1').length,0,'the held full photo was not fetched after the session went');
     });
     await t.test('GCP editor: a held change is not sent after a downgrade; an unresolved Include blocks new intent; a failed read-back is not a failed save; a transport 409 is not a server answer; an import needs its own receipt',async()=>{
       await client.eval("window.__write=true;fixture.gcpReset();fixture.gcpSite();fixture.editor({canWrite:()=>window.__write})");
@@ -359,6 +388,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(async()=>(await gcpCalls('PATCH','/points/p1/inclusion')).length===2);
       includes=await gcpCalls('PATCH','/points/p1/inclusion');assert.equal(includes[1].headers['Idempotency-Key'],includes[0].headers['Idempotency-Key'],'the retry keeps its key');assert.deepEqual(includes[1].body,{included:true});
       await until(()=>client.eval("document.querySelector('#gcp-ed-inc-p1').checked&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      // Include and role of one point change one at a time: a role click while its Include is in flight waits.
+      await client.eval("fixture.holdDispatch=true;document.querySelector('#gcp-ed-inc-p2a').click()");await until(()=>client.eval('!!fixture.releaseDispatch'));
+      await client.eval("document.querySelector('[data-ed-role=p2a]').click()");
+      assert.match(await client.eval("document.querySelector('.gcp-ed-points').textContent"),/2a include is still saving/);
+      await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');await until(()=>client.eval("!document.querySelector('[data-ed-status]').textContent.includes('Saving')"));
+      assert.equal((await gcpCalls('PATCH','/gcp-points/p2a')).length,1,'no role change while the Include was in flight');
       // The change saves, but reading it back is refused: still saved, key unchanged, nothing to retry.
       await client.eval("fixture.gcp.fail=(path,method)=>method==='GET'&&path==='/api/v1/gcp-sets/set'&&fixture.refuse('Not allowed',403,'forbidden');document.querySelector('[data-ed-role=p8a]').click()");
       await until(()=>client.eval("document.querySelector('.gcp-ed-points').textContent.includes('was saved, but its current value could not be read')"));
@@ -411,10 +446,10 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.match(await card(),/1a, 2a and 8a have fewer than 3 marks\. Processing can run, but accuracy may suffer\./);assert.equal(await startDisabled(),false);
       assert.equal((await client.eval('fixture.calls')).filter(x=>x.url==='/api/v1/tasks').length,1,'the task made for the GCP step is reused');
       await client.eval("document.querySelector('[data-gcp-skip]').click()");assert.match(await client.eval("document.querySelector('[data-status]').textContent"),/saved marks/);
-      // A Start lost before it committed, then someone else starts the task: the replay is refused; their run is never taken as ours.
-      await client.eval("fixture.gcp.holdCommit=(path,method)=>path.endsWith('/attempts')&&method==='POST';fixture.submit()");
+      // A Start that never reached the server, then someone else starts the task: the replay is refused; their run is never taken as ours.
+      await client.eval("fixture.gcp.fail=(path,method)=>path.endsWith('/attempts')&&method==='POST';fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('reply could not be read')"));
-      await client.eval("fixture.gcp.held=null;fixture.gcp.attempt={id:'someone-else',status:'running',active:true};document.querySelector('[name=providerId]').dispatchEvent(new Event('change'));fixture.submit()");
+      await client.eval("fixture.gcp.attempt={id:'someone-else',status:'running',active:true};document.querySelector('[name=providerId]').dispatchEvent(new Event('change'));fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('The earlier Start was refused')"));
       assert.equal(await client.eval('fixture.done()'),null,'another operator\'s run is not reported as ours');
       let starts=await gcpCalls('POST','/tasks/draft-task/attempts');assert.equal(starts.length,2);assert.equal(starts[1].headers['Idempotency-Key'],starts[0].headers['Idempotency-Key']);assert.deepEqual(starts[1].body,starts[0].body,'the frozen request is replayed exactly');
@@ -424,7 +459,8 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[name=taskDisplayName]').value='Renamed flight';fixture.gcp.loseReply=(path,method)=>path.endsWith('/attempts')&&method==='POST';fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('reply could not be read')"));
       assert.equal(await client.eval('fixture.done()'),null,'no close without a confirmed run');
-      await client.eval("document.querySelector('[name=taskDisplayName]').value='Renamed again';fixture.submit()");await until(()=>client.eval('!!fixture.done()'));
+      assert.equal(await client.eval("document.querySelector('[data-start-check]').hidden"),false);
+      await client.eval("document.querySelector('[name=taskDisplayName]').value='';document.querySelector('[data-start-check]').click()");await until(()=>client.eval('!!fixture.done()'));
       starts=await gcpCalls('POST','/tasks/draft-task/attempts');assert.equal(starts.length,4,'one replay, not a new Start');assert.equal(starts[3].headers['Idempotency-Key'],starts[2].headers['Idempotency-Key']);
       assert.equal((await client.eval('fixture.done()')).attempt.id,await client.eval('fixture.gcp.attempt.id'));
       assert.deepEqual((await gcpCalls('PATCH','/tasks/draft-task'))[0].body,{displayName:'Renamed flight'});

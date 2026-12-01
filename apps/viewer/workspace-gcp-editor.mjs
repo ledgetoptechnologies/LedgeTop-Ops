@@ -142,101 +142,80 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     return list;
   }
 
-  // ---------- writes: one Idempotency-Key per change, reused by its retry ----------
-  // reconcile(): re-read what the server holds for this change and show it; used when the change was refused as stale.
-  // A change that failed without a definite answer keeps its key and body; nothing new is accepted on that key until it
-  // is retried and settled, so a later click can never overtake it.
-  function unresolved(key){const entry=s.writes.get(key);if(!entry||entry.state==='done')return false;s.notice=entry.state==='saving'?`${entry.label} is still saving.`:`${entry.label} was not saved. Retry it first.`;paint();return true;}
-  function write(key,label,run,{idempotency=crypto.randomUUID(),reconcile=null}={}){
-    if(!live()||!writable())return;const entry={key,label,state:'saving',idempotency,run,reconcile};s.writes.set(key,entry);paintStatus();
+  // ---------- writes ----------
+  // Each change is one exact request (method, path, body and Idempotency-Key), kept until it settles; Retry resends exactly
+  // that request. It settles only by its own reply, or by a refusal the server classified (a code that is not about the key).
+  // While a change is unsettled, nothing new is accepted on its key, so no later click can overtake it.
+  const definite=error=>Boolean(error?.serverResponse&&error.code&&!['idempotency_in_progress','idempotency_conflict'].includes(error.code));
+  function unresolved(...keys){
+    const entry=keys.map(key=>s.writes.get(key)).find(item=>item&&item.state!=='done');if(!entry)return false;
+    s.notice=entry.state==='saving'?`${entry.label} is still saving.`:`${entry.label} was not saved. Retry it first.`;paint();return true;
+  }
+  // apply(result): adopt the confirmed reply (throws when the reply does not confirm it). refused(error): show the server's
+  // state after a classified refusal.
+  function send(key,label,request,{apply,refused}){
+    if(!live()||!writable())return;
+    const entry={key,label,state:'saving',request:{...request,key:crypto.randomUUID()},apply,refused};s.writes.set(key,entry);paintStatus();
     return attempt(entry);
   }
   async function attempt(entry){
     if(!writable()){entry.state='failed';entry.error='Your access no longer allows changes.';paint();return;}
     entry.state='saving';paintStatus();
-    const forget=()=>{entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);};
-    try{await entry.run(entry.idempotency);if(!live())return;forget();}
-    catch(error){
-      if(!live())return;
-      // A conflict (other than a request still in progress) means the change is stale or already decided: show the
-      // server's value and drop it, never send it again under a new key.
-      if(error.serverResponse&&error.status===409&&error.code!=='idempotency_in_progress'&&entry.reconcile){
-        try{await entry.reconcile();if(!live())return;forget();s.notice=`${entry.label} was changed elsewhere. Showing the saved value.`;}
-        catch(readError){if(!live())return;entry.state='failed';entry.error=readError.message;}}
-      else{entry.state='failed';entry.error=error.message;
-        // A plain refusal (bad input, gone, not allowed) is cached under its key; the user's retry is a new request.
-        // With no reply, or a request still in progress, the retry reuses the key so the server answers the original.
-        if(error.serverResponse&&[400,403,404,422].includes(error.status))entry.idempotency=crypto.randomUUID();}
-    }
+    const settle=()=>{entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);};
+    try{
+      if(entry.run)await entry.run(entry.idempotency);
+      else{const {method,path,body,key}=entry.request;
+        let result;
+        try{result=await call(path,{method,headers:{'Idempotency-Key':key},...(body?{body}:{})});}
+        catch(error){if(!definite(error)||!entry.refused)throw error;if(!live())return;await entry.refused(error);settle();s.notice=`${entry.label} was refused: ${error.message}`;paint();return;}
+        if(!live())return;await entry.apply(result);}
+      if(!live())return;settle();
+    }catch(error){if(!live())return;entry.state='failed';entry.error=error.message;}
     paint();if(s.closing&&!unsaved())finish(true);
   }
-  // The server's current point, read back after a change, so a replayed receipt is never shown as the current value.
-  async function rereadPoint(point){
+  // The server's current value of one field of a point. Each change reads back only its own field, so a slow read for one
+  // field can never restore an old value of the other.
+  async function rereadPoint(point,field){
     const page=await call(`/api/v1/gcp-sets/${enc(point.setId)}`),fresh=page?.points?.find(item=>item.id===point.id);
-    if(!fresh)throw new Error('The point could not be read. Try again.');if(live())Object.assign(point,{included:fresh.included!==false,role:fresh.role||'control'});
+    if(!fresh)throw new Error('The point could not be read. Try again.');
+    if(live())point[field]=field==='included'?fresh.included!==false:fresh.role||'control';
   }
-  async function observePoint(point){try{await rereadPoint(point);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
+  async function observePoint(point,field){try{await rereadPoint(point,field);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
+  // Include and role of one point change one at a time.
   function setInclude(point,included){
-    if(!writable()||unresolved(`include:${point.id}`))return;const previous=point.included;point.included=included;paint();
-    void write(`include:${point.id}`,`${pointName(point)} include`,async key=>{
-      try{const result=await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});
-        if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');}
-      catch(error){if(live()&&point.included===included)point.included=previous;throw error;}
-      await observePoint(point);
-    },{reconcile:()=>rereadPoint(point)});
+    if(!writable()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;paint();
+    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:{included}},{
+      apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
+      refused:()=>rereadPoint(point,'included')});
   }
   function setRole(point,role){
-    if(!writable()||unresolved(`role:${point.id}`))return;const previous=point.role;point.role=role;paint();
-    void write(`role:${point.id}`,`${pointName(point)} role`,async key=>{
-      try{const result=await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});
-        if(!result?.point?.role)throw new Error('The change was not confirmed by the server.');}
-      catch(error){if(live()&&point.role===role)point.role=previous;throw error;}
-      await observePoint(point);
-    },{reconcile:()=>rereadPoint(point)});
-  }
-  function placeMark(pointId,image,pixelX,pixelY){
-    if(!writable())return;const key=`mark:${pointId}:${image.id}`;if(s.writes.get(key)?.state==='saving')return;
-    const existing=markAt(pointId,image.id),local={...(existing||{}),pointId,imageFileId:image.id,pixelX,pixelY,pending:true};
-    if(existing?.create)local.create=existing.create;
-    s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
-    void write(key,`${pointName(pointById(pointId))} mark`,async idempotency=>{
-      let id=existing?.id||await settleCreate(local);
-      if(!id&&!local.create)local.create={key:idempotency,body:{pointId,imageFileId:image.id,pixelX,pixelY}};
-      const result=id?await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body:{pixelX,pixelY}})
-        :await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':local.create.key},body:local.create.body});
-      if(result?.correspondence&&(result.correspondence.pixelX!==pixelX||result.correspondence.pixelY!==pixelY)&&!id){
-        // The earlier create's receipt came back: it holds the earlier position, so move it to this one.
-        result.correspondence=(await call(`/api/v1/gcp-correspondences/${enc(result.correspondence.id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body:{pixelX,pixelY}}))?.correspondence;}
-      if(result?.correspondence)delete local.create;
-      if(!result?.correspondence)throw new Error('The mark was not confirmed by the server.');
-      if(live())s.marks=s.marks.map(mark=>mark===local?result.correspondence:mark);
-    },{reconcile:async()=>{const server=await serverMark(pointId,image.id);if(live())s.marks=[...s.marks.filter(mark=>mark!==local&&!(mark.pointId===pointId&&mark.imageFileId===image.id)),...(server?[server]:[])];}});
-  }
-  // An unanswered create, replayed under its own key: the server answers its receipt, says it is still running (thrown, so
-  // the change stays unsaved), or completes it. Returns the mark id, or null when there was no create to settle.
-  async function settleCreate(mark){
-    if(!mark?.create)return null;
-    try{const result=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':mark.create.key},body:mark.create.body});
-      if(!result?.correspondence?.id)throw new Error('The mark was not confirmed by the server.');delete mark.create;return result.correspondence.id;}
-    catch(error){if(error.serverResponse&&error.status===409&&error.code!=='idempotency_in_progress'){delete mark.create;return (await serverMark(mark.pointId,mark.imageFileId))?.id||null;}throw error;}
+    if(!writable()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.role=role;paint();
+    send(`role:${point.id}`,`${pointName(point)} role`,{method:'PATCH',path:`/api/v1/gcp-points/${enc(point.id)}`,body:{role}},{
+      apply:async result=>{if(!result?.point?.role)throw new Error('The change was not confirmed by the server.');await observePoint(point,'role');},
+      refused:()=>rereadPoint(point,'role')});
   }
   async function serverMark(pointId,imageId){
     const {correspondences}=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`);if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
     return correspondences.find(item=>item.pointId===pointId&&item.imageFileId===imageId)||null;
   }
+  // A classified refusal: show the server's mark for this point and photo (or none).
+  async function adoptServerMark(pointId,imageId){const server=await serverMark(pointId,imageId);if(live())s.marks=[...s.marks.filter(mark=>!(mark.pointId===pointId&&mark.imageFileId===imageId)),...(server?[server]:[])];}
+  function placeMark(pointId,image,pixelX,pixelY){
+    const key=`mark:${pointId}:${image.id}`;if(!writable()||unresolved(key))return;
+    const existing=markAt(pointId,image.id),local={...(existing||{}),pointId,imageFileId:image.id,pixelX,pixelY,pending:true};
+    s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
+    const request=existing?.id?{method:'PATCH',path:`/api/v1/gcp-correspondences/${enc(existing.id)}`,body:{pixelX,pixelY}}
+      :{method:'POST',path:`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,body:{pointId,imageFileId:image.id,pixelX,pixelY}};
+    send(key,`${pointName(pointById(pointId))} mark`,request,{
+      apply:result=>{if(!result?.correspondence?.id)throw new Error('The mark was not confirmed by the server.');if(live())s.marks=s.marks.map(mark=>mark===local?result.correspondence:mark);},
+      refused:()=>adoptServerMark(pointId,image.id)});
+  }
   function removeMark(pointId,imageId){
-    const mark=markAt(pointId,imageId);if(!writable()||!mark)return;const key=`mark:${pointId}:${imageId}`;if(s.writes.get(key)?.state==='saving')return;
+    const key=`mark:${pointId}:${imageId}`;const mark=markAt(pointId,imageId);if(!writable()||!mark||unresolved(key))return;
     s.marks=s.marks.filter(item=>item!==mark);paint();
-    void write(key,`${pointName(pointById(pointId))} mark removal`,async idempotency=>{
-      try{
-        // A create without a reply may be committed, or still running on the server. Settle it under its own key first (the
-        // server answers from its receipt, says it is still in progress, or completes it), then remove what is really there.
-        let id=mark.id||await settleCreate(mark);
-        if(!id)id=(await serverMark(pointId,imageId))?.id;
-        if(id)await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});
-        if(live())s.marks=s.marks.filter(item=>item!==mark);}
-      catch(error){if(live()&&!markAt(pointId,imageId))s.marks=[...s.marks,mark];throw error;}
-    });
+    if(!mark.id)return;
+    send(key,`${pointName(pointById(pointId))} mark removal`,{method:'DELETE',path:`/api/v1/gcp-correspondences/${enc(mark.id)}`},{
+      apply:()=>{},refused:()=>adoptServerMark(pointId,imageId)});
   }
 
   // ---------- painting ----------
@@ -336,7 +315,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   async function showPhoto(){
     const image=viewer.list[viewer.index],generation=++viewer.generation;if(!image)return;
     if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}img.removeAttribute('src');viewer.loading=true;viewer.error='';paintViewer();
-    try{const blob=await fetchImage(image.id,{signal});if(!live()||generation!==viewer.generation)return;viewer.url=URL.createObjectURL(blob);img.src=viewer.url;await img.decode();if(!live()||generation!==viewer.generation)return;
+    try{const blob=await fetchImage(image.id,{signal,beforeDispatch:guard(false)});if(!live()||generation!==viewer.generation)return;viewer.url=URL.createObjectURL(blob);img.src=viewer.url;await img.decode();if(!live()||generation!==viewer.generation)return;
       viewer.width=img.naturalWidth;viewer.height=img.naturalHeight;viewer.loading=false;fit();}
     catch(error){if(!live()||generation!==viewer.generation)return;viewer.loading=false;viewer.error=error.message||'The photo could not be loaded.';}
     paintViewer();
