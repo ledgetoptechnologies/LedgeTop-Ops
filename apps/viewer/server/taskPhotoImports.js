@@ -179,7 +179,8 @@ function evidencePath(evidenceDir, file) { return path.join(evidenceDir, `${cryp
 // Read without following a link and with a size bound: a record is a small regular file inside the cache.
 function readEvidence(target) {
   let fd;
-  try { fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); }
+  // Non-blocking so a FIFO at the record path cannot stall the open before the regular-file check below.
+  try { fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)); }
   catch (error) { if (error.code === 'ENOENT') return null; if (error.code === 'ELOOP') fail('import_source_changed'); throw error; }
   try {
     const stat = fs.fstatSync(fd);

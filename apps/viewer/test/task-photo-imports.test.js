@@ -440,6 +440,43 @@ test('a selected folder that vanished before the copy request is a settled sourc
   assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'ENOENT' }, 'copy'), false);
 });
 
+// Each case runs in a child process under a parent timeout, so a blocking open can never hang the suite.
+function resumeWithRecord(kind) {
+  const { spawnSync } = require('node:child_process'), crypto = require('node:crypto');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-copy-leaf-'));
+  try {
+    const config = { datasetsMount: path.join(root, 'datasets'), modelsMount: path.join(root, 'models'), cacheMount: path.join(root, 'cache'), trashMount: path.join(root, 'trash'), datasetImportMount: path.join(root, 'imports'), storageReserveBytes: 0, storageReservePercent: 0 };
+    Object.values(config).filter(value => typeof value === 'string').forEach(dir => fs.mkdirSync(dir, { recursive: true }));
+    const original = path.join(config.datasetImportMount, 'raw/a.jpg'); fs.mkdirSync(path.dirname(original)); fs.writeFileSync(original, 'photo bytes');
+    const storage = new StorageManager(config), selected = selectPhotos(storage, ['raw']), file = selected.files[0];
+    // A cross-filesystem copy that finished and removed its source: only the recorded copy remains.
+    const destination = path.join(config.datasetsMount, 'leaf', file.relativePath);
+    fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); fs.unlinkSync(original);
+    const stat = fs.statSync(destination), dir = path.join(config.cacheMount, 'raw-photo-moves', 'leaf'), leaf = path.join(dir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`);
+    const record = JSON.stringify({ byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sourcePath: file.sourcePath, relativePath: file.relativePath, sha256: sha256('photo bytes') });
+    fs.mkdirSync(dir, { recursive: true });
+    if (kind === 'fifo') assert.equal(spawnSync('mkfifo', [leaf]).status, 0, 'mkfifo');
+    else if (kind === 'symlink') { fs.writeFileSync(path.join(root, 'outside.json'), record); fs.symlinkSync(path.join(root, 'outside.json'), leaf); }
+    else fs.writeFileSync(leaf, record);
+    const child = `const { StorageManager } = require(${JSON.stringify(path.join(__dirname, '../server/storageManager'))});
+      const { copyTaskPhotos } = require(${JSON.stringify(path.join(__dirname, '../server/taskPhotoImports'))});
+      const dataset = { id: 'leaf', relativePath: 'leaf', status: 'finalizing', storageMode: 'managed' };
+      const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => ({ ...dataset, status: 'finalized', files }) };
+      copyTaskPhotos({ dataset_id: 'leaf', payload_json: ${JSON.stringify(JSON.stringify({ ...selected, moveSources: true }))} }, { storage: new StorageManager(${JSON.stringify(config)}), processing }, async () => {}, new AbortController().signal)
+        .then(result => console.log('RESULT ' + result.dataset.status), error => console.log('ERROR ' + error.code));`;
+    const run = spawnSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 15000 });
+    return { timedOut: run.error?.code === 'ETIMEDOUT', out: run.stdout.trim() };
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+test('a FIFO at a recovery record path is refused without blocking; a record file resumes and a linked record is refused', { skip: process.platform !== 'linux' && 'FIFO and durable fsync require Linux' }, () => {
+  const fifo = resumeWithRecord('fifo');
+  assert.equal(fifo.timedOut, false, 'opening the record must not block on a FIFO');
+  assert.equal(fifo.out, 'ERROR import_source_changed');
+  assert.equal(resumeWithRecord('file').out, 'RESULT finalized', 'control: a regular record file resumes the recorded copy');
+  assert.equal(resumeWithRecord('symlink').out, 'ERROR import_source_changed', 'control: a linked record is refused');
+});
+
 test('a recovery record that is a link is refused and never read through the link', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
   const { root, storage, photo, config } = fixture(t), original = photo('raw/a.jpg');
   const selected = selectPhotos(storage, ['raw']), file = selected.files[0];
