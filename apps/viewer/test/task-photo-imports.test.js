@@ -137,6 +137,30 @@ test('authenticated copy endpoint is durable/idempotent and worker finalizes a f
   assert.equal((await fetch(url, { ...request, headers: { 'content-type': 'application/json' } })).status, 401);
 });
 
+test('a New task source named like an existing dataset gets a unique name instead of a refusal', async t => {
+  const context = fixture(t), database = openDatabase(':memory:');
+  const processing = new ProcessingRepository(database), repository = new ViewerRepository(database), token = 'test-raw-import-token-000000000000000001';
+  const project = processing.createProject({ displayName: 'Photo project' });
+  processing.createDataset({ projectId: project.id, displayName: 'Flight photos' });
+  processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:raw', permissions: ['viewer.datasets.import', 'viewer.datasets.read', 'viewer.datasets.write'], expiresAt: new Date(Date.now() + 600000).toISOString() });
+  const app = express(); app.use(express.json({ verify: (req, res, bytes) => { req.rawBody = bytes; } })); app.use(createProcessingApi({ repository, processing, storage: context.storage }));
+  const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); database.close(); });
+  context.photo('raw/day/a.jpg');
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  const post = (route, key, body) => fetch(`${base}${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify(body) });
+  // The same server folder as an earlier task, with the default task name: a copy, never dataset_name_conflict.
+  const copied = await post('/dataset-imports/copy', 'copy-name-key-00000001', { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] });
+  assert.equal(copied.status, 202); assert.equal((await copied.json()).dataset.displayName, 'Flight photos (2)');
+  const again = await post('/dataset-imports/copy', 'copy-name-key-00000002', { projectId: project.id, displayName: 'flight photos', paths: ['raw/day'] });
+  assert.equal(again.status, 202); assert.equal((await again.json()).dataset.displayName, 'flight photos (3)');
+  // An upload source asks for the same; a plain dataset create keeps its refusal.
+  const upload = await post('/datasets', 'dataset-name-key-00000001', { projectId: project.id, displayName: 'Flight photos', uniqueName: true });
+  assert.equal(upload.status, 201); assert.equal((await upload.json()).dataset.displayName, 'Flight photos (4)');
+  const plain = await post('/datasets', 'dataset-name-key-00000002', { projectId: project.id, displayName: 'Flight photos' });
+  assert.equal(plain.status, 409); assert.equal((await plain.json()).code, 'dataset_name_conflict');
+});
+
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {
   const { storage, photo } = fixture(t);
   photo('raw/day1/a.jpg'); photo('raw/survey/nested/points.csv', 'Name,Easting\n'); photo('raw/huge.csv', 'x'.repeat(2 * 1024 * 1024 + 1));
