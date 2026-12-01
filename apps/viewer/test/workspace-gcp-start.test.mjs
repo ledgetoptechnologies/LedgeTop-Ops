@@ -44,7 +44,7 @@ function workspace({task,gcp,permissions=['viewer.processing.write','viewer.gcp.
     if(url.includes('/gcp-sets/'))return{points:server.gcp.points};
     if(url.endsWith('/gcp-correspondences'))return{correspondences:server.gcp.correspondences||[]};
     throw new Error('unexpected '+url);};
-  const context=vm.createContext({gcpStartBlock,readGcpStartState,api,state:{tasks:[{datasetId:'d',...task}]},can:p=>permissions.includes(p),
+  const context=vm.createContext({gcpStartBlock,gcpStartWarning,readGcpStartState,api,state:{tasks:[{datasetId:'d',...task}]},can:p=>permissions.includes(p),
     toast:text=>{note.textContent=text;},reprocessTask:(id,start,check,gcpStep)=>opened.push([id,start,check,gcpStep])});
   for(const pattern of [/^const gcpNotStarted=.+$/m])vm.runInContext(source.match(pattern)[0],context);
   vm.runInContext(source.slice(source.indexOf('// A task made for the GCP step but not started'),source.indexOf('function reprocessTask(')),context);
@@ -63,7 +63,7 @@ test('a task not started yet starts from its menu only once points are tagged, a
   await assert.rejects(w.opened[0][2](),/saved marks/,'a mark saved after the form opened blocks the skipped run at submit');
   w=workspace({task:draft,gcp:{sets:[{id:'s'}],points,correspondences:[{pointId:'c1'}]}});
   await w.context.startGcpTask('t',true);assert.equal(w.opened.length,0);assert.match(w.note.textContent,/saved marks/);
-  await w.context.startGcpTask('t',false);assert.equal(shown(w.opened),JSON.stringify([['t',{}]]));
+  await w.context.startGcpTask('t',false);assert.equal(shown(w.opened),JSON.stringify([['t',{}]]));assert.equal(w.note.textContent,'1a has fewer than 3 marks. Processing can run, but accuracy may suffer.','the menu Start warns below 3 marks too');
   w.server.gcp={...w.server.gcp,points:[...points,{id:'c2',label:'2a',role:'control'}]};
   await assert.rejects(w.opened[0][2](),/is included but has no marks/,'Include turned on after the form opened blocks Start at submit');
   assert.equal(w.opened[0][3],'start');

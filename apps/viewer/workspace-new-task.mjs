@@ -18,7 +18,7 @@ export function defaultTaskName(project,date=new Date()){
 // duplicate ({sourceTaskId,displayName,datasetId,folderId,providerId,presetId,options}) pre-fills the form from another
 // task: the same source photos (fixed, not copied), node, preset and one-time options. Nothing is created until the user
 // starts it; the submission names the original so the server can check and audit the copy.
-export function mountNewTask({container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,units='imperial',allowBackground=false,duplicate=null}){
+export function mountNewTask({container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
   const controller=new AbortController(),{signal}=controller;
   dialog.classList.add('new-task-modal');
   let source=duplicate?'existing':'pc',files=[],selectedPaths=new Set(),busy=false,datasetId='',currentProviders=providers,submissionId=crypto.randomUUID(),copyKey=crypto.randomUUID();
@@ -47,7 +47,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     ${canGcp&&!duplicate?'<section class="gcp-card" data-gcp-card aria-label="Ground control points" hidden></section>':''}
     <div class="new-task-start"><p class="form-note" data-gcp-start-note role="status"></p><button class="primary-button" type="submit">Start processing</button></div>
   </form>`);
-  let gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null},attemptKey=crypto.randomUUID(),savedCheck=0,gcpCard=null,gcpNote=null,startButton=null;
+  let gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null},attemptKey=crypto.randomUUID(),savedCheck=0,pendingStart=null,gcpCard=null,gcpNote=null,startButton=null;
   const form=container.querySelector('.new-task-form'),status=form.querySelector('[data-status]'),selection=form.querySelector('[data-selection]'),node=form.elements.providerId,progress=form.querySelector('progress');
   gcpCard=form.querySelector('[data-gcp-card]');gcpNote=form.querySelector('[data-gcp-start-note]');startButton=form.querySelector('[type=submit]');
   const taskOptions=mountTaskOptions({container:form.querySelector('[data-task-options]')});
@@ -143,7 +143,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     gcp.task={id:result.task.id,datasetId,displayName:name};return gcp.task;
   }
   // ---------- Ground control points card ----------
-  function resetGcp(){gcp.editor?.dispose();savedCheck++;attemptKey=crypto.randomUUID();gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null};paintGcp();}
+  function resetGcp(){gcp.editor?.dispose();savedCheck++;if(!pendingStart)attemptKey=crypto.randomUUID();gcp={found:null,checking:false,error:'',decision:null,task:null,result:null,editor:null};paintGcp();}
   const hasSelection=()=>source==='pc'?files.length>0:source==='server'?selectedPaths.size>0:Boolean(form.elements.existingDataset.value);
   function gcpBlock(){
     if(!canGcp||duplicate)return '';
@@ -165,6 +165,21 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     gcpCard.className=`gcp-card${found&&gcp.decision!=='skip'?' found':''}`;gcpCard.innerHTML=body;gcpCard.hidden=!(found||gcp.checking||gcp.error||gcp.decision||hasSelection());
     gcpCard.querySelectorAll('button').forEach(button=>button.disabled=busy);
     const block=gcpBlock();gcpNote.textContent=block;startButton.disabled=busy||Boolean(block);
+  }
+  // First Start of the GCP task. A definite refusal frees the request (a retry is a new one); no readable answer keeps it,
+  // and it is settled before anything else is sent. Success needs a run id.
+  async function sendStart(request){
+    let result;
+    try{result=await api(`/api/v1/tasks/${encodeURIComponent(request.taskId)}/attempts`,{method:'POST',headers:{'Idempotency-Key':request.key},body:request.body,signal});}
+    catch(error){if(error?.status>=400&&error.status<500){if(error.code!=='idempotency_in_progress'){pendingStart=null;attemptKey=crypto.randomUUID();}throw error;}
+      if(error?.name==='AbortError')throw error;throw new Error('Processing may have started, but the reply could not be read. Press Start processing again to check.');}
+    if(!result?.attempt?.id)throw new Error('Processing may have started, but the reply could not be read. Press Start processing again to check.');
+    pendingStart=null;attemptKey=crypto.randomUUID();return result;
+  }
+  async function settleStart(task){
+    const read=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`,{signal});
+    if(read?.task?.latestAttempt?.id){pendingStart=null;attemptKey=crypto.randomUUID();return {attempt:read.task.latestAttempt};}
+    try{return await sendStart(pendingStart);}catch(error){if(pendingStart)throw error;return null;}
   }
   async function refreshGcpResult(){
     const task=gcp.task;if(!task)return;gcp.result=null;paintGcp();
@@ -188,7 +203,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       const dataset=await waitFinalized(await prepareSource(name));if(signal.aborted)return;
       const task=await createGcpTask(name,dataset);if(signal.aborted||!task)return;
       say('');setBusy(false);
-      gcp.editor=mountGcpEditor({task,api,units,canWrite:true,fetchImage:(fileId,options)=>gcpImage(task.datasetId,fileId,options),isCurrent:()=>!signal.aborted&&gcp.task===task,
+      const session=gcpSession();
+      gcp.editor=mountGcpEditor({task,api,units,canWrite:()=>gcpCanWrite(),fetchImage:(fileId,options)=>gcpImage(task.datasetId,fileId,options),isCurrent:()=>!signal.aborted&&gcp.task===task&&gcpSession()===session,
         onClose:()=>{gcp.editor=null;if(signal.aborted||gcp.task!==task)return;gcp.decision='edit';void refreshGcpResult();gcpCard.querySelector('[data-gcp-edit]')?.focus();}});
     }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}
     finally{if(!signal.aborted&&busy)setBusy(false);}
@@ -238,25 +254,31 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       if(JSON.stringify(presets.find(item=>item.id===presetId)?.options||{})!==presetSnapshot)throw new Error('The selected preset changed. Your edits are retained; review before starting.');
       let dataset=await prepareSource(name);
       if(signal.aborted)return;
-      const fingerprint=JSON.stringify([datasetId,name,providerId,presetId,options,gcp.decision]);if(submissionFingerprint&&submissionFingerprint!==fingerprint){if(!gcp.task)submissionId=crypto.randomUUID();attemptKey=crypto.randomUUID();}submissionFingerprint=fingerprint;
+      const fingerprint=JSON.stringify([datasetId,name,providerId,presetId,options,gcp.decision]);if(submissionFingerprint&&submissionFingerprint!==fingerprint){if(!gcp.task)submissionId=crypto.randomUUID();if(!pendingStart)attemptKey=crypto.randomUUID();}submissionFingerprint=fingerprint;
       // A survey CSV in the source (or a saved source with GCPs) must be edited or skipped before processing starts. Copies
       // and uploads are known from the selection or the copied dataset; a saved source is read exactly.
       if(canGcp&&!duplicate&&!gcp.decision){
+        // A copy records its CSV count when it starts; without one, wait for the finished copy and read the source exactly.
+        if(source==='server'&&!(dataset?.metadata?.gcpSourceCount>0)){dataset=await waitFinalized(dataset);if(signal.aborted)return;}
         const carriesCsv=source==='pc'?inspectTaskPhotos(files).items.some(item=>item.role==='gcp_source'):source==='server'&&dataset?.metadata?.gcpSourceCount>0;
-        const found=gcp.found||(carriesCsv?{names:[],count:dataset?.metadata?.gcpSourceCount||1}:source==='existing'?await savedSourceHasGcp(datasetId):false);
+        const found=gcp.found||(carriesCsv?{names:[],count:dataset?.metadata?.gcpSourceCount||1}:source!=='pc'?await savedSourceHasGcp(datasetId):false);
         if(signal.aborted)return;
         if(found){gcp.found=typeof found==='string'?{names:[found]}:found;setBusy(false);reopen();say('Ground control points found. Edit them or skip them before starting.');gcpCard?.scrollIntoView?.({block:'nearest'});return;}
       }
       // Start or Skip on the task made for the GCP step. The server checks the same rule (gcpStep) where it freezes the run.
       if(gcp.decision){
         const skip=gcp.decision==='skip',task=gcp.task||await createGcpTask(name,await waitFinalized(dataset));if(signal.aborted||!task)return;
+        const finishStart=async result=>{if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:task.id}});}};
+        // An earlier Start with no readable answer is settled first: if it made a run, that run is the result.
+        if(pendingStart){const settled=await settleStart(task);if(signal.aborted)return;if(settled)return finishStart(settled);}
         const fresh=await readGcpStartState({api,taskId:task.id,datasetId:task.datasetId,signal}),blocked=gcpStartBlock(fresh,skip);if(blocked)throw new Error(blocked);
         if(task.displayName!==name){await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`,{method:'PATCH',body:{displayName:name},signal});task.displayName=name;}
         say(skip?'Starting processing without GCPs…':'Starting processing…');
-        const result=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/attempts`,{method:'POST',headers:{'Idempotency-Key':attemptKey},body:{providerId,...(presetId?{presetId}:{}),options,gcpStep:skip?'skip':'start'},signal});
-        if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:task.id}});}return;}
+        pendingStart={taskId:task.id,key:attemptKey,body:{providerId,...(presetId?{presetId}:{}),options,gcpStep:skip?'skip':'start'}};
+        const result=await sendStart(pendingStart);if(signal.aborted)return;
+        return finishStart(result);}
       say('Submitting processing task…');const result=await api('/api/v1/task-submissions',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,taskDisplayName:name,providerId,...(presetId?{presetId}:{}),options,...(duplicate?.folderId?{folderId:duplicate.folderId}:{}),...(duplicate?{duplicateOfTaskId:duplicate.sourceTaskId}:{})},signal});if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete(result);}
-    }catch(error){if(error?.status>=400&&error.status<500)attemptKey=crypto.randomUUID();if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
+    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source dataset is retained; no original files were removed.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
   function dispose(){if(disposed)return;disposed=true;controller.abort();gcp.editor?.dispose();clearPhotoPreview();taskOptions.dispose();view.removeEventListener('beforeunload',leaveWarning);transferPanel?.remove();dialog.classList.remove('new-task-modal');dialog.removeEventListener('close',close);onDispose();}
   const close=()=>{if(allowBackground&&!completed&&!presetSaving&&(busy||transferPanel)){updateTransfer();return;}dispose();};dialog.addEventListener('close',close);providerOptions();
   // The original run's options are its preset plus one-time changes; restore only the changes on top of that preset.

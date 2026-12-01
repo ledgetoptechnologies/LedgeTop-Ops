@@ -12,7 +12,7 @@ import { createWorkspaceDialogs } from './workspace-dialogs.mjs';
 import { mountPropertyLinesSource } from './workspace-property-lines.mjs';
 import { mountNewTask } from './workspace-new-task.mjs';
 import { mountTaskReprocess, REPROCESSABLE_STATUSES } from './workspace-task-reprocess.mjs';
-import { gcpStartBlock, readGcpStartState } from './workspace-gcp-start.mjs';
+import { gcpStartBlock, gcpStartWarning, readGcpStartState } from './workspace-gcp-start.mjs';
 import { mountGcpEditor } from './workspace-gcp-editor.mjs';
 import { operationPercent, operationPhaseLabel } from './workspace-operation-progress.mjs';
 import { attemptProviderName, removeProcessingProvider } from './workspace-provider-remove.mjs';
@@ -1823,7 +1823,7 @@ function processModal(projectId,duplicate=null){
   const taskDialog=document.createElement('dialog');taskDialog.className='workspace-modal';taskDialog.setAttribute('aria-label',duplicate?'Duplicate task':'New processing task');
   const taskContent=document.createElement('div');taskContent.innerHTML='<div class="modal-heading"><div><p class="eyebrow">Viewer workspace</p><h2></h2></div><button type="button" class="icon-button modal-close" aria-label="Close task dialog">×</button></div>';taskContent.querySelector('h2').textContent=duplicate?'Duplicate task':'New task';
   taskDialog.append(taskContent);document.body.append(taskDialog);taskContent.querySelector('.modal-close').onclick=()=>taskDialog.close();
-  activeNewTask=mountNewTask({container:taskContent,dialog:taskDialog,project,providers:state.providers,presets:state.presets,datasets:state.datasets,api,fetcher:workspaceFetch,token:()=>state.token,canUpload:can('viewer.datasets.write'),canImport:can('viewer.datasets.import'),canManagePresets:can('viewer.providers.write'),canGcp:can('viewer.gcp.read')&&can('viewer.gcp.write'),gcpImage:privateGcpBlob,units:state.adminSession?.displayUnits==='metric'?'metric':'imperial',allowBackground:true,duplicate,onDispose:()=>{taskDialog.remove();activeNewTask=null;},onComplete:async result=>{toast(duplicate?'Duplicate task submitted':'Processing task submitted');if(duplicate)revealTaskDestination(project.id,duplicate.folderId);await load();const copyId=result?.task?.id;if(duplicate&&copyId&&state.tasks.some(item=>item.id===copyId)){if(state.expandedTaskId!==copyId)void expandTask(copyId);focusTreeRow(`t:${copyId}`);}}});taskDialog.showModal();
+  activeNewTask=mountNewTask({container:taskContent,dialog:taskDialog,project,providers:state.providers,presets:state.presets,datasets:state.datasets,api,fetcher:workspaceFetch,token:()=>state.token,canUpload:can('viewer.datasets.write'),canImport:can('viewer.datasets.import'),canManagePresets:can('viewer.providers.write'),canGcp:can('viewer.gcp.read')&&can('viewer.gcp.write'),gcpImage:privateGcpBlob,gcpSession:gcpSessionKey,gcpCanWrite:()=>can('viewer.gcp.write'),units:state.adminSession?.displayUnits==='metric'?'metric':'imperial',allowBackground:true,duplicate,onDispose:()=>{taskDialog.remove();activeNewTask=null;},onComplete:async result=>{toast(duplicate?'Duplicate task submitted':'Processing task submitted');if(duplicate)revealTaskDestination(project.id,duplicate.folderId);await load();const copyId=result?.task?.id;if(duplicate&&copyId&&state.tasks.some(item=>item.id===copyId)){if(state.expandedTaskId!==copyId)void expandTask(copyId);focusTreeRow(`t:${copyId}`);}}});taskDialog.showModal();
 }
 // Duplicate: a new task in the same project and folder on the same source photos (not copied), with the latest run's
 // node, preset and options, named "<name> (copy)". It opens the New task dialog pre-filled, so nothing starts until the
@@ -1834,17 +1834,20 @@ function processModal(projectId,duplicate=null){
 async function startGcpTask(id,skip){
   const task=state.tasks.find(item=>item.id===id);if(!task||!gcpNotStarted(task))return;
   const check=async()=>{const fresh=await readGcpStartState({api,taskId:task.id,datasetId:task.datasetId}),blocked=gcpStartBlock(fresh,skip);if(blocked)throw new Error(blocked);return fresh;};
-  try{await check();}catch(error){return toast(error.message,true);}
+  let fresh;try{fresh=await check();}catch(error){return toast(error.message,true);}
+  const warning=skip?'':gcpStartWarning(fresh);if(warning)toast(warning);
   reprocessTask(id,{},check,skip?'skip':'start');
 }
+// The session a GCP editor belongs to: same signed-in session with GCP read access. Empty when there is none.
+function gcpSessionKey(){return state.token&&state.adminSession&&can('viewer.gcp.read')?JSON.stringify([state.adminSession.id,state.adminSession.subject]):'';}
 // One editor at a time, over the workspace. It closes when the session that opened it is replaced or loses GCP access.
 
 function openTaskGcpEditor(id){
   const task=state.tasks.find(item=>item.id===id);if(!task||!can('viewer.gcp.read'))return;
-  activeGcpEditor?.dispose();const session=state.adminSession,subject=session?.subject,sessionId=session?.id;
-  activeGcpEditor=mountGcpEditor({task,api,units:session?.displayUnits==='metric'?'metric':'imperial',canWrite:can('viewer.gcp.write')&&task.status!=='archived',
+  activeGcpEditor?.dispose();const session=gcpSessionKey();
+  activeGcpEditor=mountGcpEditor({task,api,units:state.adminSession?.displayUnits==='metric'?'metric':'imperial',canWrite:()=>can('viewer.gcp.write')&&state.tasks.find(item=>item.id===id)?.status!=='archived',
     fetchImage:(fileId,options)=>privateGcpBlob(task.datasetId,fileId,options),
-    isCurrent:()=>Boolean(state.token)&&state.adminSession?.subject===subject&&state.adminSession?.id===sessionId&&can('viewer.gcp.read'),
+    isCurrent:()=>gcpSessionKey()===session,
     onClose:()=>{activeGcpEditor=null;if(state.tasks.some(item=>item.id===id))void refreshTaskDetails(id,true);}});
 }
 // Private source photo bytes for the editor: the staff bearer, never cached.

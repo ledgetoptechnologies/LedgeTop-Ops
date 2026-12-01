@@ -12,7 +12,7 @@ export const RADIUS_PRESETS={imperial:[5,25,50,100],metric:[2,8,15,30]};
 // A point whose nearest camera is farther than this (or than that photo's recorded footprint) is outside the photo area.
 const OUTSIDE_M=100;
 const pointName=point=>String(point?.label||point?.externalId||point?.id||'Point');
-const imageName=image=>String(image?.relativePath||image?.id||'Photo').split('/').at(-1);
+const imageName=image=>image?.relativePath?String(image.relativePath).split('/').at(-1):`Marked photo ${String(image?.id||'').slice(0,8)}`;
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
 
 export function gcpHeight(valueM,units,signed=false){if(!Number.isFinite(valueM))return'—';const value=units==='metric'?valueM:valueM/0.3048,text=value.toFixed(units==='metric'?3:2);return`${signed&&value>0?'+':''}${text} ${units==='metric'?'m':'ft'}`}
@@ -33,10 +33,12 @@ export function projectLocal(origin,lat,lon){return{x:(lon-origin.longitude)*Mat
 // onClose({saved,summary}) runs once.
 export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=false,isCurrent=()=>true,onClose=()=>{},doc=document}){
   units=units==='metric'?'metric':'imperial';
+  // Write authority is read at every use, so a same-session downgrade turns the editor read-only at once.
+  let closed=false;const writable=()=>!closed&&Boolean(typeof canWrite==='function'?canWrite():canWrite);
   const controller=new AbortController(),{signal}=controller,unit=units==='metric'?'m':'ft',base=`/api/v1/datasets/${enc(task.datasetId)}`;
   const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesError:'',
     loading:true,error:'',problems:[],unitsSource:null,importDraft:null,checkpoints:null,writes:new Map(),notice:'',closing:false,leaveAsk:false};
-  let readGeneration=0,imageGeneration=0,closed=false;
+  let readGeneration=0,imageGeneration=0,lastWritable=writable();
   const dialog=doc.createElement('dialog');dialog.className='gcp-editor';dialog.setAttribute('aria-label','Edit GCPs');
   dialog.innerHTML=`<div class="gcp-ed-bar"><button type="button" class="gcp-ed-ghost" data-ed-cancel>Cancel</button><h2>Edit GCPs</h2><span class="gcp-ed-sources" data-ed-sources></span><span class="gcp-ed-spacer"></span><span class="gcp-ed-status" data-ed-status role="status"></span><button type="button" class="gcp-ed-primary" data-ed-save>Save</button></div>
     <div class="gcp-ed-leave" data-ed-leave hidden role="alert"><span data-ed-leave-text></span><button type="button" class="gcp-ed-ghost" data-ed-stay>Stay</button><button type="button" class="gcp-ed-danger" data-ed-leave-go>Leave without saving</button></div>
@@ -47,9 +49,9 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     <section class="gcp-ed-map" aria-label="Map"><svg data-ed-map role="img" aria-label="Site map" preserveAspectRatio="xMidYMid meet"></svg><div class="gcp-ed-map-info" data-ed-map-info></div>
       <div class="gcp-ed-legend"><span><i class="gcp-ed-lg-c"></i>Control</span><span><i class="gcp-ed-lg-k"></i>Checkpoint</span><span><i class="gcp-ed-lg-p"></i>Photo</span></div></section></div>
     <div class="gcp-ed-viewer" data-ed-viewer hidden><div class="gcp-ed-vbar"><button type="button" data-ed-vprev aria-label="Previous photo">‹</button><span data-ed-vname></span><button type="button" data-ed-vnext aria-label="Next photo">›</button><span class="gcp-ed-vpoint">Point <b data-ed-vpoint></b></span><span class="gcp-ed-vcoord" data-ed-vcoord></span><span class="gcp-ed-spacer"></span>
-      ${canWrite?'<label><input id="gcp-ed-auto" type="checkbox" data-ed-auto>Next photo after marking</label><button type="button" data-ed-vremove>Remove mark</button>':''}<button type="button" data-ed-vout aria-label="Zoom out">−</button><button type="button" data-ed-vfit>Fit</button><button type="button" data-ed-vin aria-label="Zoom in">+</button><button type="button" class="gcp-ed-primary" data-ed-vdone>Done</button></div>
+      <label data-ed-write><input id="gcp-ed-auto" type="checkbox" data-ed-auto>Next photo after marking</label><button type="button" data-ed-vremove data-ed-write>Remove mark</button><button type="button" data-ed-vout aria-label="Zoom out">−</button><button type="button" data-ed-vfit>Fit</button><button type="button" data-ed-vin aria-label="Zoom in">+</button><button type="button" class="gcp-ed-primary" data-ed-vdone>Done</button></div>
       <div class="gcp-ed-stage" data-ed-stage><img data-ed-vimg alt="" draggable="false"><span class="gcp-ed-vmark" data-ed-vmark hidden></span><p class="gcp-ed-vstate" data-ed-vstate></p></div>
-      <p class="gcp-ed-vhint">${canWrite?'Click the target to place the mark · drag to pan · scroll to zoom · ← → photos':'Drag to pan · scroll to zoom · ← → photos'}</p></div>`;
+      <p class="gcp-ed-vhint" data-ed-vhint></p></div>`;
   doc.body.append(dialog);dialog.showModal();
   const $=selector=>dialog.querySelector(selector);
   // Once the session that opened the editor is gone, nothing more is applied or sent, and the editor closes.
@@ -70,6 +72,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
     return {sets,points:pages.flatMap((page,index)=>page.points.map(point=>({...point,setId:point.setId||sets[index].id}))),marks:correspondences};
   }
+  // One key per survey file for the life of the editor, so an import whose reply was lost is answered, not repeated.
+  const importKeys=new Map(),importKey=id=>{if(!importKeys.has(id))importKeys.set(id,crypto.randomUUID());return importKeys.get(id);};
+  async function trackedImport(key,label,run){
+    const entry={key,label,state:'saving',idempotency:importKey(key),run:async idempotency=>{await run(idempotency);await load({importSources:false});}};s.writes.set(key,entry);paintStatus();
+    try{await run(entry.idempotency);if(s.writes.get(key)===entry)s.writes.delete(key);}
+    catch(error){entry.state='failed';entry.error=error.message;paintStatus();throw error;}
+  }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(){
     const problems=[];let unitsSource=null;const seen=new Set();
@@ -78,7 +87,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){await call(`${base}/gcp-sets/import-source`,{method:'POST',body:{fileId:source.fileId}});continue;}
+        if(source.importable===true){await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -96,7 +105,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const generation=++readGeneration;s.loading=true;s.error='';paint();
     try{
       let data=await readAll();
-      if(importSources&&canWrite){
+      if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
         let found;try{found=await importFoundSources();}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
         if(!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
@@ -124,36 +133,58 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
     paintPhotos();paintMap();
   }
-  const visible=()=>s.imagesFor===s.selected?s.images.filter(image=>image.distanceM<=s.radiusM):[];
+  function visible(){
+    if(s.imagesFor!==s.selected)return [];const list=s.images.filter(image=>image.distanceM<=s.radiusM),ids=new Set(list.map(image=>image.id));
+    for(const mark of marksFor(s.selected))if(!ids.has(mark.imageFileId)){ids.add(mark.imageFileId);list.push(s.images.find(image=>image.id===mark.imageFileId)||{id:mark.imageFileId,relativePath:null,distanceM:null,unranked:true});}
+    return list;
+  }
 
   // ---------- writes: one Idempotency-Key per change, reused by its retry ----------
-  function write(key,label,run){
-    if(!live())return;const entry={key,label,state:'saving',idempotency:crypto.randomUUID(),run};s.writes.set(key,entry);paintStatus();
+  // reconcile(): re-read what the server holds for this change and show it; used when the change was refused as stale.
+  function write(key,label,run,{idempotency=crypto.randomUUID(),reconcile=null}={}){
+    if(!live()||!writable())return;const entry={key,label,state:'saving',idempotency,run,reconcile};s.writes.set(key,entry);paintStatus();
     return attempt(entry);
   }
   async function attempt(entry){
+    if(!writable()){entry.state='failed';entry.error='Your access no longer allows changes.';paint();return;}
     entry.state='saving';paintStatus();
-    try{await entry.run(entry.idempotency);if(!live())return;entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);}
-    // A definite refusal is cached under its key, so a retry needs a new one; with no reply, the retry reuses it.
-    catch(error){if(!live())return;entry.state='failed';entry.error=error.message;if(error.status>=400&&error.status<500)entry.idempotency=crypto.randomUUID();}
+    const forget=()=>{entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);};
+    try{await entry.run(entry.idempotency);if(!live())return;forget();}
+    catch(error){
+      if(!live())return;
+      // A conflict (other than a request still in progress) means the change is stale or already decided: show the
+      // server's value and drop it, never send it again under a new key.
+      if(error.status===409&&error.code!=='idempotency_in_progress'&&entry.reconcile){
+        try{await entry.reconcile();if(!live())return;forget();s.notice=`${entry.label} was changed elsewhere. Showing the saved value.`;}
+        catch(readError){if(!live())return;entry.state='failed';entry.error=readError.message;}}
+      else{entry.state='failed';entry.error=error.message;
+        // A plain refusal (bad input, gone, not allowed) is cached under its key; the user's retry is a new request.
+        // With no reply, or a request still in progress, the retry reuses the key so the server answers the original.
+        if([400,403,404,422].includes(error.status))entry.idempotency=crypto.randomUUID();}
+    }
     paint();if(s.closing&&!unsaved())finish(true);
   }
+  // The server's current point, read back after a change, so a replayed receipt is never shown as the current value.
+  async function rereadPoint(point){
+    const page=await call(`/api/v1/gcp-sets/${enc(point.setId)}`),fresh=page?.points?.find(item=>item.id===point.id);
+    if(!fresh)throw new Error('The point could not be read. Try again.');if(live())Object.assign(point,{included:fresh.included!==false,role:fresh.role||'control'});
+  }
   function setInclude(point,included){
-    if(!canWrite)return;if(s.writes.get(`include:${point.id}`)?.state==='saving'){paint();return;}const previous=point.included;point.included=included;paint();
+    if(!writable())return;if(s.writes.get(`include:${point.id}`)?.state==='saving'){paint();return;}const previous=point.included;point.included=included;paint();
     void write(`include:${point.id}`,`${pointName(point)} include`,async key=>{
-      try{const result=await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});if(live()&&result?.point)Object.assign(point,{included:result.point.included});}
+      try{await call(`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{included}});await rereadPoint(point);}
       catch(error){if(live()&&point.included===included)point.included=previous;throw error;}
-    });
+    },{reconcile:()=>rereadPoint(point)});
   }
   function setRole(point,role){
-    if(!canWrite)return;if(s.writes.get(`role:${point.id}`)?.state==='saving')return;const previous=point.role;point.role=role;paint();
+    if(!writable())return;if(s.writes.get(`role:${point.id}`)?.state==='saving')return;const previous=point.role;point.role=role;paint();
     void write(`role:${point.id}`,`${pointName(point)} role`,async key=>{
-      try{const result=await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});if(live()&&result?.point)point.role=result.point.role;}
+      try{await call(`/api/v1/gcp-points/${enc(point.id)}`,{method:'PATCH',headers:{'Idempotency-Key':key},body:{role}});await rereadPoint(point);}
       catch(error){if(live()&&point.role===role)point.role=previous;throw error;}
-    });
+    },{reconcile:()=>rereadPoint(point)});
   }
   function placeMark(pointId,image,pixelX,pixelY){
-    if(!canWrite)return;const key=`mark:${pointId}:${image.id}`;if(s.writes.get(key)?.state==='saving')return;
+    if(!writable())return;const key=`mark:${pointId}:${image.id}`;if(s.writes.get(key)?.state==='saving')return;
     const existing=markAt(pointId,image.id),local={...(existing||{}),pointId,imageFileId:image.id,pixelX,pixelY,pending:true};
     s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
     void write(key,`${pointName(pointById(pointId))} mark`,async idempotency=>{
@@ -162,17 +193,20 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         :await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':idempotency},body});
       if(!result?.correspondence)throw new Error('The mark was not confirmed by the server.');
       if(live())s.marks=s.marks.map(mark=>mark===local?result.correspondence:mark);
-    });
+    },{reconcile:async()=>{const server=await serverMark(pointId,image.id);if(live())s.marks=[...s.marks.filter(mark=>mark!==local&&!(mark.pointId===pointId&&mark.imageFileId===image.id)),...(server?[server]:[])];}});
+  }
+  async function serverMark(pointId,imageId){
+    const {correspondences}=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`);if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
+    return correspondences.find(item=>item.pointId===pointId&&item.imageFileId===imageId)||null;
   }
   function removeMark(pointId,imageId){
-    const mark=markAt(pointId,imageId);if(!canWrite||!mark)return;const key=`mark:${pointId}:${imageId}`;if(s.writes.get(key)?.state==='saving')return;
+    const mark=markAt(pointId,imageId);if(!writable()||!mark)return;const key=`mark:${pointId}:${imageId}`;if(s.writes.get(key)?.state==='saving')return;
     s.marks=s.marks.filter(item=>item!==mark);paint();
     void write(key,`${pointName(pointById(pointId))} mark removal`,async idempotency=>{
       try{
         // A create whose reply was lost may still have committed: read the server's marks and remove what is really there.
         let id=mark.id;
-        if(!id){const {correspondences}=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`);if(!Array.isArray(correspondences))throw new Error('Marks could not be read. Try again.');
-          id=correspondences.find(item=>item.pointId===pointId&&item.imageFileId===imageId)?.id;}
+        if(!id)id=(await serverMark(pointId,imageId))?.id;
         if(id)await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});
         if(live())s.marks=s.marks.filter(item=>item!==mark);}
       catch(error){if(live()&&!markAt(pointId,imageId))s.marks=[...s.marks,mark];throw error;}
@@ -196,16 +230,16 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const note=[esc(sets||''),near?.outside?'<span class="gcp-ed-out">outside photo area</span>':''].filter(Boolean).join(' · ');
     return`<li class="gcp-ed-pt${point.id===s.selected?' sel':''}${included?'':' off'}" data-ed-point="${esc(point.id)}"><span class="gcp-ed-glyph ${role}" aria-hidden="true"></span>
       <button type="button" class="gcp-ed-ptname" data-ed-select="${esc(point.id)}" aria-pressed="${point.id===s.selected}">${esc(pointName(point))}${note?`<small>${note}</small>`:''}</button>
-      ${canWrite?`<button type="button" class="gcp-ed-role ${role}" data-ed-role="${esc(point.id)}" aria-label="${esc(pointName(point))} role: ${role==='control'?'Control':'Checkpoint'}">${role==='control'?'Control':'Check'}</button>`:`<span class="gcp-ed-role ${role}">${role==='control'?'Control':'Check'}</span>`}
+      ${writable()?`<button type="button" class="gcp-ed-role ${role}" data-ed-role="${esc(point.id)}" aria-label="${esc(pointName(point))} role: ${role==='control'?'Control':'Checkpoint'}">${role==='control'?'Control':'Check'}</button>`:`<span class="gcp-ed-role ${role}">${role==='control'?'Control':'Check'}</span>`}
       <span class="gcp-ed-marks ${markClass}" title="${esc(plural(marks,'mark'))}">${marks}</span>
-      <input type="checkbox" class="gcp-ed-switch" id="gcp-ed-inc-${esc(point.id)}" data-ed-include="${esc(point.id)}" ${included?'checked':''} ${canWrite?'':'disabled'} aria-label="Include ${esc(pointName(point))}"></li>`;
+      <input type="checkbox" class="gcp-ed-switch" id="gcp-ed-inc-${esc(point.id)}" data-ed-include="${esc(point.id)}" ${included?'checked':''} ${writable()?'':'disabled'} aria-label="Include ${esc(pointName(point))}"></li>`;
   }
   function paintPoints(){
     const host=$('[data-ed-points]'),included=s.points.filter(point=>point.included!==false),excluded=s.points.filter(point=>point.included===false);
     $('[data-ed-point-count]').textContent=s.points.length?`${included.length} of ${s.points.length} included`:'';
-    const problems=s.problems.map(text=>`<p class="gcp-ed-problem" role="alert">${esc(text)}</p>`).join('');
-    const unitsPrompt=s.unitsSource&&canWrite?`<div class="gcp-ed-units" role="group" aria-label="Survey units"><p><b>${esc(imageName({relativePath:s.unitsSource.name}))}</b> doesn't state its units.</p><label for="gcp-ed-units">Coordinates in<select id="gcp-ed-units" data-ed-units-select><option value="">Choose units…</option><option value="m">Metres (m)</option><option value="ftUS">US survey feet (ftUS)</option></select></label><button type="button" class="gcp-ed-ghost" data-ed-units-import>Import points</button><p class="gcp-ed-note" data-ed-units-note></p></div>`:'';
-    const draft=s.importDraft,importer=canWrite?`<details class="gcp-ed-import"${draft?' open':''}><summary>Import a points file</summary><form data-ed-import-form><label for="gcp-ed-import-file">File<input id="gcp-ed-import-file" type="file" name="file" accept=".csv,.geojson,.json" required></label>
+    const problems=(s.notice?`<p class="gcp-ed-empty" role="status">${esc(s.notice)}</p>`:'')+s.problems.map(text=>`<p class="gcp-ed-problem" role="alert">${esc(text)}</p>`).join('');
+    const unitsPrompt=s.unitsSource&&writable()?`<div class="gcp-ed-units" role="group" aria-label="Survey units"><p><b>${esc(imageName({relativePath:s.unitsSource.name}))}</b> doesn't state its units.</p><label for="gcp-ed-units">Coordinates in<select id="gcp-ed-units" data-ed-units-select><option value="">Choose units…</option><option value="m">Metres (m)</option><option value="ftUS">US survey feet (ftUS)</option></select></label><button type="button" class="gcp-ed-ghost" data-ed-units-import>Import points</button><p class="gcp-ed-note" data-ed-units-note></p></div>`:'';
+    const draft=s.importDraft,importer=writable()?`<details class="gcp-ed-import"${draft?' open':''}><summary>Import a points file</summary><form data-ed-import-form><label for="gcp-ed-import-file">File<input id="gcp-ed-import-file" type="file" name="file" accept=".csv,.geojson,.json" required></label>
       <label for="gcp-ed-import-format">Format<select id="gcp-ed-import-format" name="format"><option value="emlid-all-columns-v1">Emlid CSV</option><option value="generic-csv-v1">Generic CSV</option><option value="generic-geojson-v1">GeoJSON</option></select></label>
       <label for="gcp-ed-import-units" data-ed-import-units ${draft?.needsUnits?'':'hidden'}>Coordinates in<select id="gcp-ed-import-units" name="linearUnit"><option value="">Choose units…</option><option value="m">Metres (m)</option><option value="ftUS">US survey feet (ftUS)</option></select></label>
       <button type="submit" class="gcp-ed-ghost">${draft?.preview?'Import':'Check file'}</button><p class="gcp-ed-note" data-ed-import-note>${draft?.preview?esc(`${plural(draft.preview.pointCount,'point')}: ${plural(draft.preview.controlCount??draft.preview.pointCount,'control')}, ${plural(draft.preview.checkpointCount||0,'checkpoint')} · ${draft.preview.provenance?.coordinateSystem||'coordinate system not stated'}`):esc(draft?.note||'')}</p></form></details>`:'';
@@ -220,8 +254,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   const thumbs=new Map(),thumbQueue=[];let thumbActive=0;
   function paintPhotos(){
-    const point=pointById(s.selected),host=$('[data-ed-photos]'),list=visible();
-    $('[data-ed-photo-title]').innerHTML=point?`Photos near ${esc(pointName(point))} <span class="gcp-ed-count">${list.length}</span>`:'Photos';
+    const point=pointById(s.selected),host=$('[data-ed-photos]');
+    $('[data-ed-photo-title]').innerHTML=point?`Photos near ${esc(pointName(point))} <span class="gcp-ed-count">${visible().length}</span>`:'Photos';
     dialog.querySelectorAll('[data-ed-radius]').forEach(button=>button.setAttribute('aria-pressed',String(Math.abs(gcpRadiusMeters(button.dataset.edRadius,units)-s.radiusM)<1e-6)));
     const custom=$('[data-ed-radius-custom]');if(doc.activeElement!==custom)custom.value=String(gcpRadiusValue(s.radiusM,units));
     $('[data-ed-next]').disabled=!s.points.some(item=>item.included!==false);
@@ -229,11 +263,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const near=s.nearest.get(point.id);
     if(s.imagesError){host.innerHTML=`<p class="gcp-ed-empty" role="alert">${esc(s.imagesError)} <button type="button" class="gcp-ed-link" data-ed-images-retry>Try again</button></p>`;return;}
     if(s.imagesFor!==point.id){host.innerHTML='<p class="gcp-ed-empty">Loading photos…</p>';return;}
-    if(!s.images.length){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
-    if(near?.outside){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(s.images[0].distanceM,units))}).${canWrite&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
+    const list=visible();
+    if(!list.length&&!s.images.length){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
+    if(near?.outside&&!list.length){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(s.images[0].distanceM,units))}).${writable()&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
       host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(s.images[0].distanceM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
-    host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
+    host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
     host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});
   }
   // Thumbnails decode the private photo once, three at a time, and keep a small copy.
@@ -283,8 +318,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function fit(){const W=stage.clientWidth,H=stage.clientHeight;if(!viewer.width||!W||!H)return;viewer.k=Math.min(W/viewer.width,H/viewer.height)*.96;viewer.tx=(W-viewer.width*viewer.k)/2;viewer.ty=(H-viewer.height*viewer.k)/2;}
   function zoom(factor,at){const W=stage.clientWidth,H=stage.clientHeight;at??={x:W/2,y:H/2};const ix=(at.x-viewer.tx)/viewer.k,iy=(at.y-viewer.ty)/viewer.k;
     const fitK=Math.min(W/Math.max(1,viewer.width),H/Math.max(1,viewer.height));viewer.k=Math.min(Math.max(viewer.k*factor,fitK*.5),fitK*60);viewer.tx=at.x-ix*viewer.k;viewer.ty=at.y-iy*viewer.k;paintViewer();}
+  // The session can be replaced or narrowed while the editor is open: close on loss, go read-only on a downgrade.
+  const watch=setInterval(()=>{if(closed)return;if(!isCurrent())return finish(false);const now=writable();if(now!==lastWritable){lastWritable=now;paint();}},1000);
   function paintViewer(){
-    if($('[data-ed-viewer]').hidden)return;const image=viewer.list[viewer.index],point=pointById(s.selected),mark=image&&point?markAt(point.id,image.id):null;
+    if($('[data-ed-viewer]').hidden)return;dialog.querySelectorAll('[data-ed-write]').forEach(element=>element.hidden=!writable());
+    $('[data-ed-vhint]').textContent=writable()?'Click the target to place the mark · drag to pan · scroll to zoom · ← → photos':'Drag to pan · scroll to zoom · ← → photos';const image=viewer.list[viewer.index],point=pointById(s.selected),mark=image&&point?markAt(point.id,image.id):null;
     $('[data-ed-vname]').textContent=image?`${imageName(image)}  ${viewer.index+1}/${viewer.list.length}`:'';$('[data-ed-vpoint]').textContent=point?pointName(point):'';
     $('[data-ed-vprev]').disabled=viewer.index<=0;$('[data-ed-vnext]').disabled=viewer.index>=viewer.list.length-1;
     const remove=$('[data-ed-vremove]');if(remove)remove.disabled=!mark||s.writes.get(`mark:${point.id}:${image.id}`)?.state==='saving';
@@ -297,7 +335,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   const local=event=>{const rect=stage.getBoundingClientRect();return{x:event.clientX-rect.left,y:event.clientY-rect.top};};
   stage.addEventListener('pointerdown',event=>{if(event.button!==0)return;viewer.drag={x:event.clientX,y:event.clientY,tx:viewer.tx,ty:viewer.ty,moved:false};try{stage.setPointerCapture(event.pointerId);}catch{}});
   stage.addEventListener('pointermove',event=>{const drag=viewer.drag;if(!drag)return;const dx=event.clientX-drag.x,dy=event.clientY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;if(drag.moved){viewer.tx=drag.tx+dx;viewer.ty=drag.ty+dy;stage.classList.add('panning');paintViewer();}});
-  stage.addEventListener('pointerup',event=>{const drag=viewer.drag;viewer.drag=null;stage.classList.remove('panning');if(!drag||drag.moved||!canWrite||viewer.loading||viewer.error||!viewer.width)return;
+  stage.addEventListener('pointerup',event=>{const drag=viewer.drag;viewer.drag=null;stage.classList.remove('panning');if(!drag||drag.moved||!writable()||viewer.loading||viewer.error||!viewer.width)return;
     const at=local(event),x=(at.x-viewer.tx)/viewer.k,y=(at.y-viewer.ty)/viewer.k;if(x<0||y<0||x>viewer.width||y>viewer.height)return;
     const image=viewer.list[viewer.index];placeMark(s.selected,image,Math.round(x*100)/100,Math.round(y*100)/100);
     if($('[data-ed-auto]')?.checked&&viewer.index<viewer.list.length-1){const index=viewer.index;setTimeout(()=>{if(live()&&viewer.index===index&&!$('[data-ed-viewer]').hidden){viewer.index++;void showPhoto();}},250);}});
@@ -308,7 +346,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   $('[data-ed-vremove]')?.addEventListener('click',()=>{const image=viewer.list[viewer.index];if(image)removeMark(s.selected,image.id);});
 
   // ---------- leaving ----------
-  function finish(saved){if(closed)return;closed=true;doc.removeEventListener('keydown',onKey);controller.abort();if(viewer.url)URL.revokeObjectURL(viewer.url);thumbs.clear();const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
+  function finish(saved){if(closed)return;closed=true;clearInterval(watch);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
   function askLeave(){const failed=[...s.writes.values()].filter(write=>write.state==='failed').length,saving=[...s.writes.values()].filter(write=>write.state==='saving').length;
     $('[data-ed-leave-text]').textContent=failed?`${plural(failed,'change')} could not be saved. Leave anyway?`:`${plural(saving,'change')} ${saving===1?'is':'are'} still saving. Leave anyway?`;
     $('[data-ed-leave]').hidden=false;$('[data-ed-stay]').focus();}
@@ -325,7 +363,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Photo keys work wherever focus is while the photo is open (a click on the photo does not focus anything).
   const onKey=event=>{if(closed||$('[data-ed-viewer]').hidden||event.target.matches?.('input,select,textarea'))return;
     if(event.key==='ArrowLeft')step(-1);else if(event.key==='ArrowRight')step(1);else if(event.key==='+'||event.key==='=')zoom(1.6);else if(event.key==='-')zoom(1/1.6);
-    else if((event.key==='Delete'||event.key==='Backspace')&&canWrite){const image=viewer.list[viewer.index];if(image)removeMark(s.selected,image.id);}else return;event.preventDefault();};
+    else if((event.key==='Delete'||event.key==='Backspace')&&writable()){const image=viewer.list[viewer.index];if(image)removeMark(s.selected,image.id);}else return;event.preventDefault();};
   doc.addEventListener('keydown',onKey);
   dialog.addEventListener('click',event=>{
     const target=event.target.closest('button,[data-ed-cam],[data-ed-map-point]');if(!target||!dialog.contains(target))return;const data=target.dataset;
@@ -355,7 +393,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!linearUnit){note.textContent='Choose the units first.';return;}
     note.textContent='Checking…';
     try{const declarations={linearUnit},preview=await call(`${base}/gcp-sets/import-source-preview`,{method:'POST',headers:{'X-Viewer-GCP-Frame':'1'},body:{fileId:source.fileId,declarations}});
-      if(!live())return;await call(`${base}/gcp-sets/import-source`,{method:'POST',body:{fileId:source.fileId,declarations,confirmationToken:preview.confirmationToken}});
+      if(!live())return;await trackedImport(`import:${source.fileId}:${linearUnit}`,`${imageName({relativePath:source.name})} import`,key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId,declarations,confirmationToken:preview.confirmationToken}}));
       if(!live())return;s.unitsSource=null;await load({importSources:true});}
     catch(error){if(live()&&$('[data-ed-units-note]'))$('[data-ed-units-note]').textContent=error.message;}
   }
@@ -365,10 +403,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     try{
       const content=await file.text(),draft=s.importDraft;
       if(draft?.preview&&draft.fileName===file.name&&draft.format===format&&draft.content===content){
-        await call(`${base}/gcp-sets/import`,{method:'POST',body:{displayName:file.name.slice(0,160),format,fileName:file.name.slice(0,240),content,...(draft.declarations?{declarations:draft.declarations}:{}),confirmationToken:draft.preview.confirmationToken}});
+        await trackedImport(`file:${draft.key}`,`${file.name} import`,key=>call(`${base}/gcp-sets/import`,{method:'POST',headers:{'Idempotency-Key':key},body:{displayName:file.name.slice(0,160),format,fileName:file.name.slice(0,240),content,...(draft.declarations?{declarations:draft.declarations}:{}),confirmationToken:draft.preview.confirmationToken}}));
         if(!live())return;s.importDraft=null;await load({importSources:false});return;}
       const declarations=linearUnit?{linearUnit}:undefined;say('Checking…');
-      try{const preview=await call(`${base}/gcp-sets/import-preview`,{method:'POST',body:{format,content,...(declarations?{declarations}:{})}});if(!live())return;s.importDraft={fileName:file.name,format,content,declarations,preview};}
+      try{const preview=await call(`${base}/gcp-sets/import-preview`,{method:'POST',body:{format,content,...(declarations?{declarations}:{})}});if(!live())return;s.importDraft={fileName:file.name,format,content,declarations,preview,key:crypto.randomUUID()};}
       catch(error){if(!live())return;if(format==='emlid-all-columns-v1'&&!declarations&&/units/i.test(error.message)){s.importDraft={fileName:file.name,format,content,needsUnits:true,note:'This file does not state its units. Choose them, then check again.'};}else throw error;}
       paintPoints();
       // The repaint replaced the form, so keep the chosen file on the new one.
