@@ -639,6 +639,17 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await gcpCalls('GET','/gcp-sets')).length,1);
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
+    await t.test('GCP editor: an attached CSV that is not a survey file still lets it look beside the photos; an attached survey file does not',async()=>{
+      const folder="[{path:'site/survey/points.csv',name:'site/survey/points.csv',importable:true,format:'emlid-all-columns-v1'}]";
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[{fileId:'log',name:'flight/log.csv',importable:false,format:null,errorCode:'unsupported_gcp_format'}];fixture.gcp.folderSources=${folder};fixture.editor()`);
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      assert.equal((await gcpCalls('POST','/import-folder-source')).length,1);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[{fileId:'csv',name:'flight/Local.csv',importable:false,format:'emlid-all-columns-v1',errorCode:'gcp_units_required'}];fixture.gcp.folderSources=${folder};fixture.editor()`);
+      await until(()=>client.eval("!!document.querySelector('[data-ed-units-select]')"));
+      assert.equal((await gcpCalls('GET','/gcp-folder-sources')).length,0,'the attached survey file is used, not the folder');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");
       const chooseFolder=async(files)=>client.eval(`{const dt=new DataTransfer();for(const [name,body] of ${JSON.stringify(files)})dt.items.add(new File([body],name,{type:name.endsWith('.csv')?'text/csv':'image/jpeg'}));const input=document.querySelector('[data-folder]');input.files=dt.files;input.dispatchEvent(new Event('change'));}`);

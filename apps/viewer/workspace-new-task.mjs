@@ -4,7 +4,7 @@ import {mountPhotoMap} from './workspace-task-photo-map.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
 import {presetOptionGroups,presetSaveRequest} from './workspace-preset-request.mjs';
 import {mountGcpEditor} from './workspace-gcp-editor.mjs';
-import {gcpStartBlock,gcpStartWarning,gcpSummary,readGcpStartState,settledRefusal} from './workspace-gcp-start.mjs';
+import {attachedSurveyFile,gcpStartBlock,gcpStartWarning,gcpSummary,readGcpStartState,settledRefusal} from './workspace-gcp-start.mjs';
 import './workspace-task-workflow.css';
 
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -117,7 +117,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     const {sets}=await api(`${base}/gcp-sets`,{signal});if(!Array.isArray(sets))unsure();if(sets.length)return sets.map(set=>set.sourceFilename||set.displayName).filter(Boolean)[0]||'GCP set';let uncertain=false;const seen=new Set();
     for(let cursor=null;;){const page=await api(`${base}/gcp-sources?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`,{signal});if(!Array.isArray(page?.sources))unsure();
       // Only a complete, explicit row is evidence of absence: a readable non-survey CSV, or a known non-survey/oversize code.
-      for(const item of page.sources){if(!item||typeof item!=='object'||typeof item.fileId!=='string')unsure();if(item.importable===true||(typeof item.format==='string'&&item.format)||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode))return String(item.name||'survey file').split('/').at(-1);
+      for(const item of page.sources){if(!item||typeof item!=='object'||typeof item.fileId!=='string')unsure();if(attachedSurveyFile(item))return String(item.name||'survey file').split('/').at(-1);
         const clean=item.importable===false&&item.format===null&&item.error===null&&item.errorCode===undefined,knownNegative=item.importable===false&&['unsupported_gcp_format','gcp_input_too_large'].includes(item.errorCode);if(!clean&&!knownNegative)uncertain=true;}
       if(page.nextCursor===null)break;if(typeof page.nextCursor!=='string'||!page.nextCursor||seen.has(page.nextCursor))unsure();seen.add(page.nextCursor);cursor=page.nextCursor;}
     // A copy saved before CSVs travelled with photos: its survey CSV is still beside the photos on the import mount.

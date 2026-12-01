@@ -131,11 +131,14 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
 
   // Survey CSVs beside a saved copy's photos on the import mount that the copy did not bring (datasets saved before CSVs
   // travelled with photos): the folders its copy operation recorded, searched at any depth. Only these paths import.
+  // A move import (moveSources) already brought every CSV the folder had, so it is never searched again.
   const folderSources = (datasetId) => {
     const row = processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
       AND json_extract(payload_json,'$.rawPhotoCopy')=1 ORDER BY created_at DESC LIMIT 1`).get(datasetId);
     if (!row) return [];
-    const payload = JSON.parse(row.payload_json), copied = new Set((payload.sources || []).map((file) => file.sourcePath));
+    const payload = JSON.parse(row.payload_json);
+    if (payload.moveSources === true) return [];
+    const copied = new Set((payload.sources || []).map((file) => file.sourcePath));
     const folders = [...new Set((payload.files || []).map((file) => path.posix.dirname(file.sourcePath)).filter((folder) => folder && folder !== '.'))].sort()
       .filter((folder, index, all) => !all.some((other) => other !== folder && folder.startsWith(`${other}/`)));
     if (!folders.length) return [];

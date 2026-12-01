@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from '../workspace-gcp-start.mjs';
+import {attachedSurveyFile,gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from '../workspace-gcp-start.mjs';
 
 const points=[{id:'c1',label:'1a',role:'control'},{id:'c2',label:'2a',role:'control'},{id:'k1',label:'8a',role:'checkpoint'},{id:'off',label:'1',role:'control',included:false}];
 test('Start waits until every included point has a mark, and names the ones without',()=>{
@@ -58,6 +58,14 @@ test('the real api() keeps the server code of a rewritten Start refusal, so send
     await assert.rejects(controller.sendStart(request),ends?/gcp_list\.txt conflicts/:/reply could not be read/);
     assert.equal(JSON.stringify(controller.get()),JSON.stringify(ends?{pendingStart:null,attemptKey:'new-key'}:{pendingStart:request,attemptKey:'original-key'}),`${status} ${payload.code}`);
   }
+});
+test('one survey-file rule for New task and the GCP editor',()=>{
+  for(const row of [{importable:true},{importable:false,format:'emlid-all-columns-v1',errorCode:'gcp_units_required'},{importable:false,format:null,errorCode:'invalid_gcp_input'},{importable:false,format:null,errorCode:'gcp_units_required'}])
+    assert.equal(attachedSurveyFile(row),true,JSON.stringify(row));
+  for(const row of [{importable:false,format:null,error:null},{importable:false,format:null,errorCode:'unsupported_gcp_format'},{importable:false,format:null,errorCode:'gcp_input_too_large'},null])
+    assert.equal(attachedSurveyFile(row),false,JSON.stringify(row));
+  // Both modules use the shared rule, not a copy of it.
+  for(const file of ['../workspace-new-task.mjs','../workspace-gcp-editor.mjs']){const source=fs.readFileSync(new URL(file,import.meta.url),'utf8');assert.match(source,/attachedSurveyFile/,file);assert.doesNotMatch(source,/\['gcp_units_required','invalid_gcp_input'\]\.includes/,file);}
 });
 test('Skip is a real skip: allowed only while the task has no marks',()=>{
   assert.equal(gcpStartBlock({points,correspondences:[]},true),'');

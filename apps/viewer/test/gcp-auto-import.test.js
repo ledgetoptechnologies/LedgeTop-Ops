@@ -480,4 +480,8 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 404, 'only CSVs beside the copied photos');
   assert.equal((await post({ path: '../outside.csv' })).status, 404);
   assert.equal((await post({ path: 'site/survey/points.csv', extra: 1 })).status, 400);
+  // A move import already brought every CSV its folder had: its folder is never searched again.
+  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('true')) WHERE dataset_id=?").run(c.dataset.id);
+  assert.deepEqual(await list(), []);
+  assert.equal((await post({ path: 'site/survey/points.csv' })).status, 404);
 });

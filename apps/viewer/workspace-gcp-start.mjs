@@ -47,6 +47,11 @@ const TERMINAL={
   importSource:['gcp_source_not_found','gcp_preview_confirmation_required','gcp_source_changed','dataset_not_available','dataset_not_found','gcp_source_conflict',
     'invalid_source_file','invalid_gcp_import','invalid_gcp_input','gcp_units_required','gcp_input_too_large','unsupported_gcp_format'],
 };
+// One rule for New task and the GCP editor: an attached CSV row is a survey file when it parsed as one, or was recognised
+// as one but needs units or has invalid values. Only when no attached row is, do both look beside the photos.
+export function attachedSurveyFile(item){
+  return Boolean(item&&(item.importable===true||(typeof item.format==='string'&&item.format)||['gcp_units_required','invalid_gcp_input'].includes(item.errorCode)));
+}
 export function settledRefusal(error,endpoint){
   return Boolean(error?.serverResponse&&error.status>=400&&error.status<500&&TERMINAL[endpoint]?.includes(error.code));
 }
