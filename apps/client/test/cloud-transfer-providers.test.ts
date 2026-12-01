@@ -166,7 +166,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
       destination: { path: "/LTDS Delivery/" },
       conflictMode: "skip",
       signalCancelled: async () => false,
-      assertShareActive: async () => undefined,
+      assertProviderWriteAllowed: async () => undefined,
       loadUploadState: async () => null,
       saveUploadState: async () => undefined,
     });
@@ -198,7 +198,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
       destination: { path: "/LTDS Delivery/" },
       conflictMode: "autorename",
       signalCancelled: async () => false,
-      assertShareActive: async () => { boundary.push("share"); },
+      assertProviderWriteAllowed: async () => { boundary.push("share"); },
       loadUploadState: async () => ({ state: { provider: "dropbox", sessionId: "saved-session" }, uploadedBytes: 2 }),
       saveUploadState: async (state, bytes) => { saved.push({ state, bytes }); },
     });
@@ -237,7 +237,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
       env: {} as never, job: {} as never,
       item: { id: "item", source_key: "source", source_etag: "etag", source_size: 0, destination_path: "file.bin" } as never,
       credential: { accessToken: "token" }, destination: { path: "/Delivery" }, conflictMode: "skip",
-      signalCancelled: async () => false, assertShareActive: async () => undefined,
+      signalCancelled: async () => false, assertProviderWriteAllowed: async () => undefined,
       loadUploadState: async () => null, saveUploadState: async () => undefined,
     })).resolves.toEqual({ status: "skipped", uploadedBytes: 0 });
     vi.unstubAllGlobals();
@@ -269,7 +269,7 @@ it("checks the share immediately before Google upload setup and the data write",
       item: { id: "item", source_key: "source", source_etag: "etag", source_size: 4, destination_path: "file.bin" } as never,
       credential: { accessToken: "token" }, destination: { folderId: "folder" }, conflictMode: "autorename",
       signalCancelled: async () => false,
-      assertShareActive: async () => { boundary.push("share"); },
+      assertProviderWriteAllowed: async () => { boundary.push("share"); },
       loadUploadState: async () => null, saveUploadState: async () => undefined,
     })).resolves.toMatchObject({ status: "completed", providerFileId: "file", uploadedBytes: 4 });
     expect(boundary).toEqual(["share", "start", "source", "share", "chunk"]);
