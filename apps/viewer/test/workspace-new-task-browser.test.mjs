@@ -54,7 +54,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url==='/api/v1/datasets/dataset/gcp-folder-sources')return{sources:window.fixture.folderSources||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50&cursor=page-2')return{sources:window.fixture.gcpSourcesNext,nextCursor:window.fixture.gcpRepeatCursor?'page-2':null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
- if(url==='/api/v1/datasets/dataset')return{dataset:{id:'dataset',projectId:'project',status:datasetStatus,metadata:window.fixture.datasetMetadata||{}}};
+ if(url==='/api/v1/datasets/dataset'){const hash=window.fixture.hashStates?.shift();return{dataset:{id:'dataset',projectId:'project',status:datasetStatus,metadata:window.fixture.datasetMetadata||{},...(hash?{hashState:hash,hashVerifiedCount:3,fileCount:6}:{})}};}
  if(url==='/api/v1/task-submissions'){submitCount++;if(mode==='pc'&&submitCount===1)throw new Error('Temporary submission failure');return{task:{id:'task'}};}
  {const gcp=await gcpApi(url,opts);if(gcp!==undefined)return gcp;}
  throw new Error('Unexpected '+url);
@@ -651,7 +651,11 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       // Skip is a true skip: the run carries gcpStep skip and no processing submission is made.
       await client.eval("document.querySelector('[data-gcp-skip]').click()");
       assert.match(await card(),/Ground control points skipped[\s\S]*Use GCPs/);assert.equal(await startDisabled(),false);
-      await client.eval('fixture.submit()');await until(()=>client.eval('!!fixture.done()'));
+      // Photos still being checked: Start says how far, then runs once they are checked.
+      await client.eval("fixture.hashStates=['pending','pending','pending','verified'];fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Checking photos: 3 of 6'"));
+      assert.equal((await gcpCalls('POST','/tasks/draft-task/attempts')).length,0,'no run while photos are checked');
+      await until(()=>client.eval('!!fixture.done()'));
       let calls=await client.eval('fixture.calls');const created=calls.find(x=>x.url==='/api/v1/tasks');
       assert.deepEqual(Object.keys(created.body).sort(),['datasetId','displayName','gcpDecision','projectId','submissionId']);assert.equal(created.body.gcpDecision,true);assert.equal(created.headers['Idempotency-Key'],created.body.submissionId);
       let run=(await gcpCalls('POST','/tasks/draft-task/attempts'))[0];assert.equal(run.body.gcpStep,'skip');assert.equal(run.body.providerId,'node');assert.ok(run.headers['Idempotency-Key']);

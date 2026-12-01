@@ -181,6 +181,15 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   // A server copy reports how far it is: the worker moves progress from 5% to 95% over its files.
   function preparingText(){const source=sourceOperation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
     const share=Math.min(1,Math.max(0,((Number(sourceOperation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Copying photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+  // A dataset opens for GCP editing as soon as its photos are in place; processing waits until every photo is checked.
+  // A server without photo checks sends no hashState, and nothing waits.
+  async function waitVerified(){
+    for(;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
+      if(!dataset?.hashState||dataset.hashState==='verified')return;
+      if(dataset.hashState==='failed')throw new Error('Some photos changed or went missing after import. Import the source again.');
+      say(`Checking photos: ${(Number(dataset.hashVerifiedCount)||0).toLocaleString()} of ${(Number(dataset.fileCount)||0).toLocaleString()}`);
+      await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;}
+  }
   async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}return dataset;}
   // GCP marks belong to a task, so the GCP step makes the task now; nothing runs until Start. If New task is left, the task
   // stays in the project as not started, with its marks, and can be started from its menu.
@@ -339,6 +348,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       // Start or Skip on the task made for the GCP step. The server checks the same rule (gcpStep) where it freezes the run.
       if(gcp.decision){
         const skip=gcp.decision==='skip',task=gcp.task||await createGcpTask(name,await waitFinalized(dataset));if(signal.aborted||!task)return;
+        await waitVerified();if(signal.aborted)return;
         const finishStart=async result=>{if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete({...result,task:{id:task.id}});}};
         const fresh=await readGcpStartState({api,taskId:task.id,datasetId:task.datasetId,signal}),blocked=gcpStartBlock(fresh,skip);if(blocked)throw new Error(blocked);
         if(task.displayName!==name){await api(`/api/v1/tasks/${encodeURIComponent(task.id)}`,{method:'PATCH',body:{displayName:name},signal});task.displayName=name;}

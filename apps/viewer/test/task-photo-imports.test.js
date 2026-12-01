@@ -187,6 +187,8 @@ test('a copy committed without its recorded reply replays its operation, which n
   assert.equal(replayed.dataset, undefined, 'the recovered reply carries only the operation');
   assert.equal(replayed.operation.id, first.operation.id); assert.equal(replayed.operation.datasetId, first.dataset.id);
   assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 1);
+  const payload = JSON.parse(database.prepare('SELECT payload_json FROM dataset_operations WHERE id=?').get(first.operation.id).payload_json);
+  assert.ok(payload.files.every((file) => typeof file.id === 'string' && file.id.length === 36), 'each photo has its file id from the start');
 });
 
 test('an upload source create and its receipt commit together: an expired claim replays the dataset, never a suffixed copy', async t => {
