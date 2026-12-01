@@ -185,30 +185,67 @@ export function parseWebsiteSnapshot(value: unknown): ParseResult {
     pages: pageList, edges: [...pathHierarchy(pageList), ...edges.values()] } };
 }
 
-export function projectWebsiteGraph(snapshot: WebsiteSnapshot, options: {
-  selectedId: string | undefined; focused: boolean; kinds: readonly WebsiteEdgeKind[]; showGlobal: boolean; query: string;
-}) {
-  const { selectedId, focused, kinds, showGlobal } = options;
-  const query = options.query.trim().toLowerCase();
-  const matching = snapshot.pages.filter(page => !query || `${page.title}\n${page.url}`.toLowerCase().includes(query));
-  const selected = matching.find(page => page.id === selectedId);
-  const edges = snapshot.edges.filter(edge => kinds.includes(edge.kind) && (showGlobal || edge.kind !== "hyperlink" || edge.placement !== "global"));
-  const neighbors = new Set<string>();
-  if (focused && selected) {
-    neighbors.add(selected.id);
-    for (const edge of edges) {
-      if (edge.source === selected.id) neighbors.add(edge.target);
-      if (edge.target === selected.id) neighbors.add(edge.source);
-    }
+export function websitePageName(page: WebsitePage) {
+  const url = new URL(page.url);
+  const segment = url.pathname.split("/").filter(Boolean).at(-1);
+  if (!segment) return page.kind === "page" ? "Home" : url.hostname;
+  const words = decodeURIComponent(segment).replace(/[-_]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : segment;
+}
+
+export function websiteSections(snapshot: WebsiteSnapshot) {
+  const byId = new Map(snapshot.pages.map(page => [page.id, page]));
+  const byUrl = new Map(snapshot.pages.map(page => [page.url, page]));
+  const parents = new Map<string, string>();
+  const children = new Map<string, string[]>();
+  const hierarchy = snapshot.edges.filter(edge => edge.kind === "hierarchy");
+  for (const { source, target } of hierarchy) {
+    parents.set(target, source);
+    const siblings = children.get(source) ?? [];
+    siblings.push(target);
+    children.set(source, siblings);
   }
-  const pages = matching.filter(page => !neighbors.size || neighbors.has(page.id));
-  const visible = new Set(pages.map(page => page.id));
+  const home = byUrl.get(`${snapshot.site.origin}/`)?.id;
+  const ordered = [...snapshot.pages].sort((a, b) => a.url < b.url ? -1 : a.url > b.url ? 1 : 0);
+  const containingSection = (id: string) => {
+    const parent = parents.get(id);
+    return parent === home ? undefined : parent;
+  };
+  const roots = ordered.filter(page => page.kind === "page" && !containingSection(page.id)).map(page => page.id);
+  const redirects = new Set(snapshot.edges.filter(edge => edge.kind === "redirect").map(edge => edge.source));
+  // Keep section entry points. A recorded redirect leaf can be found by search or a captured connection.
+  const primary = roots.filter(id => id === home || children.has(id) || !redirects.has(id));
+  const overview = primary.length ? primary : roots;
+  return { byId, byUrl, children, hierarchy, ordered, home, containingSection, overview };
+}
+
+export function projectWebsiteGraph(snapshot: WebsiteSnapshot, options: {
+  sectionId?: string; selectedId?: string; focused: boolean; kinds: readonly WebsiteEdgeKind[]; showGlobal: boolean; query: string;
+}, sections = websiteSections(snapshot)) {
+  const { selectedId, sectionId, focused, kinds, showGlobal } = options;
+  const anchor = sectionId ?? sections.home;
+  const scope = new Set(sectionId ? [sectionId, ...(sections.children.get(sectionId) ?? [])] : sections.overview);
+  const query = options.query.trim().toLowerCase();
+  const results = query ? sections.ordered.filter(page => `${page.title}\n${page.url}\n${websitePageName(page)}`.toLowerCase().includes(query)) : null;
+  const relationships = snapshot.edges.filter(edge => edge.source === selectedId || edge.target === selectedId);
+  const overlays = relationships.filter(edge => edge.kind !== "hierarchy" && kinds.includes(edge.kind)
+    && !(edge.kind === "canonical" && edge.source === edge.target)
+    && (showGlobal || edge.kind !== "hyperlink" || edge.placement !== "global"));
+  const visible = new Set(focused && selectedId ? [selectedId] : scope);
+  if (selectedId) visible.add(selectedId);
+  for (const { source, target } of overlays) {
+    visible.add(source);
+    visible.add(target);
+  }
+  const pages = results ?? sections.ordered.filter(page => visible.has(page.id));
+  const inferred = sections.hierarchy.filter(edge => scope.has(edge.source) && scope.has(edge.target)
+    && visible.has(edge.source) && visible.has(edge.target));
   const links = { incoming: 0, outgoing: 0 };
-  for (const edge of snapshot.edges) {
+  for (const edge of relationships) {
     if (edge.kind !== "hyperlink") continue;
     if (edge.source === selectedId) links.outgoing++;
     if (edge.target === selectedId) links.incoming++;
   }
-  const focusPaused = focused && !!query && selectedId !== undefined && !selected;
-  return { pages, edges: edges.filter(edge => visible.has(edge.source) && visible.has(edge.target)), links, focusPaused };
+  const focusPaused = focused && !!results && selectedId !== undefined;
+  return { pages, anchor, scope, edges: results ? [] : [...inferred, ...overlays], links, focusPaused, relationships, overlayCount: overlays.length };
 }

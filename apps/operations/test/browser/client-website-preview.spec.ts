@@ -21,9 +21,17 @@ const snapshot = (name = "Synthetic site", url = `${origin}/services`) => ({
     { id: "services", title: "Services", url, http: { status: 200, checkedAt },
       recommendations: [{ title: "Explain estimates", priority: "high", state: "proposed", ownerInput: "Confirm service area" },
         { title: "Update hours", priority: "low", state: "completed", ownerInput: "Hours confirmed" }] },
-    { id: "gallery", title: "Gallery", url: `${origin}/services/gallery`, http: { status: 200, checkedAt } }],
+    { id: "gallery", title: "Gallery", url: `${origin}/services/gallery`, http: { status: 200, checkedAt } },
+    { id: "barn", title: "North Barn project", url: `${origin}/services/gallery/north-barn`, http: { status: 200, checkedAt } },
+    { id: "estimates", title: "Estimates questionnaire", url: `${origin}/services/estimates` },
+    { id: "contact", title: "Contact", url: `${origin}/contact` },
+    { id: "about", title: "About the studio", url: `${origin}/about` }],
   edges: [{ kind: "hyperlink", source: "home", target: "services", checkedAt },
-    { kind: "hyperlink", source: "services", target: "gallery", checkedAt }],
+    { kind: "hyperlink", source: "services", target: "gallery", checkedAt },
+    { kind: "hyperlink", source: "gallery", target: "contact", checkedAt },
+    { kind: "hyperlink", source: "about", target: "home", checkedAt },
+    { kind: "hyperlink", source: "estimates", target: "contact", checkedAt },
+    { kind: "hyperlink", source: "barn", target: "gallery", checkedAt }],
 });
 const publication = {
   protocolVersion: 1, reportId: "report:synthetic-month", websiteId: "website:synthetic-studio",
@@ -81,18 +89,40 @@ test("loads the shared graph and link-free report inside actual ClientHub withou
   await expect(report(page)).toHaveCount(0);
   await file(page, "snapshot", snapshot());
   const canvas = graph(page).getByRole("region", { name: "Site graph" });
+  await expect(canvas.locator(".ww-edge--hierarchy")).toHaveCount(3);
+  await expect(canvas.locator(".ww-edge--hyperlink")).toHaveCount(0);
+  const gallery = canvas.getByRole("button", { name: "Inspect Gallery" });
+  await expect(gallery).toHaveCount(0);
+  if (process.env.CI_SHOTS) await page.screenshot({ path: join(process.env.CI_SHOTS, `worker-operations-overview-${test.info().project.name}.png`), fullPage: true });
   const home = canvas.getByRole("button", { name: "Inspect Home" });
   await home.focus();
   await page.keyboard.press("Enter");
   await expect(home).toBeFocused();
-  await graph(page).getByRole("checkbox", { name: "Focus on selected page" }).check();
-  const gallery = canvas.getByRole("button", { name: "Inspect Gallery" });
+  const connections = graph(page).getByText("Connections", { exact: true });
+  await connections.click();
+  await graph(page).getByRole("checkbox", { name: "Hyperlink", exact: true }).check();
+  const focus = graph(page).getByRole("checkbox", { name: "Focus on selected page" });
+  await focus.check();
   await expect(gallery).toHaveCount(0);
   const servicesNode = canvas.getByRole("button", { name: "Inspect Services" });
   await servicesNode.focus();
   await page.keyboard.press("Enter");
   await expect(gallery).toBeVisible();
   await expect(servicesNode).toBeFocused();
+  await focus.uncheck();
+  await graph(page).getByRole("checkbox", { name: "Hyperlink", exact: true }).uncheck();
+  await connections.click();
+  await canvas.getByRole("button", { name: "Open section: Services" }).press("Enter");
+  const crumbs = graph(page).getByRole("navigation", { name: "Website breadcrumbs" });
+  await expect(crumbs.getByText("Services", { exact: true })).toBeFocused();
+  await expect(canvas.locator(".ww-edge--hierarchy")).toHaveCount(2);
+  await expect(canvas.getByRole("button", { name: "Inspect North Barn project" })).toHaveCount(0);
+  if (process.env.CI_SHOTS) await page.screenshot({ path: join(process.env.CI_SHOTS, `worker-operations-section-${test.info().project.name}.png`), fullPage: true });
+  await canvas.getByRole("button", { name: "Open section: Gallery" }).click();
+  await expect(canvas.getByRole("button", { name: "Inspect North Barn project" })).toBeVisible();
+  await crumbs.getByRole("button", { name: "Services", exact: true }).press("Enter");
+  await servicesNode.click();
+  if (process.env.CI_SHOTS) await page.screenshot({ path: join(process.env.CI_SHOTS, `worker-operations-inspector-${test.info().project.name}.png`), fullPage: true });
   await graph(page).getByRole("button", { name: "Page list", exact: true }).click();
   const services = graph(page).getByRole("region", { name: "Page list" }).getByRole("button", { name: "Inspect Services" });
   await services.focus();
@@ -101,6 +131,7 @@ test("loads the shared graph and link-free report inside actual ClientHub withou
   await expect(inspector).toContainText("Confirm service area");
   await expect(inspector).toContainText("Proposed");
   await expect(inspector).toContainText("Completed");
+  await expect(inspector.locator("details[open]")).toHaveCount(0);
   await file(page, "report", publication);
   await expect(report(page)).toContainText("Unavailable");
   await expect(report(page)).toContainText("Sending disabled · capture only");
@@ -159,11 +190,15 @@ test("newer file wins and clearing or replacing hides the previous graph immedia
   await render(page);
   await file(page, "snapshot", snapshot("Previous site"));
   await expect(graph(page)).toContainText("Previous site");
+  await graph(page).getByRole("button", { name: "Open section: Services" }).click();
+  await graph(page).getByRole("region", { name: "Site graph" }).getByRole("button", { name: "Inspect Gallery" }).click();
   await file(page, "snapshot", snapshot("Late site A"), "deferred-a.json");
   await expect(panel(page).getByRole("status")).toHaveText(/Reading.*snapshot/i);
   await expect(graph(page)).toHaveCount(0);
   await file(page, "snapshot", snapshot("Latest site B"));
   await expect(graph(page)).toContainText("Latest site B");
+  await expect(graph(page).getByRole("navigation", { name: "Website breadcrumbs" })).toHaveText("Website overview");
+  await expect(graph(page).getByRole("region", { name: "Page inspector" })).toContainText("Select a page");
   await settle(page, "deferred-a.json");
   await expect(graph(page)).toContainText("Latest site B");
   await panel(page).getByLabel("Dated snapshot JSON").setInputFiles([]);

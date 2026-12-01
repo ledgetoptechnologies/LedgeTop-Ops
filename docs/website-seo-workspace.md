@@ -12,7 +12,7 @@ Inspected baseline: `8d1057e12088f6d1cc6fd31bf8e79d220cd8f35f` (fresh main, Nove
 
 ## Reuse decision
 
-The map uses MIT-licensed React Flow (`@xyflow/react` 13.0.3) for selectable nodes and pan/zoom/fit. It uses deterministic path-depth placement and open-source controls. Snapshots over 24 pages open in the searchable list; their graph uses a compact wrapped overview with separate depth groups. Use search, neighbor focus or zoom to inspect details. There is no layout engine, minimap, crawler or graph database in this slice.
+The map uses MIT-licensed React Flow (`@xyflow/react` 13.0.3) for selectable nodes and pan/zoom/fit. It lays out the section page beside its immediate children; larger projections use a compact wrapped layout. Snapshots over 24 pages open in the scoped page list. There is no layout engine, minimap, crawler or graph database in this slice.
 
 Screaming Frog and Sitebulb already provide desktop crawl/directory diagrams, but neither is the Client portal's tenant-safe publishing workflow. Use their distinction between **path hierarchy** and **actual links**. The Next.js-specific `@neonwatty/nav-map` adds scanning/screenshot scope we do not need for this first slice.
 
@@ -26,14 +26,14 @@ References:
 
 ## First useful visual
 
-One selected website, with a node per observed page/alias/external source. Show:
-- Page/subpage hierarchy, clearly labeled as inferred URL structure.
-- Observed internal hyperlinks separately from hierarchy.
+One selected website, with each map node representing an observed page or recorded reference. Show:
+- The overview includes the recorded homepage, if present, and top-level observed pages. Descendants stay collapsed. Top-level redirect leaves are tucked away when other overview pages exist. **Open section** shows the section page and immediate children in inferred URL hierarchy; breadcrumbs navigate back. No synthetic homepage or folder appears when a path ancestor was not recorded.
+- **Connections** is collapsed by default. Hyperlink, redirect and canonical overlays only show captured edges incident to the selected page; other-section endpoints are marked. The map omits self-canonical loops; the inspector retains the underlying evidence. External and legacy URLs are reachable by search and captured evidence rather than filling the initial map.
 - HTTP redirects and canonical relationships with different edge types. A redirect edge is one recorded hop: the source needs a redirect status, a matching observation timestamp and an explicit safe `http.redirectTarget` that normalizes to the endpoint URL. A final destination does not stand in for intermediate hops. Redirect and canonical edge timestamps must match the exact observation string; equivalent timestamp spellings fail closed.
 - External references only where captured; indexed/blocked candidates remain unverified.
-- A selected-page inspector: URL, response/index/canonical observation, evidence date, incoming/outgoing links, prioritized recommendations, owner information required and proposed/approved/completed state.
-- Filters and focused neighbors rather than an unreadable web of repeated global navigation links. If search excludes the selected page, focus temporarily pauses and the retained inspector selection is explained by the visible status.
-- A keyboard-operable page list that takes the user directly to the inspector for large snapshots, including when selecting a neighbor expands the list from two rows to 120. The inspector is focused and scrolled into view after the new selection renders; activating the already-selected row also returns to the inspector. Keyboard focus stays on the selected graph node when its neighborhood changes. Graph actions inspect only; node dragging, connections and deletion are disabled.
+- A selected-page inspector shows the original title and URL, recommendations and owner inputs first, with states as supplied. Expand **Technical evidence** or **Relationships** for observation dates and scope, unique captured link counts and all incident relationships regardless of overlay visibility. Counts do not describe links the snapshot did not record.
+- Title, URL and short-label search spans the snapshot, including collapsed sections and external references. Results identify their containing section and offer direct navigation. Search temporarily pauses focused neighbors and their overlays.
+- A keyboard-operable page list takes the user directly to the inspector, including when selecting a neighbor expands the list from two rows to 120. The inspector is focused and scrolled into view after the new selection renders; activating the already-selected row also returns to the inspector. Keyboard focus stays on the selected graph node when its neighborhood changes and moves to the current breadcrumb after a section action. Node dragging, connecting and deletion are disabled.
 
 Keep public audit evidence distinct from internal research and client-approved publication. Do not invent live metrics, projects, tenant identities, completed work or backend endpoints to make a demo look integrated.
 

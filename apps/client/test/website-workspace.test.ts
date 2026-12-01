@@ -90,14 +90,33 @@ describe("website snapshot", () => {
     expect(parsed).toMatchObject({ ok: true });
     if (!parsed.ok) throw new Error(parsed.error);
     const graph = projectWebsiteGraph(parsed.snapshot, { selectedId: "home", focused: true, kinds: ["hyperlink"], showGlobal: true, query: "" });
-    expect(graph.pages.map(page => page.id)).toEqual(["home", "work", "outside"]);
-    expect(graph.edges.map(edge => edge.kind)).toEqual(["hyperlink", "hyperlink"]);
+    expect(graph.pages.map(page => page.id)).toEqual(["outside", "home", "work"]);
+    expect(graph.edges.map(edge => edge.kind)).toEqual(["hierarchy", "hyperlink", "hyperlink"]);
     expect(graph.links).toEqual({ incoming: 1, outgoing: 1 });
     const quiet = projectWebsiteGraph(parsed.snapshot, { selectedId: "home", focused: true, kinds: ["hyperlink"], showGlobal: false, query: "" });
-    expect(quiet.pages.map(page => page.id)).toEqual(["home", "outside"]);
+    expect(quiet.pages.map(page => page.id)).toEqual(["outside", "home"]);
     expect(quiet.links).toEqual(graph.links);
     const results = projectWebsiteGraph(parsed.snapshot, { selectedId: "home", focused: true, kinds: ["hierarchy"], showGlobal: true, query: "Old" });
     expect(results.pages.map(page => page.id)).toEqual(["alias"]);
     expect(results.edges).toEqual([]);
+  });
+
+  it("uses only observed ancestors and shows no overlays by default", () => {
+    const parsed = parseWebsiteSnapshot({ ...base, pages: [base.pages[1], base.pages[2], {
+      id: "orphan", title: "Case history", url: "https://studio.example/unrecorded/case-history",
+    }, {
+      id: "nested", title: "Deep work", url: "https://studio.example/work/unrecorded/deep",
+    }], edges: [base.edges[4]] });
+    if (!parsed.ok) throw new Error(parsed.error);
+    const options = { focused: false, kinds: [], showGlobal: false, query: "" };
+    const overview = projectWebsiteGraph(parsed.snapshot, options);
+    expect(overview.pages.map(page => page.id)).toEqual(["orphan", "work"]);
+    expect(overview.anchor).toBeUndefined();
+    expect(overview.edges).toEqual([]);
+    const section = projectWebsiteGraph(parsed.snapshot, { ...options, sectionId: "work" });
+    expect(section.pages.map(page => page.id)).toEqual(["work", "alias", "nested"]);
+    expect(section.edges.map(edge => [edge.kind, edge.source, edge.target])).toEqual([
+      ["hierarchy", "work", "alias"], ["hierarchy", "work", "nested"],
+    ]);
   });
 });
