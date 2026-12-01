@@ -226,12 +226,15 @@ it("looks up an exact staff-authorized directory target without returning profil
       sqlite.prepare("INSERT INTO effective_native_directory_enrollments VALUES (?,?,?)").run(recordId,
         JSON.stringify([{ sourceId, sourceInstanceUUID: sourceInstanceId, applicationUUID: applicationId, historyEpoch, externalCanonicalId: recordId }]), `enrollment:${kind}`);
     }
+    // The quota window is SQLite's minute bucket; pin 'now' so a run that crosses a minute boundary counts in one window.
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const pinned = (sql: string) => sql.replaceAll("unixepoch('now')", String(nowSeconds));
     const fixtureDatabase = { withSession(mode: string) {
       expect(mode).toBe("first-primary");
       return { prepare(sql: string) { return { bind(...args: Array<string | number>) {
         return {
-          async all() { return { results: sqlite.prepare(sql).all(...args) }; },
-          async run() { return { success: true, meta: { changes: sqlite.prepare(sql).run(...args).changes } }; },
+          async all() { return { results: sqlite.prepare(pinned(sql)).all(...args) }; },
+          async run() { return { success: true, meta: { changes: sqlite.prepare(pinned(sql)).run(...args).changes } }; },
         };
       } }; } };
     } } as unknown as D1Database;
@@ -352,7 +355,7 @@ it("looks up an exact staff-authorized directory target without returning profil
     expect((await lookup()).status).toBe(403);
     const quota = sqlite.prepare("SELECT rate_key,request_count,request_limit FROM native_staff_onboarding_rate_limits").all();
     expect(quota).toEqual([{ rate_key: expect.stringMatching(/^subject:[A-Za-z0-9_-]{43}$/), request_count: 11, request_limit: 20 }]);
-    sqlite.exec("UPDATE native_staff_onboarding_rate_limits SET request_count=20,window_bucket=CAST(unixepoch('now') / 60 AS INTEGER)");
+    sqlite.exec(pinned("UPDATE native_staff_onboarding_rate_limits SET request_count=20,window_bucket=CAST(unixepoch('now') / 60 AS INTEGER)"));
     expect((await lookup()).status).toBe(429);
     const searchPath = "/api/client-onboarding/staff/target-search";
     const searchBody = { sourceId, kind: "client", query: "Fixture", cursor: null as string | null };
