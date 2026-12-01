@@ -286,7 +286,7 @@ test('an import whose lease moved to another worker can neither finalize nor has
   assert.equal(stale.manifestSha256, null);
 });
 
-test('the GCP image route serves the bytes of the file it checked, not a file renamed over the path afterwards', async t => {
+test('the GCP image route serves the bytes of the file it checked, not a file renamed over the path afterwards', { skip: process.platform !== 'linux' && 'Windows cannot rename over an open file' }, async t => {
   const f = fixture(t), { dataset, absolute } = pendingDataset(f);
   const app = express(), router = express.Router();
   mountGcpRoutes(router, { repository: { audit() {} }, processing: f.processing, storage: f.storage, authorize: () => (req, res, next) => next(), mutate: (req, res, next) => next(), error: (res, status, code) => res.status(status).json({ code }) });

@@ -35,7 +35,12 @@ function setup(label) {
   const project = processing.createProject({ displayName: 'Benchmark' }), selected = selectPhotos(storage, ['flight'], count + 1);
   const dataset = processing.createDataset({ projectId: project.id, displayName: `Benchmark ${label}`, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', status: 'finalizing' });
   const payload = { rawPhotoCopy: true, moveSources: true, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
-  return { root, storage, processing, dataset, selected, operation: { dataset_id: dataset.id, payload_json: JSON.stringify(payload) } };
+  // Queue the import as the copy endpoint does and claim it like the worker, so finalize, hash and seal writes hold a real lease.
+  const t = new Date().toISOString();
+  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','bench',NULL,?,?,'queued',?,?,?)").run(crypto.randomUUID(), dataset.id, JSON.stringify(payload), t, t, t);
+  const operation = processing.claimDatasetOperation('bench-worker');
+  if (operation?.dataset_id !== dataset.id || operation.lease_owner !== 'bench-worker') throw new Error('benchmark operation was not claimed');
+  return { root, storage, processing, dataset, selected, operation };
 }
 function drop() {
   if (!dropCaches) return;
