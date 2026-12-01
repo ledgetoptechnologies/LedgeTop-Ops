@@ -480,8 +480,8 @@ function resumeWithRecord(kind) {
     else fs.writeFileSync(leaf, record);
     const child = `const { StorageManager } = require(${JSON.stringify(path.join(__dirname, '../server/storageManager'))});
       const { copyTaskPhotos } = require(${JSON.stringify(path.join(__dirname, '../server/taskPhotoImports'))});
-      const dataset = { id: 'leaf', relativePath: 'leaf', status: 'finalizing', storageMode: 'managed' };
-      const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => ({ ...dataset, status: 'finalized', files }) };
+      ${fakeProcessing.toString()}
+      const processing = fakeProcessing({ id: 'leaf', relativePath: 'leaf', status: 'finalizing', storageMode: 'managed', files: [] });
       copyTaskPhotos({ dataset_id: 'leaf', payload_json: ${JSON.stringify(JSON.stringify({ ...selected, moveSources: true }))} }, { storage: new StorageManager(${JSON.stringify(config)}), processing }, async () => {}, new AbortController().signal)
         .then(result => console.log('RESULT ' + result.dataset.status), error => console.log('ERROR ' + error.code));`;
     const run = spawnSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 15000 });
