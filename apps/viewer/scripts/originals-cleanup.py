@@ -13,7 +13,7 @@
 
 The database is only read; pass a copy of viewer.sqlite (with its -wal) if the Viewer is running.
 """
-import argparse, hashlib, json, os, shutil, sqlite3, sys, tempfile, time, zipfile
+import argparse, hashlib, json, os, shutil, sqlite3, stat as stat_module, sys, tempfile, time, zipfile
 
 JUNK = {'thumbs.db', 'desktop.ini', '.ds_store'}  # OS caches; listed, never decide a folder's verdict
 CHUNK = 8 * 1024 * 1024
@@ -64,17 +64,31 @@ class ViewerIndex:
 
 
 def walk_files(root):
+    """Every entry under root; symlinked folders are never entered (os.walk does not follow them)."""
     for directory, folders, files in os.walk(root):
         folders.sort()
         for name in sorted(files):
             yield os.path.join(directory, name)
 
 
+def regular(stat):
+    return stat_module.S_ISREG(stat.st_mode)
+
+
+def inside(path, root):
+    """path resolves inside root (no symlink or junction leads out of it)."""
+    real, base = os.path.realpath(path), os.path.realpath(root)
+    return os.path.normcase(real).startswith(os.path.normcase(base.rstrip(os.sep) + os.sep))
+
+
 def check_file(index, path):
-    stat = os.stat(path)
+    stat = os.lstat(path)
     if stat.st_size not in index.sizes:
         return None, stat
-    return index.match(stat.st_size, sha256_file(path)), stat
+    matched = index.match(stat.st_size, sha256_file(path))
+    if matched and os.path.samestat(stat, os.stat(matched['path'])):
+        return None, stat  # the "Viewer copy" is this very file through another path
+    return matched, stat
 
 
 def check_zip(index, path):
@@ -98,20 +112,27 @@ def leftovers_plan(storage, index, log=print):
     plan = {'storage': storage, 'createdAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'remove': [], 'keep': [], 'emptyFolders': []}
     for name in sorted(os.listdir(drop)):
         entry = os.path.join(drop, name)
-        if os.path.isfile(entry) and name.lower().endswith('.zip'):
-            log(f'zip {name}')
-            stat = os.stat(entry)
-            complete, unmatched = check_zip(index, entry)
-            target = plan['remove'] if complete else plan['keep']
-            target.append({'path': entry, 'kind': 'zip', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns,
-                           **({'unmatchedEntries': len(unmatched), 'examples': unmatched[:20]} if unmatched else {})})
+        top = os.lstat(entry)
+        if not (regular(top) or stat_module.S_ISDIR(top.st_mode)):
+            plan['keep'].append({'path': entry, 'kind': 'not-regular', 'size': top.st_size, 'mtimeNs': top.st_mtime_ns})
             continue
-        files = [entry] if os.path.isfile(entry) else list(walk_files(entry))
+        if regular(top) and name.lower().endswith('.zip'):
+            # ZIPs are only reported, never deleted: their per-entry witnesses cannot be rechecked at apply time.
+            log(f'zip {name}')
+            complete, unmatched = check_zip(index, entry)
+            plan['keep'].append({'path': entry, 'kind': 'zip', 'size': top.st_size, 'mtimeNs': top.st_mtime_ns, 'allEntriesInViewer': complete,
+                                 **({'unmatchedEntries': len(unmatched), 'examples': unmatched[:20]} if unmatched else {})})
+            continue
+        files = [entry] if regular(top) else list(walk_files(entry))
         for number, path in enumerate(files, 1):
             if number % 200 == 0:
                 log(f'{name}: {number}/{len(files)}')
+            stat = os.lstat(path)
+            if not regular(stat):
+                plan['keep'].append({'path': path, 'kind': 'not-regular', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns})
+                continue
             if os.path.basename(path).lower() in JUNK:
-                plan['remove'].append({'path': path, 'kind': 'os-cache', 'size': os.path.getsize(path), 'mtimeNs': os.stat(path).st_mtime_ns})
+                plan['remove'].append({'path': path, 'kind': 'os-cache', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns})
                 continue
             matched, stat = check_file(index, path)
             item = {'path': path, 'kind': 'file', 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns}
@@ -119,45 +140,53 @@ def leftovers_plan(storage, index, log=print):
                 plan['remove'].append({**item, 'stored': matched})
             else:
                 plan['keep'].append(item)
-        if os.path.isdir(entry):
+        if not regular(top):
             plan['emptyFolders'].append(entry)
     return plan
 
 
 def apply_plan(plan, log=print):
+    """Delete what the reviewed plan marked removable, inside its drop folder only, after rechecking each file."""
+    drop, datasets = os.path.join(plan['storage'], 'imports', 'datasets'), os.path.join(plan['storage'], 'datasets')
     removed, removed_bytes, refused = 0, 0, []
     for number, item in enumerate(plan['remove'], 1):
         if number % 200 == 0:
             log(f'{number}/{len(plan["remove"])}: removed {removed}, refused {len(refused)}')
         path = item['path']
         try:
-            stat = os.stat(path)
+            stat = os.lstat(path)
         except FileNotFoundError:
             continue
         stored = item.get('stored')
-        unchanged = stat.st_size == item['size'] and stat.st_mtime_ns == item['mtimeNs']
-        if stored:
-            try:
-                kept = os.stat(stored['path'])
-                unchanged = unchanged and kept.st_size == stored['storedSize'] and kept.st_mtime_ns == stored['storedMtimeNs']
-            except FileNotFoundError:
-                unchanged = False
+        ok = (item['kind'] in ('file', 'os-cache') and regular(stat) and inside(path, drop)
+              and stat.st_size == item['size'] and stat.st_mtime_ns == item['mtimeNs'])
+        if item['kind'] == 'file':
+            ok = ok and bool(stored)
+            if ok:
+                try:
+                    kept = os.lstat(stored['path'])
+                    ok = (regular(kept) and inside(stored['path'], datasets) and not os.path.samestat(stat, kept)
+                          and kept.st_size == stored['storedSize'] and kept.st_mtime_ns == stored['storedMtimeNs'])
+                except FileNotFoundError:
+                    ok = False
             # Re-hash both right before the delete: equal size and mtime do not prove equal bytes.
-            unchanged = unchanged and sha256_file(path) == sha256_file(stored['path'])
-        if not unchanged:
+            ok = ok and sha256_file(path) == sha256_file(stored['path'])
+        if not ok:
             refused.append(path)
             continue
         os.remove(path)
         removed += 1
         removed_bytes += item['size']
-    # Folders: only ones now empty, deepest first; the drop folder itself stays.
+    # Folders: only real folders inside the drop folder that are now empty, deepest first; the drop folder itself stays.
     for root in plan['emptyFolders']:
+        if os.path.islink(root) or not os.path.isdir(root) or not inside(root, drop):
+            continue
         for directory, _, _ in sorted(os.walk(root, topdown=False), key=lambda item: -len(item[0])):
             try:
                 os.rmdir(directory)
             except OSError:
                 pass
-    log(f'removed {removed} files ({removed_bytes} bytes); refused {len(refused)} changed since the dry run')
+    log(f'removed {removed} files ({removed_bytes} bytes); refused {len(refused)}')
     for path in refused:
         log(f'refused: {path}')
     return removed, refused
@@ -274,6 +303,14 @@ def self_test():
         with zipfile.ZipFile(os.path.join(drop, 'partial.zip'), 'w') as archive:
             archive.writestr('a.jpg', b'photo a')
             archive.writestr('extra.txt', b'not in viewer')
+        stored_b = os.path.join(storage, 'datasets', 'd1', 'job', 'flight', 'b.jpg')
+        os.makedirs(os.path.join(drop, 'alias'))
+        os.link(stored_b, os.path.join(drop, 'alias', 'b.jpg'))  # the Viewer copy itself under another name
+        try:  # a top-level link into the dataset store
+            os.symlink(os.path.join(storage, 'datasets', 'd1'), os.path.join(drop, 'link'), target_is_directory=True)
+            linked = True
+        except OSError:
+            linked = False  # no symlink permission (Windows without developer mode)
         db = os.path.join(root, 'viewer.sqlite')
         connection = sqlite3.connect(db)
         connection.executescript("""CREATE TABLE datasets(id TEXT, display_name TEXT, status TEXT, root_key TEXT, relative_path TEXT);
@@ -287,9 +324,9 @@ def self_test():
         plan = leftovers_plan(storage, index, log=lambda *_: None)
         removable = {os.path.relpath(item['path'], drop) for item in plan['remove']}
         kept = {os.path.relpath(item['path'], drop) for item in plan['keep']}
-        assert removable == {os.path.join('job', 'flight', 'a.jpg'), os.path.join('job', 'flight', 'b.jpg'), os.path.join('job', 'flight', 'Thumbs.db'), 'backup.zip'}, removable
-        assert kept == {os.path.join('job', 'flight', 'c.jpg'), os.path.join('changed', 'a.jpg'), 'partial.zip'}, kept
-        assert len(os.listdir(drop)) == 4, 'the dry run deletes nothing'
+        assert removable == {os.path.join('job', 'flight', 'a.jpg'), os.path.join('job', 'flight', 'b.jpg'), os.path.join('job', 'flight', 'Thumbs.db')}, removable
+        assert kept == {os.path.join('job', 'flight', 'c.jpg'), os.path.join('changed', 'a.jpg'), 'partial.zip', 'backup.zip', os.path.join('alias', 'b.jpg')} | ({'link'} if linked else set()), kept
+        assert len(os.listdir(drop)) == 5 + linked, 'the dry run deletes nothing'
 
         # A leftover that changes after the dry run is refused at apply time, and so is one whose
         # Viewer copy changed bytes while keeping its size and mtime.
@@ -298,11 +335,21 @@ def self_test():
         before = os.stat(stored_a)
         write(stored_a, b'photo A')
         os.utime(stored_a, ns=(before.st_atime_ns, before.st_mtime_ns))
+        # A plan edited after review cannot reach outside the drop folder, a ZIP, or a link.
+        outside = {'path': stored_b, 'kind': 'file', 'size': 7, 'mtimeNs': os.stat(stored_b).st_mtime_ns, 'stored': {'path': stored_b, 'storedSize': 7, 'storedMtimeNs': os.stat(stored_b).st_mtime_ns}}
+        zipped = {'path': os.path.join(drop, 'backup.zip'), 'kind': 'zip', 'size': os.path.getsize(os.path.join(drop, 'backup.zip')), 'mtimeNs': os.stat(os.path.join(drop, 'backup.zip')).st_mtime_ns}
+        plan['remove'] += [outside, zipped]
+        if linked:
+            through = os.path.join(drop, 'link', 'job', 'flight', 'b.jpg')
+            plan['remove'].append({**outside, 'path': through})
         removed, refused = apply_plan(plan, log=lambda *_: None)
-        assert removed == 2 and sorted(refused) == sorted([os.path.join(drop, 'job', 'flight', 'a.jpg'), os.path.join(drop, 'job', 'flight', 'b.jpg')]), (removed, refused)
+        assert stored_b in refused and zipped['path'] in refused and (not linked or through in refused), refused
+        refused = [path for path in refused if path not in (stored_b, zipped['path']) and not (linked and path == through)]
+        assert removed == 1 and sorted(refused) == sorted([os.path.join(drop, 'job', 'flight', 'a.jpg'), os.path.join(drop, 'job', 'flight', 'b.jpg')]), (removed, refused)
         assert sorted(os.listdir(os.path.join(drop, 'job', 'flight'))) == ['a.jpg', 'b.jpg', 'c.jpg']
         write(stored_a, b'photo a')
-        assert not os.path.exists(os.path.join(drop, 'backup.zip')) and os.path.exists(os.path.join(drop, 'partial.zip'))
+        assert os.path.exists(os.path.join(drop, 'backup.zip')) and os.path.exists(os.path.join(drop, 'partial.zip')), 'ZIPs are never deleted'
+        assert os.path.exists(os.path.join(drop, 'alias', 'b.jpg'))
         assert sorted(os.listdir(os.path.join(storage, 'datasets', 'd1', 'job', 'flight'))) == ['a.jpg', 'b.jpg'], 'the Viewer copies are untouched'
 
         report = y_report(source, ViewerIndex(db, storage), log=lambda *_: None)

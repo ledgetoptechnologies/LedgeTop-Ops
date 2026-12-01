@@ -150,6 +150,8 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     pendingSource={endpoint,path,body,key:crypto.randomUUID(),generation:sourceGeneration};return settleSource();
   }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
+  // A server import moves photos into the dataset as it goes; uploads and existing datasets touch no import folder.
+  const keptSourceNote=()=>source==='server'?' The Viewer dataset is kept: photos already moved are in it, and any not yet moved are still in the import folder.':' The Viewer dataset is kept.';
   async function prepareSource(name){
       await settleSource();
       if(source==='existing')datasetId=form.elements.existingDataset.value;
@@ -241,7 +243,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
       const session=gcpSession();if(!session)return say('Ground control points are not available for this session.');
       gcp.editor=mountGcpEditor({task,api,units,canWrite:()=>gcpCanWrite(),fetchImage:(fileId,options)=>gcpImage(task.datasetId,fileId,options),isCurrent:()=>!signal.aborted&&gcp.task===task&&gcpSession()===session,
         onClose:()=>{gcp.editor=null;if(signal.aborted||gcp.task!==task)return;gcp.decision='edit';void refreshGcpResult();gcpCard.querySelector('[data-gcp-edit]')?.focus();}});
-    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source photos are kept in the Viewer dataset.':''}`);}
+    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?keptSourceNote():''}`);}
     finally{if(!signal.aborted&&busy)setBusy(false);}
   }
   gcpCard?.addEventListener('click',event=>{const button=event.target.closest('button');if(!button||busy)return;
@@ -326,7 +328,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
         const result=await sendStart(pendingStart);if(signal.aborted)return;
         return finishStart(result);}
       say('Submitting processing task…');const result=await api('/api/v1/task-submissions',{method:'POST',headers:{'Idempotency-Key':submissionId},body:{submissionId,projectId:project.id,datasetId,taskDisplayName:name,providerId,...(presetId?{presetId}:{}),options,...(duplicate?.folderId?{folderId:duplicate.folderId}:{}),...(duplicate?{duplicateOfTaskId:duplicate.sourceTaskId}:{})},signal});if(!signal.aborted){completed=true;setBusy(false);dialog.close();dispose();await onComplete(result);}
-    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?' Your source photos are kept in the Viewer dataset.':''}`);}finally{if(!signal.aborted)setBusy(false);}};
+    }catch(error){if(!signal.aborted)say(`${error.message}${datasetId?keptSourceNote():''}`);}finally{if(!signal.aborted)setBusy(false);}};
   function dispose(){if(disposed)return;disposed=true;controller.abort();gcp.editor?.dispose();clearPhotoPreview();taskOptions.dispose();view.removeEventListener('beforeunload',leaveWarning);transferPanel?.remove();dialog.classList.remove('new-task-modal');dialog.removeEventListener('close',close);onDispose();}
   const close=()=>{if(allowBackground&&!completed&&!presetSaving&&(busy||transferPanel)){updateTransfer();return;}dispose();};dialog.addEventListener('close',close);providerOptions();
   // The original run's options are its preset plus one-time changes; restore only the changes on top of that preset.
