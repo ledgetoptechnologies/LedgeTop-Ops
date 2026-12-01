@@ -184,6 +184,37 @@ test('a fault while inspecting or syncing an import folder fails the import inst
     error => error.code === 'import_durability_failed' && error.cause?.code === 'EACCES');
 });
 
+test('an import root that cannot be opened for syncing is refused before any photo moves', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t), original = photo('job/raw/a.jpg');
+  const selected = selectPhotos(storage, ['job']), openSync = fs.openSync, importRoot = fs.realpathSync.native(config.datasetImportMount);
+  t.after(() => { fs.openSync = openSync; });
+  fs.openSync = (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === importRoot && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) throw Object.assign(new Error('synthetic root open denial'), { code: 'EACCES' });
+    return openSync(target, flags, ...rest);
+  };
+  const dataset = { id: 'preflight', relativePath: 'preflight', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal),
+    error => error.code === 'import_durability_failed' && error.cause?.code === 'EACCES');
+  assert.equal(fs.readFileSync(original, 'utf8'), 'photo bytes', 'the original is still in the import folder');
+});
+
+test('a linked evidence folder never lets cleanup reach outside the cache, whether moving or already finalized', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, storage, photo, config } = fixture(t), original = photo('job/raw/a.jpg');
+  const outside = path.join(root, 'outside-cache'), marker = path.join(outside, 'linked', 'protected.txt');
+  fs.mkdirSync(path.dirname(marker), { recursive: true }); fs.writeFileSync(marker, 'unrelated retained bytes');
+  fs.symlinkSync(outside, path.join(config.cacheMount, 'raw-photo-moves'), 'dir');
+  const selected = selectPhotos(storage, ['job']);
+  let dataset = { id: 'linked', relativePath: 'linked', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  const operation = { dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /invalid_storage_location|escapes/);
+  assert.equal(fs.readFileSync(original, 'utf8'), 'photo bytes', 'nothing moved');
+  dataset = { ...dataset, status: 'finalized' };
+  await assert.rejects(copyTaskPhotos(operation, { storage, processing }, async () => {}, new AbortController().signal), /invalid_storage_location|escapes/);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'unrelated retained bytes', 'the outside marker survives');
+});
+
 test('a recorded copy whose bytes changed afterwards is refused on retry', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
   const { storage, photo } = fixture(t), first = photo('raw/a.jpg', 'first');
   const selected = selectPhotos(storage, ['raw']);

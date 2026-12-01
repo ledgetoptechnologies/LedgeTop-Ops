@@ -250,13 +250,22 @@ function removeEmptiedFolders(storage, files) {
   }
 }
 
+// The recovery-evidence folder, resolved inside the canonical cache root; a linked component that
+// leads out of it, or a linked evidence folder itself, is refused before anything is read, written or removed.
+function evidenceFolder(storage, dataset) {
+  const dir = storage.resolve('cache', `raw-photo-moves/${dataset.relativePath}`);
+  try { if (fs.lstatSync(dir).isSymbolicLink()) fail('invalid_storage_location'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return dir;
+}
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
-  const evidenceDir = path.join(fs.realpathSync.native(storage.roots.cache), 'raw-photo-moves', dataset?.relativePath || 'unknown');
-  if (dataset?.status === 'finalized') { fs.rmSync(evidenceDir, { recursive: true, force: true }); return { dataset }; }
+  if (dataset?.status === 'finalized') { fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true }); return { dataset }; }
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
   // Queued before imports moved their sources: those were promised a copy, so refuse instead of moving.
   if (payload.moveSources !== true) fail('raw_copy_predates_move');
+  const evidenceDir = evidenceFolder(storage, dataset);
+  // Every durability barrier this import needs must work before the first photo moves.
+  for (const root of [storage.roots.datasets, storage.roots.cache, storage.roots.dataset_import]) fsyncDirectory(fs.realpathSync.native(root), { code: 'import_durability_failed' });
   // Survey CSVs move with the photos, so the import folder keeps nothing that was imported.
   const files = [], moves = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
   for (let index = 0; index < moves.length; index++) {
@@ -276,7 +285,7 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   await updateProgress(0.99);
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
   const finalized = processing.finalizeDataset(dataset.id, files, manifestHash);
-  fs.rmSync(evidenceDir, { recursive: true, force: true });
+  fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
   return { dataset: finalized };
 }
 module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };
