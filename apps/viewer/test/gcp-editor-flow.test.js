@@ -113,7 +113,7 @@ test('GCP editor HTTP flow imports, ranks, marks and freezes the first Start sel
   const { set, points } = await post(`${datasetRoute}/gcp-sets/import-source`, 201, 'import-stored-survey', { fileId: source.fileId });
   assert.equal(set.sourceFileId, source.fileId);
   assert.deepEqual(Object.fromEntries(points.map(point => [point.externalId, [point.included, point.role]])), {
-    '1': [false, 'control'], '2': [false, 'control'], '1a': [true, 'control'], '2a': [true, 'control'],
+    '1': [true, 'control'], '2': [true, 'control'], '1a': [true, 'control'], '2a': [true, 'control'],
     '3a': [true, 'control'], '4a': [true, 'control'], '8a': [true, 'checkpoint'],
   });
   const byName = Object.fromEntries(points.map(point => [point.externalId, point]));
@@ -129,6 +129,8 @@ test('GCP editor HTTP flow imports, ranks, marks and freezes the first Start sel
   const inclusionRoute = name => `${datasetRoute}/gcp-sets/${set.id}/points/${byName[name].id}/inclusion`;
   const roleRoute = name => `/api/v1/gcp-points/${byName[name].id}`;
   const readPoint = async name => (await get(`/api/v1/gcp-sets/${set.id}`)).points.find(point => point.id === byName[name].id);
+  // Every point starts included; the staff member excludes the two instant reads they do not use.
+  for (const name of ['1', '2']) assert.equal((await patch(inclusionRoute(name), `exclude-instant-${name}`, { included: false })).body.point.included, false);
   async function assertReplay(route, key, body, first) {
     const receipt = processing.getAdminIdempotency(session.id, key);
     assert.equal(receipt?.response_status, 200, `${key} has a completed SQLite receipt`);

@@ -78,12 +78,14 @@ function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,d
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
 function haversine(a,b){const r=6371008.8,t=x=>x*Math.PI/180,dl=t(b.latitude-a.latitude),dn=t(b.longitude-a.longitude),h=Math.sin(dl/2)**2+Math.cos(t(a.latitude))*Math.cos(t(b.latitude))*Math.sin(dn/2)**2;return 2*r*Math.asin(Math.sqrt(h));}
 // Every photo shows one target centred at pixel (200,150) of 400x300.
-async function gcpPhoto(){const c=new OffscreenCanvas(400,300),g=c.getContext('2d');g.fillStyle='#8a8478';g.fillRect(0,0,400,300);g.fillStyle='#fff';g.fillRect(194,144,12,12);g.fillStyle='#000';g.fillRect(194,150,6,6);g.fillRect(200,144,6,6);return c.convertToBlob({type:'image/png'});}
+async function gcpPhoto(fileId){window.fixture.thumbCalls=[...(window.fixture.thumbCalls||[]),fileId];if(window.fixture.failThumbOnce?.has(fileId)){window.fixture.failThumbOnce.delete(fileId);throw new Error('The photo could not be read');}if(window.fixture.failThumbs?.[fileId]>0){window.fixture.failThumbs[fileId]--;throw new Error('The photo could not be read');}const c=new OffscreenCanvas(400,300),g=c.getContext('2d');g.fillStyle='#8a8478';g.fillRect(0,0,400,300);g.fillStyle='#fff';g.fillRect(194,144,12,12);g.fillStyle='#000';g.fillRect(194,150,6,6);g.fillRect(200,144,6,6);return c.convertToBlob({type:'image/png'});}
 // Like the server: a mutation's result is kept under its Idempotency-Key and replayed; loseReply commits, then loses the reply.
 async function gcpApi(url,opts={}){
   const method=opts.method||'GET',u=new URL(url,location.origin),path=u.pathname;
   if(!(path.includes('/gcp-')||path.endsWith('/inclusion')||path.startsWith('/api/v1/tasks/draft-task')))return undefined;
   gcpState.calls.push({url,method,body:opts.body,headers:opts.headers||{}});
+  // holdImages: the selected point's photo list (not the nearest-photo checks) arrives only when the test calls fixture.releaseImages().
+  if(path.endsWith('/gcp-images')&&u.searchParams.get('limit')==='200'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   if(gcpState.preReceipt){const refused=gcpState.preReceipt(path,method);if(refused)throw refused;}
   // Like the server middleware, a key belongs to one request: the same method, path and body. Another request under it is
@@ -123,7 +125,7 @@ function gcpHandle(method,u,path,opts){
 Object.assign(fixture,{gcp:gcpState,gcpReset,gcpSite,haversine,closed:null,refuse:(message,status,code)=>Object.assign(new Error(message),{status,code,serverResponse:true}),transport409:message=>Object.assign(new Error(message),{status:409}),
   commitHeld(){const held=gcpState.held;gcpState.held=null;if(!held)return false;const result=gcpHandle(held.method,held.u,held.path,held.opts);if(held.key)gcpState.receipts.set(held.key,{signature:held.signature,result:structuredClone(result)});return true;},
   photoCalls:[],
-  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:async(id,options={})=>{if(options.beforeDispatch){if(fixture.holdPhoto){fixture.holdPhoto=false;await new Promise(resolve=>fixture.releasePhoto=resolve);}(await options.beforeDispatch())();}fixture.photoCalls.push(id);return gcpPhoto();},canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
+  editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:async(id,options={})=>{if(options.beforeDispatch){if(fixture.holdPhoto){fixture.holdPhoto=false;await new Promise(resolve=>fixture.releasePhoto=resolve);}(await options.beforeDispatch())();}fixture.photoCalls.push(id);return gcpPhoto(id);},canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
 fixture.mount();document.body.dataset.ready='true';
 </script>`;
 
@@ -190,7 +192,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal((await shown()).length,await within(100),'a custom radius in feet');
       assert.equal(await client.eval("document.querySelector('[data-ed-radius=\"100\"]').getAttribute('aria-pressed')"),'true');
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),48,'every camera position is on the map');
-      assert.equal(Number(await client.eval("document.querySelector('.gcp-ed-ring').getAttribute('r')")),30.48,'the radius circle is drawn to scale in metres');
+      assert.equal(Number(await client.eval("document.querySelector('[data-ed-map]').dataset.radiusM")),30.48,'the radius circle is drawn to scale in metres');assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .gcp-ed-ring')"));
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam].on').length"),await within(100));
       await client.eval("document.querySelector('[data-ed-select=pbase]').click()");
       await until(()=>client.eval("document.querySelector('[data-ed-photos]').textContent.startsWith('BASE is outside the photo area (nearest photo ')"));
@@ -607,6 +609,131 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
         assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'3 controls, 1 checkpoint, 0 marks'],order);
       }
+    });
+    // Real input (CDP mouse events at screen points) so hit-testing, Leaflet's drag/wheel handlers and stacking are exercised.
+    const mapAt=async(selector,index=0)=>client.eval(`(()=>{const r=document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+    const press=async(at,extra={})=>{for(const type of ['mousePressed','mouseReleased'])await client.command('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,...at,...extra});};
+    const scaleText=()=>client.eval("document.querySelector('[data-ed-map] .leaflet-control-scale-line')?.textContent||''");
+    const camsInView=()=>client.eval("(()=>{const m=document.querySelector('[data-ed-map]').getBoundingClientRect(),cams=[...document.querySelectorAll('[data-ed-map] [data-ed-cam]')].map(c=>c.getBoundingClientRect());return cams.length>0&&cams.every(r=>r.left>=m.left&&r.right<=m.right&&r.top>=m.top&&r.bottom<=m.bottom);})()");
+    // The map tests use a desktop window so the map, photo grid and markers are all on screen.
+    const desktop=()=>client.command('Emulation.setDeviceMetricsOverride',{width:1400,height:900,deviceScaleFactor:1,mobile:false}),restore=()=>client.command('Emulation.clearDeviceMetricsOverride');
+    const mapReadyWithPoints="!!document.querySelector('[data-ed-map] .leaflet-control-zoom-in')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===5";
+    await t.test('GCP editor map: satellite imagery; real +/-, wheel and drag move it and change the scale; Fit all; a click on a point selects it',async()=>{
+      await desktop();
+      // Without the far BASE point, so the four site points are far enough apart on screen to click one.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.points=fixture.gcp.points.filter(p=>p.id!=='pbase');fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-map] .leaflet-control-zoom-in')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===4"));
+      await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));
+      assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .leaflet-tile-pane')"),'imagery layer');
+      assert.match(await client.eval("document.querySelector('[data-ed-map] .leaflet-tile-pane img')?.src||''"),/World_Imagery\/MapServer\/tile\/\d+\/\d+\/\d+$/,'satellite tiles requested');
+      // A real click on a point marker (drawn above the photo dots) selects it.
+      const target=await client.eval("[...document.querySelectorAll('[data-ed-map] [data-ed-map-point]')].find(p=>!p.classList.contains('sel')&&!p.classList.contains('off')).dataset.edMapPoint");
+      await press(await mapAt(`[data-ed-map] [data-ed-map-point="${target}"] svg`));
+      await until(()=>client.eval(`document.querySelector('[data-ed-map] [data-ed-map-point="${target}"]').classList.contains('sel')`));
+      await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));
+      const s0=await scaleText();assert.match(s0,/ft|mi/,'scale in the editor units');
+      await press(await mapAt('[data-ed-map] .leaflet-control-zoom-out'));await until(async()=>(await scaleText())!==s0);
+      const s1=await scaleText();
+      await press(await mapAt('[data-ed-map] .leaflet-control-zoom-in'));await until(async()=>(await scaleText())!==s1);
+      const s2=await scaleText(),centre=await mapAt('[data-ed-map]');
+      await client.command('Input.dispatchMouseEvent',{type:'mouseWheel',x:centre.x,y:centre.y+40,deltaX:0,deltaY:-300});
+      await until(async()=>(await scaleText())!==s2);
+      // Drag pans: a point marker moves by the drag distance.
+      const before=await mapAt('[data-ed-map] [data-ed-map-point]'),from={x:centre.x-60,y:centre.y+60};
+      await client.command('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...from});
+      for(let k=1;k<=6;k++)await client.command('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x:from.x+k*10,y:from.y+k*5});
+      await client.command('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x:from.x+60,y:from.y+30});
+      await until(async()=>{const after=await mapAt('[data-ed-map] [data-ed-map-point]');return after.x-before.x>=50&&after.y-before.y>=25;});
+      await press(await mapAt('[data-ed-map] [data-ed-map-fit]'));
+      await until(()=>client.eval("(()=>{const m=document.querySelector('[data-ed-map]').getBoundingClientRect();return [...document.querySelectorAll('[data-ed-map] [data-ed-map-point]')].every(p=>{const r=p.getBoundingClientRect();return r.left>=m.left&&r.right<=m.right+40&&r.top>=m.top&&r.bottom<=m.bottom;});})()"));
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    const inMap="(sel=>{const m=document.querySelector('[data-ed-map]').getBoundingClientRect();return [...document.querySelectorAll(sel)].every(e=>{const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return x>=m.left&&x<=m.right&&y>=m.top&&y<=m.bottom;});})";
+    await t.test('GCP editor map: the first view shows every imported point, a far one included, and the photos',async()=>{
+      await desktop();
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval(mapReadyWithPoints+"&&document.querySelectorAll('[data-ed-map] [data-ed-cam]').length===48"));
+      assert.equal(await client.eval(`${inMap}('[data-ed-map] [data-ed-map-point] svg')`),true,'all 5 points, BASE 2.5 km away included, are inside the map');
+      assert.equal(await client.eval(`${inMap}('[data-ed-map] [data-ed-cam]')`),true,'all photo positions are inside the map');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    await t.test('GCP editor map: Web Mercator keeps east-west and north-south distances equal at 43°N and matches the scale bar',async()=>{
+      await desktop();
+      // Three points at 43°N: B is 100 m east of A, C is 100 m north of A. Raw lon/lat would stretch A-B by 1/cos(43°) ≈ 1.37.
+      await client.eval(`fixture.gcpReset();fixture.gcp.images=[];const m=1/111320,lat=43,lon=-88,c=Math.cos(lat*Math.PI/180),pt=(id,label,dx,dy)=>({id,setId:'set',label,externalId:label,latitude:lat+dy*m,longitude:lon+dx*m/c,elevationM:250,role:'control',included:true});
+        fixture.gcp.sets=[{id:'set',displayName:'Scale.csv',sourceFilename:'Scale.csv',pointCount:3}];fixture.gcp.points=[pt('sa','A',0,0),pt('sb','B',100,0),pt('sc','C',0,100)];fixture.editor()`);
+      await until(()=>client.eval("!!document.querySelector('[data-ed-map] .leaflet-control-scale-line')&&document.querySelectorAll('[data-ed-map] [data-ed-map-point]').length===3"));await delay(200);
+      const at=id=>mapAt(`[data-ed-map] [data-ed-map-point="${id}"] svg`),a=await at('sa'),b=await at('sb'),c=await at('sc');
+      const east=b.x-a.x,north=a.y-c.y,truth=await client.eval('[fixture.haversine(fixture.gcp.points[0],fixture.gcp.points[1]),fixture.haversine(fixture.gcp.points[0],fixture.gcp.points[2])]');
+      assert.ok(Math.abs(b.y-a.y)<1.5&&Math.abs(c.x-a.x)<1.5,'B is due east and C due north of A on screen');
+      assert.ok(Math.abs(east/north-truth[0]/truth[1])<0.03,`screen east/north ratio ${(east/north).toFixed(3)} matches the ground ratio`);
+      const scale=await client.eval("(()=>{const e=document.querySelector('[data-ed-map] .leaflet-control-scale-line');return{text:e.textContent,width:e.getBoundingClientRect().width};})()");
+      const [,value,unit]=scale.text.match(/([\d.]+)\s*(ft|mi|m|km)/),metres=Number(value)*{ft:0.3048,mi:1609.344,m:1,km:1000}[unit];
+      const measured=east*metres/scale.width;
+      assert.ok(Math.abs(measured-truth[0])/truth[0]<0.03,`A-B measured against the scale bar: ${measured.toFixed(1)} m, ground ${truth[0].toFixed(1)} m`);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    await t.test('GCP editor map: photo positions that arrive late complete the first fit, but never undo a move the user made meanwhile',async()=>{
+      await desktop();
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.holdImages=true;fixture.releaseImages=null;fixture.editor()");
+      await until(async()=>await client.eval(mapReadyWithPoints)&&await client.eval('!!fixture.releaseImages'));
+      await client.eval('fixture.releaseImages()');
+      await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));
+      await until(camsInView);
+      // Now the user zooms while the photos are still loading: their view stays.
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click();fixture.gcpReset();fixture.gcpSite();fixture.holdImages=true;fixture.releaseImages=null;fixture.editor()");
+      await until(async()=>await client.eval(mapReadyWithPoints)&&await client.eval('!!fixture.releaseImages'));
+      const s0=await scaleText(),centre=await mapAt('[data-ed-map]');
+      await client.command('Input.dispatchMouseEvent',{type:'mouseWheel',x:centre.x,y:centre.y,deltaX:0,deltaY:-300});
+      await until(async()=>(await scaleText())!==s0);await delay(400);
+      const held=await mapAt('[data-ed-map] [data-ed-map-point]'),zoomed=await scaleText();
+      await client.eval('fixture.releaseImages()');
+      await until(()=>client.eval("document.querySelectorAll('[data-ed-map] [data-ed-cam]').length>0"));await delay(200);
+      assert.deepEqual(await mapAt('[data-ed-map] [data-ed-map-point]'),held,'the user zoom is kept');assert.equal(await scaleText(),zoomed);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    await t.test('GCP editor: with the full photo open, the map, its controls and legend sit underneath it',async()=>{
+      await desktop();
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
+      await until(()=>client.eval(mapReadyWithPoints+"&&!!document.querySelector('[data-ed-photo]')"));
+      const spots=[];for(const selector of ['.gcp-ed-legend','.gcp-ed-map-info','[data-ed-map] .leaflet-control-zoom-in','[data-ed-map] [data-ed-map-fit]','[data-ed-map] .leaflet-control-scale','[data-ed-map] [data-ed-map-point]'])spots.push([selector,await mapAt(selector)]);
+      const selected=await client.eval("document.querySelector('[data-ed-map] .sel').dataset.edMapPoint");
+      await press(await mapAt('[data-ed-photo]'));
+      await until(()=>client.eval("!document.querySelector('[data-ed-viewer]').hidden"));
+      for(const [selector,at] of spots)assert.ok(await client.eval(`!!document.elementFromPoint(${at.x},${at.y})?.closest('[data-ed-viewer]')`),`${selector} is under the photo`);
+      // A real click where a map point is lands on the photo, not the map.
+      const [,pointAt]=spots.at(-1);await press(pointAt);await delay(150);
+      assert.equal(await client.eval("document.querySelector('[data-ed-map] .sel').dataset.edMapPoint"),selected,'the map point under the photo was not clicked');
+      await client.eval("document.querySelector('[data-ed-vdone]').click()");await client.eval("document.querySelector('[data-ed-cancel]')?.click()");await restore();
+    });
+    await t.test('GCP editor: a thumbnail that fails to load says so and is tried again, then shows the photo',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-thumb]')"));
+      const id=await client.eval("document.querySelector('[data-ed-thumb]').dataset.edThumb");
+      await client.eval(`document.querySelector('[data-ed-cancel]')?.click();fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.failThumbOnce=new Set([${JSON.stringify(id)}]);fixture.editor()`);
+      await until(()=>client.eval(`fixture.thumbCalls.filter(x=>x===${JSON.stringify(id)}).length>=1`));
+      // Placeholder pixels while retrying, then the photo: the photo's centre is white, a placeholder is not.
+      const centre=()=>client.eval(`(()=>{const c=document.querySelector('[data-ed-thumb="${id}"]');const d=c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data;return [d[0],d[1],d[2]];})()`);
+      await until(async()=>(await client.eval(`fixture.thumbCalls.filter(x=>x===${JSON.stringify(id)}).length`))===2,8000);
+      await until(async()=>(await centre())[0]>200,4000);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: a thumbnail still not loaded after its automatic tries has a Retry that loads it',async()=>{
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-thumb]')"));
+      const id=await client.eval("document.querySelector('[data-ed-thumb]').dataset.edThumb"),calls=()=>client.eval(`fixture.thumbCalls.filter(x=>x===${JSON.stringify(id)}).length`);
+      await client.eval(`document.querySelector('[data-ed-cancel]')?.click();fixture.gcpReset();fixture.gcpSite();fixture.thumbCalls=[];fixture.failThumbs={${JSON.stringify(id)}:3};fixture.editor()`);
+      // Three failures (at 0 s, 2 s and 10 s), then no more automatic tries.
+      const end=Date.now()+16000;while(Date.now()<end&&(await calls())<3)await delay(100);
+      assert.equal(await calls(),3);
+      await until(()=>client.eval("!document.querySelector('[data-ed-thumbs-retry]').hidden"));
+      await delay(1500);assert.equal(await calls(),3,'no automatic try after the third failure');
+      await press(await mapAt('[data-ed-thumbs-retry]'));
+      await until(async()=>(await calls())===4);
+      const centre=()=>client.eval(`(()=>{const c=document.querySelector('[data-ed-thumb="${id}"]');const d=c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data;return d[0];})()`);
+      await until(async()=>(await centre())>200);
+      assert.equal(await client.eval("document.querySelector('[data-ed-thumbs-retry]').hidden"),true,'Retry goes away once loaded');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{
       const ready="document.querySelector('[name=providerId]').value==='node'",card=()=>client.eval("document.querySelector('[data-gcp-card]').innerText"),startDisabled=()=>client.eval("document.querySelector('[type=submit]').disabled");

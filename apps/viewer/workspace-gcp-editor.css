@@ -78,29 +78,33 @@
 .gcp-ed-photo-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
 .gcp-ed-photo-d{flex:none;color:var(--muted,#aab1bb);font-variant-numeric:tabular-nums}
 .gcp-ed-badge{position:absolute;top:8px;right:8px;padding:1px 7px;border-radius:999px;background:var(--orange,#ee5007);color:#fff;font-size:11px;font-weight:700}
-.gcp-ed-map{position:relative;border-left:1px solid var(--border,#2e3238);background:#1b1f22}
-.gcp-ed-map svg{display:block;width:100%;height:100%}
-.gcp-ed-map-info{position:absolute;top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:4px 12px;padding:6px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;font:12px ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums;pointer-events:none}
+/* isolation keeps Leaflet's panes and the map's info/legend (z 400-1000) inside the map, under the photo viewer (z 10). */
+.gcp-ed-map{position:relative;isolation:isolate;border-left:1px solid var(--border,#2e3238);background:#1b1f22}
+.gcp-ed-leaflet{position:absolute;inset:0;background:#1b1f22}
+.gcp-ed-map .leaflet-top{top:52px}
+.gcp-ed-fitall{padding:6px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;color:#e7e9eb;font:600 12px var(--font,system-ui,sans-serif);cursor:pointer}
+.gcp-ed-map-info{position:absolute;z-index:500;top:10px;left:10px;right:10px;display:flex;flex-wrap:wrap;gap:4px 12px;padding:6px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;font:12px ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums;pointer-events:none}
 .gcp-ed-map-info b{font-family:var(--font,system-ui,sans-serif);font-size:13px}
-.gcp-ed-legend{position:absolute;right:10px;bottom:10px;display:flex;gap:12px;padding:4px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;color:var(--muted,#aab1bb);font-size:12px}
+.gcp-ed-legend{position:absolute;z-index:500;right:10px;bottom:26px;display:flex;gap:12px;padding:4px 10px;border:1px solid var(--border,#2e3238);border-radius:6px;background:#16191d;color:var(--muted,#aab1bb);font-size:12px}
 .gcp-ed-legend i{display:inline-block;width:10px;height:10px;margin-right:4px;vertical-align:-1px}
 .gcp-ed-lg-c{background:var(--orange,#ee5007);clip-path:polygon(50% 0,100% 100%,0 100%)}
 .gcp-ed-lg-k{background:#6ea6e6;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
 .gcp-ed-lg-p{background:#868c91;border-radius:50%;transform:scale(.6)}
-.gcp-ed-ring{fill:#ee500722;stroke:var(--orange,#ee5007);vector-effect:non-scaling-stroke;stroke-width:1.5}
-.gcp-ed-cam{fill:#6b7178;cursor:pointer}
-.gcp-ed-cam.on{fill:#e7e9eb}
-.gcp-ed-cam.mk{fill:var(--orange,#ee5007)}
-.gcp-ed-mpt{cursor:pointer}
-.gcp-ed-mpt path{stroke:#111317}
+.gcp-ed-ring{fill:#ee5007;fill-opacity:.12;stroke:var(--orange,#ee5007);stroke-width:1.5}
+.gcp-ed-mk{background:none;border:0}
+.gcp-ed-cam{display:block;width:8px;height:8px;margin:2px;border-radius:50%;background:#868c91;border:1px solid #111317;cursor:pointer}
+.gcp-ed-cam.on{background:#e7e9eb}
+.gcp-ed-cam.mk{width:10px;height:10px;margin:1px;background:var(--orange,#ee5007)}
+.gcp-ed-mpt{position:relative;display:block;width:20px;height:20px;cursor:pointer}
+.gcp-ed-mpt svg{display:block;overflow:visible}
+/* Labels sit on a dark chip so the radius ring or imagery under them never makes them unreadable. */
+.gcp-ed-mpt b{position:absolute;left:22px;top:0;padding:1px 5px;border-radius:4px;background:rgba(10,12,14,.78);white-space:nowrap;color:#e7e9eb;font:600 12px var(--font,system-ui,sans-serif)}
+.gcp-ed-mpt.sel svg{filter:drop-shadow(0 0 0 #fff) drop-shadow(0 0 3px #fff)}
+.gcp-ed-mpt path{stroke:#111317;stroke-width:1.5}
 .gcp-ed-mpt.control path{fill:var(--orange,#ee5007)}
 .gcp-ed-mpt.checkpoint path{fill:#6ea6e6}
 .gcp-ed-mpt.off path{fill:#6b7178}
-.gcp-ed-mpt text{fill:#e7e9eb;font-weight:600;paint-order:stroke;stroke:#1b1f22}
-.gcp-ed-mpt.off text{fill:#9aa1a8}
-.gcp-ed-halo{fill:none;stroke:#e7e9eb}
-.gcp-ed-scale line{stroke:#e7e9eb}
-.gcp-ed-scale text{fill:#e7e9eb;text-anchor:middle;font-weight:600}
+.gcp-ed-mpt.off b{color:#9aa1a8}
 .gcp-ed-viewer{position:absolute;inset:0;z-index:10;display:flex;flex-direction:column;background:#0d0f11}
 .gcp-ed-vbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px max(16px,env(safe-area-inset-right,0px)) 8px max(16px,env(safe-area-inset-left,0px));padding-top:calc(8px + env(safe-area-inset-top,0px));border-bottom:1px solid #2b3035;background:#16191c}
 .gcp-ed-vbar button:not(.gcp-ed-primary){min-height:32px;padding:4px 10px;border:1px solid #343a40;border-radius:6px;background:#22272c}
