@@ -259,7 +259,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const bar=[1,2,5,10,20,50,100,200,500,1000,2000].map(value=>units==='metric'?value:value*.3048).find(value=>value>=w/6)||w/6;
     out+=`<g class="gcp-ed-scale"><line x1="${(20*k).toFixed(2)}" y1="${(h-20*k).toFixed(2)}" x2="${(20*k+bar).toFixed(2)}" y2="${(h-20*k).toFixed(2)}" style="stroke-width:${(2*k).toFixed(2)}"/><text x="${(20*k+bar/2).toFixed(2)}" y="${(h-28*k).toFixed(2)}" style="font-size:${(13*k).toFixed(2)}px">${esc(formatGcpDistance(bar,units).replace(/\.0 /,' '))}</text></g>`;
     svg.setAttribute('viewBox',`0 0 ${w.toFixed(2)} ${h.toFixed(2)}`);svg.innerHTML=out;
-    info.innerHTML=`<b>${esc(pointName(point))}</b>${point.easting!=null?`<span>E ${esc(Number(point.easting).toFixed(2))}</span><span>N ${esc(Number(point.northing).toFixed(2))}</span>`:`<span>${esc(point.latitude.toFixed(7))}, ${esc(point.longitude.toFixed(7))}</span>`}<span>Z ${esc(gcpHeight(point.elevationM,units))}</span>`;
+    info.innerHTML=`<b>${esc(pointName(point))}</b><span>${esc(point.latitude.toFixed(7))}, ${esc(point.longitude.toFixed(7))}</span><span>Z ${esc(gcpHeight(point.elevationM,units))}</span>`;
   }
 
   // ---------- photo viewer ----------
