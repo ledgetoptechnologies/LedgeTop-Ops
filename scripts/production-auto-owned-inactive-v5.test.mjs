@@ -400,6 +400,8 @@ test('an Operations held run is custody only beside its own successful Client jo
   for (const [why, conclusion] of [['a skipped Client job', 'skipped'], ['a failed Client job', 'failure']])
     assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs[0].conclusion = conclusion; })), REFUSED, why);
   assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs[2].conclusion = 'success'; })), REFUSED, 'Sync ran');
+  assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs.shift(); v.jobs.total_count = 2; })), REFUSED,
+    'no Client job in the run at all');
   // A Client held run still requires every later job skipped.
   assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { v.jobs.jobs[1].conclusion = 'success'; })), REFUSED);
 });
