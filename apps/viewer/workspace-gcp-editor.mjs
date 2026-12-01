@@ -188,7 +188,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const existing=markAt(pointId,image.id),local={...(existing||{}),pointId,imageFileId:image.id,pixelX,pixelY,pending:true};
     s.marks=[...s.marks.filter(mark=>mark!==existing),local];paint();
     void write(key,`${pointName(pointById(pointId))} mark`,async idempotency=>{
-      const body=existing?.id?{pixelX,pixelY}:{pointId,imageFileId:image.id,pixelX,pixelY};
+      const body=existing?.id?{pixelX,pixelY}:{pointId,imageFileId:image.id,pixelX,pixelY};if(!existing?.id){local.create={key:idempotency,body};}
       const result=existing?.id?await call(`/api/v1/gcp-correspondences/${enc(existing.id)}`,{method:'PATCH',headers:{'Idempotency-Key':idempotency},body})
         :await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':idempotency},body});
       if(!result?.correspondence)throw new Error('The mark was not confirmed by the server.');
@@ -204,8 +204,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     s.marks=s.marks.filter(item=>item!==mark);paint();
     void write(key,`${pointName(pointById(pointId))} mark removal`,async idempotency=>{
       try{
-        // A create whose reply was lost may still have committed: read the server's marks and remove what is really there.
+        // A create without a reply may be committed, or still running on the server. Settle it under its own key first (the
+        // server answers from its receipt, says it is still in progress, or completes it), then remove what is really there.
         let id=mark.id;
+        if(!id&&mark.create){
+          try{const result=await call(`/api/v1/tasks/${enc(task.id)}/gcp-correspondences`,{method:'POST',headers:{'Idempotency-Key':mark.create.key},body:mark.create.body});id=result?.correspondence?.id;}
+          catch(error){if(!(error.status===409&&error.code!=='idempotency_in_progress'))throw error;}}
         if(!id)id=(await serverMark(pointId,imageId))?.id;
         if(id)await call(`/api/v1/gcp-correspondences/${enc(id)}`,{method:'DELETE',headers:{'Idempotency-Key':idempotency}});
         if(live())s.marks=s.marks.filter(item=>item!==mark);}

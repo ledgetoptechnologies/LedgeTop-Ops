@@ -78,6 +78,8 @@ async function gcpApi(url,opts={}){
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   const key=method!=='GET'&&opts.headers&&opts.headers['Idempotency-Key'],receipt=key?method+' '+path+' '+key:null;
   if(receipt&&gcpState.receipts.has(receipt))return structuredClone(gcpState.receipts.get(receipt));
+  // holdCommit: the reply is lost before the server has committed; fixture.commitHeld() lands the original later.
+  if(gcpState.holdCommit&&gcpState.holdCommit(path,method)){gcpState.holdCommit=null;gcpState.held={method,u,path,opts,receipt};throw new Error('Reply lost');}
   const result=gcpHandle(method,u,path,opts);if(receipt)gcpState.receipts.set(receipt,structuredClone(result));
   if(gcpState.loseReply&&gcpState.loseReply(path,method)){gcpState.loseReply=null;throw new Error('Reply lost');}
   return result;}
@@ -101,6 +103,7 @@ function gcpHandle(method,u,path,opts){
   if(path==='/api/v1/tasks/draft-task')return{task:{id:'draft-task',displayName:opts.body.displayName}};
   throw new Error('Unexpected GCP '+method+' '+path);}
 Object.assign(fixture,{gcp:gcpState,gcpReset,gcpSite,haversine,closed:null,refuse:(message,status,code)=>Object.assign(new Error(message),{status,code}),
+  commitHeld(){const held=gcpState.held;gcpState.held=null;if(!held||gcpState.receipts.has(held.receipt))return false;gcpState.receipts.set(held.receipt,structuredClone(gcpHandle(held.method,held.u,held.path,held.opts)));return true;},
   editor(settings={}){fixture.closed=null;fixture.editorHandle?.dispose();fixture.editorHandle=mountGcpEditor(Object.assign({task:{id:'ed-task',datasetId:'ed',displayName:'Flight'},api,fetchImage:gcpPhoto,canWrite:true,onClose:result=>fixture.closed=result},settings));return true;}});
 fixture.mount();document.body.dataset.ready='true';
 </script>`;
@@ -283,6 +286,15 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-vremove]').click()");
       await until(()=>client.eval("fixture.gcp.marks.length===0&&document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
       assert.equal((await gcpCalls('DELETE','/gcp-correspondences/'+lostId)).length,1,'the committed mark is deleted on the server');
+      // The create is still in flight on the server when its reply is lost: Remove settles that create first, so a late
+      // commit cannot leave a mark behind.
+      await client.eval("fixture.gcp.holdCommit=(path,method)=>path.endsWith('/gcp-correspondences')&&method==='POST'");await realClick(await point('[data-ed-vimg]'));
+      await until(()=>client.eval("document.querySelector('[data-ed-status]').textContent.startsWith('1 change not saved')"));
+      assert.equal(await client.eval('fixture.gcp.marks.length'),0,'not committed yet');
+      await client.eval("document.querySelector('[data-ed-vremove]').click()");
+      await until(()=>client.eval("document.querySelector('[data-ed-vcoord]').textContent==='No mark yet'&&!document.querySelector('[data-ed-status]').textContent.includes('not saved')"));
+      assert.equal(await client.eval('fixture.commitHeld()'),false,'the original create was already answered under its key');
+      assert.equal(await client.eval('fixture.gcp.marks.length'),0,'no mark is left once the original lands');
       // Escape closes the photo; a native close of the dialog (a repeated Escape) still finishes and reports.
       await client.eval("document.querySelector('dialog.gcp-editor').close()");
       await until(()=>client.eval("!!fixture.closed&&document.querySelector('dialog.gcp-editor')===null"));
