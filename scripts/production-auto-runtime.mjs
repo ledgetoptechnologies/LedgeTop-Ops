@@ -685,10 +685,10 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
     need(custody?.workerName === 'ledgetop-ops' && custody.stagedDeploymentId !== null, 'owned_inactive_v5_custody_refused');
     const rows = [{ versionId: custody.parentVersionId, percentage: 100 }, { versionId: custody.candidateVersionId, percentage: 0 }];
     const snapshot = await capture(provider, { expectedDeploymentVersions: { operations: rows }, allowUnselectedRecapture: false });
-    // The strict all-Workers check: Client and Sync exactly as for an ordinary Client release; the only addition is
-    // the held Operations candidate, so a held Client or a held Sync (other than its pinned state) still refuses.
+    // The strict all-Workers check with exactly one exception, the held Operations candidate: a held Client or any held
+    // Sync (the pinned Sync allowance included) refuses, so a deferral only ever covers a single held lane.
     validateInstallation(snapshot, { profile: structuredClone(profile), ...productionAutoInstalledPreflight(profile, 'client'),
-      allowLatest: { ...productionAutoHeldSyncAllowance(profile, snapshot), operations: custody.candidateVersionId },
+      allowLatest: { operations: custody.candidateVersionId },
       expectedDeploymentVersions: { operations: rows } });
     const projected = { ...snapshot, operations: { ...snapshot.operations, settings: projectOwnedUploadTagSettings(snapshot.operations,
       { workerName: 'ledgetop-ops', sourceCommit: custody.oldSourceCommit, candidateVersionId: custody.candidateVersionId },

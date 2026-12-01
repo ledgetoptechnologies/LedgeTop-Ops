@@ -395,3 +395,23 @@ test('the runtime entry point publishes a deferral as exactly two outputs and ne
     assert.equal(fs.readFileSync(output, 'utf8'), '');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('the Client deferral admits exactly one held lane: the pinned Sync allowance never applies to it', () => {
+  const source = fs.readFileSync(new URL('./production-auto-runtime.mjs', import.meta.url), 'utf8').replace(/\r\n/gu, '\n');
+  const body = source.slice(source.indexOf('const proveHeldOperationsDeferral = async () => {'),
+    source.indexOf('const deferToHeldOperations = async () => {'));
+  assert.ok(body.length > 0);
+  assert.doesNotMatch(body, /productionAutoHeldSyncAllowance|HELD_OPS_SYNC/u);
+  const strict = body.match(/validateInstallation\(snapshot, \{[\s\S]*?\}\);/u)?.[0];
+  assert.ok(strict, 'one strict all-Workers check');
+  assert.match(strict, /allowLatest: \{ operations: custody\.candidateVersionId \}/u);
+  assert.doesNotMatch(strict, /selectedApp/u, 'never selects an app, so every other Worker must be exactly its active version');
+  // The same capture with a held Sync refuses, whatever pins it would otherwise match.
+  const { profile, snapshot, reviewedPreflightProfiles } = syntheticCanonicalV4Installation();
+  const held = '66666666-6666-4666-8666-666666666666';
+  Object.assign(snapshot['ops-sync'], { latest: held, latestVersion: { id: held, resources: clone(snapshot['ops-sync'].version.resources) },
+    latestModern: { id: held, modules: [{ name: 'index.js', content_base64: Buffer.from('held sync').toString('base64') }] } });
+  assert.throws(() => validateInstallation(snapshot, { profile, reviewedPreflightProfiles,
+    ordinaryFrontendPreflightMode: ORDINARY_FRONTEND_CANONICAL_V4_PREFLIGHT_MODE, ordinaryFrontendApp: 'client',
+    allowLatest: { operations: snapshot.operations.version.id } }), /Latest must equal/u);
+});

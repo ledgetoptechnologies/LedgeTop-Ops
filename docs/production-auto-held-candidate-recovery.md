@@ -33,7 +33,7 @@ The Client job runs this before the coordinator.
 **Read-only checks.** Every Cloudflare request is a GET. The checks are:
 - the checkout and main CI are this exact source and CI run;
 - the Operations journal holds custody of that 0% candidate (`readOwnedInactiveV5Custody`, unchanged), for its staged case only;
-- one complete capture of all three Workers passes the strict check, with only the held Operations candidate admitted. A held Client, or a held Sync other than its pinned state, still refuses;
+- one complete capture of all three Workers passes the strict check, with only the held Operations candidate admitted. A held Client or any held Sync refuses. The pinned Sync `bc65f489` allowance that ordinary releases still use does not apply here, so a deferral covers exactly one held Worker;
 - `verifyOwnedInactiveLiveState` passes for Operations against that capture. This proves:
   - the candidate's upload annotations, resources and module and ledger hashes;
   - the exact staged deployment;
