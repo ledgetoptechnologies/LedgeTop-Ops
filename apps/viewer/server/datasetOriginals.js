@@ -93,7 +93,10 @@ function zipLength(files) {
 async function sendOriginalsZip(res, { root, dataset, files, folder = '', signal = null, beforeSend = null }) {
   const entries = zipEntries(root, files, signal), first = await entries.next();
   let allowed;
-  try { allowed = !beforeSend || await beforeSend(); } catch (error) { await entries.return(); throw error; }
+  try { allowed = !beforeSend || await beforeSend(); } catch (error) {
+    try { await entries.return(); } catch { /* the revalidation error is the one to report */ }
+    throw error;
+  }
   if (!allowed) { await entries.return(); return; }
   res.status(200).set({
     'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',

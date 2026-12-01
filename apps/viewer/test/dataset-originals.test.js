@@ -79,6 +79,17 @@ test('a revalidation that throws closes the opened photo, keeps its error and se
   assert.equal(headers, 0, 'no status or headers were set');
 });
 
+test('the revalidation error survives a close that also fails', async t => {
+  const c = fixture(t), open = fs.promises.open, fault = new Error('synthetic resolver fault');
+  let closed = 0, headers = 0;
+  fs.promises.open = async (...args) => { const handle = await open(...args), close = handle.close.bind(handle); handle.close = async () => { closed++; await close(); throw new Error('synthetic close failure'); }; return handle; };
+  t.after(() => { fs.promises.open = open; });
+  const res = { status() { headers++; return this; }, set() { headers++; return this; } };
+  await assert.rejects(sendOriginalsZip(res, { root: c.datasetRoot, dataset: c.dataset, files: originalFiles(c.dataset), beforeSend: async () => { throw fault; } }), error => error === fault);
+  assert.equal(closed, 1);
+  assert.equal(headers, 0);
+});
+
 test('WebODM datasets offer only their root photos, never their products', () => {
   const dataset = { sourceType: 'webodm', files: [
     { relativePath: 'DJI_0001.JPG', processingRole: 'image' },

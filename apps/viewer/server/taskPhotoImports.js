@@ -169,17 +169,24 @@ function readEvidence(target) {
   try { return JSON.parse(fs.readFileSync(target, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 // fsync dir and every parent up to and including root, so newly created folders survive a crash.
+// The walk is bounded by the canonical root (a configured root may be a symlink); a dir outside it is refused.
 function syncUpTo(dir, root) {
+  const stop = fs.realpathSync.native(root), inside = path.relative(stop, dir);
+  if (inside.startsWith('..') || path.isAbsolute(inside)) throw Object.assign(new Error('durability walk is outside its storage root'), { code: 'import_durability_failed' });
   for (let current = dir; ; current = path.dirname(current)) {
     fsyncDirectory(current, { code: 'import_durability_failed' });
-    if (path.relative(root, current) === '' || path.dirname(current) === current) return;
+    if (current === stop) return;
   }
 }
-// Like syncUpTo for the import side, where emptied folders may already be gone.
+// Like syncUpTo for the import side, where emptied folders are gone. Only a folder that is
+// really absent is skipped; any other fault while opening or syncing one fails the import.
 function syncExistingUpTo(dir, root) {
+  const stop = fs.realpathSync.native(root), inside = path.relative(stop, dir);
+  if (inside.startsWith('..') || path.isAbsolute(inside)) throw Object.assign(new Error('durability walk is outside its storage root'), { code: 'import_durability_failed' });
   for (let current = dir; ; current = path.dirname(current)) {
-    if (fs.existsSync(current)) fsyncDirectory(current, { code: 'import_durability_failed' });
-    if (path.relative(root, current) === '' || path.dirname(current) === current) return;
+    try { fsyncDirectory(current, { code: 'import_durability_failed' }); }
+    catch (error) { if (error.cause?.code !== 'ENOENT' || current === stop) throw error; }
+    if (current === stop) return;
   }
 }
 function writeEvidence(target, evidence, root) {
@@ -245,7 +252,7 @@ function removeEmptiedFolders(storage, files) {
 
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
-  const evidenceDir = path.join(storage.roots.cache, 'raw-photo-moves', dataset?.relativePath || 'unknown');
+  const evidenceDir = path.join(fs.realpathSync.native(storage.roots.cache), 'raw-photo-moves', dataset?.relativePath || 'unknown');
   if (dataset?.status === 'finalized') { fs.rmSync(evidenceDir, { recursive: true, force: true }); return { dataset }; }
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
   // Queued before imports moved their sources: those were promised a copy, so refuse instead of moving.
@@ -260,7 +267,7 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     await updateProgress(0.05 + 0.9 * (index + 1) / moves.length);
   }
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
-  fsyncDirectory(storage.roots.datasets, { code: 'import_durability_failed' });
+  fsyncDirectory(fs.realpathSync.native(storage.roots.datasets), { code: 'import_durability_failed' });
   removeEmptiedFolders(storage, moves);
   // The renames, unlinks and folder removals on the import side are durable before the dataset is finalized.
   const importRoot = fs.realpathSync.native(storage.roots.dataset_import);

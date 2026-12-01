@@ -147,6 +147,43 @@ test('a cross-filesystem move makes new destination and evidence folders durable
   for (const dir of [path.join(imports, 'job', 'raw'), path.join(imports, 'job'), imports]) assert.ok(atFinalize.has(dir), `${dir} synced before finalizing`);
 });
 
+test('symlinked dataset and cache roots bound every durability walk at the canonical root', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, photo, config } = fixture(t), source = photo('job/raw/a.jpg');
+  const realDatasets = path.join(root, 'real-datasets'), realCache = path.join(root, 'real-cache');
+  fs.mkdirSync(realDatasets); fs.mkdirSync(realCache);
+  fs.symlinkSync(realDatasets, path.join(root, 'datasets-link'), 'dir'); fs.symlinkSync(realCache, path.join(root, 'cache-link'), 'dir');
+  const storage = new StorageManager({ ...config, datasetsMount: path.join(root, 'datasets-link'), cacheMount: path.join(root, 'cache-link') });
+  const selected = selectPhotos(storage, ['job']), synced = [], openSync = fs.openSync, rename = fs.renameSync;
+  t.after(() => { fs.openSync = openSync; fs.renameSync = rename; });
+  fs.openSync = (target, flags, ...rest) => { if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY) && !String(target).startsWith('/proc/')) synced.push(path.resolve(String(target))); return openSync(target, flags, ...rest); };
+  fs.renameSync = (from, to) => { if (from === source) throw Object.assign(new Error('cross-device link'), { code: 'EXDEV' }); return rename(from, to); };
+  const dataset = { id: 'linked', relativePath: 'linked', status: 'finalizing', storageMode: 'managed' };
+  let saved;
+  const processing = { getDataset: () => dataset, finalizeDataset: (id, files) => (saved = { ...dataset, status: 'finalized', files }) };
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal);
+  assert.equal(saved.files.length, 1);
+  const imports = fs.realpathSync.native(config.datasetImportMount), inside = (dir, top) => dir === top || dir.startsWith(top + path.sep);
+  assert.ok(synced.length > 0);
+  for (const dir of synced) assert.ok(inside(dir, realDatasets) || inside(dir, realCache) || inside(dir, imports), `${dir} is outside the canonical roots`);
+  for (const dir of [realDatasets, realCache, path.join(realDatasets, 'linked')]) assert.ok(synced.includes(dir), `${dir} synced`);
+});
+
+test('a fault while inspecting or syncing an import folder fails the import instead of being skipped as removed', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo, config } = fixture(t); photo('job/raw/a.jpg'); photo('job/raw/notes.txt');
+  const selected = selectPhotos(storage, ['job']), openSync = fs.openSync, existsSync = fs.existsSync, faulty = path.join(fs.realpathSync.native(config.datasetImportMount), 'job');
+  t.after(() => { fs.openSync = openSync; fs.existsSync = existsSync; });
+  // The folder is still there, but inspecting it fails (existsSync reports false) and opening it is denied.
+  fs.existsSync = target => path.resolve(String(target)) === faulty ? false : existsSync(target);
+  fs.openSync = (target, flags, ...rest) => {
+    if (path.resolve(String(target)) === faulty && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) throw Object.assign(new Error('synthetic permission fault'), { code: 'EACCES' });
+    return openSync(target, flags, ...rest);
+  };
+  const dataset = { id: 'faulty', relativePath: 'faulty', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal),
+    error => error.code === 'import_durability_failed' && error.cause?.code === 'EACCES');
+});
+
 test('a recorded copy whose bytes changed afterwards is refused on retry', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
   const { storage, photo } = fixture(t), first = photo('raw/a.jpg', 'first');
   const selected = selectPhotos(storage, ['raw']);
