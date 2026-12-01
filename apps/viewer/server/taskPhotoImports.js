@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { safeRelativePath } = require('./processingSecurity');
-const { jpegMetadata, readHead } = require('./storageManager');
+const { jpegMetadata } = require('./storageManager');
 const { parsePhotoExif } = require('./photoExif.mjs');
 const { fsyncDirectory, fsyncDirectoryTree } = require('./durableFs');
 
@@ -217,15 +217,15 @@ function writeEvidence(target, evidence, root) {
   fs.renameSync(temp, target);
   syncUpTo(path.dirname(target), root);
 }
-// Same filesystem: an atomic rename, no second copy. Otherwise copy, make the copy durable and
-// record it, then remove the source.
+// Same filesystem: an atomic rename, no second copy, hashed after finalize (returns null). Otherwise copy,
+// make the copy durable and record it, then remove the source (returns the verified sha256).
 async function moveIntoDataset(storage, file, destination, signal, evidenceDir) {
   const source = locateOptional(storage, file.sourcePath), evidenceFile = evidencePath(evidenceDir, file);
   if (!source) {
     // A retry after this file already moved: accept only the exact file that was moved or the recorded copy.
     if (!fs.existsSync(destination)) fail('import_source_changed');
     const stat = fs.lstatSync(destination);
-    if (sameMovedFile(file, stat)) return sha256File(destination, signal);
+    if (sameMovedFile(file, stat)) return null; // hashed after finalize
     const evidence = readEvidence(evidenceFile);
     if (!evidence || evidence.sourcePath !== file.sourcePath || evidence.relativePath !== file.relativePath || !sameMovedFile(evidence, stat)) fail('import_source_changed');
     const sha256 = await sha256File(destination, signal);
@@ -238,7 +238,7 @@ async function moveIntoDataset(storage, file, destination, signal, evidenceDir) 
   try {
     fs.renameSync(source, destination);
     if (!sameMovedFile(file, fs.lstatSync(destination))) fail('import_source_changed');
-    return sha256File(destination, signal);
+    return null; // hashed after finalize
   } catch (error) { if (error.code !== 'EXDEV') throw error; }
   storage.requireSpace('datasets', file.byteSize); // the move became a copy, which needs room
   const temp = `${destination}.${crypto.randomUUID()}.raw-copy-incomplete`;
@@ -278,9 +278,70 @@ function evidenceFolder(storage, dataset) {
   try { if (fs.lstatSync(dir).isSymbolicLink()) fail('invalid_storage_location'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return dir;
 }
+// Bounded parallel reads after the moves; the counts stay small so a NAS is not flooded.
+const HEAD_READS = 4, HASH_READS = 3, HASH_BATCH_FILES = 200, HASH_BATCH_MS = 2000, PROGRESS_MS = 2000;
+async function pooled(items, size, run) {
+  // The first failure stops new work and is rethrown only after every running read has settled.
+  let next = 0, failure = null;
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => {
+    while (!failure && next < items.length) { const index = next++; try { await run(items[index], index); } catch (error) { failure ??= { error }; } }
+  }));
+  if (failure) throw failure.error;
+}
+async function readHeadAsync(target, maxBytes = 256 * 1024) {
+  const handle = await fs.promises.open(target, 'r');
+  try { const buffer = Buffer.alloc(maxBytes), { bytesRead } = await handle.read(buffer, 0, maxBytes, 0); return buffer.subarray(0, bytesRead); }
+  finally { await handle.close(); }
+}
+function sameHashedFile(identity, stat) { return stat.isFile() && stat.size === identity.byteSize && stat.ino === identity.ino && stat.mtimeMs === identity.mtimeMs; }
+// One full read of a moved photo, pinned to the identity recorded at the move (size, inode, mtime; the device
+// number is not compared because a remount may renumber it). A changed, missing or linked file is 'failed'.
+async function hashMovedFile(storage, dataset, row, signal) {
+  const failed = { id: row.id, hashState: 'failed' }, identity = row.metadata?.identity;
+  if (!identity || identity.byteSize !== row.byteSize) return failed;
+  let handle;
+  try {
+    handle = await fs.promises.open(storage.resolve('datasets', `${dataset.relativePath}/${row.relativePath}`, { mustExist: true }), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  } catch (error) { if (['ENOENT', 'ELOOP', 'invalid_storage_location'].includes(error.code)) return failed; throw error; }
+  try {
+    if (!sameHashedFile(identity, await handle.stat())) return failed;
+    const hash = crypto.createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false, start: 0, highWaterMark: 1024 * 1024, signal })) { hash.update(chunk); bytes += chunk.length; }
+    if (bytes !== identity.byteSize || !sameHashedFile(identity, await handle.stat())) return failed;
+    return { id: row.id, hashState: 'verified', sha256: hash.digest('hex') };
+  } finally { await handle.close(); }
+}
+const manifestOf = (moves, hashes) => crypto.createHash('sha256').update(JSON.stringify(moves.map(({ relativePath, byteSize }) => ({ relativePath, byteSize, sha256: hashes.get(relativePath) })))).digest('hex');
+// Hash every pending row once, record results in batches, then store the manifest (same order and shape as
+// before: the payload's photos, then its sources). A failed row fails the operation; the dataset stays blocked.
+async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal) {
+  const total = rows.length, hashes = new Map(rows.filter(row => row.hashState === 'verified').map(row => [row.relativePath, row.sha256]));
+  const pending = rows.filter(row => row.hashState === 'pending'), batch = [];
+  let failed = rows.some(row => row.hashState === 'failed'), lastFlush = Date.now(), lastProgress = 0;
+  const flush = () => { if (batch.length) processing.recordDatasetFileHashes(dataset.id, batch.splice(0)); lastFlush = Date.now(); };
+  try {
+    if (!failed) await pooled(pending, HASH_READS, async (row) => {
+      if (signal?.aborted) fail('operation_lease_lost');
+      const result = await hashMovedFile(storage, dataset, row, signal);
+      batch.push(result);
+      if (result.hashState === 'verified') hashes.set(row.relativePath, result.sha256); else failed = true;
+      if (batch.length >= HASH_BATCH_FILES || Date.now() - lastFlush >= HASH_BATCH_MS) flush();
+      if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(hashes.size / total); }
+    });
+  } finally { flush(); }
+  if (failed) fail('dataset_hash_failed');
+  return processing.completeDatasetHashes(dataset.id, manifestOf(moves, hashes));
+}
+const importMoves = (payload) => [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
 async function copyTaskPhotos(operation, { processing, storage }, updateProgress, signal) {
   const payload = JSON.parse(operation.payload_json), dataset = processing.getDataset(operation.dataset_id, true);
-  if (dataset?.status === 'finalized') { fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true }); return { dataset }; }
+  if (dataset?.status === 'finalized') {
+    fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
+    // A retry after a crash while hashing resumes with the rows that are still pending.
+    if (!dataset.hashState || dataset.hashState === 'verified') return { dataset };
+    return { dataset: await finishHashes(processing, storage, dataset, importMoves(payload), dataset.files, updateProgress, signal) };
+  }
   if (!dataset || dataset.status !== 'finalizing' || dataset.storageMode !== 'managed') fail('dataset_unavailable');
   // Queued before imports moved their sources: those were promised a copy, so refuse instead of moving.
   if (payload.moveSources !== true) fail('raw_copy_predates_move');
@@ -288,14 +349,25 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   // Every durability barrier this import needs must work before the first photo moves.
   for (const root of [storage.roots.datasets, storage.roots.cache, storage.roots.dataset_import]) fsyncDirectory(fs.realpathSync.native(root), { code: 'import_durability_failed' });
   // Survey CSVs move with the photos, so the import folder keeps nothing that was imported.
-  const files = [], moves = [...payload.files, ...(payload.sources || []).map(file => ({ ...file, role: 'gcp_source' }))];
+  const files = [], moves = importMoves(payload);
+  let lastProgress = 0;
   for (let index = 0; index < moves.length; index++) {
     if (signal?.aborted) fail('operation_lease_lost');
     const file = moves[index], destination = storage.resolve('datasets', `${dataset.relativePath}/${file.relativePath}`);
-    const sha256 = await moveIntoDataset(storage, file, destination, signal, evidenceDir);
-    files.push({ id: crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, processingRole: file.role || 'image', metadata: file.role ? { sourcePath: file.sourcePath } : { ...jpegMetadata(readHead(destination)), sourcePath: file.sourcePath } });
-    await updateProgress(0.05 + 0.9 * (index + 1) / moves.length);
+    let sha256 = await moveIntoDataset(storage, file, destination, signal, evidenceDir);
+    const identity = { byteSize: file.byteSize, dev: file.dev, ino: file.ino, mtimeMs: file.mtimeMs };
+    // Survey CSVs (small) are hashed now, so GCP discovery never meets a pending source.
+    if (!sha256 && file.role) {
+      const result = await hashMovedFile(storage, dataset, { id: null, relativePath: file.relativePath, byteSize: file.byteSize, metadata: { identity } }, signal);
+      if (result.hashState !== 'verified') fail('import_source_changed');
+      sha256 = result.sha256;
+    }
+    files.push({ id: file.id || crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, hashState: sha256 ? 'verified' : 'pending', processingRole: file.role || 'image', destination,
+      metadata: { sourcePath: file.sourcePath, ...(sha256 ? {} : { identity }) } });
+    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 * (index + 1) / moves.length); }
   }
+  // GPS is needed as soon as the dataset is usable (the GCP editor ranks photos by it): the one deliberate extra read is this 256 KiB head.
+  await pooled(files.filter(file => file.processingRole === 'image'), HEAD_READS, async (file) => { file.metadata = { ...jpegMetadata(await readHeadAsync(file.destination)), ...file.metadata }; });
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
   fsyncDirectory(fs.realpathSync.native(storage.roots.datasets), { code: 'import_durability_failed' });
   removeEmptiedFolders(storage, moves);
@@ -303,10 +375,11 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   const importRoot = fs.realpathSync.native(storage.roots.dataset_import);
   for (const folder of new Set(moves.map(file => path.posix.dirname(file.sourcePath))))
     syncExistingUpTo(folder === '.' ? importRoot : path.join(importRoot, ...folder.split('/')), importRoot);
-  await updateProgress(0.99);
-  const manifestHash = crypto.createHash('sha256').update(JSON.stringify(files.map(({ relativePath, byteSize, sha256 }) => ({ relativePath, byteSize, sha256 })))).digest('hex');
-  const finalized = processing.finalizeDataset(dataset.id, files, manifestHash);
+  for (const file of files) delete file.destination;
+  // Usable now (photo list, GPS, GCP editor); processing and originals wait until every pending row is hashed.
+  const verified = files.every(file => file.hashState === 'verified');
+  const finalized = processing.finalizeDataset(dataset.id, files, verified ? manifestOf(moves, new Map(files.map(file => [file.relativePath, file.sha256]))) : null);
   fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
-  return { dataset: finalized };
+  return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal) };
 }
 module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };

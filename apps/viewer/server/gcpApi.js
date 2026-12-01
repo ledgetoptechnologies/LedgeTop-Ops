@@ -4,9 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { GcpRepository } = require('./gcpRepository');
+const storageManager = require('./storageManager');
+const hashFile = (...args) => storageManager.hashFile(...args);
 const { gcpOutputFrame } = require('./gcpOdm');
 const { parseGcpInterchange, confirmationToken, storedConfirmationToken, detectGcpFormat, gcpHeaderReadable, MAX_SOURCE_BYTES } = require('./gcpImport');
-const { hashFile } = require('./storageManager');
 const { DEFAULT_GCP_SEARCH_MODE, DEFAULT_GCP_RADIUS_M, MAX_GCP_RADIUS_M } = require('./gcpSearchPolicy.mjs');
 
 function onlyKeys(value, allowed) {
@@ -458,10 +459,22 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     try {
       const relative = path.posix.join(image.dataset_relative_path, image.relative_path);
       const absolute = storage.resolve(image.root_key, relative, { mustExist: true });
-      const stat = fs.lstatSync(absolute);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== image.byte_size)
+      // An identity check, never a per-request hash: the size, inode and mtime recorded for the file. A row from
+      // before identities were recorded is hashed once, then pinned to its identity.
+      let stat, descriptor;
+      try { descriptor = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); stat = fs.fstatSync(descriptor); }
+      catch (caught) { if (caught.code === 'ELOOP') return error(res, 409, 'dataset_image_changed'); throw caught; }
+      finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
+      let recorded = null; try { recorded = JSON.parse(image.metadata_json || '{}').identity || null; } catch { /* no recorded identity */ }
+      if (!stat.isFile() || stat.size !== image.byte_size || (recorded && (stat.ino !== recorded.ino || stat.mtimeMs !== recorded.mtimeMs)))
         return error(res, 409, 'dataset_image_changed');
-      if(await hashFile(absolute)!==image.sha256)return error(res,409,'dataset_image_changed');
+      if (!recorded) {
+        if (image.hash_state !== 'verified' || await hashFile(absolute) !== image.sha256) return error(res, 409, 'dataset_image_changed');
+        const after = fs.lstatSync(absolute);
+        if (after.ino !== stat.ino || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return error(res, 409, 'dataset_image_changed');
+        processing.database.prepare("UPDATE dataset_files SET metadata_json=json_set(metadata_json,'$.identity',json(?)) WHERE id=? AND dataset_id=?")
+          .run(JSON.stringify({ byteSize: stat.size, ino: stat.ino, mtimeMs: stat.mtimeMs }), image.id, image.dataset_id);
+      }
       const filename = path.posix.basename(image.relative_path).replace(/[\r\n]/g, '_');
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('Content-Type', image.mime_type);

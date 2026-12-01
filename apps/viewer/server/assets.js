@@ -445,7 +445,7 @@ function sharedOriginals(access){
   if(access?.originals!==true||!access.share||!processingRepository)return null;
   const output=processingRepository.getModelOutput(access.model?.activeVersion?.id),attempt=output&&processingRepository.getAttempt(output.attemptId);
   const dataset=attempt?.datasetId?processingRepository.getDataset(attempt.datasetId,true):null;
-  return dataset?.status==='finalized'&&dataset.rootKey==='datasets'&&originalFiles(dataset).length?dataset:null;
+  return dataset?.status==='finalized'&&dataset.hashState==='verified'&&dataset.rootKey==='datasets'&&originalFiles(dataset).length?dataset:null;
 }
 function originalsProduct(dataset){const files=originalFiles(dataset);return{kind:'originals',label:'Original photos',format:'ZIP',byteSize:files.reduce((sum,file)=>sum+file.byteSize,0),fileName:originalsFileName(dataset)};}
 

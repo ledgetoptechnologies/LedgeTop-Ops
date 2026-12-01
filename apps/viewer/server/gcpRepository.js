@@ -80,7 +80,7 @@ class GcpRepository {
   findSourceFile(datasetId, sourceFilename, sha256) {
     const expectedName = pathBasename(sourceFilename).toLocaleLowerCase('en-US');
     if (!expectedName || !/^[a-f0-9]{64}$/.test(String(sha256 || ''))) return null;
-    const matches = this.database.prepare('SELECT id,relative_path FROM dataset_files WHERE dataset_id=? AND sha256=? ORDER BY relative_path,id')
+    const matches = this.database.prepare("SELECT id,relative_path FROM dataset_files WHERE dataset_id=? AND sha256=? AND hash_state='verified' ORDER BY relative_path,id")
       .all(datasetId, sha256).filter((row) => pathBasename(row.relative_path).toLocaleLowerCase('en-US') === expectedName);
     return matches.length === 1 ? matches[0].id : null;
   }

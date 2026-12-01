@@ -40,4 +40,20 @@ function purgeContainerTrash(processing,storage,containerId,actor){
   return purgeItem(processing,storage,root,actor,root.id)?processing.getTrash(root.id):null;
 }
 
-module.exports={trashOutput,trashTaskTree,trashProjectTree,restoreContainerTrash,purgeContainerTrash};
+// A New task source left unused for a day goes to the Recycle Bin with its not-started tasks; the normal retention purge removes it later.
+const ABANDONED_NEW_TASK_SOURCE_MS=24*3600_000;
+function trashAbandonedNewTaskDatasets(processing,storage,{actor='viewer-new-task-maintenance',now=Date.now(),limit=20}={}){
+  const trashed=[];
+  for(const id of processing.abandonedNewTaskDatasets(new Date(now-ABANDONED_NEW_TASK_SOURCE_MS).toISOString(),limit)){
+    try{
+      const tasks=processing.database.prepare("SELECT id FROM processing_tasks WHERE dataset_id=? AND status='draft' ORDER BY created_at,id").all(id).map(row=>row.id);
+      for(const uploadId of processing.cancelDatasetUploads(id))storage.cleanupUpload(uploadId);
+      const items=tasks.length?tasks.map(taskId=>trashTaskTree(processing,storage,taskId,actor)):[trashDataset(processing,storage,id,actor)];
+      if(items.some(item=>!item))continue;
+      processing.insertAudit({actorType:'system',actorId:actor,action:'dataset.abandoned_new_task_trashed',entityType:'dataset',entityId:id,details:{taskIds:tasks,trashIds:items.map(item=>item.id)}});
+      trashed.push(id);
+    }catch{/* the next maintenance pass retries */}
+  }
+  return trashed;
+}
+module.exports={ABANDONED_NEW_TASK_SOURCE_MS,trashAbandonedNewTaskDatasets,trashOutput,trashTaskTree,trashProjectTree,restoreContainerTrash,purgeContainerTrash};

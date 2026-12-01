@@ -34,13 +34,16 @@ def sha256_file(path):
 
 
 class ViewerIndex:
-    """Finalized dataset files by (size, sha256); stored copies are hashed once, on demand."""
+    """Finalized dataset files by (size, sha256); stored copies are hashed once, on demand.
+    A row whose hash is still pending or failed (schema 96 hash_state) is not a witness; older databases have no such column."""
 
     def __init__(self, db_path, storage):
         connection = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(dataset_files)')}
+        verified = " AND f.hash_state = 'verified'" if 'hash_state' in columns else ''
         rows = connection.execute("""SELECT f.byte_size, f.sha256, d.relative_path, f.relative_path, d.id, d.display_name
             FROM dataset_files f JOIN datasets d ON d.id = f.dataset_id
-            WHERE d.status = 'finalized' AND d.root_key = 'datasets'""").fetchall()
+            WHERE d.status = 'finalized' AND d.root_key = 'datasets'""" + verified).fetchall()
         connection.close()
         self.by_key, self.sizes, self.verified = {}, set(), {}
         for size, sha, dataset_path, file_path, dataset_id, name in rows:
@@ -388,6 +391,13 @@ def self_test():
         assert apply_plan({'storage': storage, 'remove': [{'path': unique, 'kind': 'os-cache', 'size': st.st_size, 'mtimeNs': st.st_mtime_ns}], 'emptyFolders': []},
                           log=lambda *_: None) == (0, [unique])
         assert os.path.exists(unique)
+
+        # A row whose hash is still pending is never a witness.
+        connection = sqlite3.connect(ndb)
+        connection.execute("ALTER TABLE dataset_files ADD COLUMN hash_state TEXT NOT NULL DEFAULT 'verified'")
+        assert ViewerIndex(ndb, nested_storage).by_key, 'a verified row is indexed'
+        connection.execute("UPDATE dataset_files SET hash_state = 'pending'"); connection.commit(); connection.close()
+        assert not ViewerIndex(ndb, nested_storage).by_key, 'a pending row is ignored'
         print('self-test passed')
     finally:
         shutil.rmtree(root, ignore_errors=True)
