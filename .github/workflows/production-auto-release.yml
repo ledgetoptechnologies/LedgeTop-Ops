@@ -18,7 +18,8 @@ jobs:
     outputs:
       completion: ${{ steps.completion.outputs.completion }}
       source_sha: ${{ steps.completion.outputs.source_sha }}
-      release_id: ${{ steps.release.outputs.release_id }}
+      # A deferral to Operations' own held candidate releases nothing here; its id names the Client journal record.
+      release_id: ${{ steps.release.outputs.release_id || steps.release.outputs.deferred_release_id }}
     permissions:
       contents: write
       actions: read
@@ -77,7 +78,7 @@ jobs:
         run: node scripts/production-auto-journal-artifact.mjs
 
       - name: Require durable release artifact association
-        if: ${{ always() && steps.release.outcome == 'success' }}
+        if: ${{ always() && steps.release.outcome == 'success' && steps.release.outputs.deferred_to == '' }}
         env:
           RELEASE_OUTCOME: ${{ steps.release.outcome }}
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
@@ -94,14 +95,14 @@ jobs:
       - name: Publish source-bound Client job completion
         id: completion
         run: |
-          echo "completion=success" >> "$GITHUB_OUTPUT"
+          echo "completion=${{ steps.release.outputs.deferred_to == 'ledgetop-ops' && 'client-deferred' || 'success' }}" >> "$GITHUB_OUTPUT"
           echo "source_sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
 
   # These source-bound handoff fields are not proof of a predecessor's active version.
   # Each runtime independently verifies its predecessor receipt and live active state.
   release-operations:
     needs: release-client
-    if: ${{ needs.release-client.result == 'success' && needs.release-client.outputs.completion == 'success' && needs.release-client.outputs.source_sha == github.event.workflow_run.head_sha && needs.release-client.outputs.release_id != '' && github.ref == 'refs/heads/main' && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.repository.full_name == 'ledgetoptechnologies/LedgeTop-Ops' && github.event.workflow_run.head_repository.full_name == 'ledgetoptechnologies/LedgeTop-Ops' && vars.PRODUCTION_AUTO_RELEASE_ENABLED == 'true') }}
+    if: ${{ needs.release-client.result == 'success' && (needs.release-client.outputs.completion == 'success' || needs.release-client.outputs.completion == 'client-deferred') && needs.release-client.outputs.source_sha == github.event.workflow_run.head_sha && needs.release-client.outputs.release_id != '' && github.ref == 'refs/heads/main' && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.repository.full_name == 'ledgetoptechnologies/LedgeTop-Ops' && github.event.workflow_run.head_repository.full_name == 'ledgetoptechnologies/LedgeTop-Ops' && vars.PRODUCTION_AUTO_RELEASE_ENABLED == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
