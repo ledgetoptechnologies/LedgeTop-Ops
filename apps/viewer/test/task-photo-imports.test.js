@@ -410,12 +410,57 @@ test('a copy refused at the endpoint is recorded under its key, and New task tre
   const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
   const refused = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), payload = await refused.json();
   assert.equal(refused.status, 400); assert.equal(payload.code, 'no_raw_images');
-  const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body);
+  const replay = await post('/dataset-imports/copy', 'copy-no-space-key-00001', body), replayed = await replay.json();
   assert.equal(replay.status, 400); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true', 'the endpoint recorded it for this key');
   const { settledRefusal } = await import('../workspace-gcp-start.mjs');
+  // The client classifier settles the actual response and its replay, not just a code written here.
+  assert.equal(settledRefusal({ serverResponse: true, status: refused.status, code: payload.code }, 'copy'), true);
+  assert.equal(settledRefusal({ serverResponse: true, status: replay.status, code: replayed.code }, 'copy'), true);
+  // Independent control: a storage refusal from the server stays settled.
   assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'insufficient_storage' }, 'copy'), true);
   for (const code of ['something_new', 'idempotency_in_progress', 'authorization_required']) assert.equal(settledRefusal({ serverResponse: true, status: 409, code }, 'copy'), false, code);
   assert.equal(settledRefusal({ serverResponse: true, status: 503, code: 'insufficient_storage' }, 'copy'), false);
+});
+
+test('a selected folder that vanished before the copy request is a settled source change; a missing import root is not', async t => {
+  const context = fixture(t); context.photo('raw/day/a.jpg');
+  const { post, project } = await sourceServer(t, context.storage);
+  fs.renameSync(path.join(context.config.datasetImportMount, 'raw'), path.join(context.root, 'moved-away'));
+  const body = { projectId: project.id, displayName: 'Flight photos', paths: ['raw/day'] };
+  const refused = await post('/dataset-imports/copy', 'copy-vanished-key-0001', body), payload = await refused.json();
+  assert.equal(refused.status, 400); assert.equal(payload.code, 'import_source_changed');
+  const replay = await post('/dataset-imports/copy', 'copy-vanished-key-0001', body), replayed = await replay.json();
+  assert.equal(replay.headers.get('Idempotency-Replayed'), 'true'); assert.equal(replayed.code, 'import_source_changed');
+  const { settledRefusal } = await import('../workspace-gcp-start.mjs');
+  assert.equal(settledRefusal({ serverResponse: true, status: refused.status, code: payload.code }, 'copy'), true);
+  assert.equal(settledRefusal({ serverResponse: true, status: replay.status, code: replayed.code }, 'copy'), true);
+  // Control: with the import root itself gone the fault keeps its raw code and is not settled.
+  fs.renameSync(context.config.datasetImportMount, path.join(context.root, 'imports-gone'));
+  assert.throws(() => selectPhotos(context.storage, ['raw/day']), error => error.code === 'ENOENT');
+  assert.equal(settledRefusal({ serverResponse: true, status: 400, code: 'ENOENT' }, 'copy'), false);
+});
+
+test('a recovery record that is a link is refused and never read through the link', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { root, storage, photo, config } = fixture(t), original = photo('raw/a.jpg');
+  const selected = selectPhotos(storage, ['raw']), file = selected.files[0];
+  const destination = storage.resolve('datasets', `link-record/${file.relativePath}`);
+  fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); fs.unlinkSync(original);
+  const stat = fs.statSync(destination), crypto = require('node:crypto');
+  const record = JSON.stringify({ byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sourcePath: file.sourcePath, relativePath: file.relativePath, sha256: sha256('photo bytes') });
+  const outside = path.join(root, 'outside-record.json'); fs.writeFileSync(outside, record);
+  const dir = path.join(config.cacheMount, 'raw-photo-moves', 'link-record'); fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`));
+  const openSync = fs.openSync, readFileSync = fs.readFileSync, cache = fs.realpathSync.native(config.cacheMount);
+  let outsideReads = 0;
+  t.after(() => { fs.openSync = openSync; fs.readFileSync = readFileSync; });
+  const outsideCache = target => { try { const real = fs.realpathSync.native(String(target)); return real !== cache && !real.startsWith(cache + path.sep) && real === fs.realpathSync.native(outside); } catch { return false; } };
+  fs.openSync = (target, ...rest) => { const fd = openSync(target, ...rest); if (outsideCache(target)) outsideReads++; return fd; };
+  fs.readFileSync = (target, ...rest) => { if (typeof target === 'string' && outsideCache(target)) outsideReads++; return readFileSync(target, ...rest); };
+  const dataset = { id: 'link-record', relativePath: 'link-record', status: 'finalizing', storageMode: 'managed' };
+  const processing = { getDataset: () => dataset, finalizeDataset: () => { throw new Error('must not finalize'); } };
+  await assert.rejects(copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify({ ...selected, moveSources: true }) }, { storage, processing }, async () => {}, new AbortController().signal), /import_source_changed/);
+  assert.equal(outsideReads, 0, 'the linked record was never opened or read');
+  assert.equal(readFileSync(outside, 'utf8'), record, 'the outside file is unchanged');
 });
 
 test('recursive selection carries nested CSVs as GCP sources; photos, limits and preview are unchanged', async t => {

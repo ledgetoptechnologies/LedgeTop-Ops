@@ -77,7 +77,18 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       sources.set(relative, { sourcePath: relative, relativePath: relative, ...identity(stat) });
     } else if (explicit || !stat.isFile()) fail('invalid_raw_image');
   }
-  for (const relative of [...new Set(paths)].sort()) walk(relative, true);
+  for (const relative of [...new Set(paths)].sort()) {
+    try { walk(relative, true); }
+    catch (error) {
+      // A selected file or folder that vanished while the import root is still there is a settled source change;
+      // a missing root, mount or any other fault keeps its own code.
+      if (error.code !== 'ENOENT') throw error;
+      let rootPresent = false;
+      try { rootPresent = fs.statSync(fs.realpathSync.native(storage.roots.dataset_import)).isDirectory(); } catch { /* root fault: keep ENOENT */ }
+      if (rootPresent) fail('import_source_changed');
+      throw error;
+    }
+  }
   if (!files.size) fail('no_raw_images');
   if (checkSpace) storage.requireSpace('datasets', byteSize);
   const selected = [...files.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), counts = new Map();
@@ -165,8 +176,17 @@ function locateOptional(storage, relative) {
 // Evidence of a verified cross-filesystem copy, written durably before its source is removed,
 // so a retry after that removal can accept the copy (its inode differs from the source's).
 function evidencePath(evidenceDir, file) { return path.join(evidenceDir, `${crypto.createHash('sha256').update(file.relativePath).digest('hex')}.json`); }
+// Read without following a link and with a size bound: a record is a small regular file inside the cache.
 function readEvidence(target) {
-  try { return JSON.parse(fs.readFileSync(target, 'utf8')); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let fd;
+  try { fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)); }
+  catch (error) { if (error.code === 'ENOENT') return null; if (error.code === 'ELOOP') fail('import_source_changed'); throw error; }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 64 * 1024) fail('import_source_changed');
+    const bytes = Buffer.alloc(stat.size), length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return JSON.parse(bytes.subarray(0, length).toString('utf8'));
+  } finally { fs.closeSync(fd); }
 }
 // fsync dir and every parent up to and including root, so newly created folders survive a crash.
 // The walk is bounded by the canonical root (a configured root may be a symlink); a dir outside it is refused.
