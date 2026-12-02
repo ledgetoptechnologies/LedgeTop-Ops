@@ -222,13 +222,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   async function rereadPoint(point,field){
     const page=await call(`/api/v1/gcp-sets/${enc(point.setId)}`),fresh=page?.points?.find(item=>item.id===point.id);
     if(!fresh)throw new Error('The point could not be read. Try again.');
-    const current=pointById(point.id);if(live()&&current)current[field]=field==='included'?fresh.included!==false:fresh.role||'control';
+    const current=pointById(point.id);if(live()&&current){current[field]=field==='included'?fresh.included!==false:fresh.role||'control';if(field==='included')current.excludedByFile=fresh.excludedByFile===true;}
   }
   async function observePoint(point,field){try{await rereadPoint(point,field);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
   // Include and role of one point change one at a time.
-  function setInclude(point,included){
-    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;paint();
-    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:{included}},{endpoint:'include',
+  function setInclude(point,included,via=null){
+    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;point.excludedByFile=via==='file';paint();
+    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:via==='file'?{included,via}:{included}},{endpoint:'include',
       apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
       refused:()=>rereadPoint(point,'included')});
   }
@@ -283,11 +283,20 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       <span class="gcp-ed-marks ${markClass}" title="${esc(plural(marks,'mark'))}">${marks}</span>
       <input type="checkbox" class="gcp-ed-switch" id="gcp-ed-inc-${esc(point.id)}" data-ed-include="${esc(point.id)}" ${included?'checked':''} ${writable()?'':'disabled'} aria-label="Include ${esc(pointName(point))}"></li>`;
   }
-  // With several survey files, one switch per file: off excludes that file's points (each through its own Include change).
+  // One switch per imported survey file (its set), one file or many: off excludes that file's included points, each through
+  // its own Include change marked as the file's (the server keeps that in the point's inclusion record); on includes again
+  // only the points the server reports as excluded by their file, also after a reload or reopen. Points excluded one by
+  // one, and every role, stay as they were. Files with the same name are told apart.
   function fileSwitches(){
-    if(s.sets.length<2)return '';
-    return `<ul class="gcp-ed-files">${s.sets.map(set=>{const on=s.points.some(point=>point.setId===set.id&&point.included!==false);
-      return `<li><label><input type="checkbox" class="gcp-ed-switch" data-ed-set-include="${esc(set.id)}" ${on?'checked':''} ${writable()?'':'disabled'}>${esc(set.sourceFilename||set.displayName||'Survey file')}</label></li>`;}).join('')}</ul>`;
+    if(!s.sets.length)return '';
+    const names=new Map();
+    return `<ul class="gcp-ed-files">${s.sets.map(set=>{const on=s.points.some(point=>point.setId===set.id&&point.included!==false),name=set.sourceFilename||set.displayName||'Survey file',seen=(names.get(name)||0)+1;names.set(name,seen);
+      return `<li><label><input type="checkbox" class="gcp-ed-switch" data-ed-set-include="${esc(set.id)}" ${on?'checked':''} ${writable()?'':'disabled'}>${esc(name)}${seen>1?` (${seen})`:''}</label></li>`;}).join('')}</ul>`;
+  }
+  function setFileIncluded(setId,on){
+    const points=s.points.filter(point=>point.setId===setId);
+    if(!on){for(const point of points.filter(point=>point.included!==false))setInclude(point,false,'file');return;}
+    for(const point of points.filter(point=>point.included===false&&point.excludedByFile===true))setInclude(point,true);
   }
   function paintPoints(){
     const host=$('[data-ed-points]'),included=s.points.filter(point=>point.included!==false),excluded=s.points.filter(point=>point.included===false);
@@ -487,7 +496,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   });
   dialog.addEventListener('change',event=>{
     const include=event.target.closest('[data-ed-include]');if(include){const point=pointById(include.dataset.edInclude);if(point)setInclude(point,include.checked);}
-    const file=event.target.closest('[data-ed-set-include]');if(file){for(const point of s.points.filter(point=>point.setId===file.dataset.edSetInclude&&(point.included!==false)!==file.checked))setInclude(point,file.checked);}
+    const file=event.target.closest('[data-ed-set-include]');if(file)setFileIncluded(file.dataset.edSetInclude,file.checked);
     if(event.target.matches('[data-ed-import-form] input[type=file],[data-ed-import-form] select[name=format]')){s.importDraft=null;}
   });
   $('[data-ed-radius-custom]').addEventListener('input',event=>{try{s.radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');paintPhotos();paintMap();}catch{event.target.setAttribute('aria-invalid','true');}});

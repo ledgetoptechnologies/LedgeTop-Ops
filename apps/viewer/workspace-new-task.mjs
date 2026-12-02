@@ -103,7 +103,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   }
   function refreshOptionsOnOpen(){if(!busy)void refreshTaskCapabilities().catch(error=>{if(!signal.aborted)say(`Node capability refresh failed; cached settings and your draft are retained: ${error.message}`);});}
   function setBusy(value){busy=value;for(const element of form.querySelectorAll('input,select,button'))if(!element.closest('[data-task-options]'))element.disabled=value;paintGcp();taskOptions.setDisabled(value);progress.hidden=!value||presetSaving;if(!value)setUploading(false);updateTransfer();if(!value)providerOptions();}
-  function resetSource(){resetGcp();clearPhotoPreview();pendingPhotoResume=null;datasetId='';prepared=null;sourceOperation=null;submissionFingerprint='';submissionId=crypto.randomUUID();sourceGeneration++;}
+  function resetSource(){resetGcp();clearPhotoPreview();{const host=form.querySelector('[data-duplicates]');if(host){host.hidden=true;host.innerHTML='';}}pendingPhotoResume=null;datasetId='';prepared=null;sourceOperation=null;submissionFingerprint='';submissionId=crypto.randomUUID();sourceGeneration++;}
   function selectFiles(list){if(busy||!list?.length)return;const resumable=datasetId&&prepared&&!sourceOperation?{datasetId,manifest:JSON.stringify(prepared.manifest)}:pendingPhotoResume;resetSource();pendingPhotoResume=resumable;files=[...list];try{const info=inspectTaskPhotos(files),photos=info.items.filter(item=>item.role==='image').length,csvs=info.items.length-photos;if(csvs)gcp.found={names:info.items.filter(item=>item.role==='gcp_source').map(item=>item.file.name)};paintGcp();selection.textContent=`${photos.toLocaleString()} ${photos===1?'photo':'photos'}${csvs?` and ${csvs} CSV`:''} selected${info.ignored.length?`; ${info.ignored.length} unsupported files skipped`:''}${info.renamed.length?`; ${info.renamed.length} duplicate filenames will be renamed in the processing copy`:''}.`;say('');schedulePhotoPreview();}catch(error){files=[];selection.textContent='No valid selection.';say(error.message);}}
   async function browse(path='',offset=0){if(busy||signal.aborted||source!=='server')return;const generation=++browseGeneration,host=form.querySelector('[data-server-browser]'),usable=()=>!busy&&!signal.aborted&&source==='server'&&generation===browseGeneration;host.textContent='Loading folders…';try{const page=await api(`/api/v1/dataset-imports/browse?path=${encodeURIComponent(path)}&offset=${offset}&limit=100`,{signal});if(signal.aborted||source!=='server'||generation!==browseGeneration)return;host.innerHTML=`<div class="row-actions">${path?'<button type="button" data-parent>Up one folder</button><button type="button" data-select-folder>Select this folder</button>':''}</div><p>${escape(page.path||'Import folder')}</p><div class="task-source-browser">${page.entries.map((item,index)=>`<div><label><input type="checkbox" data-pick="${index}" ${selectedPaths.has(item.relativePath)?'checked':''}>${escape(item.name)}</label>${item.kind==='folder'?`<button type="button" data-open="${index}">Open folder</button>`:''}</div>`).join('')||'<p>No photos or folders here.</p>'}</div>${page.nextOffset!=null?'<button type="button" data-next>Next page</button>':''}`;
       for(const control of host.querySelectorAll('button,input'))control.disabled=busy;
@@ -123,6 +123,10 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     // A copy saved before CSVs travelled with photos: its survey CSV is still beside the photos on the import mount.
     const folder=await api(`${base}/gcp-folder-sources`,{signal});if(!Array.isArray(folder?.sources))unsure();
     const valid=folder.sources.find(item=>item?.importable===true);if(valid)return String(valid.name||'survey file').split('/').at(-1);
+    // A folder CSV in a recognized survey format that did not parse goes to the Edit/Skip decision, like a found file; one
+    // that could not be read is uncertain, not absent. Only readable non-survey CSVs and oversize files are negatives.
+    const recognized=folder.sources.find(item=>item&&item.importable!==true&&typeof item.format==='string'&&item.format);if(recognized)return String(recognized.name||'survey file').split('/').at(-1);
+    if(folder.sources.some(item=>!item||item.importable!==true&&!['unsupported_gcp_format','gcp_input_too_large'].includes(item.errorCode)))uncertain=true;
     if(uncertain)unsure();return false;}
   // One status read: a failed preparation is reported here; one still running is left to the server.
   async function checkOperation(operation){if(!operation?.id)throw new Error('Source preparation did not return a background operation.');const item=(await api(`/api/v1/operations/${encodeURIComponent(operation.id)}`,{signal})).operation;if(!item?.id)throw new Error('Source preparation status is unavailable.');sourceOperation=item;if(['failed','cancelled'].includes(item.status))throw new Error(item.errorMessage||item.error?.message||'Source preparation failed. Check Background work before retrying.');}
@@ -161,8 +165,10 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     const found=previewDuplicates?.print===print?previewDuplicates.found:await api('/api/v1/dataset-imports/duplicates',{method:'POST',body:{paths:[...selectedPaths]},signal});if(signal.aborted||!found?.count)return;
     const host=form.querySelector('[data-duplicates]'),choices=Array.isArray(found.choices)?found.choices:[];
     host.innerHTML=(choices.length?choices.map((choice,index)=>`<button type="button" data-duplicate-choice="${index}">Use ${escape(choice.label)}</button>`):[`<button type="button" data-duplicate-all>Use all photos</button>`]).join('');host.hidden=false;
-    host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(busy)return;const choice=choices[Number(button.dataset.duplicateChoice)];resetSource();selectedPaths=new Set(choice.paths);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});
-    host.querySelector('[data-duplicate-all]')?.addEventListener('click',()=>{if(busy)return;duplicatesAccepted=print;host.hidden=true;host.innerHTML='';say('');});
+    // A choice or Use all answers only the selection it was offered for.
+    const stale=()=>busy||JSON.stringify([...selectedPaths].sort())!==print;
+    host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(stale())return;const choice=choices[Number(button.dataset.duplicateChoice)];resetSource();selectedPaths=new Set(choice.paths);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});
+    host.querySelector('[data-duplicate-all]')?.addEventListener('click',()=>{if(stale())return;duplicatesAccepted=print;host.hidden=true;host.innerHTML='';say('');});
     const other=choices[1]?.label?.startsWith('The other')?'the other folders':choices[1]?.label;
     reopen();host.scrollIntoView?.({block:"nearest"});
     throw new Error(`This selection has ${found.count.toLocaleString()} duplicate photos${found.repeated&&other?` (${found.repeated} repeats ${other})`:''}. Choose which to use.`);
@@ -183,10 +189,15 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   function preparingText(){return serverImportText(sourceOperation);}
   // A dataset opens for GCP editing as soon as its photos are in place; processing waits until every photo is checked.
   // A server without photo checks sends no hashState, and nothing waits.
+  // Photo checks run in the source's own background operation. If that operation fails, its error is shown; if it ends
+  // or cannot be found while photos are still unchecked, the wait stops with a way forward instead of polling forever.
+  const STOPPED_CHECKS='Photo checks stopped before finishing. Open Background work for this source, retry it there, then start again.';
   async function waitVerified(){
-    for(;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
+    for(let idle=0;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
       if(!dataset?.hashState||dataset.hashState==='verified')return;
       if(dataset.hashState==='failed')throw new Error('Some photos changed or went missing after import. Import the source again.');
+      if(sourceOperation?.id){await checkOperation(sourceOperation);if(signal.aborted)return;if(sourceOperation.status==='succeeded'&&++idle>5)throw new Error(STOPPED_CHECKS);}
+      else if(++idle>900)throw new Error(STOPPED_CHECKS);
       say(`Checking photos: ${(Number(dataset.hashVerifiedCount)||0).toLocaleString()} of ${(Number(dataset.fileCount)||0).toLocaleString()}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;}
   }

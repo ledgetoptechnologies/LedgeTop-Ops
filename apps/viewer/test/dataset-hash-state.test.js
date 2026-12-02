@@ -317,14 +317,20 @@ test('a worker whose heartbeat failed and whose lease was reclaimed writes no bu
   const f = fixture(t);
   for (let index = 0; index < 4; index++) f.photo(`job/p${index}.jpg`, `photo ${index}`);
   const { dataset, operation } = f.serverImport(['job']), controller = new AbortController();
-  // The first hashing progress beat finds the lease reclaimed by another worker: the heartbeat fails and aborts.
-  const beat = async (value) => {
-    if (value < 0.1) return;
+  // The first hashing progress beat (the dataset is finalized by then; the move's own beats come before) finds the lease
+  // reclaimed by another worker: the heartbeat fails and aborts.
+  let hashingBeats = 0;
+  const beat = async () => {
+    if (f.processing.getDataset(dataset.id, true).status !== 'finalized') return;
+    hashingBeats++;
     f.database.prepare("UPDATE dataset_operations SET lease_owner='dataset-worker-b',attempt_count=attempt_count+1 WHERE id=?").run(operation.id);
     controller.abort(); throw Object.assign(new Error('dataset operation lease was lost'), { code: 'operation_lease_lost' });
   };
   await assert.rejects(copyTaskPhotos(operation, f, beat, controller.signal), { code: 'operation_lease_lost' });
+  assert.equal(hashingBeats, 1, 'the lease was lost at the first hashing beat, after the move and finalization');
   const after = f.processing.getDataset(dataset.id, true);
+  assert.equal(after.status, 'finalized');
+  assert.equal(after.files.length, 4, 'all four moved photos have rows');
   assert.ok(after.files.every(file => file.hashState === 'pending'), 'no row was written after the lease moved');
   assert.equal(after.manifestSha256, null);
 });

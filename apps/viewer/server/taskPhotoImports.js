@@ -48,7 +48,8 @@ function browsePhotos(storage, { relativePath = '', offset = 0, limit = 100 } = 
 }
 function identity(stat) { return { byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }; }
 function sameIdentity(a, b) { return ['byteSize', 'dev', 'ino', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key]); }
-function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = {}) {
+// csvOnly: only the survey CSVs under the given folders (no photos needed or taken), for the recorded folders of a saved copy.
+function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true, csvOnly = false } = {}) {
   if (!Array.isArray(paths) || !paths.length || paths.length > maxFiles) fail('invalid_raw_selection');
   const files = new Map(), sources = new Map();
   let visited = 0, byteSize = 0;
@@ -90,11 +91,18 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       throw error;
     }
   };
-  for (const relative of explicitPaths) walkSelected(relative, true);
+  for (const relative of explicitPaths) walkSelected(relative, true, 0, csvOnly);
+  if (csvOnly) return { files: [], sources: [...sources.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), byteSize };
   // Photos picked one by one inside a folder still bring that folder's survey CSVs, at any depth, without its other photos.
   const folders = [...new Set(explicitPaths.filter(relative => IMAGE.test(relative)).map(relative => path.posix.dirname(relative)).filter(folder => folder && folder !== '.'))]
     .filter((folder, index, all) => !all.some(other => other !== folder && folder.startsWith(`${other}/`)) && !explicitPaths.some(selected => folder === selected || folder.startsWith(`${selected}/`)));
   for (const folder of folders) walkSelected(folder, false, 0, true);
+  // A photo picked at the import root brings only the CSVs lying directly beside it, never a sweep of the whole mount.
+  if (explicitPaths.some(relative => IMAGE.test(relative) && !relative.includes('/'))) {
+    const root = fs.opendirSync(locate(storage, '', true));
+    try { for (let entry; (entry = root.readSync());) if (entry.isFile() && !entry.name.startsWith('.') && CSV.test(entry.name)) walkSelected(entry.name, false, 0, true); }
+    finally { root.closeSync(); }
+  }
   if (!files.size) fail('no_raw_images');
   if (checkSpace) storage.requireSpace('datasets', byteSize);
   const selected = [...files.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), counts = new Map();
@@ -166,10 +174,13 @@ function duplicatePhotos(paths, files) {
   if (!others.size || [...others].some((folder) => roots.includes(folder))) return { count, choices: [] };
   const rest = [...folders.keys()].filter((folder) => folder !== one && !others.has(folder)).sort();
   const name = (folder) => path.posix.basename(folder);
-  return { count, repeated: name(one), choices: [
+  const choices = [
     { label: name(one), paths: [one, ...rest] },
     { label: others.size === 1 ? name([...others][0]) : `The other ${others.size} folders`, folders: [...others].sort().map(name), paths: [...[...others].sort(), ...rest] },
-  ] };
+  ];
+  // A side is offered only if it keeps a copy of every distinct photo; otherwise Use all photos is the only answer.
+  const keepsEveryPhoto = (choice) => [...groups.values()].every((group) => group.some((file) => choice.paths.includes(folderOf(file))));
+  return choices.every(keepsEveryPhoto) ? { count, repeated: name(one), choices } : { count, choices: [] };
 }
 
 // A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
@@ -216,9 +227,14 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       const result = processing.transaction(() => {
         const earlier = earlierCopy(processing, project.id, selected.files, selected.sources);
         if (earlier) {
-          processing.attachSubjectOperationReceipt(subjectReceipt(req), earlier.operationId);
-          processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: earlier.operationId, fileCount: selected.files.length } });
-          return { dataset: processing.getDataset(earlier.datasetId), operation: processing.getDatasetOperation(earlier.operationId), reused: true };
+          // The requester gets its own finished record of the reuse (no copy): the earlier copy's operation, history and
+          // results stay with its owner, and an exact replay, even after the receipt's stored reply is pruned, finds this one.
+          const id = crypto.randomUUID(), timestamp = new Date().toISOString();
+          processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,result_json,available_at,created_at,updated_at,completed_at) VALUES (?,'import_adopt',?,?,?,?,'succeeded',1,?,?,?,?,?)")
+            .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id } }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
+          processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
+          processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: id, reusedOperationId: earlier.operationId, fileCount: selected.files.length } });
+          return { dataset: processing.getDataset(earlier.datasetId), operation: processing.getDatasetOperation(id), reused: true };
         }
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });

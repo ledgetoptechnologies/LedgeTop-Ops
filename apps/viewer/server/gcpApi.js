@@ -132,8 +132,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     format, declarations: declarations ?? null, parsed });
 
   // Survey CSVs beside a saved copy's photos on the import mount that the copy did not bring (datasets saved before CSVs
-  // travelled with photos): the folders its copy operation recorded, searched at any depth. Only these paths import.
-  // A move import (moveSources) already brought every CSV the folder had, so it is never searched again.
+  // travelled with photos): the folders its copy operation recorded, searched at any depth for CSVs only (the photos may
+  // be gone). Only these paths import. A move import (moveSources) already brought every CSV the folder had, so it is
+  // never searched again. A scan fault is an error, never an empty answer.
   const folderSources = (datasetId) => {
     const row = processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
       AND json_extract(payload_json,'$.rawPhotoCopy')=1 ORDER BY created_at DESC LIMIT 1`).get(datasetId);
@@ -144,22 +145,33 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     const folders = [...new Set((payload.files || []).map((file) => path.posix.dirname(file.sourcePath)).filter((folder) => folder && folder !== '.'))].sort()
       .filter((folder, index, all) => !all.some((other) => other !== folder && folder.startsWith(`${other}/`)));
     if (!folders.length) return [];
-    return selectPhotos(storage, folders, 20000, { checkSpace: false }).sources.filter((file) => !copied.has(file.sourcePath));
+    return selectPhotos(storage, folders, 20000, { checkSpace: false, csvOnly: true }).sources.filter((file) => !copied.has(file.sourcePath));
   };
+  // A folder CSV's identity is its path and its bytes: the set made from it is the one whose import recorded that path.
+  const folderSetId = (datasetId, relative, sha256) => processing.database.prepare(`SELECT sets.id FROM gcp_sets sets
+    JOIN audit_events audit ON audit.entity_id=sets.id AND audit.entity_type='gcp_set' AND audit.action='gcp.set_imported'
+    WHERE sets.dataset_id=? AND sets.source_file_id IS NULL AND sets.source_sha256=? AND json_extract(audit.details_json,'$.importFolderPath')=?
+    ORDER BY sets.created_at,sets.id LIMIT 1`).get(datasetId, sha256, relative)?.id || null;
+  // One no-follow descriptor, checked and read with a fixed budget (the readCsv pattern), never a size check of the path
+  // followed by a separate unbounded read.
   const readFolderCsv = (relative) => {
-    const absolute = locate(storage, relative), stat = fs.lstatSync(absolute);
-    if (!stat.isFile()) throw sourceError({ code: 'gcp_source_unavailable' });
-    if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
-    const bytes = fs.readFileSync(absolute);
-    if (bytes.length > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
-    const content = bytes.toString('utf8');
-    if (!Buffer.from(content, 'utf8').equals(bytes)) throw sourceError({ code: 'invalid_gcp_input' });
-    return content;
+    let descriptor;
+    try { descriptor = fs.openSync(locate(storage, relative), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)); }
+    catch (caught) { throw sourceError(caught?.code === 'ELOOP' || caught?.code === 'ENOENT' ? { code: 'gcp_source_unavailable' } : caught); }
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile()) throw sourceError({ code: 'gcp_source_unavailable' });
+      if (stat.size > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      const buffer = Buffer.alloc(MAX_SOURCE_BYTES + 1);
+      let count = 0;
+      while (count < buffer.length) { const read = fs.readSync(descriptor, buffer, count, buffer.length - count, count); if (!read) break; count += read; }
+      if (count > MAX_SOURCE_BYTES) throw sourceError({ code: 'gcp_input_too_large' });
+      const bytes = buffer.subarray(0, count), content = bytes.toString('utf8');
+      if (!Buffer.from(content, 'utf8').equals(bytes)) throw sourceError({ code: 'invalid_gcp_input' });
+      return content;
+    } finally { fs.closeSync(descriptor); }
   };
-  const listFolderSources = (datasetId) => {
-    try { return folderSources(datasetId); }
-    catch (caught) { if (caught?.code === 'import_mount_unavailable') throw caught; return []; }
-  };
+  const listFolderSources = (datasetId) => folderSources(datasetId);
 
   router.get('/api/v1/datasets/:datasetId/gcp-folder-sources', authorize('viewer.gcp.read'), (req, res, next) => {
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
@@ -167,14 +179,21 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       const sources = listFolderSources(req.params.datasetId).map((file) => {
         const source = { path: file.sourcePath, name: file.sourcePath, format: null, pointCount: 0, checkpointCount: 0, importable: false, error: null, importedSetId: null };
         try {
-          const content = readFolderCsv(file.sourcePath), { format, parsed } = parseStored(content);
+          const content = readFolderCsv(file.sourcePath);
+          // A recognized survey format is kept even when parsing fails, so New task can still ask Edit or Skip.
+          source.format = detectGcpFormat(content) || null;
+          const { format, parsed } = parseStored(content);
           Object.assign(source, { format, pointCount: parsed.points.length, checkpointCount: parsed.points.filter((point) => point.role === 'checkpoint').length, importable: true,
-            importedSetId: processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_sha256=? ORDER BY created_at LIMIT 1').get(req.params.datasetId, parsed.sourceSha256)?.id || null });
+            importedSetId: folderSetId(req.params.datasetId, file.sourcePath, parsed.sourceSha256) });
         } catch (caught) { const safe = sourceError(caught); source.error = safe.message; source.errorCode = safe.code; }
         return source;
       });
       return res.json({ sources });
-    } catch (caught) { return caught?.code === 'import_mount_unavailable' ? error(res, 503, 'import_mount_unavailable') : next(caught); }
+    } catch (caught) {
+      if (caught?.code === 'import_mount_unavailable') return error(res, 503, 'import_mount_unavailable');
+      // The recorded folders could not be searched: say so, so New task treats survey files as uncertain, not absent.
+      return error(res, 503, 'gcp_folder_scan_failed', 'The survey files beside this source could not be checked.');
+    }
   });
 
   router.post('/api/v1/datasets/:datasetId/gcp-sets/import-folder-source', authorize('viewer.gcp.write'), mutate, (req, res, next) => {
@@ -184,10 +203,10 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     try {
       if (!listFolderSources(req.params.datasetId).some((file) => file.sourcePath === req.body.path)) return error(res, 404, 'gcp_source_not_found');
       const content = readFolderCsv(req.body.path), { format, parsed } = parseStored(content);
-      // The same file imported again (a retried or repeated request) is the set it made, not another one.
-      const earlier = processing.database.prepare('SELECT id FROM gcp_sets WHERE dataset_id=? AND source_file_id IS NULL AND source_sha256=? AND source_filename=? ORDER BY created_at LIMIT 1')
-        .get(req.params.datasetId, parsed.sourceSha256, path.posix.basename(req.body.path));
-      if (earlier) { const set = gcp.getSet(earlier.id, true); return res.status(200).json({ set, points: set.points }); }
+      // The same file imported again (a retried or repeated request) is the set it made, not another one; a manual import
+      // or another path with the same name and bytes is not that file.
+      const earlier = folderSetId(req.params.datasetId, req.body.path, parsed.sourceSha256);
+      if (earlier) { const set = gcp.getSet(earlier, true); return res.status(200).json({ set, points: set.points }); }
       const { set, reused } = gcp.importSetResult({ datasetId: req.params.datasetId, displayName: path.posix.basename(req.body.path).slice(0, 160), sourceFormat: format,
         sourceFileId: null, sourceFilename: path.posix.basename(req.body.path), sourceSha256: parsed.sourceSha256, sourceContent: content, crs: parsed.crs,
         elevationUnits: parsed.elevationUnits, provenance: parsed.provenance, points: parsed.points, createdBy: req.actorId },
@@ -346,7 +365,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
 
   router.get('/api/v1/gcp-sets/:id', authorize('viewer.gcp.read'), (req, res) => {
     const set = gcp.getSet(req.params.id, true);
-    return set ? res.json({ set, points: set.points }) : error(res, 404, 'gcp_set_not_found');
+    if (!set) return error(res, 404, 'gcp_set_not_found');
+    const points = withFileExclusion(set);
+    return res.json({ set: { ...set, points }, points });
   });
 
   router.delete('/api/v1/gcp-sets/:id', authorize('viewer.gcp.write'), mutate, (req, res) => {
@@ -360,7 +381,30 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
 
   const includeAuditHead = pointId => processing.database.prepare(`SELECT id FROM audit_events
     WHERE entity_id=? AND action='gcp.point_inclusion_updated' ORDER BY rowid DESC LIMIT 1`).get(pointId)?.id ?? null;
-  const validInclusion = body => onlyKeys(body, ['included']) && typeof body.included === 'boolean';
+  // via:'file' marks an exclusion made by a survey file's switch, and is allowed only on an exclusion.
+  const validInclusion = body => typeof body?.included === 'boolean' &&
+    (onlyKeys(body, ['included']) || (onlyKeys(body, ['included', 'via']) && body.via === 'file' && body.included === false));
+  // A point is excluded by its file when it is excluded now and its latest inclusion audit is that file exclusion for this
+  // dataset and set. A missing, older, malformed or different latest audit (a manual change after it) means it is not.
+  // One indexed read of the latest inclusion audit of every point of the set; only the flag leaves this function.
+  const withFileExclusion = (set) => {
+    const points = set.points || [];
+    // Only a point its file excluded carries the flag (excludedByFile: true); every other point's DTO is unchanged.
+    if (!points.some((point) => point.included === false)) return points;
+    const ids = points.map((point) => point.id), heads = new Map();
+    for (let index = 0; index < ids.length; index += 500) {
+      const chunk = ids.slice(index, index + 500), marks = chunk.map(() => '?').join(',');
+      for (const row of processing.database.prepare(`SELECT audit.entity_id,audit.details_json FROM audit_events audit JOIN (
+          SELECT entity_id,MAX(rowid) head FROM audit_events WHERE entity_type='gcp_point' AND entity_id IN (${marks})
+          AND action='gcp.point_inclusion_updated' GROUP BY entity_id) latest ON audit.rowid=latest.head`).all(...chunk)) heads.set(row.entity_id, row.details_json);
+    }
+    return points.map((point) => {
+      let details = null; try { details = JSON.parse(heads.get(point.id) || 'null'); } catch { details = null; }
+      const excludedByFile = point.included === false && details?.included === false && details.via === 'file' &&
+        details.datasetId === set.datasetId && details.setId === set.id;
+      return excludedByFile ? { ...point, excludedByFile: true } : point;
+    });
+  };
   const claimIdentity = 'session_id=? AND idempotency_key=? AND method=? AND path=? AND request_hash=? AND created_at=?';
   const receiptUnavailable = res => error(res, 503, 'gcp_inclusion_receipt_unavailable');
 
@@ -439,7 +483,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         }
         const updated = gcp.setPointInclusion({ ...req.params, included: req.body.included });
         if (updated) repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.point_inclusion_updated', entityType: 'gcp_point', entityId: updated.id,
-          details: { datasetId: req.params.datasetId, setId: updated.setId, included: updated.included } });
+          details: { datasetId: req.params.datasetId, setId: updated.setId, included: updated.included, ...(req.body.via === 'file' ? { via: 'file' } : {}) } });
         finishing = true;
         return updated ? completeInclusion(claim, 200, { point: updated }) :
           completeInclusion(claim, 404, { error: 'gcp_point_not_found', code: 'gcp_point_not_found' });

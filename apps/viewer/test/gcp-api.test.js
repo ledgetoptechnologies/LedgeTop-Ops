@@ -104,8 +104,50 @@ async function realInclude(t){
     const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});
     assert.equal(response.status,200);return (await response.json()).points[0].included;
   };
-  return {database,processing,dataset,point,patch,read,stored,audit,send,base};
+  return {database,processing,dataset,point,patch,read,stored,audit,send,base,route,set,auth};
 }
+
+test('a survey file exclusion (via file) is recorded in its Include audit and read back; a manual change after it wins; a missing or foreign audit is never a file exclusion',async t=>{
+  const {database,send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>{const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});assert.equal(response.status,200);return (await response.json()).points[0].excludedByFile===true;};
+  // Only an exclusion may carry via, and only the value file.
+  for(const body of [{included:true,via:'file'},{included:false,via:'manual'},{included:false,via:null},{included:false,via:'file',extra:1}])
+    assert.equal((await send(route,'PATCH',`via-invalid-${JSON.stringify(body).length}-${body.included}`,body)).status,400,JSON.stringify(body));
+  assert.equal(await flag(),false);
+  const off=await send(route,'PATCH','via-file-off-1',{included:false,via:'file'});assert.equal(off.status,200);
+  assert.equal(stored().included,0);assert.equal(JSON.parse(audit().at(-1).details_json).via,'file');assert.equal(await flag(),true);
+  // The same request again is its stored reply, with no second audit; the same key with a different via is a conflict.
+  const events=audit().length;
+  const replay=await send(route,'PATCH','via-file-off-1',{included:false,via:'file'});
+  assert.equal(replay.status,200);assert.equal(replay.headers.get('Idempotency-Replayed'),'true');assert.equal(audit().length,events);
+  const changed=await send(route,'PATCH','via-file-off-1',{included:false});
+  assert.equal(changed.status,409);assert.equal((await changed.json()).code,'idempotency_conflict');assert.equal(audit().length,events);
+  // An ordinary Include restores it; a manual exclusion after a file exclusion supersedes it.
+  assert.equal((await send(route,'PATCH','via-manual-on-2',{included:true})).status,200);assert.equal(await flag(),false);
+  assert.equal((await send(route,'PATCH','via-file-off-3',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  assert.equal((await send(route,'PATCH','via-manual-off-4',{included:false})).status,200);assert.equal(await flag(),false,'the manual exclusion is the latest choice');
+  // Back to a file exclusion, then damage its audit: missing, malformed or for another set is never a file exclusion.
+  assert.equal((await send(route,'PATCH','via-manual-on-5',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','via-file-off-6',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  const head=audit().at(-1);
+  database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(JSON.stringify({...JSON.parse(head.details_json),setId:'another-set'}),head.id);assert.equal(await flag(),false,'another set');
+  database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run('{not json',head.id);assert.equal(await flag(),false,'malformed');
+  database.prepare("DELETE FROM audit_events WHERE entity_id=? AND action='gcp.point_inclusion_updated'").run(stored().id);assert.equal(await flag(),false,'missing');
+  assert.equal(stored().included,0,'the exclusion itself is untouched');
+});
+
+test('a file exclusion whose receipt cannot be written changes nothing, and its replay then completes it once',async t=>{
+  const {database,send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>(await (await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth})).json()).points[0].excludedByFile===true;
+  const before=stored(),events=audit();
+  database.exec(`CREATE TEMP TRIGGER abort_include_receipt BEFORE UPDATE ON main.admin_idempotency WHEN NEW.response_status IS NOT NULL BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;`);
+  const failed=await send(route,'PATCH','via-receipt-fault',{included:false,via:'file'});
+  assert.equal(failed.status,503);assert.equal((await failed.json()).code,'gcp_inclusion_receipt_unavailable');
+  assert.deepEqual(stored(),before);assert.deepEqual(audit(),events);assert.equal(await flag(),false);
+  database.exec('DROP TRIGGER temp.abort_include_receipt');
+  const retried=await send(route,'PATCH','via-receipt-fault',{included:false,via:'file'});assert.equal(retried.status,200);
+  assert.equal(stored().included,0);assert.equal(audit().length,events.length+1);assert.equal(await flag(),true);
+});
 
 test('real Include audit abort rolls back the point and replays the same cached error without effects',async t=>{
   const {database,patch,read,stored,audit}=await realInclude(t);

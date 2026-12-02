@@ -381,7 +381,8 @@ async function sourceServer(t, storage) {
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); database.close(); });
   const post = (route, key, body) => fetch(`http://127.0.0.1:${server.address().port}/api/v1${route}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify(body) });
-  return { database, processing, project, post };
+  const get = (route) => fetch(`http://127.0.0.1:${server.address().port}/api/v1${route}`, { headers: { authorization: `Bearer ${token}` } });
+  return { database, processing, project, post, get };
 }
 
 test('a copy committed without its recorded reply replays its operation, which names the dataset; no second copy', async t => {
@@ -428,19 +429,29 @@ test('a create whose claim was replaced rolls back and leaves the replacement cl
 
 test('the same photos as an earlier finalized copy reuse that dataset; changed photos are copied', async t => {
   const context = fixture(t); context.photo('raw/site/a.jpg'); context.photo('raw/site/b.jpg'); context.photo('raw/site/points.csv', 'Name,Easting');
-  const { database, processing, project, post } = await sourceServer(t, context.storage);
-  // An earlier copy of raw/site, finished: its operation records the photos it copied.
+  const { database, processing, project, post, get } = await sourceServer(t, context.storage);
+  // An earlier copy of raw/site by another operator, finished: its operation records the photos it copied.
   const earlier = processing.createDataset({ projectId: project.id, displayName: 'Site photos', status: 'finalizing', sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets' });
   processing.finalizeDataset(earlier.id, [], 'a'.repeat(64));
   const selected = selectPhotos(context.storage, ['raw/site']), at = new Date().toISOString(), operationId = crypto.randomUUID();
-  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:receipt',NULL,?,?,'succeeded',?,?,?)")
+  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:someone-else',NULL,?,?,'succeeded',?,?,?)")
     .run(operationId, earlier.id, JSON.stringify({ rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize }), at, at, at);
   const datasets = () => database.prepare('SELECT COUNT(*) n FROM datasets').get().n;
   const reused = await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] }), body = await reused.json();
-  assert.equal(reused.status, 202); assert.equal(body.dataset.id, earlier.id); assert.equal(body.operation.id, operationId); assert.equal(body.reused, true);
+  assert.equal(reused.status, 202); assert.equal(body.dataset.id, earlier.id); assert.equal(body.reused, true);
   assert.equal(datasets(), 1, 'nothing copied again');
+  // The requester gets its own finished operation for the reuse; the other operator's operation is never exposed.
+  assert.notEqual(body.operation.id, operationId); assert.equal(body.operation.status, 'succeeded'); assert.equal(body.operation.datasetId, earlier.id);
+  assert.equal(JSON.stringify(body).includes(operationId), false, 'no foreign operation id in the reply');
+  assert.equal((await get(`/operations/${operationId}`)).status, 404, 'the foreign operation stays subject-scoped');
+  assert.equal((await (await get(`/operations/${body.operation.id}`)).json()).operation.datasetId, earlier.id);
   const replay = await (await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json();
-  assert.equal(replay.operation.id, operationId);
+  assert.equal(replay.operation.id, body.operation.id);
+  // An exact replay after the stored reply was pruned (or never recorded) still answers 202 from the requester's own record.
+  database.prepare("UPDATE subject_operation_receipts SET response_status=NULL,response_json=NULL WHERE client_key='copy-reuse-key-00000001'").run();
+  const afterPrune = await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] });
+  assert.equal(afterPrune.status, 202); assert.equal((await afterPrune.json()).operation.id, body.operation.id);
+  assert.equal(datasets(), 1, 'still no copy');
   // One photo picked, a survey CSV added since, or a photo changed since: a real copy, so nothing new is dropped.
   assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000002', { projectId: project.id, displayName: 'One photo', paths: ['raw/site/a.jpg'] })).json()).dataset.id, earlier.id);
   context.photo('raw/site/survey/new.csv', 'Name,Easting');
@@ -450,6 +461,17 @@ test('the same photos as an earlier finalized copy reuse that dataset; changed p
   const later = new Date(Date.now() + 60000); fs.utimesSync(path.join(context.config.datasetImportMount, 'raw/site/b.jpg'), later, later);
   assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000003', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json()).dataset.id, earlier.id);
   assert.equal(datasets(), 4);
+});
+
+test('a side that would drop a photo found only on the other side is not offered: Use all photos is the only answer', t => {
+  const context = fixture(t), at = new Date('2026-08-04T12:00:00Z');
+  const put = (file, bytes) => { context.photo(file, bytes); fs.utimesSync(path.join(context.config.datasetImportMount, file), at, at); };
+  put('raw/site/DJI_1/one.jpg', 'one'); put('raw/site/Map All/0001.jpg', 'one');
+  put('raw/site/DJI_1/two.jpg', 'two-two'); put('raw/site/Map All/0002.jpg', 'two-two');
+  put('raw/site/DJI_1/only-here.jpg', 'a photo with no copy anywhere else');
+  const found = duplicatePhotos(['raw/site'], selectPhotos(context.storage, ['raw/site']).files);
+  assert.equal(found.count, 2);
+  assert.deepEqual(found.choices, [], 'choosing Map All alone would lose only-here.jpg');
 });
 
 test('a copy refused at the endpoint is recorded under its key, and New task treats a storage refusal as settled', async t => {
@@ -559,6 +581,14 @@ test('photos picked one by one bring the survey CSVs of their folder tree, never
   assert.deepEqual(picked.sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
   // A folder selection is unchanged, and a photo inside it adds nothing twice.
   assert.deepEqual(selectPhotos(storage, ['raw/site', 'raw/site/a.jpg']).sources.map(file => file.relativePath), ['raw/site/points.csv', 'raw/site/survey/deep/more.csv']);
+});
+
+test('a photo picked at the import root brings the CSVs directly beside it, and nothing deeper', t => {
+  const { storage, photo } = fixture(t);
+  photo('a.jpg'); photo('points.csv', 'Name,Easting'); photo('raw/site/elsewhere.csv', 'Name,Easting'); photo('raw/site/b.jpg');
+  const picked = selectPhotos(storage, ['a.jpg']);
+  assert.deepEqual(picked.files.map(file => file.relativePath), ['a.jpg']);
+  assert.deepEqual(picked.sources.map(file => file.relativePath), ['points.csv']);
 });
 
 test('a folder that repeats others is found before any copy, with one choice per side', async t => {
