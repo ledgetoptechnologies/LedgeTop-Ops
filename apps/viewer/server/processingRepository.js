@@ -60,6 +60,11 @@ function now() { return new Date().toISOString(); }
 // A storage journal's updated_at is its admission token: every transition writes a strictly newer value than the one it
 // replaces, whatever the wall clock does, so a token is never reused.
 function nextJournalToken(previous){const prior=Date.parse(previous);return new Date(Math.max(Date.now(),Number.isFinite(prior)?prior+1:0)).toISOString();}
+// A claim's verification start event gets an id derived from that exact claim (job id, its lease owner, which processOne
+// makes unique per claim, and the claim count), so the status read finds the current claim's own start without storing
+// the owner anywhere; the id is a UUID-shaped hash.
+function verificationStartId(jobId,owner,claimCount){const h=crypto.createHash('sha256').update(`submit-verification-start|${jobId}|${owner}|${claimCount}`).digest('hex');return`${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;}
+const verificationCount=(value)=>Number.isSafeInteger(value)&&value>=0?value:null;
 /** A client-facing folder label: control characters (C0 and DEL) removed, trimmed, at most 160 characters, never empty. */
 function clientFolderName(value) {
   const name = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 160).trim();
@@ -1708,12 +1713,35 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   // Pre-upload verification progress: written only while this submit job still holds its live lease and its attempt is
   // still in submission (not cancelled or moved on), in one transaction; false means the claim is gone.
   recordSubmitVerification(jobId,owner,{message=null,eventType=null,details={}}={}){return this.transaction(()=>{
-    const job=this.database.prepare("SELECT attempt_id FROM processing_jobs WHERE id=? AND job_type='submit' AND status='leased' AND lease_owner=? AND lease_expires_at>?").get(jobId,owner,now());
+    const job=this.database.prepare("SELECT attempt_id,attempt_count FROM processing_jobs WHERE id=? AND job_type='submit' AND status='leased' AND lease_owner=? AND lease_expires_at>?").get(jobId,owner,now());
     if(!job||!['pending','admitted','initializing','uploading','committed'].includes(this.getAttempt(job.attempt_id)?.status))return false;
     if(message)this.appendLogs(job.attempt_id,'info',[message]);
-    if(eventType)this.recordProcessingEvent({attemptId:job.attempt_id,eventType,phase:'verifying',details});
+    const startId=eventType==='processing_attempt.verifying_files'?verificationStartId(jobId,owner,job.attempt_count):null;
+    // One start per claim: a start already recorded under this id (a reused owner) must not certify this claim.
+    if(startId&&this.database.prepare('SELECT 1 FROM processing_events WHERE id=?').get(startId))return false;
+    if(eventType)this.recordProcessingEvent({id:startId,attemptId:job.attempt_id,eventType,phase:'verifying',details});
     return true;
   });}
+  // The attempt's pre-upload check as of now, from one read snapshot of its submit job, current claim and that claim's own
+  // events. Only the current live claim's start (found by its claim-bound id) and events after it count; anything
+  // missing, malformed or belonging to an earlier claim gives null, never an active state. Exposes no owner, job or path.
+  submitVerificationState(attemptId){
+    const own=!this.database.isTransaction;if(own)this.database.exec('BEGIN');
+    try{
+      const t=now(),job=this.database.prepare("SELECT id,status,lease_owner,lease_expires_at,available_at,error_code,attempt_count FROM processing_jobs WHERE attempt_id=? AND job_type='submit' ORDER BY created_at DESC,rowid DESC LIMIT 1").get(attemptId);
+      if(!job)return null;
+      if(job.status==='pending'&&job.error_code&&job.available_at>t&&Number.isFinite(Date.parse(job.available_at)))return{state:'retry_wait',retryAt:new Date(Date.parse(job.available_at)).toISOString()};
+      if(job.status!=='leased'||!job.lease_owner)return null;
+      if(!(job.lease_expires_at>t))return{state:'stalled'};
+      const start=this.database.prepare("SELECT rowid AS seq,created_at FROM processing_events WHERE id=? AND attempt_id=? AND event_type='processing_attempt.verifying_files'").get(verificationStartId(job.id,job.lease_owner,job.attempt_count),attemptId);
+      if(!start)return null;
+      const after=(type,order)=>{const row=this.database.prepare(`SELECT details_json FROM processing_events WHERE attempt_id=? AND event_type=? AND created_at>=? AND rowid>? ORDER BY rowid ${order} LIMIT 1`).get(attemptId,type,start.created_at,start.seq);if(!row)return null;try{return JSON.parse(row.details_json);}catch{return{};}};
+      const done=after('processing_attempt.files_verified','ASC');
+      if(done){const photoCount=verificationCount(done.photoCount);return photoCount===null?null:{state:'verified',photoCount};}
+      const progress=after('processing_attempt.verifying_progress','DESC'),verified=verificationCount(progress?.verified),photoCount=verificationCount(progress?.photoCount);
+      return verified!==null&&photoCount!==null&&verified<=photoCount?{state:'verifying',verified,photoCount}:null;
+    }finally{if(own&&this.database.isTransaction)this.database.exec('COMMIT');}
+  }
   appendLogs(attemptId,level,messages) {
     let used=this.database.prepare('SELECT COALESCE(SUM(byte_size),0) AS n FROM processing_logs WHERE attempt_id=?').get(attemptId).n,written=0;
     const insert=this.database.prepare('INSERT INTO processing_logs(attempt_id,level,message,byte_size,created_at) VALUES (?,?,?,?,?)'),safeLevel=bounded(level,20)||'info',t=now();
