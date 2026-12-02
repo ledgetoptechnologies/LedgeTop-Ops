@@ -12,7 +12,7 @@ const {StorageManager}=storageManager;
 const {processOne,processSubmit}=require('../server/processingWorker');
 
 const PHOTOS=7;
-function fixture(t){
+function fixture(t,{extra=[]}={}){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'ltds-submit-verify-'));
   const directories=Object.fromEntries(['datasets','models','cache','trash'].map((name)=>[name,path.join(root,name)]));
   for(const directory of Object.values(directories))fs.mkdirSync(directory,{recursive:true});
@@ -25,6 +25,7 @@ function fixture(t){
   fs.mkdirSync(directory,{recursive:true});
   const files=Array.from({length:PHOTOS},(_,index)=>{const body=Buffer.from(`jpeg ${index}`),name=`DJI_${index}.JPG`;fs.writeFileSync(path.join(directory,name),body);
     return {id:`photo-${index}`,relativePath:name,byteSize:body.length,sha256:crypto.createHash('sha256').update(body).digest('hex'),contentType:'image/jpeg'};});
+  for(const [name,text] of extra){const body=Buffer.from(text);fs.writeFileSync(path.join(directory,name),body);files.push({id:name,relativePath:name,byteSize:body.length,sha256:crypto.createHash('sha256').update(body).digest('hex'),contentType:'application/octet-stream'});}
   processing.finalizeDataset(draft.id,files,crypto.createHash('sha256').update('manifest').digest('hex'));
   const task=processing.createTask({projectId:project.id,datasetId:draft.id,displayName:'Model'});
   const provider=processing.upsertProvider({type:'nodeodm',displayName:'ODM',endpoint:'http://127.0.0.1:3000',enabled:true});
@@ -40,14 +41,14 @@ async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}},con
 const logs=(c,id)=>c.database.prepare('SELECT message FROM processing_logs WHERE attempt_id=? ORDER BY id').all(id).map(row=>row.message);
 const events=(c,id)=>c.database.prepare('SELECT event_type FROM processing_events WHERE attempt_id=? ORDER BY created_at,rowid').all(id).map(row=>row.event_type);
 
-test('the pre-upload check shows Verifying files N of M and reads three files at a time',async(t)=>{
+test('the pre-upload check shows Verifying photos N of M and reads three files at a time',async(t)=>{
   const c=fixture(t),hash=storageManager.hashFile;let inFlight=0,most=0;
   storageManager.hashFile=async(...args)=>{inFlight++;most=Math.max(most,inFlight);await new Promise(resolve=>setTimeout(resolve,15));try{return await hash(...args);}finally{inFlight--;}};
   t.after(()=>{storageManager.hashFile=hash;});
   await assert.rejects(submitUntilProvider(c),{code:'test_stop'});
   const lines=logs(c,c.attempt.id);
-  assert.equal(lines[0],`Verifying files 0 of ${PHOTOS}`);
-  assert.equal(lines.at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+  assert.equal(lines[0],`Verifying photos 0 of ${PHOTOS}`);
+  assert.equal(lines.at(-1),`Verifying photos ${PHOTOS} of ${PHOTOS}`);
   assert.ok(events(c,c.attempt.id).includes('processing_attempt.verifying_files'));
   assert.ok(events(c,c.attempt.id).includes('processing_attempt.files_verified'));
   assert.equal(most,3,'three reads at a time');
@@ -58,7 +59,7 @@ test('a photo changed after import still fails the run before the provider is co
   fs.writeFileSync(path.join(c.directory,'DJI_3.JPG'),'jpeg X');
   await assert.rejects(submitUntilProvider(c,{status:async()=>{contacted=true;throw STOP;}}),{code:'dataset_source_changed'});
   assert.equal(contacted,false);
-  assert.ok(!logs(c,c.attempt.id).includes(`Verifying files ${PHOTOS} of ${PHOTOS}`));
+  assert.ok(!logs(c,c.attempt.id).includes(`Verifying photos ${PHOTOS} of ${PHOTOS}`));
 });
 
 test('a lease turnover mid-verify stops the old claim: no further progress, no completion, no provider; a new claim verifies',async(t)=>{
@@ -82,7 +83,7 @@ test('a lease turnover mid-verify stops the old claim: no further progress, no c
   storageManager.hashFile=hash;
   c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()-1000).toISOString(),c.attempt.id);
   await assert.rejects(submitUntilProvider(c,adapter),{code:'test_stop'});
-  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying photos ${PHOTOS} of ${PHOTOS}`);
   assert.equal(contacted,1);
 });
 
@@ -110,12 +111,12 @@ test('a long file still shows steady counts: the count line and a structured cou
   for(const deadline=Date.now()+5000;Date.now()<deadline;){const counts=progressEvents(c,c.attempt.id);if(counts.length>=4&&counts.at(-1).verified===PHOTOS-1)break;await tick();}
   const stalled=progressEvents(c,c.attempt.id).filter(details=>details.verified===PHOTOS-1);
   assert.ok(stalled.length>=2,`count events kept coming while one file was still being read (got ${stalled.length})`);
-  assert.ok(stalled.every(details=>details.fileCount===PHOTOS));
-  assert.ok(logs(c,c.attempt.id).filter(line=>line===`Verifying files ${PHOTOS-1} of ${PHOTOS}`).length>=2,'and the visible line repeats with the current count');
+  assert.ok(stalled.every(details=>details.photoCount===PHOTOS));
+  assert.ok(logs(c,c.attempt.id).filter(line=>line===`Verifying photos ${PHOTOS-1} of ${PHOTOS}`).length>=2,'and the visible line repeats with the current count');
   release();
   await assert.rejects(run,{code:'test_stop'});
-  assert.deepEqual(progressEvents(c,c.attempt.id).at(-1),{verified:PHOTOS,fileCount:PHOTOS},'final count event');
-  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+  assert.deepEqual(progressEvents(c,c.attempt.id).at(-1),{verified:PHOTOS,photoCount:PHOTOS},'final count event');
+  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying photos ${PHOTOS} of ${PHOTOS}`);
 });
 
 test('a lost lease stops verification by itself, with no manual abort: pending reads are cancelled, nothing more is written',async(t)=>{
@@ -182,13 +183,66 @@ test('a read error with a live lease queues a retry, and the task view says so i
   const ctx=vm.createContext({state:{taskDetails:{}},LIVE_ATTEMPT_STATUSES:new Set(['admitted']),can:()=>true,esc:String});
   for(const name of ['taskOutputStage','logPanel'])vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith(`function ${name}(`)),ctx);
   const task=c.processing.getTask(c.attempt.taskId),stage=()=>ctx.logPanel(task,c.processing.getAttempt(c.attempt.id),c.processing.listLogs(c.attempt.id,100)).match(/class="task-output-status" role="status"><strong>([^<]+)/)?.[1];
-  assert.equal(stage(),`Verifying files ${PHOTOS-1} of ${PHOTOS}`,'while reading');
+  assert.equal(stage(),`Verifying photos ${PHOTOS-1} of ${PHOTOS}`,'while reading');
   failRead(Object.assign(new Error('controlled read error'),{code:'EIO'}));
   assert.equal(await run,true);
   const job=readJob(c);
   assert.equal(job.status,'pending');assert.equal(job.error_code,'EIO');assert.ok(Date.parse(job.available_at)>Date.now());
   assert.equal(c.processing.getAttempt(c.attempt.id).status,'admitted');
   assert.equal(stage(),'Stopped by an error; waiting to retry','no longer shown as verifying');
-  assert.ok(logs(c,c.attempt.id).includes(`Verifying files ${PHOTOS-1} of ${PHOTOS}`),'the count stays in the log as history');
+  assert.ok(logs(c,c.attempt.id).includes(`Verifying photos ${PHOTOS-1} of ${PHOTOS}`),'the count stays in the log as history');
   assert.deepEqual(p.calls,[]);
+});
+
+// One live-claim boundary for submit (reviews/gcp883-8b75acb8-main lease-ui probes).
+const expire=c=>c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE attempt_id=? AND job_type='submit'").run(new Date(Date.now()-1000).toISOString(),c.attempt.id);
+const jobRow=c=>({...c.database.prepare("SELECT * FROM processing_jobs WHERE attempt_id=? AND job_type='submit'").get(c.attempt.id)});
+
+test('a live claim renews; an expired claim is never revived by its own heartbeat',t=>{
+  const c=fixture(t),job=c.processing.claimJob('renew',5),before=jobRow(c);
+  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),true);
+  assert.ok(jobRow(c).lease_expires_at>before.lease_expires_at);
+  expire(c);const expired=jobRow(c);
+  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),false,'expired same-owner renewal refused');
+  assert.deepEqual(jobRow(c),expired);
+});
+
+test('a reclaimed or cancelled old claim cannot renew, transition, record or hand off',t=>{
+  const c=fixture(t),old=c.processing.claimJob('old');expire(c);
+  const next=c.processing.claimJob('next');assert.equal(next.id,old.id);
+  const r=c.processing,handoff={transition:{status:'queued_upstream',fields:{}}};
+  assert.equal(r.heartbeatJob(old.id,old.lease_owner),false);
+  assert.equal(r.transitionAttemptForJob(old.id,old.lease_owner,'initializing'),null);
+  assert.equal(r.setSubmissionStateForJob(old.id,old.lease_owner,'initializing',0),false);
+  assert.equal(r.recordSubmitVerification(old.id,old.lease_owner,{message:'x'}),false);
+  assert.equal(r.completeAndEnqueueJob(old.id,old.lease_owner,c.attempt.id,'reconcile',undefined,handoff),false);
+  assert.equal(jobRow(c).lease_owner,'next');
+  r.cancelAttempt(c.attempt.id,'ops');
+  assert.equal(r.transitionAttemptForJob(next.id,'next','initializing'),null,'cancelled attempt');
+  assert.equal(r.getAttempt(c.attempt.id).status,'cancelled');
+});
+
+test('the final transition and the handoff commit together: an expiry at the handoff leaves neither',async(t)=>{
+  const c=fixture(t),complete=c.processing.completeAndEnqueueJob.bind(c.processing);
+  c.processing.completeAndEnqueueJob=(...args)=>{expire(c);return complete(...args);};
+  const adapter={status:async()=>{throw Object.assign(new Error('not found'),{code:'provider_task_not_found'});},initialize:async({uuid})=>({uuid}),upload:async()=>{},commit:async()=>{}};
+  await assert.rejects(submitUntilProvider(c,adapter),{code:'lease_lost'});
+  assert.equal(c.processing.getAttempt(c.attempt.id).status,'committed','no final transition');
+  assert.equal(jobRow(c).status,'leased','submit job not completed');
+  assert.equal(c.database.prepare("SELECT COUNT(*) AS n FROM processing_jobs WHERE attempt_id=? AND job_type='reconcile'").get(c.attempt.id).n,0,'no reconcile enqueued');
+});
+
+test('photos are counted, but every original is hashed, three at a time, before the provider; a changed non-photo is refused',async(t)=>{
+  const extra=[['gcp_list.txt','EPSG:4326\n'],['notes.json','{}']],c=fixture(t,{extra}),hash=storageManager.hashFile,hashed=[];let contacted=false,inFlight=0,most=0;
+  storageManager.hashFile=async(file,...rest)=>{inFlight++;most=Math.max(most,inFlight);try{await tick();const digest=await hash(file,...rest);hashed.push(path.basename(file));return digest;}finally{inFlight--;}};
+  t.after(()=>{storageManager.hashFile=hash;});
+  await assert.rejects(submitUntilProvider(c,{status:async()=>{contacted=hashed.length;throw STOP;}}),{code:'test_stop'});
+  assert.equal(contacted,PHOTOS+2,'all originals hashed before the first provider method');
+  assert.equal(most,3);
+  const lines=logs(c,c.attempt.id);
+  assert.equal(lines[0],`Verifying photos 0 of ${PHOTOS}`);assert.equal(lines.at(-1),`Verifying photos ${PHOTOS} of ${PHOTOS}`);
+  const changed=fixture(t,{extra});let reached=false;
+  fs.writeFileSync(path.join(changed.directory,'notes.json'),'{"x":1}');
+  await assert.rejects(submitUntilProvider(changed,{status:async()=>{reached=true;throw STOP;}}),{code:'dataset_source_changed'});
+  assert.equal(reached,false);
 });
