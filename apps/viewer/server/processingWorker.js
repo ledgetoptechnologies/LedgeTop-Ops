@@ -37,24 +37,27 @@ async function verifyProviderMeshClosure(root,outputs=discoverOutputs(root),{sig
 }
 
 const VERIFY_READS=3,VERIFY_LOG_MS=10_000;
-async function verifySourceFiles(processing,storage,attemptId,dataset,signal){
+const leaseLost=()=>Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
+// Every source file is checked against its recorded size and hash, three reads at a time. Progress ("Verifying files N of
+// M") is written only while this job still holds its claim; a lost claim or abort stops the pass before anything is sent.
+async function verifySourceFiles(processing,storage,job,dataset,signal){
   const total=dataset.files.length,absolutes=new Map();let verified=0,lastLog=0;
-  const report=(force=false)=>{if(!force&&Date.now()-lastLog<VERIFY_LOG_MS)return;lastLog=Date.now();processing.appendLog?.(attemptId,'info',`Verifying photos ${verified} of ${total}`);};
-  processing.recordProcessingEvent?.({attemptId,eventType:'processing_attempt.verifying_photos',phase:'verifying',details:{fileCount:total}});report(true);
+  const record=(entry)=>{if(processing.recordSubmitVerification&&!processing.recordSubmitVerification(job.id,job.lease_owner,entry))throw leaseLost();};
+  const report=(force=false)=>{if(!force&&Date.now()-lastLog<VERIFY_LOG_MS)return;lastLog=Date.now();record({message:`Verifying files ${verified} of ${total}`});};
+  const live=()=>{if(signal?.aborted)throw leaseLost();};
+  record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report(true);
   await pooled(dataset.files,VERIFY_READS,async(file)=>{
-    if(signal?.aborted)throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
+    live();
     const absolute=storage.resolve(dataset.rootKey,`${dataset.relativePath}/${file.relativePath}`,{mustExist:true}),stat=fs.statSync(absolute);
     if(stat.size!==file.byteSize||await hashFile(absolute,{signal})!==file.sha256)throw Object.assign(new Error('dataset source changed after finalization'),{code:'dataset_source_changed'});
-    absolutes.set(file.relativePath,absolute);verified++;report();
+    live();absolutes.set(file.relativePath,absolute);verified++;report();
   });
-  report(true);processing.recordProcessingEvent?.({attemptId,eventType:'processing_attempt.photos_verified',phase:'verifying',details:{fileCount:total}});
+  live();report(true);record({eventType:'processing_attempt.files_verified',details:{fileCount:total}});
   return absolutes;
 }
 async function processSubmit(job,{processing,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){
   let attempt={...processing.getAttempt(job.attempt_id),...processing.getAttemptSubmission(job.attempt_id)};const task=processing.getTask(attempt.taskId),dataset=processing.getDataset(attempt.datasetId||task.datasetId,true),provider=processing.getProvider(attempt.providerId),adapter=adapterFactory(provider,config,providerCredentials);
-  // Every source file is checked against its recorded size and hash before anything is sent, three reads at a time;
-  // the run's output shows "Verifying photos N of M" meanwhile.
-  const absolutes=await verifySourceFiles(processing,storage,attempt.id,dataset,signal);
+  const absolutes=await verifySourceFiles(processing,storage,job,dataset,signal);if(signal?.aborted)throw leaseLost();
   const photo=/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i,auxiliary=/\.(?:txt|geojson|json|zip|las|laz)$/i,mapped=[];for(const file of dataset.files){const absolute=absolutes.get(file.relativePath);const role=file.processingRole||'auto',isPhoto=photo.test(file.relativePath),isAux=auxiliary.test(file.relativePath);if(role==='gcp_source'||role==='administrative'||(role==='auto'&&!isPhoto))continue;if(role==='image'&&!isPhoto)throw Object.assign(new Error('a dataset image role references an unsupported image type'),{code:'unsupported_source_file'});if(role==='provider_input'&&!isAux)throw Object.assign(new Error('a provider input role references an unsupported source type'),{code:'unsupported_source_file'});mapped.push({relativePath:file.relativePath,absolutePath:absolute,processingRole:role});}
   storage.requireProcessingHeadroom(dataset.byteSize,processing.activeProcessingReservationBytes(attempt.id),processing.activeDerivativeReservationBytes());
   // A run whose GCP step was skipped sends no GCP list; the decision is frozen in its submission provenance.
