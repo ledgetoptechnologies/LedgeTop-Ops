@@ -37,27 +37,30 @@ async function verifyProviderMeshClosure(root,outputs=discoverOutputs(root),{sig
 }
 
 const VERIFY_READS=3,VERIFY_PROGRESS_MS=10_000;
+const PHOTO=/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i;
+// The photos processSubmit sends as images (same role and extension rule); every other original is still hashed.
+const submittedPhoto=(file)=>['auto','image'].includes(file.processingRole||'auto')&&PHOTO.test(file.relativePath);
 const leaseLost=()=>Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
-// Every source file is checked against its recorded size and hash, three reads at a time. "Verifying files N of M" and a
+// Every source file is checked against its recorded size and hash, three reads at a time. "Verifying photos N of M" and a
 // structured count event are written on a timer, so a long file still shows progress; each write needs the live claim,
 // and a write that finds the claim gone stops every read at once, before anything is sent.
 async function verifySourceFiles(processing,storage,job,dataset,signal,progressMs=VERIFY_PROGRESS_MS){
-  const total=dataset.files.length,absolutes=new Map(),stop=new AbortController(),live=signal?AbortSignal.any([signal,stop.signal]):stop.signal;let verified=0,failure=null;
+  const total=dataset.files.length,photoCount=dataset.files.filter(submittedPhoto).length,absolutes=new Map(),stop=new AbortController(),live=signal?AbortSignal.any([signal,stop.signal]):stop.signal;let verified=0,failure=null;
   const record=(entry)=>{if(processing.recordSubmitVerification&&!processing.recordSubmitVerification(job.id,job.lease_owner,entry))throw leaseLost();};
-  const report=()=>record({message:`Verifying files ${verified} of ${total}`,eventType:'processing_attempt.verifying_progress',details:{verified,fileCount:total}});
+  const report=()=>record({message:`Verifying photos ${verified} of ${photoCount}`,eventType:'processing_attempt.verifying_progress',details:{verified,photoCount}});
   const check=()=>{if(failure)throw failure;if(live.aborted)throw leaseLost();};
-  check();record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report();
+  check();record({eventType:'processing_attempt.verifying_files',details:{fileCount:total,photoCount}});report();
   const ticker=setInterval(()=>{try{report();}catch(error){failure??=error;stop.abort();}},progressMs);ticker.unref?.();
   try{
     await pooled(dataset.files,VERIFY_READS,async(file)=>{
       check();
       const absolute=storage.resolve(dataset.rootKey,`${dataset.relativePath}/${file.relativePath}`,{mustExist:true}),stat=fs.statSync(absolute);
       if(stat.size!==file.byteSize||await hashFile(absolute,{signal:live})!==file.sha256)throw Object.assign(new Error('dataset source changed after finalization'),{code:'dataset_source_changed'});
-      check();absolutes.set(file.relativePath,absolute);verified++;
+      check();absolutes.set(file.relativePath,absolute);if(submittedPhoto(file))verified++;
     });
   }catch(error){throw failure||error;}
   finally{clearInterval(ticker);}
-  check();report();record({eventType:'processing_attempt.files_verified',details:{fileCount:total}});
+  check();report();record({eventType:'processing_attempt.files_verified',details:{fileCount:total,photoCount}});
   return absolutes;
 }
 async function processSubmit(job,{processing,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){
@@ -101,7 +104,7 @@ async function processSubmit(job,{processing,storage,config,providerCredentials,
   if(auxiliaryFiles.length&&attempt.uploadedFileCount<files.length){transition(processing,job,'uploading');for(let index=Math.max(0,attempt.uploadedFileCount-photoFiles.length);index<auxiliaryFiles.length;index+=20){save('uploading_auxiliary',photoFiles.length+index);const batch=auxiliaryFiles.slice(index,index+20);await adapter.upload(attempt.providerTaskId,batch,{signal});save('uploading_auxiliary',photoFiles.length+index+batch.length);}}
   if(attempt.submissionPhase!=='committed'){save('uploaded',files.length);transition(processing,job,'committed');save('committing',files.length);await adapter.commit(attempt.providerTaskId,{signal});save('committed',files.length);}
   known=known&&['running','completed'].includes(known.status)?known:null;
-  transition(processing,job,known?.status==='running'?'running':'queued_upstream',{progress:known?.progress||0});if(!processing.completeAndEnqueueJob(job.id,job.lease_owner,attempt.id,'reconcile',new Date(Date.now()+5000).toISOString()))throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
+  if(!processing.completeAndEnqueueJob(job.id,job.lease_owner,attempt.id,'reconcile',new Date(Date.now()+5000).toISOString(),{transition:{status:known?.status==='running'?'running':'queued_upstream',fields:{progress:known?.progress||0}}}))throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
 }
 
 async function processReconcile(job,{processing,config,providerCredentials,signal,adapterFactory=adapterFor}){
