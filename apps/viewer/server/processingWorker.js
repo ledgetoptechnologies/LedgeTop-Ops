@@ -45,7 +45,7 @@ async function verifySourceFiles(processing,storage,job,dataset,signal){
   const record=(entry)=>{if(processing.recordSubmitVerification&&!processing.recordSubmitVerification(job.id,job.lease_owner,entry))throw leaseLost();};
   const report=(force=false)=>{if(!force&&Date.now()-lastLog<VERIFY_LOG_MS)return;lastLog=Date.now();record({message:`Verifying files ${verified} of ${total}`});};
   const live=()=>{if(signal?.aborted)throw leaseLost();};
-  record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report(true);
+  live();record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report(true);
   await pooled(dataset.files,VERIFY_READS,async(file)=>{
     live();
     const absolute=storage.resolve(dataset.rootKey,`${dataset.relativePath}/${file.relativePath}`,{mustExist:true}),stat=fs.statSync(absolute);

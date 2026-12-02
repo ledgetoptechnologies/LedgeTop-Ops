@@ -33,9 +33,9 @@ function fixture(t){
 }
 // The provider is asked for the task only after every file is verified; stopping there isolates the verification pass.
 const STOP=Object.assign(new Error('stop after verification'),{code:'test_stop'});
-async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}}){
+async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}},controller=new AbortController()){
   const job=c.processing.claimJob('worker-verify');
-  return processSubmit(job,{processing:c.processing,storage:c.storage,config:{},signal:new AbortController().signal,adapterFactory:()=>adapter});
+  return processSubmit(job,{processing:c.processing,storage:c.storage,config:{},signal:controller.signal,adapterFactory:()=>adapter});
 }
 const logs=(c,id)=>c.database.prepare('SELECT message FROM processing_logs WHERE attempt_id=? ORDER BY id').all(id).map(row=>row.message);
 const events=(c,id)=>c.database.prepare('SELECT event_type FROM processing_events WHERE attempt_id=? ORDER BY created_at,rowid').all(id).map(row=>row.event_type);
@@ -66,13 +66,15 @@ test('a lease turnover mid-verify stops the old claim: no further progress, no c
   // Hold every read until the lease has moved, so reads are still pending when another worker takes the job over.
   storageManager.hashFile=async(...args)=>{started++;await gate;return hash(...args);};
   t.after(()=>{storageManager.hashFile=hash;});
-  let contacted=0;const adapter={status:async()=>{contacted++;throw STOP;}};
-  const first=submitUntilProvider(c,adapter);
+  let contacted=0;const adapter={status:async()=>{contacted++;throw STOP;}},controller=new AbortController();
+  const first=submitUntilProvider(c,adapter,controller);
   while(started<3)await new Promise(resolve=>setImmediate(resolve));
   const before=logs(c,c.attempt.id).length;
   c.database.prepare("UPDATE processing_jobs SET lease_owner='worker-other',lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()+60_000).toISOString(),c.attempt.id);
+  controller.abort(); // what the job heartbeat does when it finds the lease gone
   release();
   await assert.rejects(first,{code:'lease_lost'});
+  assert.equal(started,3,'no read started after the turnover, only the three already pending settled');
   assert.equal(logs(c,c.attempt.id).length,before,'the old claim wrote no progress after the turnover');
   assert.ok(!events(c,c.attempt.id).includes('processing_attempt.files_verified'),'and no completion');
   assert.equal(contacted,0,'and never reached the provider');
@@ -82,4 +84,17 @@ test('a lease turnover mid-verify stops the old claim: no further progress, no c
   await assert.rejects(submitUntilProvider(c,adapter),{code:'test_stop'});
   assert.equal(logs(c,c.attempt.id).at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
   assert.equal(contacted,1);
+});
+
+test('an already-aborted claim starts no read and writes nothing',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let started=0;
+  storageManager.hashFile=async(...args)=>{started++;return hash(...args);};
+  t.after(()=>{storageManager.hashFile=hash;});
+  const controller=new AbortController();controller.abort();
+  let contacted=0;
+  await assert.rejects(submitUntilProvider(c,{status:async()=>{contacted++;throw STOP;}},controller),{code:'lease_lost'});
+  assert.equal(started,0,'zero reads');
+  assert.deepEqual(logs(c,c.attempt.id),[],'no progress line');
+  assert.ok(!events(c,c.attempt.id).includes('processing_attempt.verifying_files'));
+  assert.equal(contacted,0);
 });
