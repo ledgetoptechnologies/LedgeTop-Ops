@@ -221,7 +221,15 @@ test('lease times are read after the writer lock: a lease that expires while wai
   assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),false,'expired during the lock wait: not revived');
   assert.equal(c.processing.setSubmissionStateForJob(job.id,job.lease_owner,'initializing',0),false);
   assert.equal(c.processing.failJob(job.id,job.lease_owner,'storage_io','x',new Date(Date.now()+60000).toISOString()),false);
+  assert.equal(c.processing.setAttemptResultForJob(job.id,job.lease_owner,'model','version'),null);
   assert.deepEqual(jobRow(c),before);
+  // The reconcile renewal follows the same rule.
+  c.database.prepare("UPDATE processing_jobs SET job_type='reconcile',lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
+  wait=6000;assert.equal(c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60),false);
+  c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
+  wait=2000;const relocked=Date.now()+wait;
+  assert.equal(c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60),true);
+  assert.equal(c.database.prepare('SELECT lease_expires_at FROM processing_jobs WHERE id=?').get(job.id).lease_expires_at,new Date(relocked+60000).toISOString());
 });
 
 test('a reclaimed or cancelled old claim cannot renew, transition, record or hand off',t=>{
