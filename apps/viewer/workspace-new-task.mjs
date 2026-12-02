@@ -18,7 +18,7 @@ export function defaultTaskName(project,date=new Date()){
 // duplicate ({sourceTaskId,displayName,datasetId,folderId,providerId,presetId,options}) pre-fills the form from another
 // task: the same source photos (fixed, not copied), node, preset and one-time options. Nothing is created until the user
 // starts it; the submission names the original so the server can check and audit the copy.
-export function mountNewTask({container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'session',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
+export function mountNewTask({photoCheckPolls=900,container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'session',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
   const controller=new AbortController(),{signal}=controller;
   dialog.classList.add('new-task-modal');
   let source=duplicate?'existing':'pc',files=[],selectedPaths=new Set(),busy=false,datasetId='',currentProviders=providers,submissionId=crypto.randomUUID(),pendingSource=null,sourceGeneration=0;
@@ -66,7 +66,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
     const current=()=>!local.signal.aborted&&!signal.aborted&&generation===previewGeneration;
     try{photoMapHost.hidden=false;photoMap=mountPhotoMap(photoMapHost);const map=photoMap;
       if(source==='pc')await map.setFiles(inspectTaskPhotos(files).items.filter(item=>item.role==='image').map(item=>item.file),{signal:local.signal});
-      else{const print=JSON.stringify([...selectedPaths].sort()),result=await api('/api/v1/dataset-imports/photo-preview',{method:'POST',body:{paths:[...selectedPaths]},signal:local.signal});if(current()&&result?.duplicates)previewDuplicates={print,found:result.duplicates};if(current())await map.setLocations(result,{signal:local.signal});}
+      else{const print=selectionKey(),result=await api('/api/v1/dataset-imports/photo-preview',{method:'POST',body:{paths:[...selectedPaths]},signal:local.signal});if(current()&&result?.duplicates)previewDuplicates={print,found:result.duplicates};if(current())await map.setLocations(result,{signal:local.signal});}
     }catch(error){if(current()){photoMap?.dispose();photoMap=null;photoMapHost.textContent='Photo locations could not be previewed. Your selection is unchanged.';}}
     finally{signal.removeEventListener('abort',abort);if(previewAbort===local)previewAbort=null;}
   }
@@ -158,20 +158,35 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   }
   // The same photos twice in a server selection (a folder of renamed copies beside the originals) stop the copy before it
   // starts, with one choice per side; the choice becomes the selection. Without a clean split, Use all keeps the selection.
+  // A duplicate answer or decision belongs to one source generation of one selection: any reselection (even back to the
+  // same paths) retires it.
   let duplicatesAccepted='',previewDuplicates=null;
+  const selectionKey=()=>`${sourceGeneration}:${JSON.stringify([...selectedPaths].sort())}`;
   async function checkDuplicates(){
-    const print=JSON.stringify([...selectedPaths].sort());if(duplicatesAccepted===print)return;
+    const print=selectionKey();if(duplicatesAccepted===print)return;
     // The location preview of this exact selection already answered it; otherwise ask.
     const found=previewDuplicates?.print===print?previewDuplicates.found:await api('/api/v1/dataset-imports/duplicates',{method:'POST',body:{paths:[...selectedPaths]},signal});if(signal.aborted||!found?.count)return;
     const host=form.querySelector('[data-duplicates]'),choices=Array.isArray(found.choices)?found.choices:[];
     host.innerHTML=(choices.length?choices.map((choice,index)=>`<button type="button" data-duplicate-choice="${index}">Use ${escape(choice.label)}</button>`):[`<button type="button" data-duplicate-all>Use all photos</button>`]).join('');host.hidden=false;
     // A choice or Use all answers only the selection it was offered for.
-    const stale=()=>busy||JSON.stringify([...selectedPaths].sort())!==print;
-    host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(stale())return;const choice=choices[Number(button.dataset.duplicateChoice)];resetSource();selectedPaths=new Set(choice.paths);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});
+    const stale=()=>busy||selectionKey()!==print;
+    // A choice keeps the survey CSVs picked on their own, which the photo groups do not name.
+    host.querySelectorAll('[data-duplicate-choice]').forEach(button=>button.onclick=()=>{if(stale())return;const choice=choices[Number(button.dataset.duplicateChoice)],csvs=[...selectedPaths].filter(path=>/\.csv$/i.test(path)&&!choice.paths.some(kept=>path===kept||path.startsWith(`${kept}/`)));resetSource();selectedPaths=new Set([...choice.paths,...csvs]);host.hidden=true;host.innerHTML='';selection.textContent=`${selectedPaths.size} server selections. Folders will be scanned recursively.`;say('');schedulePhotoPreview();});
     host.querySelector('[data-duplicate-all]')?.addEventListener('click',()=>{if(stale())return;duplicatesAccepted=print;host.hidden=true;host.innerHTML='';say('');});
     const other=choices[1]?.label?.startsWith('The other')?'the other folders':choices[1]?.label;
     reopen();host.scrollIntoView?.({block:"nearest"});
     throw new Error(`This selection has ${found.count.toLocaleString()} duplicate photos${found.repeated&&other?` (${found.repeated} repeats ${other})`:''}. Choose which to use.`);
+  }
+  // While the GCP decision waits, a server import still moving photos shows how many are in (the same count as the wait
+  // after a decision); any change of source or a decision ends it.
+  async function watchImport(){
+    const generation=sourceGeneration,base='Ground control points found. Edit them or skip them before starting.',moving=()=>sourceOperation?.id&&sourceOperation.source?.kind==='server_photos'&&['queued','leased'].includes(sourceOperation.status);
+    while(!signal.aborted&&generation===sourceGeneration&&!busy&&moving()){
+      say(`${base} ${serverImportText(sourceOperation)}`);
+      await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted||generation!==sourceGeneration||busy)return;
+      try{const item=(await api(`/api/v1/operations/${encodeURIComponent(sourceOperation.id)}`,{signal})).operation;if(item?.id)sourceOperation=item;}catch{return;}
+    }
+    if(!signal.aborted&&generation===sourceGeneration&&!busy)say(base);
   }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
   // A server import moves photos into the dataset as it goes; uploads and existing datasets touch no import folder.
@@ -189,15 +204,25 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
   function preparingText(){return serverImportText(sourceOperation);}
   // A dataset opens for GCP editing as soon as its photos are in place; processing waits until every photo is checked.
   // A server without photo checks sends no hashState, and nothing waits.
-  // Photo checks run in the source's own background operation. If that operation fails, its error is shown; if it ends
-  // or cannot be found while photos are still unchecked, the wait stops with a way forward instead of polling forever.
+  // Photo checks run in the source's own background operation. If that operation fails, its error is shown; whatever its
+  // state (queued, running, ended, or none to follow), the whole wait is bounded and then stops with a way forward. A saved
+  // source follows this person's own operation for that dataset, when the operations list shows one.
   const STOPPED_CHECKS='Photo checks stopped before finishing. Open Background work for this source, retry it there, then start again.';
+  async function ownOperationFor(id){
+    try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string')||null;}
+    catch(error){if(signal.aborted)throw error;return null;}
+  }
   async function waitVerified(){
-    for(let idle=0;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
+    let followed=sourceOperation?.id?sourceOperation:null,looked=false;
+    for(let polls=0,idle=0;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
       if(!dataset?.hashState||dataset.hashState==='verified')return;
       if(dataset.hashState==='failed')throw new Error('Some photos changed or went missing after import. Import the source again.');
-      if(sourceOperation?.id){await checkOperation(sourceOperation);if(signal.aborted)return;if(sourceOperation.status==='succeeded'&&++idle>5)throw new Error(STOPPED_CHECKS);}
-      else if(++idle>900)throw new Error(STOPPED_CHECKS);
+      if(!followed&&!looked){looked=true;followed=await ownOperationFor(datasetId);if(signal.aborted)return;}
+      if(++polls>photoCheckPolls)throw new Error(STOPPED_CHECKS);
+      if(followed){const item=(await api(`/api/v1/operations/${encodeURIComponent(followed.id)}`,{signal})).operation;if(signal.aborted)return;
+        if(item?.id)followed=item;if(followed===sourceOperation||item?.id===sourceOperation?.id)sourceOperation=followed;
+        if(['failed','cancelled'].includes(followed.status))throw new Error(followed.errorMessage||followed.error?.message||'Source preparation failed. Check Background work before retrying.');
+        if(followed.status==='succeeded'&&++idle>5)throw new Error(STOPPED_CHECKS);}
       say(`Checking photos: ${(Number(dataset.hashVerifiedCount)||0).toLocaleString()} of ${(Number(dataset.fileCount)||0).toLocaleString()}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;}
   }
@@ -354,7 +379,7 @@ export function mountNewTask({container,dialog,project,providers=[],presets=[],d
         try{found=gcp.found||(carriesCsv?{names:[],count:dataset?.metadata?.gcpSourceCount||1}:source!=='pc'?await savedSourceHasGcp(datasetId):false);}
         catch(error){if(signal.aborted)return;gcp.error=error.message;setBusy(false);reopen();say('');gcpCard?.scrollIntoView?.({block:'nearest'});return;}
         if(signal.aborted)return;
-        if(found){gcp.found=typeof found==='string'?{names:[found]}:found;setBusy(false);reopen();say('Ground control points found. Edit them or skip them before starting.');gcpCard?.scrollIntoView?.({block:'nearest'});return;}
+        if(found){gcp.found=typeof found==='string'?{names:[found]}:found;setBusy(false);reopen();say('Ground control points found. Edit them or skip them before starting.');gcpCard?.scrollIntoView?.({block:'nearest'});void watchImport();return;}
       }
       // Start or Skip on the task made for the GCP step. The server checks the same rule (gcpStep) where it freezes the run.
       if(gcp.decision){

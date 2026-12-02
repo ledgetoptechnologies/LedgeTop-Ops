@@ -224,10 +224,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!fresh)throw new Error('The point could not be read. Try again.');
     const current=pointById(point.id);if(live()&&current){current[field]=field==='included'?fresh.included!==false:fresh.role||'control';if(field==='included')current.excludedByFile=fresh.excludedByFile===true;}
   }
-  async function observePoint(point,field){try{await rereadPoint(point,field);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
+  // A read-back that failed leaves no confirmed file exclusion behind: a later file On will not restore that point.
+  async function observePoint(point,field){try{await rereadPoint(point,field);}catch{const current=pointById(point.id);if(live()&&field==='included'&&current)current.excludedByFile=false;if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
   // Include and role of one point change one at a time.
   function setInclude(point,included,via=null){
-    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;point.excludedByFile=via==='file';paint();
+    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;point.excludedByFile=via==='file'&&!included;paint();
     send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:via==='file'?{included,via}:{included}},{endpoint:'include',
       apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
       refused:()=>rereadPoint(point,'included')});
@@ -293,10 +294,15 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     return `<ul class="gcp-ed-files">${s.sets.map(set=>{const on=s.points.some(point=>point.setId===set.id&&point.included!==false),name=set.sourceFilename||set.displayName||'Survey file',seen=(names.get(name)||0)+1;names.set(name,seen);
       return `<li><label><input type="checkbox" class="gcp-ed-switch" data-ed-set-include="${esc(set.id)}" ${on?'checked':''} ${writable()?'':'disabled'}>${esc(name)}${seen>1?` (${seen})`:''}</label></li>`;}).join('')}</ul>`;
   }
+  // A file action applies to every point it names or to none: with a point's Include or role change still saving or
+  // unsaved, it waits (the switch shows the points as they are). The server answers a stale action with the point as is.
   function setFileIncluded(setId,on){
     const points=s.points.filter(point=>point.setId===setId);
+    if(!writable()||reloading())return paint();
+    const open=points.find(point=>[`include:${point.id}`,`role:${point.id}`].some(key=>{const entry=s.writes.get(key);return entry&&entry.state!=='done';}));
+    if(open){s.notice=`${pointName(open)} has a change that is not saved yet. Save or retry it first.`;return paint();}
     if(!on){for(const point of points.filter(point=>point.included!==false))setInclude(point,false,'file');return;}
-    for(const point of points.filter(point=>point.included===false&&point.excludedByFile===true))setInclude(point,true);
+    for(const point of points.filter(point=>point.included===false&&point.excludedByFile===true))setInclude(point,true,'file');
   }
   function paintPoints(){
     const host=$('[data-ed-points]'),included=s.points.filter(point=>point.included!==false),excluded=s.points.filter(point=>point.included===false);

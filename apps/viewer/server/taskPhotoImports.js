@@ -100,7 +100,11 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true, csv
   // A photo picked at the import root brings only the CSVs lying directly beside it, never a sweep of the whole mount.
   if (explicitPaths.some(relative => IMAGE.test(relative) && !relative.includes('/'))) {
     const root = fs.opendirSync(locate(storage, '', true));
-    try { for (let entry; (entry = root.readSync());) if (entry.isFile() && !entry.name.startsWith('.') && CSV.test(entry.name)) walkSelected(entry.name, false, 0, true); }
+    // Every root entry counts against the same visit and time budget as a walk, not only the CSVs.
+    try { for (let entry; (entry = root.readSync());) {
+      if (++visited > maxFiles * 4 || Date.now() >= deadline) fail('import_selection_too_large');
+      if (entry.isFile() && !entry.name.startsWith('.') && CSV.test(entry.name)) walkSelected(entry.name, false, 0, true);
+    } }
     finally { root.closeSync(); }
   }
   if (!files.size) fail('no_raw_images');
@@ -184,8 +188,9 @@ function duplicatePhotos(paths, files) {
 }
 
 // A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
-// times), and every survey CSV of this selection too: New task uses it again instead of copying the same folder a second
-// time. A selection that brings a CSV the earlier copy lacks is copied, so the new CSV is never dropped.
+// times): New task uses it again instead of copying the same photos a second time. Survey CSVs of this selection that the
+// earlier copy lacks, or that changed since, are returned with it: the reuse records them so they are found and imported
+// from the import mount (never dropped, never a reason to recopy the photos).
 function earlierCopy(processing, projectId, files, sources = []) {
   const wanted = new Map(files.map((file) => [file.sourcePath, file]));
   const rows = processing.database.prepare(`SELECT operations.id,operations.dataset_id,operations.payload_json FROM dataset_operations operations
@@ -195,8 +200,9 @@ function earlierCopy(processing, projectId, files, sources = []) {
   for (const row of rows) {
     const payload = JSON.parse(row.payload_json), recorded = payload.files || [], recordedSources = new Map((payload.sources || []).map((file) => [file.sourcePath, file]));
     const same = (a, b) => a && b && a.byteSize === b.byteSize && a.mtimeMs === b.mtimeMs;
-    if (recorded.every((file) => same(wanted.get(file.sourcePath), file)) && sources.every((file) => same(recordedSources.get(file.sourcePath), file)))
-      return { operationId: row.id, datasetId: row.dataset_id };
+    // The photos decide reuse; survey CSVs that are new or changed since are returned so they are captured, not recopied.
+    if (recorded.every((file) => same(wanted.get(file.sourcePath), file)))
+      return { operationId: row.id, datasetId: row.dataset_id, sources: sources.filter((file) => !same(recordedSources.get(file.sourcePath), file)) };
   }
   return null;
 }
@@ -231,7 +237,7 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
           // results stay with its owner, and an exact replay, even after the receipt's stored reply is pruned, finds this one.
           const id = crypto.randomUUID(), timestamp = new Date().toISOString();
           processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,result_json,available_at,created_at,updated_at,completed_at) VALUES (?,'import_adopt',?,?,?,?,'succeeded',1,?,?,?,?,?)")
-            .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id } }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
+            .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id }, sources: earlier.sources }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
           processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
           processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: id, reusedOperationId: earlier.operationId, fileCount: selected.files.length } });
           // Import alone does not grant reading that dataset: without viewer.datasets.read the reply names it by id only.
@@ -464,6 +470,8 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     // The move phase runs from 5% to 95% over every moved file (photos and survey CSVs), the same count New task shows.
     if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 + 0.9 * (index + 1) / moves.length); }
   }
+  // The last file's count is always reported, whatever the throttle skipped, before indexing and photo checks begin.
+  if (moves.length) await updateProgress(0.95);
   // GPS is needed as soon as the dataset is usable (the GCP editor ranks photos by it): the one deliberate extra read is this 256 KiB head.
   await pooled(files.filter(file => file.processingRole === 'image'), HEAD_READS, async (file) => { file.metadata = { ...jpegMetadata(await readHeadAsync(file.destination)), ...file.metadata }; });
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });

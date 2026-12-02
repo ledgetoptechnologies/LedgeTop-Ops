@@ -454,13 +454,21 @@ test('the same photos as an earlier finalized copy reuse that dataset; changed p
   assert.equal(datasets(), 1, 'still no copy');
   // One photo picked, a survey CSV added since, or a photo changed since: a real copy, so nothing new is dropped.
   assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000002', { projectId: project.id, displayName: 'One photo', paths: ['raw/site/a.jpg'] })).json()).dataset.id, earlier.id);
+  // A survey CSV added since: the same photos are reused (no recopy) and the new CSV is recorded on the reuse, so it is
+  // found and imported; a CSV changed since is recorded the same way.
   context.photo('raw/site/survey/new.csv', 'Name,Easting');
   const withCsv = await (await post('/dataset-imports/copy', 'copy-reuse-key-00000004', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json();
-  assert.notEqual(withCsv.dataset.id, earlier.id, 'a new CSV is not dropped by reuse');
+  assert.equal(withCsv.dataset.id, earlier.id, 'no photo recopy'); assert.equal(withCsv.reused, true);
+  const recordedNew = JSON.parse(database.prepare('SELECT payload_json FROM dataset_operations WHERE id=?').get(withCsv.operation.id).payload_json).sources.map(file => file.sourcePath);
+  assert.deepEqual(recordedNew, ['raw/site/survey/new.csv'], 'only the new CSV is recorded for capture');
+  fs.writeFileSync(path.join(context.config.datasetImportMount, 'raw/site/points.csv'), 'Name,Easting,changed');
+  const changedCsv = await (await post('/dataset-imports/copy', 'copy-reuse-key-00000005', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json();
+  assert.equal(changedCsv.dataset.id, earlier.id);
+  assert.deepEqual(JSON.parse(database.prepare('SELECT payload_json FROM dataset_operations WHERE id=?').get(changedCsv.operation.id).payload_json).sources.map(file => file.sourcePath).sort(), ['raw/site/points.csv', 'raw/site/survey/new.csv']);
   fs.unlinkSync(path.join(context.config.datasetImportMount, 'raw/site/survey/new.csv'));
   const later = new Date(Date.now() + 60000); fs.utimesSync(path.join(context.config.datasetImportMount, 'raw/site/b.jpg'), later, later);
   assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000003', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json()).dataset.id, earlier.id);
-  assert.equal(datasets(), 4);
+  assert.equal(datasets(), 3, 'only the one-photo pick and the changed photo were copied');
 });
 
 test('an import-only operator reusing an earlier copy gets the dataset by id only: no description or metadata, fresh, replayed or recovered', async t => {
@@ -612,6 +620,9 @@ test('a photo picked at the import root brings the CSVs directly beside it, and 
   const picked = selectPhotos(storage, ['a.jpg']);
   assert.deepEqual(picked.files.map(file => file.relativePath), ['a.jpg']);
   assert.deepEqual(picked.sources.map(file => file.relativePath), ['points.csv']);
+  // Ordinary root entries count against the same visit budget: a crowded import root is refused, not swept unbounded.
+  for (let index = 0; index < 30; index++) photo(`note-${index}.txt`, 'x');
+  assert.throws(() => selectPhotos(storage, ['a.jpg'], 5), /import_selection_too_large/);
 });
 
 test('a folder that repeats others is found before any copy, with one choice per side', async t => {
@@ -679,4 +690,16 @@ test('import progress from the real move reaches New task as photos moved: emitt
   assert.equal(dto.source.kind, 'server_photos');
   assert.equal(dto.source.fileCount, selected.files.length + (selected.sources?.length || 0), 'the count is every moved file: photos plus survey CSVs');
   assert.deepEqual([1, 50, 100].map(shown), ['Importing photos: 1 of 100 (1%)', 'Importing photos: 50 of 100 (50%)', 'Importing photos: 100 of 100 (100%)']);
+});
+
+test('at the normal 2 s cadence, the last moved file is still reported: the final count reaches the screen', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
+  const { storage, photo } = fixture(t); for (let n = 0; n < 7; n++) photo(`raw/q${n}.jpg`, `photo ${n}`); photo('raw/survey/points.csv', 'Name,Easting');
+  const selected = selectPhotos(storage, ['raw']), payload = { ...selected, moveSources: true, rawPhotoCopy: true };
+  const dataset = { id: 'progress-two', relativePath: 'progress-two', status: 'finalizing', storageMode: 'managed' }, reported = [];
+  await copyTaskPhotos({ dataset_id: dataset.id, payload_json: JSON.stringify(payload) }, { storage, processing: fakeProcessing(dataset) }, async value => { reported.push(value); }, new AbortController().signal);
+  const { serverImportText } = await import('../workspace-task-upload.mjs');
+  const move = reported.slice(0, reported.indexOf(0.95) + 1);
+  assert.ok(move.length >= 2 && move.at(-1) === 0.95, `the move ends on its final count: ${JSON.stringify(reported)}`);
+  const dto = ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: move.at(-1), payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' });
+  assert.equal(serverImportText(dto), 'Importing photos: 8 of 8 (100%)', 'seven photos and the survey CSV');
 });

@@ -501,6 +501,11 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   assert.deepEqual((await list()).map((source) => source.path), ['site/broken/broken.csv', 'site/flight.csv', 'site/other/points.csv', 'site/survey/points.csv', 'site/units/needs-units.csv']);
   assert.equal((await post({ path: 'site/flight.csv' })).status, 400);
   assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 404, 'only CSVs beside the copied photos');
+  // A later New task that reused these photos recorded a CSV new since (no recopy): it is found and imports by path.
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'elsewhere/points.csv', relativePath: 'elsewhere/points.csv' }] }), at, at, at);
+  assert.equal((await list()).find((source) => source.path === 'elsewhere/points.csv')?.importable, true, 'the reuse-recorded CSV is listed');
+  assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 201, 'and imports');
   assert.equal((await post({ path: '../outside.csv' })).status, 404);
   assert.equal((await post({ path: 'site/survey/points.csv', extra: 1 })).status, 400);
   // A recorded folder that can no longer be searched is a visible failure, never an empty list.
@@ -509,7 +514,7 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   assert.equal(faulted.status, 503); assert.equal((await faulted.json()).code, 'gcp_folder_scan_failed');
   fs.renameSync(path.join(mount, 'site-moved'), path.join(mount, 'site'));
   // A move import already brought every CSV its folder had: its folder is never searched again.
-  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('true')) WHERE dataset_id=?").run(c.dataset.id);
-  assert.deepEqual(await list(), []);
+  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('true')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
+  assert.deepEqual((await list()).map((source) => source.path), ['elsewhere/points.csv'], 'only the reuse-recorded CSV remains');
   assert.equal((await post({ path: 'site/survey/points.csv' })).status, 404);
 });

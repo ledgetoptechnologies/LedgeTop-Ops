@@ -3,6 +3,7 @@ import { ReviewSessionController } from './review-session-controller.mjs';
 import { createMeasurementCalculationBroker } from './measurement-calculation-broker.mjs';
 import { beginIsolatedViewerLaunch } from './isolated-viewer-launch.mjs';
 import { formatArea, formatGsd } from './unit-formatters.mjs';
+import { serverImportText } from './workspace-task-upload.mjs';
 import { fromUrl as openGeoTiff, Pool as GeoTiffPool } from './geotiff-browser.mjs';
 import { isRgbNoData, parseFiniteGdalNoData } from './orthophoto-mask.mjs';
 import { synchronizeOrthophotoPreviews } from './workspace-orthophoto-preview-state.mjs';
@@ -589,6 +590,8 @@ function taskSourceNotice(task){
   const operation=state.operations.filter(item=>item.datasetId===task.datasetId&&['upload_finalize','raw_photo_copy','import_adopt'].includes(item.type)).sort((left,right)=>Date.parse(right.createdAt||0)-Date.parse(left.createdAt||0))[0];
   if(!operation)return'';
   if(['failed','cancelled'].includes(operation.status))return`<small class="task-lod-notice task-source-failed">Photo preparation failed</small>`;
+  // A server photo import counts the files moved, the same text New task shows.
+  if(operation.source?.kind==='server_photos'&&['queued','leased'].includes(operation.status))return`<small class="task-lod-notice">${esc(serverImportText(operation))}</small>`;
   const label=operationPhaseLabel(operation);
   return`<small class="task-lod-notice">${esc(`${label.charAt(0).toUpperCase()}${label.slice(1)} · ${operationPercent(operation)}%`)}</small>`;
 }

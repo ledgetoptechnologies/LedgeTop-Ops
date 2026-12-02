@@ -111,7 +111,7 @@ test('a survey file exclusion (via file) is recorded in its Include audit and re
   const {database,send,route,set,base,auth,stored,audit}=await realInclude(t);
   const flag=async()=>{const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});assert.equal(response.status,200);return (await response.json()).points[0].excludedByFile===true;};
   // Only an exclusion may carry via, and only the value file.
-  for(const body of [{included:true,via:'file'},{included:false,via:'manual'},{included:false,via:null},{included:false,via:'file',extra:1}])
+  for(const body of [{included:false,via:'manual'},{included:false,via:null},{included:true,via:'other'},{included:false,via:'file',extra:1}])
     assert.equal((await send(route,'PATCH',`via-invalid-${JSON.stringify(body).length}-${body.included}`,body)).status,400,JSON.stringify(body));
   assert.equal(await flag(),false);
   const off=await send(route,'PATCH','via-file-off-1',{included:false,via:'file'});assert.equal(off.status,200);
@@ -134,6 +134,33 @@ test('a survey file exclusion (via file) is recorded in its Include audit and re
   database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run('{not json',head.id);assert.equal(await flag(),false,'malformed');
   database.prepare("DELETE FROM audit_events WHERE entity_id=? AND action='gcp.point_inclusion_updated'").run(stored().id);assert.equal(await flag(),false,'missing');
   assert.equal(stored().included,0,'the exclusion itself is untouched');
+});
+
+test('a file switch never takes over a point excluded by hand, and a stale file restore cannot undo a manual exclusion',async t=>{
+  const {send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>(await (await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth})).json()).points[0].excludedByFile===true;
+  // Excluded by hand, then a (stale) file Off arrives: the point is answered as it is, no audit, no file ownership.
+  assert.equal((await send(route,'PATCH','stale-manual-off-1',{included:false})).status,200);
+  let events=audit().length;
+  const takeover=await send(route,'PATCH','stale-file-off-2',{included:false,via:'file'});
+  assert.equal(takeover.status,200);const takeoverBody=await takeover.json();assert.equal(takeoverBody.unchanged,true);assert.equal(takeoverBody.point.included,false);
+  assert.equal(audit().length,events,'no audit');assert.equal(await flag(),false,'still a manual exclusion');
+  // A file On for it is refused the same way: it stays excluded.
+  const restore=await send(route,'PATCH','stale-file-on-3',{included:true,via:'file'});
+  assert.equal(restore.status,200);assert.equal((await restore.json()).unchanged,true);assert.equal(stored().included,0);assert.equal(audit().length,events);
+  // Owned by the file, then excluded again by hand: the later manual choice wins, and a stale file On cannot undo it.
+  assert.equal((await send(route,'PATCH','stale-manual-on-4',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','stale-file-off-5',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  assert.equal((await send(route,'PATCH','stale-manual-off-6',{included:false})).status,200);assert.equal(await flag(),false);
+  events=audit().length;
+  const stale=await send(route,'PATCH','stale-file-on-7',{included:true,via:'file'});
+  assert.equal((await stale.json()).unchanged,true);assert.equal(stored().included,0,'the manual exclusion stands');assert.equal(audit().length,events);
+  // A file On it does own restores it, as an audited file change.
+  assert.equal((await send(route,'PATCH','stale-manual-on-8',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','stale-file-off-9',{included:false,via:'file'})).status,200);
+  const owned=await send(route,'PATCH','stale-file-on-10',{included:true,via:'file'});
+  assert.equal(owned.status,200);assert.equal((await owned.json()).unchanged,undefined);assert.equal(stored().included,1);
+  assert.deepEqual(JSON.parse(audit().at(-1).details_json).via,'file');
 });
 
 test('a file exclusion whose receipt cannot be written changes nothing, and its replay then completes it once',async t=>{

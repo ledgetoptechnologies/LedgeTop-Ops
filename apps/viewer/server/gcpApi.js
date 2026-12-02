@@ -147,6 +147,18 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     if (!folders.length) return [];
     return selectPhotos(storage, folders, 20000, { checkSpace: false, csvOnly: true }).sources.filter((file) => !copied.has(file.sourcePath));
   };
+  // Survey CSVs that were new or changed when a later New task reused this dataset's photos (no recopy): they stay on the
+  // import mount, recorded on that reuse operation, and import from there by path like a recorded folder's CSVs.
+  const reusedSources = (datasetId) => {
+    const paths = [...new Set(processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
+      AND json_extract(payload_json,'$.reusedCopy')=1`).all(datasetId).flatMap((row) => (JSON.parse(row.payload_json).sources || []).map((file) => file.sourcePath)))].sort();
+    return paths.length ? selectPhotos(storage, paths, 20000, { checkSpace: false, csvOnly: true }).sources : [];
+  };
+  const allFolderSources = (datasetId) => {
+    const seen = new Set(), list = [];
+    for (const file of [...folderSources(datasetId), ...reusedSources(datasetId)]) if (!seen.has(file.sourcePath)) { seen.add(file.sourcePath); list.push(file); }
+    return list.sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0);
+  };
   // A folder CSV's identity is its path and its bytes: the set made from it is the one whose import recorded that path.
   const folderSetId = (datasetId, relative, sha256) => processing.database.prepare(`SELECT sets.id FROM gcp_sets sets
     JOIN audit_events audit ON audit.entity_id=sets.id AND audit.entity_type='gcp_set' AND audit.action='gcp.set_imported'
@@ -171,7 +183,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       return content;
     } finally { fs.closeSync(descriptor); }
   };
-  const listFolderSources = (datasetId) => folderSources(datasetId);
+  const listFolderSources = (datasetId) => allFolderSources(datasetId);
 
   router.get('/api/v1/datasets/:datasetId/gcp-folder-sources', authorize('viewer.gcp.read'), (req, res, next) => {
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
@@ -383,12 +395,23 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
 
   const includeAuditHead = pointId => processing.database.prepare(`SELECT id FROM audit_events
     WHERE entity_id=? AND action='gcp.point_inclusion_updated' ORDER BY rowid DESC LIMIT 1`).get(pointId)?.id ?? null;
-  // via:'file' marks an exclusion made by a survey file's switch, and is allowed only on an exclusion.
+  // via:'file' marks a change made by a survey file's switch: an exclusion it owns, or the restore of one it owns.
   const validInclusion = body => typeof body?.included === 'boolean' &&
-    (onlyKeys(body, ['included']) || (onlyKeys(body, ['included', 'via']) && body.via === 'file' && body.included === false));
+    (onlyKeys(body, ['included']) || (onlyKeys(body, ['included', 'via']) && body.via === 'file'));
   // A point is excluded by its file when it is excluded now and its latest inclusion audit is that file exclusion for this
   // dataset and set. A missing, older, malformed or different latest audit (a manual change after it) means it is not.
   // One indexed read of the latest inclusion audit of every point of the set; only the flag leaves this function.
+  // One point's current file exclusion, read with the same rule as the set read.
+  const fileExcluded = (datasetId, setId, pointId) => {
+    const point = processing.database.prepare(`SELECT points.included FROM gcp_points points JOIN gcp_sets sets ON sets.id=points.set_id
+      WHERE points.id=? AND points.set_id=? AND sets.dataset_id=?`).get(pointId, setId, datasetId);
+    if (!point) return { exists: false };
+    const head = processing.database.prepare(`SELECT details_json FROM audit_events WHERE entity_type='gcp_point' AND entity_id=?
+      AND action='gcp.point_inclusion_updated' ORDER BY rowid DESC LIMIT 1`).get(pointId);
+    let details = null; try { details = JSON.parse(head?.details_json || 'null'); } catch { details = null; }
+    return { exists: true, included: point.included !== 0,
+      byFile: point.included === 0 && details?.included === false && details.via === 'file' && details.datasetId === datasetId && details.setId === setId };
+  };
   const withFileExclusion = (set) => {
     const points = set.points || [];
     // Only a point its file excluded carries the flag (excludedByFile: true); every other point's DTO is unchanged.
@@ -482,6 +505,16 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         if (claim && includeAuditHead(req.params.pointId) !== claim.auditId) {
           finishing = true;
           return completeInclusion(claim, 409, { error: 'gcp_inclusion_superseded', code: 'gcp_inclusion_superseded' });
+        }
+        // A file's switch never takes over a point someone excluded by hand, and never restores one it does not own:
+        // either is answered with the point as it is, with no write and no audit.
+        if (req.body.via === 'file') {
+          const current = fileExcluded(req.params.datasetId, req.params.setId, req.params.pointId);
+          if (current.exists && (req.body.included === false ? !current.included : !current.byFile)) {
+            const point = gcp.getSet(req.params.setId, true)?.points?.find((item) => item.id === req.params.pointId);
+            finishing = true;
+            return completeInclusion(claim, 200, { point, unchanged: true });
+          }
         }
         const updated = gcp.setPointInclusion({ ...req.params, included: req.body.included });
         if (updated) repository.audit({ actorType: 'admin', actorId: req.actorId, action: 'gcp.point_inclusion_updated', entityType: 'gcp_point', entityId: updated.id,
