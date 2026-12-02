@@ -36,28 +36,33 @@ async function verifyProviderMeshClosure(root,outputs=discoverOutputs(root),{sig
   return manifest;
 }
 
-const VERIFY_READS=3,VERIFY_LOG_MS=10_000;
+const VERIFY_READS=3,VERIFY_PROGRESS_MS=10_000;
 const leaseLost=()=>Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
-// Every source file is checked against its recorded size and hash, three reads at a time. Progress ("Verifying files N of
-// M") is written only while this job still holds its claim; a lost claim or abort stops the pass before anything is sent.
-async function verifySourceFiles(processing,storage,job,dataset,signal){
-  const total=dataset.files.length,absolutes=new Map();let verified=0,lastLog=0;
+// Every source file is checked against its recorded size and hash, three reads at a time. "Verifying files N of M" and a
+// structured count event are written on a timer, so a long file still shows progress; each write needs the live claim,
+// and a write that finds the claim gone stops every read at once, before anything is sent.
+async function verifySourceFiles(processing,storage,job,dataset,signal,progressMs=VERIFY_PROGRESS_MS){
+  const total=dataset.files.length,absolutes=new Map(),stop=new AbortController(),live=signal?AbortSignal.any([signal,stop.signal]):stop.signal;let verified=0,failure=null;
   const record=(entry)=>{if(processing.recordSubmitVerification&&!processing.recordSubmitVerification(job.id,job.lease_owner,entry))throw leaseLost();};
-  const report=(force=false)=>{if(!force&&Date.now()-lastLog<VERIFY_LOG_MS)return;lastLog=Date.now();record({message:`Verifying files ${verified} of ${total}`});};
-  const live=()=>{if(signal?.aborted)throw leaseLost();};
-  live();record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report(true);
-  await pooled(dataset.files,VERIFY_READS,async(file)=>{
-    live();
-    const absolute=storage.resolve(dataset.rootKey,`${dataset.relativePath}/${file.relativePath}`,{mustExist:true}),stat=fs.statSync(absolute);
-    if(stat.size!==file.byteSize||await hashFile(absolute,{signal})!==file.sha256)throw Object.assign(new Error('dataset source changed after finalization'),{code:'dataset_source_changed'});
-    live();absolutes.set(file.relativePath,absolute);verified++;report();
-  });
-  live();report(true);record({eventType:'processing_attempt.files_verified',details:{fileCount:total}});
+  const report=()=>record({message:`Verifying files ${verified} of ${total}`,eventType:'processing_attempt.verifying_progress',details:{verified,fileCount:total}});
+  const check=()=>{if(failure)throw failure;if(live.aborted)throw leaseLost();};
+  check();record({eventType:'processing_attempt.verifying_files',details:{fileCount:total}});report();
+  const ticker=setInterval(()=>{try{report();}catch(error){failure??=error;stop.abort();}},progressMs);ticker.unref?.();
+  try{
+    await pooled(dataset.files,VERIFY_READS,async(file)=>{
+      check();
+      const absolute=storage.resolve(dataset.rootKey,`${dataset.relativePath}/${file.relativePath}`,{mustExist:true}),stat=fs.statSync(absolute);
+      if(stat.size!==file.byteSize||await hashFile(absolute,{signal:live})!==file.sha256)throw Object.assign(new Error('dataset source changed after finalization'),{code:'dataset_source_changed'});
+      check();absolutes.set(file.relativePath,absolute);verified++;
+    });
+  }catch(error){throw failure||error;}
+  finally{clearInterval(ticker);}
+  check();report();record({eventType:'processing_attempt.files_verified',details:{fileCount:total}});
   return absolutes;
 }
 async function processSubmit(job,{processing,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){
   let attempt={...processing.getAttempt(job.attempt_id),...processing.getAttemptSubmission(job.attempt_id)};const task=processing.getTask(attempt.taskId),dataset=processing.getDataset(attempt.datasetId||task.datasetId,true),provider=processing.getProvider(attempt.providerId),adapter=adapterFactory(provider,config,providerCredentials);
-  const absolutes=await verifySourceFiles(processing,storage,job,dataset,signal);if(signal?.aborted)throw leaseLost();
+  const absolutes=await verifySourceFiles(processing,storage,job,dataset,signal,config.processingVerifyProgressMs);if(signal?.aborted)throw leaseLost();
   const photo=/\.(?:jpe?g|png|tiff?|dng|raw|heic)$/i,auxiliary=/\.(?:txt|geojson|json|zip|las|laz)$/i,mapped=[];for(const file of dataset.files){const absolute=absolutes.get(file.relativePath);const role=file.processingRole||'auto',isPhoto=photo.test(file.relativePath),isAux=auxiliary.test(file.relativePath);if(role==='gcp_source'||role==='administrative'||(role==='auto'&&!isPhoto))continue;if(role==='image'&&!isPhoto)throw Object.assign(new Error('a dataset image role references an unsupported image type'),{code:'unsupported_source_file'});if(role==='provider_input'&&!isAux)throw Object.assign(new Error('a provider input role references an unsupported source type'),{code:'unsupported_source_file'});mapped.push({relativePath:file.relativePath,absolutePath:absolute,processingRole:role});}
   storage.requireProcessingHeadroom(dataset.byteSize,processing.activeProcessingReservationBytes(attempt.id),processing.activeDerivativeReservationBytes());
   // A run whose GCP step was skipped sends no GCP list; the decision is frozen in its submission provenance.
@@ -279,7 +284,7 @@ async function processOne(deps,owner=crypto.randomUUID()){
     }
   },20000);heartbeat.unref?.();
   try{const work={...deps,signal:controller.signal};if(job.job_type==='submit')await processSubmit(job,work);else if(job.job_type==='reconcile')await processReconcile(job,work);else if(job.job_type==='ingest')await processIngest(job,work);else throw new Error('unsupported processing job');return true;}
-  catch(error){if(reconcileHeartbeatFailed)return true;const persistence=Boolean(error?.[observationPersistenceError]||error?.code==='provider_observation_persistence_unavailable'),safe=persistence?'Provider observation could not be saved; reconciliation will continue':sanitizeLogMessage(error.message).slice(0,1000);if(job.job_type==='reconcile'&&(controller.signal.aborted||error?.name==='AbortError'||['ABORT_ERR','lease_lost'].includes(error.code))){deps.processing.failReconcileJob(job.id,job.lease_owner,'processing_interrupted','Processing interrupted; reconciliation will resume',new Date(Date.now()+5000).toISOString());return true;}if(error.code==='insufficient_storage'&&job.job_type==='submit'){deps.processing.deferSubmitAdmission(job.id,job.lease_owner);return true;}if(job.job_type!=='reconcile')deps.processing.appendLog(job.attempt_id,'error',safe);const permanent=new Set(['ingest_recovery_source_changed','ingest_recovery_state_changed','source_changed','duplicate_source_basename','missing_required_output','invalid_storage_location','unsupported_source_file','dataset_source_changed','gcp_snapshot_changed','invalid_asset_tree','provider_image_limit_exceeded','derivative_source_too_large','invalid_derivative_input','archive_receipt_mismatch']).has(error.code),observation=job.job_type==='reconcile'&&(persistence||['provider_observation_unavailable','provider_status_unknown','provider_status_not_found','provider_status_auth_failed','provider_adapter_unavailable','provider_result_identity_mismatch','provider_attempt_unavailable'].includes(error.code)),deliveryWait=job.job_type==='ingest'&&error.code==='provider_result_transfer_unavailable'&&!controller.signal.aborted,retry=!permanent&&(observation||deliveryWait||job.attempt_count<5)?new Date(Date.now()+Math.min(300000,5000*2**Math.min(job.attempt_count,6))).toISOString():null;if(retry){if(job.job_type==='reconcile')deps.processing.failReconcileJob(job.id,job.lease_owner,persistence?'provider_observation_persistence_unavailable':error.code||'processing_failed',safe,retry,{logMessage:safe});else deps.processing.failJob(job.id,job.lease_owner,persistence?'provider_observation_persistence_unavailable':error.code||'processing_failed',safe,retry);}else{const attempt=deps.processing.getAttempt(job.attempt_id),task=attempt&&deps.processing.getTask(attempt.taskId),project=task&&deps.processing.getProject(task.projectId);deps.processing.failJobTerminal(job.id,job.lease_owner,error.code||'processing_failed',safe,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:task.projectId,projectDisplayName:project?.displayName||undefined,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},job.job_type==='reconcile'?{reconcile:true,logMessage:safe}:undefined);}return true;}
+  catch(error){if(reconcileHeartbeatFailed)return true;const persistence=Boolean(error?.[observationPersistenceError]||error?.code==='provider_observation_persistence_unavailable'),safe=persistence?'Provider observation could not be saved; reconciliation will continue':sanitizeLogMessage(error.message).slice(0,1000);if(job.job_type==='reconcile'&&(controller.signal.aborted||error?.name==='AbortError'||['ABORT_ERR','lease_lost'].includes(error.code))){deps.processing.failReconcileJob(job.id,job.lease_owner,'processing_interrupted','Processing interrupted; reconciliation will resume',new Date(Date.now()+5000).toISOString());return true;}if(error.code==='insufficient_storage'&&job.job_type==='submit'){deps.processing.deferSubmitAdmission(job.id,job.lease_owner);return true;}if(job.job_type!=='reconcile')deps.processing.appendJobLog(job.id,job.lease_owner,'error',safe);const permanent=new Set(['ingest_recovery_source_changed','ingest_recovery_state_changed','source_changed','duplicate_source_basename','missing_required_output','invalid_storage_location','unsupported_source_file','dataset_source_changed','gcp_snapshot_changed','invalid_asset_tree','provider_image_limit_exceeded','derivative_source_too_large','invalid_derivative_input','archive_receipt_mismatch']).has(error.code),observation=job.job_type==='reconcile'&&(persistence||['provider_observation_unavailable','provider_status_unknown','provider_status_not_found','provider_status_auth_failed','provider_adapter_unavailable','provider_result_identity_mismatch','provider_attempt_unavailable'].includes(error.code)),deliveryWait=job.job_type==='ingest'&&error.code==='provider_result_transfer_unavailable'&&!controller.signal.aborted,retry=!permanent&&(observation||deliveryWait||job.attempt_count<5)?new Date(Date.now()+Math.min(300000,5000*2**Math.min(job.attempt_count,6))).toISOString():null;if(retry){if(job.job_type==='reconcile')deps.processing.failReconcileJob(job.id,job.lease_owner,persistence?'provider_observation_persistence_unavailable':error.code||'processing_failed',safe,retry,{logMessage:safe});else deps.processing.failJob(job.id,job.lease_owner,persistence?'provider_observation_persistence_unavailable':error.code||'processing_failed',safe,retry);}else{const attempt=deps.processing.getAttempt(job.attempt_id),task=attempt&&deps.processing.getTask(attempt.taskId),project=task&&deps.processing.getProject(task.projectId);deps.processing.failJobTerminal(job.id,job.lease_owner,error.code||'processing_failed',safe,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:task.projectId,projectDisplayName:project?.displayName||undefined,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},job.job_type==='reconcile'?{reconcile:true,logMessage:safe}:undefined);}return true;}
   finally{clearInterval(heartbeat);}
 }
 module.exports={adapterFor,discoverOutputs,verifyProviderMeshClosure,processIngest,processOne,processReconcile,processSubmit};
