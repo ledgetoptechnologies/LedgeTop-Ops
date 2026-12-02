@@ -234,7 +234,9 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
             .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id } }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
           processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
           processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: id, reusedOperationId: earlier.operationId, fileCount: selected.files.length } });
-          return { dataset: processing.getDataset(earlier.datasetId), operation: processing.getDatasetOperation(id), reused: true };
+          // Import alone does not grant reading that dataset: without viewer.datasets.read the reply names it by id only.
+          const canRead = req.adminPrincipal?.permissions?.includes('viewer.datasets.read');
+          return { dataset: canRead ? processing.getDataset(earlier.datasetId) : { id: earlier.datasetId }, operation: processing.getDatasetOperation(id), reused: true };
         }
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });

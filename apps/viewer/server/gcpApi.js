@@ -182,6 +182,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
           const content = readFolderCsv(file.sourcePath);
           // A recognized survey format is kept even when parsing fails, so New task can still ask Edit or Skip.
           source.format = detectGcpFormat(content) || null;
+          // A header that cannot be read is a failed survey file (uncertain), not a readable non-survey CSV.
+          if (!source.format && !gcpHeaderReadable(content)) throw sourceError({ code: 'gcp_header_unreadable' });
           const { format, parsed } = parseStored(content);
           Object.assign(source, { format, pointCount: parsed.points.length, checkpointCount: parsed.points.filter((point) => point.role === 'checkpoint').length, importable: true,
             importedSetId: folderSetId(req.params.datasetId, file.sourcePath, parsed.sourceSha256) });

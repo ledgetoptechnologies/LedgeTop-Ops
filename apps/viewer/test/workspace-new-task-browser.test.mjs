@@ -895,7 +895,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("document.querySelector('[data-gcp-card]').textContent.includes('points.csv')&&document.querySelector('[data-gcp-card]').textContent.includes('Edit GCPs')"));
       calls=await client.eval('fixture.calls');assert.equal(calls.some(x=>x.url==='/api/v1/task-submissions'||x.url==='/api/v1/tasks'),false,'no ordinary submit past an unparsed survey file');
       // One that could not be read at all (no recognized format, no known negative) is uncertain: Start stays blocked.
-      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.folderSources=[{path:'site/points.csv',name:'site/points.csv',importable:false,format:null,error:'The file could not be read',errorCode:'gcp_source_unavailable'}];document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.folderSources=[{path:'site/points.csv',name:'site/points.csv',importable:false,format:null,error:'The CSV header could not be read.',errorCode:'gcp_header_unreadable'}];document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')&&"+ready));
       await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-gcp-card]').textContent.includes('could not be checked')"));
       assert.equal(await startDisabled(),true);

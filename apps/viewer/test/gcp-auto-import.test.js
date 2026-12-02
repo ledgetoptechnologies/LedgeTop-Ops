@@ -458,6 +458,8 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   put('site/other/points.csv', EMLID);
   // A survey file in a recognized format that does not parse (units not stated): its format is kept.
   put('site/units/needs-units.csv', NO_UNITS);
+  // A CSV whose header cannot be read at all: a failed survey file, never a readable non-survey negative.
+  put('site/broken/broken.csv', '"unterminated\n1,2');
   const app = express(); app.use(express.json()); const router = express.Router();
   const respond = (res, status, code, message = code) => res.status(status).json({ code, error: message });
   // Audit rows are written as in the server, in the import's transaction: they record which path a folder set came from.
@@ -477,7 +479,10 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',?,?,?)")
     .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ rawPhotoCopy: true, files: [{ sourcePath: 'site/a.jpg', relativePath: 'site/a.jpg' }], sources: [] }), at, at, at);
   const sources = await list();
-  assert.deepEqual(sources.map((source) => [source.path, source.importable, source.pointCount]), [['site/flight.csv', false, 0], ['site/other/points.csv', true, 3], ['site/survey/points.csv', true, 3], ['site/units/needs-units.csv', false, 0]]);
+  assert.deepEqual(sources.map((source) => [source.path, source.importable, source.pointCount]), [['site/broken/broken.csv', false, 0], ['site/flight.csv', false, 0], ['site/other/points.csv', true, 3], ['site/survey/points.csv', true, 3], ['site/units/needs-units.csv', false, 0]]);
+  const broken = sources.find((source) => source.path === 'site/broken/broken.csv');
+  assert.deepEqual([broken.format, broken.errorCode], [null, 'gcp_header_unreadable'], 'a malformed header is not unsupported_gcp_format');
+  assert.equal(sources.find((source) => source.path === 'site/flight.csv').errorCode, 'unsupported_gcp_format', 'a readable non-survey CSV stays the known negative');
   const unparsed = sources.find((source) => source.path === 'site/units/needs-units.csv');
   assert.equal(unparsed.errorCode, 'gcp_units_required'); assert.equal(unparsed.format, 'emlid-all-columns-v1', 'a recognized format survives a parse failure');
   assert.equal(sources.find((source) => source.path === 'site/flight.csv').format, null, 'a readable non-survey CSV stays a negative');
@@ -493,7 +498,7 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   assert.equal((await list()).find((source) => source.path === 'site/survey/points.csv').importedSetId, firstBody.set.id, 'GET and POST agree on the set');
   // No photo left beside the CSVs (moved or deleted since): the CSVs are still found.
   fs.unlinkSync(path.join(mount, 'site/a.jpg'));
-  assert.deepEqual((await list()).map((source) => source.path), ['site/flight.csv', 'site/other/points.csv', 'site/survey/points.csv', 'site/units/needs-units.csv']);
+  assert.deepEqual((await list()).map((source) => source.path), ['site/broken/broken.csv', 'site/flight.csv', 'site/other/points.csv', 'site/survey/points.csv', 'site/units/needs-units.csv']);
   assert.equal((await post({ path: 'site/flight.csv' })).status, 400);
   assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 404, 'only CSVs beside the copied photos');
   assert.equal((await post({ path: '../outside.csv' })).status, 404);

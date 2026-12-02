@@ -373,10 +373,10 @@ test('a New task source named like an existing dataset gets a unique name instea
 });
 
 // The real routes and receipt middleware: a request whose response was committed but never recorded or delivered.
-async function sourceServer(t, storage) {
+async function sourceServer(t, storage, { permissions = ['viewer.datasets.import', 'viewer.datasets.read', 'viewer.datasets.write'] } = {}) {
   const database = openDatabase(':memory:'), processing = new ProcessingRepository(database), repository = new ViewerRepository(database), token = 'test-source-receipt-token-00000000000000';
   const project = processing.createProject({ displayName: 'Receipt project' });
-  processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:receipt', permissions: ['viewer.datasets.import', 'viewer.datasets.read', 'viewer.datasets.write'], expiresAt: new Date(Date.now() + 600000).toISOString() });
+  processing.createAdminSession({ tokenHash: auth.hashToken(token), subject: 'ops:receipt', permissions, expiresAt: new Date(Date.now() + 600000).toISOString() });
   const app = express(); app.use(express.json({ verify: (req, res, bytes) => { req.rawBody = bytes; } })); app.use(createProcessingApi({ repository, processing, storage }));
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); database.close(); });
@@ -461,6 +461,29 @@ test('the same photos as an earlier finalized copy reuse that dataset; changed p
   const later = new Date(Date.now() + 60000); fs.utimesSync(path.join(context.config.datasetImportMount, 'raw/site/b.jpg'), later, later);
   assert.notEqual((await (await post('/dataset-imports/copy', 'copy-reuse-key-00000003', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] })).json()).dataset.id, earlier.id);
   assert.equal(datasets(), 4);
+});
+
+test('an import-only operator reusing an earlier copy gets the dataset by id only: no description or metadata, fresh, replayed or recovered', async t => {
+  const context = fixture(t); context.photo('raw/site/a.jpg');
+  const { database, processing, project, post, get } = await sourceServer(t, context.storage, { permissions: ['viewer.datasets.import'] });
+  const earlier = processing.createDataset({ projectId: project.id, displayName: 'Saved source', description: 'restricted-description-canary', metadata: { privateCanary: 'restricted-metadata-canary' }, status: 'finalizing', sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets' });
+  processing.finalizeDataset(earlier.id, [], 'a'.repeat(64));
+  const selected = selectPhotos(context.storage, ['raw/site']), at = new Date().toISOString(), foreign = crypto.randomUUID();
+  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:someone-else',NULL,?,?,'succeeded',?,?,?)")
+    .run(foreign, earlier.id, JSON.stringify({ rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize }), at, at, at);
+  assert.equal((await get(`/datasets/${earlier.id}`)).status, 403, 'this operator cannot read the dataset directly');
+  const leaks = (text) => /restricted-(description|metadata)-canary/.test(text) || text.includes(foreign);
+  const body = { projectId: project.id, displayName: 'Saved source', paths: ['raw/site'] };
+  const fresh = await post('/dataset-imports/copy', 'import-only-reuse-0001', body), freshText = await fresh.text(), freshBody = JSON.parse(freshText);
+  assert.equal(fresh.status, 202); assert.deepEqual(freshBody.dataset, { id: earlier.id }); assert.equal(freshBody.reused, true); assert.equal(leaks(freshText), false, 'nothing it could not GET');
+  assert.equal(freshBody.operation.datasetId, earlier.id); assert.notEqual(freshBody.operation.id, foreign);
+  const cached = await post('/dataset-imports/copy', 'import-only-reuse-0001', body), cachedText = await cached.text();
+  assert.equal(cached.status, 202); assert.equal(cached.headers.get('Idempotency-Replayed'), 'true'); assert.equal(leaks(cachedText), false);
+  database.prepare("UPDATE subject_operation_receipts SET response_status=NULL,response_json=NULL WHERE client_key='import-only-reuse-0001'").run();
+  const recovered = await post('/dataset-imports/copy', 'import-only-reuse-0001', body), recoveredText = await recovered.text();
+  assert.equal(recovered.status, 202); assert.equal(JSON.parse(recoveredText).operation.id, freshBody.operation.id); assert.equal(leaks(recoveredText), false);
+  assert.equal((await get(`/operations/${foreign}`)).status, 403, 'the foreign operation stays refused');
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 1, 'no copy');
 });
 
 test('a side that would drop a photo found only on the other side is not offered: Use all photos is the only answer', t => {
