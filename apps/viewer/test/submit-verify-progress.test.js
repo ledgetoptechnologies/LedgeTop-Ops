@@ -9,7 +9,7 @@ const {openDatabase}=require('../server/database');
 const {ProcessingRepository}=require('../server/processingRepository');
 const storageManager=require('../server/storageManager');
 const {StorageManager}=storageManager;
-const {processSubmit}=require('../server/processingWorker');
+const {processOne,processSubmit}=require('../server/processingWorker');
 
 const PHOTOS=7;
 function fixture(t){
@@ -33,9 +33,9 @@ function fixture(t){
 }
 // The provider is asked for the task only after every file is verified; stopping there isolates the verification pass.
 const STOP=Object.assign(new Error('stop after verification'),{code:'test_stop'});
-async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}},controller=new AbortController()){
+async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}},controller=new AbortController(),config={}){
   const job=c.processing.claimJob('worker-verify');
-  return processSubmit(job,{processing:c.processing,storage:c.storage,config:{},signal:controller.signal,adapterFactory:()=>adapter});
+  return processSubmit(job,{processing:c.processing,storage:c.storage,config,signal:controller.signal,adapterFactory:()=>adapter});
 }
 const logs=(c,id)=>c.database.prepare('SELECT message FROM processing_logs WHERE attempt_id=? ORDER BY id').all(id).map(row=>row.message);
 const events=(c,id)=>c.database.prepare('SELECT event_type FROM processing_events WHERE attempt_id=? ORDER BY created_at,rowid').all(id).map(row=>row.event_type);
@@ -97,4 +97,54 @@ test('an already-aborted claim starts no read and writes nothing',async(t)=>{
   assert.deepEqual(logs(c,c.attempt.id),[],'no progress line');
   assert.ok(!events(c,c.attempt.id).includes('processing_attempt.verifying_files'));
   assert.equal(contacted,0);
+});
+
+const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
+const progressEvents=(c,id)=>c.database.prepare("SELECT details_json FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_progress' ORDER BY created_at,rowid").all(id).map(row=>JSON.parse(row.details_json));
+
+test('a long file still shows steady counts: the count line and a structured count event repeat while it is read',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let release;const slow=new Promise(resolve=>{release=resolve;});
+  storageManager.hashFile=async(file,...rest)=>{if(path.basename(file)==='DJI_0.JPG')await slow;return hash(file,...rest);};
+  t.after(()=>{storageManager.hashFile=hash;release();});
+  const run=submitUntilProvider(c,undefined,undefined,{processingVerifyProgressMs:20});
+  for(const deadline=Date.now()+5000;Date.now()<deadline;){const counts=progressEvents(c,c.attempt.id);if(counts.length>=4&&counts.at(-1).verified===PHOTOS-1)break;await tick();}
+  const stalled=progressEvents(c,c.attempt.id).filter(details=>details.verified===PHOTOS-1);
+  assert.ok(stalled.length>=2,`count events kept coming while one file was still being read (got ${stalled.length})`);
+  assert.ok(stalled.every(details=>details.fileCount===PHOTOS));
+  assert.ok(logs(c,c.attempt.id).filter(line=>line===`Verifying files ${PHOTOS-1} of ${PHOTOS}`).length>=2,'and the visible line repeats with the current count');
+  release();
+  await assert.rejects(run,{code:'test_stop'});
+  assert.deepEqual(progressEvents(c,c.attempt.id).at(-1),{verified:PHOTOS,fileCount:PHOTOS},'final count event');
+  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+});
+
+test('a lost lease stops verification by itself, with no manual abort: pending reads are cancelled, nothing more is written',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let started=0,cancelled=0,release;const gate=new Promise(resolve=>{release=resolve;});
+  // Reads never finish on their own; only the signal handed to the read can end them.
+  storageManager.hashFile=(file,{signal}={})=>new Promise((resolve,reject)=>{started++;gate.then(()=>hash(file,{signal})).then(resolve,reject);
+    signal?.addEventListener('abort',()=>{cancelled++;reject(Object.assign(new Error('file operation cancelled'),{code:'lease_lost'}));},{once:true});});
+  t.after(()=>{storageManager.hashFile=hash;release();});
+  let contacted=0;
+  const run=submitUntilProvider(c,{status:async()=>{contacted++;throw STOP;}},new AbortController(),{processingVerifyProgressMs:20});
+  while(started<3)await tick();
+  c.database.prepare("UPDATE processing_jobs SET lease_owner='worker-other',lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()+60_000).toISOString(),c.attempt.id);
+  const before=logs(c,c.attempt.id).length;
+  const outcome=await Promise.race([run.then(()=>'finished',error=>error.code),new Promise(resolve=>setTimeout(()=>resolve('still running after 3s'),3000))]);
+  assert.equal(outcome,'lease_lost');
+  assert.equal(cancelled,3,'the three pending reads were cancelled');
+  assert.equal(started,3,'no read started after the loss');
+  assert.equal(logs(c,c.attempt.id).length,before,'no progress written after the loss');
+  assert.ok(!events(c,c.attempt.id).includes('processing_attempt.files_verified'));
+  assert.equal(contacted,0);
+});
+
+test('a worker whose lease is gone does not write its failure into the log',async(t)=>{
+  const c=fixture(t);
+  const adapter={status:async()=>{
+    c.database.prepare("UPDATE processing_jobs SET lease_owner='worker-other',lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()+60_000).toISOString(),c.attempt.id);
+    throw new Error('stale worker failure');}};
+  assert.equal(await processOne({processing:c.processing,storage:c.storage,config:{},adapterFactory:()=>adapter},'worker-stale'),true);
+  assert.ok(!logs(c,c.attempt.id).some(line=>line.includes('stale worker failure')),'no line from the stale worker');
+  const job=c.database.prepare('SELECT status,lease_owner FROM processing_jobs WHERE attempt_id=?').get(c.attempt.id);
+  assert.deepEqual({...job},{status:'leased',lease_owner:'worker-other'},'the new claim is untouched');
 });

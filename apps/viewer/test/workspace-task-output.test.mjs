@@ -19,6 +19,14 @@ test('stage is derived only from recognized processing start markers, with hones
  assert.match(stage({status:'running'},[{message:'--rerun-from odm_dem'}]),/not reported/);
  assert.equal(stage({status:'ingesting'},[{message:'Running odm_dem'}]),'Viewer is ingesting completed results');
 });
+test('the pre-upload check shows in every submission phase, including a resumed run, and its final state',()=>{
+ const {context}=fixture();const stage=context.taskOutputStage,line=(n,m)=>({message:`Verifying files ${n} of ${m}`});
+ assert.equal(stage({status:'admitted'},[line(0,7),line(3,7)]),'Verifying files 3 of 7');
+ for(const status of ['pending','initializing','uploading','committed'])assert.equal(stage({status},[line(7,7),{message:'resumed'},line(0,7),line(2,7)]),'Verifying files 2 of 7',status);
+ assert.equal(stage({status:'admitted'},[line(0,7),line(7,7)]),'All 7 files verified');
+ assert.equal(stage({status:'uploading'},[line(0,7),line(7,7)]),'uploading','once sending starts the phase shows instead');
+ assert.equal(stage({status:'failed'},[line(3,7)]),'failed');
+});
 test('output displays bounded source progress and escaped text, and obeys read permission',()=>{
  const {context,state,task}=fixture();const html=context.logPanel(task,task.latestAttempt,[{message:'<script>bad</script>'}]);
  assert.match(html,/42% reported by processing node/);assert.match(html,/&lt;script>/);assert.doesNotMatch(html,/<script>/);
