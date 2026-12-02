@@ -87,7 +87,6 @@ test('a failed move of the photos leaves no partial state: the task is back, not
   const move = f.storage.moveExact.bind(f.storage);
   f.storage.moveExact = () => { throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' }); };
   assert.deepEqual(f.sweep(), []);
-  f.storage.moveExact = move;
   assert.equal(f.processing.getTask(task.id).status, 'draft');
   assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
   assert.deepEqual(f.trashRows(), [], 'no Recycle Bin item for the task or the dataset');
@@ -271,7 +270,6 @@ test('a journal entry the sweep cancelled is never retried', t => {
   const move = f.storage.moveExact.bind(f.storage);
   f.storage.moveExact = () => { throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' }); };
   assert.deepEqual(f.sweep(), []);
-  f.storage.moveExact = move;
   const cancelled = f.database.prepare("SELECT id FROM storage_mutations WHERE entity_id=? AND status='failed' AND error_code='abandoned_new_task_cancelled'").get(copied.id);
   assert.ok(cancelled, 'the cancelled journal entry exists');
   assert.equal(f.processing.retryStorageMutation(cancelled.id, 'ops:staff'), null, 'retry refuses it');
@@ -290,4 +288,48 @@ test('the documented pre-rollback restore leaves no auto-trashed moved originals
   assert.deepEqual(toRestore(), []);
   assert.equal(f.processing.getDataset(copied.id).status, 'finalized', 'an ordinary dataset again, which older images handle normally');
   assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
+});
+
+// Hermes probe (reviews/gcp882-110d464d-main/probe.cjs), as GREEN expectations. The accepted base's retention query, verbatim:
+const BASE_RETENTION_QUERY = 'SELECT * FROM storage_trash t WHERE permanently_deleted_at IS NULL AND (purge_after<=? OR purge_started_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id)';
+test('the first durable trash row of a sweep unit already carries the keep deadline, so no retention query ever selects it', t => {
+  const f = fixture(t), source = f.source('Pending durable retention'), task = f.draftTask(source.id);
+  const finish = f.processing.finishAbandonedNewTaskTrash;
+  f.processing.finishAbandonedNewTaskTrash = () => null; // interrupted right after the files moved
+  assert.deepEqual(f.sweep(), []);
+  const [unit] = f.processing.unfinishedAbandonedNewTaskTrash();
+  const mutation = f.processing.getStorageMutation(unit.mutationId), item = f.processing.getTrash(mutation.trashId);
+  assert.equal(mutation.status, 'complete');
+  assert.equal(item.purgeAfter, '9999-12-31T23:59:59.999Z', 'written with the row, not later');
+  const at = new Date(Date.now() + 60 * 86400_000).toISOString();
+  assert.deepEqual(f.database.prepare(BASE_RETENTION_QUERY).all(at), [], 'the accepted base retention selects nothing');
+  f.processing.finishAbandonedNewTaskTrash = finish;
+  assert.deepEqual(f.sweep(), [source.id]);
+  const group = f.processing.activeTrashForEntity('task', task.id);
+  assert.equal(group.purgeAfter, '9999-12-31T23:59:59.999Z');
+  assert.ok(restoreContainerTrash(f.processing, f.storage, group.id, 'owner'));
+  assert.equal(fs.readFileSync(f.photoPath(source), 'utf8'), 'photo');
+});
+
+test('a cancelled sweep unit is never retried, whichever error the journal kept (deterministic or transient)', t => {
+  for (const code of ['EIO', 'lifecycle_cross_device']) {
+    const f = fixture(t), source = f.source(code), task = f.draftTask(source.id), move = f.storage.moveExact;
+    f.storage.moveExact = () => { throw Object.assign(new Error('synthetic move failure'), { code }); };
+    assert.deepEqual(f.sweep(), []);
+    f.storage.moveExact = move;
+    const { mutationId } = JSON.parse(f.database.prepare("SELECT details_json FROM audit_events WHERE action='dataset.abandoned_new_task_trash_cancelled' AND entity_id=?").get(source.id).details_json);
+    assert.equal(f.processing.getStorageMutation(mutationId).status, 'failed', code);
+    assert.equal(f.processing.getTask(task.id).status, 'draft', code);
+    assert.equal(f.processing.retryStorageMutation(mutationId, 'ops:test'), null, `${code}: retry refused`);
+    assert.equal(f.processing.getStorageMutation(mutationId).status, 'failed', code);
+    assert.equal(f.processing.getDataset(source.id).status, 'finalized', code);
+    assert.equal(fs.readFileSync(f.photoPath(source), 'utf8'), 'photo', code);
+  }
+});
+
+test('an unrelated failed trash journal entry can still be retried', t => {
+  const f = fixture(t), source = f.source('Ordinary trash');
+  const mutation = f.processing.beginTrashMutation(source.id, 'owner');
+  f.database.prepare("UPDATE storage_mutations SET status='failed',error_code='lifecycle_cross_device' WHERE id=?").run(mutation.id);
+  assert.equal(f.processing.retryStorageMutation(mutation.id, 'ops:test')?.status, 'intent');
 });
