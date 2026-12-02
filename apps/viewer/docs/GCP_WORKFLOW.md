@@ -6,7 +6,7 @@ Ground control is part of the default-off processing platform. It is available o
 
 - GCP set and point IDs are Viewer-owned stable identifiers.
 - Every set belongs to one dataset. Its size-limited original interchange bytes are retained in the private database for auditability. If the same file already exists in the immutable dataset manifest, its ID is associated only after both the filename and SHA-256 match; the manifest is never mutated.
-- Canonical horizontal coordinates are WGS84 longitude/latitude (`EPSG:4326`, decimal degrees).
+- Points store longitude and latitude in decimal degrees. Generic interchange uses WGS84 (`EPSG:4326`). Supported Emlid NAD83(2011) sources retain their declared geographic frame for ODM input.
 - Canonical elevations and camera altitudes are meters. Ops converts them for imperial-default or metric display without rewriting stored values.
 - A correspondence belongs to one processing task and links one GCP point to one image in that task's dataset using non-negative pixel X/Y coordinates.
 - Database triggers reject task, GCP, or image combinations from different datasets.
@@ -75,18 +75,20 @@ When an attempt is created:
 
 ## Checkpoint accuracy
 
-`GET /api/v1/attempts/:id/gcp-checkpoints` (`viewer.gcp.read`) returns the attempt's frozen checkpoints and, once the attempt has a DSM, the vertical check: the DSM height at each checkpoint's surveyed position (bilinear between pixel centres) minus its surveyed Elevation, with mean, RMSE and largest residual. Both sides are in the same NAVD88 frame because `gcp_list.txt` gives ODM that Elevation. Points outside the DSM or on nodata are listed but not scored. The DSM must be in a WGS84 UTM projection, as ODM writes it. Horizontal error is not measured. The task's GCP panel shows this for its latest run.
+`GET /api/v1/attempts/:id/gcp-checkpoints` (`viewer.gcp.read`) returns the attempt's frozen checkpoints. The task's GCP panel shows the report for its latest run. The report samples compatible checkpoints on a DSM that declares a WGS84 UTM horizontal CRS (`EPSG:32601`–`32660` north or `EPSG:32701`–`32760` south). For new snapshots it can sample checkpoints with an admissible height declaration and a declared WGS84 horizontal frame. Unsupported points, points outside the DSM and points without a valid sample do not contribute to the statistics.
+
+For each measured checkpoint, the residual is the DSM sample (bilinear between pixel centres) minus the surveyed Elevation, in metres. The report converts supported DSM vertical unit tags for metres, international feet and US survey feet, and assumes metres when the tag is absent. Mean, RMSE and largest residual summarize the measured points. Interpret the differences only when the heights use a compatible vertical reference. The report cannot verify the DSM's vertical datum, measure horizontal error or establish absolute survey accuracy.
 
 ## gcp_list.txt and heights
 
 ```text
-EPSG:4326
+<horizontal_crs>
 <longitude> <latitude> <elevation_m> <pixel_x> <pixel_y> <image_name> <label>
 ```
 
-- x/y are the point's geographic coordinates as imported (for Emlid, its Latitude/Longitude). ODM converts them to a WGS84 UTM zone for the reconstruction.
-- z is the point's Elevation in metres: NAVD88 orthometric height for a NAVD88 Emlid project, converted from US survey feet when the CS name says ftUS. It is never the ellipsoidal height.
-- ODM applies no vertical datum or geoid: it passes z through unchanged, so the georeferenced DSM, point cloud and model come out in the same NAVD88 heights the Viewer shows and measures. Feeding ellipsoidal heights would put every product tens of metres off (the geoid separation, about 34 m in parts of the US), which is the miss an earlier test recorded.
+- The header describes the horizontal frame of the input coordinates. Viewer writes `EPSG:4326` for WGS84 and `EPSG:6318` for supported Emlid NAD83(2011) declarations. The position comes from the imported longitude and latitude, in that order. Use each output product's CRS metadata to identify its horizontal grid.
+- Viewer normalizes the source Elevation to metres before writing it as Z. For Emlid, Viewer uses the supported unit declared by the source or confirmed during preview and converts US survey feet when applicable. The separate Ellipsoidal height field is not substituted for Elevation.
+- The horizontal-only header requests no vertical datum or geoid conversion. The source labels document the declared reference. They do not verify the vertical datum of the DSM, point cloud or model, or establish that ODM preserved the input Z values.
 - The label is the point name with whitespace replaced by `_`; ODM keeps it as the point name.
 
 ## Generic interchange v1
