@@ -215,7 +215,10 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       return error(res, 400, 'invalid_gcp_import');
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
     try {
-      if (!listFolderSources(req.params.datasetId).some((file) => file.sourcePath === req.body.path)) return error(res, 404, 'gcp_source_not_found');
+      // A CSV a reuse recorded is that one file: it is matched against the recorded list alone, so an unrelated legacy folder
+      // that cannot be searched never blocks it. Only another path searches the recorded folders.
+      const listed = (list) => list.some((file) => file.sourcePath === req.body.path);
+      if (!listed(reusedSources(req.params.datasetId)) && !listed(listFolderSources(req.params.datasetId))) return error(res, 404, 'gcp_source_not_found');
       const content = readFolderCsv(req.body.path), { format, parsed } = parseStored(content);
       // The same file imported again (a retried or repeated request) is the set it made, not another one; a manual import
       // or another path with the same name and bytes is not that file.

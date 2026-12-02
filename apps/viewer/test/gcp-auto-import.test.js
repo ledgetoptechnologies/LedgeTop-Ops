@@ -529,4 +529,15 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('false')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
   const reuseOnly = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources;
   assert.deepEqual(reuseOnly.map((source) => source.path), ['elsewhere/dir.csv', 'elsewhere/points.csv', 'gone/missing.csv'], 'no legacy folder search');
+  // The joined list-to-import path: a recorded CSV the reuse-only list offers imports while an unrelated legacy folder
+  // cannot be searched; a legacy path still needs that search.
+  put('elsewhere/new.csv', EMLID);
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'elsewhere/new.csv' }] }), at, at, at);
+  fs.renameSync(path.join(mount, 'site'), path.join(mount, 'site-moved'));
+  assert.equal((await fetch(`${base}/gcp-folder-sources`)).status, 503, 'the legacy folder cannot be searched');
+  const offered = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources.find((source) => source.path === 'elsewhere/new.csv');
+  assert.equal(offered?.importable, true, 'the reuse-only list offers it');
+  assert.equal((await post({ path: offered.path })).status, 201, 'and its import is not blocked by the legacy folder');
+  assert.ok((await post({ path: 'site/survey/points.csv' })).status >= 400, 'a legacy path is still checked against its folder search');
 });

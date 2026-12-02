@@ -1,6 +1,7 @@
 import {TASK_PHOTO_ACCEPT,inspectTaskPhotos,prepareTaskPhotos,serverImportText,uploadTaskPhotos} from './workspace-task-upload.mjs';
 import {providerSubmissionState,selectSubmissionProvider} from './server/providerSelection.mjs';
 import {mountPhotoMap} from './workspace-task-photo-map.mjs';
+import {preparationOperation} from './workspace-operation-progress.mjs';
 import {mountTaskOptions} from './workspace-task-options.mjs';
 import {presetOptionGroups,presetSaveRequest} from './workspace-preset-request.mjs';
 import {mountGcpEditor} from './workspace-gcp-editor.mjs';
@@ -211,8 +212,9 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
   const STOPPED_CHECKS='Photo checks stopped before finishing. Open Background work for this source, retry it there, then start again.';
   // A reuse of an earlier copy is only a finished receipt: it does no photo checks, so it is never the operation followed.
   const reuseReceipt=item=>item?.result?.reused===true;
+  // Only a preparation operation of that dataset is followed: another kind (a recovery, a repair) does no photo checks.
   async function ownOperationFor(id){
-    try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string'&&!reuseReceipt(item))||null;}
+    try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string'&&preparationOperation(item))||null;}
     catch(error){if(signal.aborted)throw error;return null;}
   }
   async function waitVerified(){
@@ -229,7 +231,9 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
       say(`Checking photos: ${(Number(dataset.hashVerifiedCount)||0).toLocaleString()} of ${(Number(dataset.fileCount)||0).toLocaleString()}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;}
   }
-  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}if(sourceOperation?.source?.kind==='server_photos')say(serverImportText(sourceOperation));return dataset;}
+  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}
+    // The count shown is the operation's as read after the dataset finalized, never the snapshot from before it.
+    if(sourceOperation?.source?.kind==='server_photos'){await checkOperation(sourceOperation);if(signal.aborted)return dataset;say(serverImportText(sourceOperation));}return dataset;}
   // GCP marks belong to a task, so the GCP step makes the task now; nothing runs until Start. If New task is left, the task
   // stays in the project as not started, with its marks, and can be started from its menu.
   async function createGcpTask(name,dataset){

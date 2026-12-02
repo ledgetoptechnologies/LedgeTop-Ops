@@ -121,7 +121,9 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       for(const source of folder.sources){
         if(source.importedSetId)continue;
         if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`folder:${source.path}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
-        if(source.format||source.errorCode==='invalid_gcp_input'||source.errorCode==='gcp_units_required')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
+        // Every failed row stays in view (a recorded CSV gone, replaced or unreadable is uncertain); only a readable CSV that
+        // is not a survey file is left out.
+        if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
     }
     return {problems,unitsSource};

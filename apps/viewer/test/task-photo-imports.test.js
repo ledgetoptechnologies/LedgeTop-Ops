@@ -734,3 +734,33 @@ test('at the normal 2 s cadence, the last moved file is still reported: the fina
   const dto = ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: move.at(-1), payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' });
   assert.equal(serverImportText(dto), 'Importing photos: 8 of 8 (100%)', 'seven photos and the survey CSV');
 });
+
+// Form closed after submit: Background work and the task row are the only views of a server import. Both use the moved
+// count, the checks and the final count from the operation itself, and only a preparation operation of the dataset.
+test('Background work and a waiting task row show the moved count, photo checks and final count of a server import', async () => {
+  const vm = require('node:vm');
+  const { serverImportText } = await import('../workspace-task-upload.mjs');
+  const { operationPercent, operationPhaseLabel, preparationOperation } = await import('../workspace-operation-progress.mjs');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'workspace-projects.js'), 'utf8');
+  const slice = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+  const state = { datasets: [], operations: [] };
+  const context = vm.createContext({ state, serverImportText, operationPercent, operationPhaseLabel, preparationOperation, OPERATION_ACTIVE: new Set(['queued', 'leased']),
+    esc: (value) => String(value), dateTime: () => 'now' });
+  vm.runInContext(`${slice('const serverPhotoCounts=', 'function backgroundMatches(')}\n${slice('function taskSourceNotice(', 'function patchTaskSourceNotices(')}\nthis.api={operationProgress,taskSourceNotice};`, context);
+  const { operationProgress, taskSourceNotice } = context.api;
+  const op = (fields) => ({ id: 'copy', datasetId: 'd', type: 'raw_photo_copy', createdAt: '2026-12-02T00:00:01Z', source: { kind: 'server_photos', fileCount: 101 }, ...fields });
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.05 + 0.9 * 40 / 101 })).phase, 'Importing photos: 40 of 101 (40%)');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'checking_photos', progress: 0.975 })).phase, 'Importing photos: 101 of 101 (100%) · Checking photos: 50%');
+  assert.equal(operationProgress(op({ status: 'succeeded', phase: 'succeeded', progress: 1 })).phase, 'Photos imported: 101 of 101 (100%)', 'the final count stays');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.5, source: { kind: 'browser_upload' } })).phase, 'Phase: copying photos', 'other sources keep the phase');
+  // A finalized dataset whose photos are still checked keeps the task row; a newer reuse receipt or another kind of
+  // operation for the same dataset is not the one shown.
+  const task = { id: 't', datasetId: 'd', latestAttempt: { status: 'pending' } };
+  state.datasets = [{ id: 'd', status: 'finalized', hashState: 'pending' }];
+  state.operations = [op({ status: 'leased', phase: 'checking_photos', progress: 0.975 }),
+    { id: 'reuse', datasetId: 'd', type: 'import_adopt', status: 'succeeded', progress: 1, createdAt: '2026-12-02T00:00:03Z', result: { reused: true } },
+    { id: 'recovery', datasetId: 'd', type: 'lod_recovery', status: 'leased', progress: 0.1, createdAt: '2026-12-02T00:00:02Z' }];
+  assert.match(taskSourceNotice(task), /Importing photos: 101 of 101 \(100%\) · Checking photos: 50%/);
+  state.datasets = [{ id: 'd', status: 'finalized', hashState: 'verified' }];
+  assert.equal(taskSourceNotice(task), '', 'checked photos: nothing left to wait on');
+});

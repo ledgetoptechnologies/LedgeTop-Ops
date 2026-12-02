@@ -56,6 +56,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url==='/api/v1/datasets/dataset/gcp-folder-sources')return{sources:window.fixture.folderSources||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50&cursor=page-2')return{sources:window.fixture.gcpSourcesNext,nextCursor:window.fixture.gcpRepeatCursor?'page-2':null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
+ if(url==='/api/v1/datasets/dataset'&&window.fixture.finalizeOnNextRead){window.fixture.finalizeOnNextRead=false;datasetStatus='finalized';Object.assign(window.fixture,{operationState:'succeeded',operationPhase:null,operationProgress:1,finalizedMark:window.statusLog.length});}
  if(url==='/api/v1/datasets/dataset'){const hash=window.fixture.hashStates?.shift();return{dataset:{id:'dataset',projectId:'project',status:datasetStatus,metadata:window.fixture.datasetMetadata||{},...(hash?{hashState:hash,hashVerifiedCount:3,fileCount:6}:{})}};}
  if(url==='/api/v1/task-submissions'){submitCount++;if(mode==='pc'&&submitCount===1)throw new Error('Temporary submission failure');return{task:{id:'task'}};}
  {const gcp=await gcpApi(url,opts);if(gcp!==undefined)return gcp;}
@@ -713,8 +714,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
       assert.equal((await gcpCalls('POST','/import-folder-source')).length,1);
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
-      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[{fileId:'csv',name:'flight/Local.csv',importable:false,format:'emlid-all-columns-v1',errorCode:'gcp_units_required'}];fixture.gcp.folderSources=${folder};fixture.gcp.reusedSources=[{path:'site/added/new.csv',name:'site/added/new.csv',importable:true,format:'emlid-all-columns-v1'}];fixture.editor()`);
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[{fileId:'csv',name:'flight/Local.csv',importable:false,format:'emlid-all-columns-v1',errorCode:'gcp_units_required'}];fixture.gcp.folderSources=${folder};fixture.gcp.reusedSources=[{path:'site/added/new.csv',name:'site/added/new.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/added/gone.csv',name:'site/added/gone.csv',importable:false,format:null,error:'This survey file is no longer on the import mount.',errorCode:'gcp_source_unavailable'},{path:'site/added/notes.csv',name:'site/added/notes.csv',importable:false,format:null,error:'Not a survey file.',errorCode:'unsupported_gcp_format'}];fixture.editor()`);
       await until(()=>client.eval("!!document.querySelector('[data-ed-units-select]')"));
+      // A recorded CSV gone (or replaced by a folder) stays in view as uncertain beside the recognized attached survey file;
+      // a readable CSV that is not a survey file stays quiet.
+      await until(()=>client.eval("[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('gone.csv')&&p.textContent.includes('no longer on the import mount'))"));
+      assert.equal(await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('notes.csv'))"),false,'a non-survey CSV is not a problem');
       const looked=await gcpCalls('GET','/gcp-folder-sources');
       assert.ok(looked.length>=1&&looked.every(call=>call.url.includes('recorded=reuse')),'the attached survey file is used; the folder is not searched');
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/added/new.csv'],'a CSV a reuse recorded is imported alongside');
@@ -1145,10 +1150,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await delay(80);await client.eval(mountSaved+"fixture.gcpSets=[];fixture.gcpSources=[{fileId:'csv',name:'flight/points.csv',format:'emlid-all-columns-v1',importable:true}]");
       await until(()=>client.eval("!!document.querySelector('[data-source=existing]')&&"+ready));await client.eval("document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}");
       await until(()=>client.eval("!!document.querySelector('[data-gcp-skip]')"));await client.eval("document.querySelector('[data-gcp-skip]').click()");
-      await client.eval("fixture.operationsList=[{id:'op-reuse',datasetId:'dataset',type:'import_adopt',status:'succeeded',result:{datasetId:'dataset',reused:true}},{id:'op-other',datasetId:'another-dataset',status:'failed',errorMessage:'Not this one.'},{id:'op-saved',datasetId:'dataset',type:'raw_photo_copy',status:'leased'}];fixture.nextOperation={id:'op-saved',datasetId:'dataset',status:'failed',errorMessage:'Photo checks failed for this saved source.'};fixture.hashStates=Array(60).fill('pending');fixture.submit()");
+      await client.eval("fixture.operationsList=[{id:'op-reuse',datasetId:'dataset',type:'import_adopt',status:'succeeded',result:{datasetId:'dataset',reused:true}},{id:'op-other',datasetId:'another-dataset',status:'failed',errorMessage:'Not this one.'},{id:'op-recovery',datasetId:'dataset',type:'lod_recovery',status:'leased'},{id:'op-saved',datasetId:'dataset',type:'raw_photo_copy',status:'leased'}];fixture.nextOperation={id:'op-saved',datasetId:'dataset',status:'failed',errorMessage:'Photo checks failed for this saved source.'};fixture.hashStates=Array(60).fill('pending');fixture.submit()");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Photo checks failed for this saved source.')"));
       assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-other')"),false,'the operation of another dataset is never followed');
       assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-reuse')"),false,'a newer reuse receipt for the same dataset does not hide the operation doing the checks');
+      assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-recovery')"),false,'another kind of operation for the same dataset is not followed');
+      assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-saved')"),true,'the preparation operation is the one read');
       await client.eval("fixture.operationsList=null;fixture.hashStates=[]");
     });
     await t.test('while the GCP decision waits on a server import, New task shows how many photos are in, then the photo checks, then the final count',async()=>{
@@ -1162,6 +1169,16 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("fixture.operationState='succeeded';fixture.operationPhase=null;fixture.operationProgress=1");
       await until(()=>client.eval("document.querySelector('[data-status]').textContent==='Ground control points found. Edit them or skip them before starting. Photos imported: 101 of 101 (100%)'"));
       await client.eval("fixture.operationState=null;fixture.operationProgress=null;fixture.copyOperationSource=null;fixture.datasetMetadata={}");
+    });
+    await t.test('when the dataset finalizes, the count shown is the operation read after that, not the snapshot from before it',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
+      await client.eval("window.statusLog=[];new MutationObserver(()=>window.statusLog.push(document.querySelector('[data-status]').textContent)).observe(document.querySelector('[data-status]'),{childList:true,characterData:true,subtree:true})");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 40 of 101 (40%)')"));
+      await client.eval("fixture.finalizeOnNextRead=true");
+      await until(()=>client.eval("fixture.finalizedMark!==undefined&&window.statusLog.slice(fixture.finalizedMark).some(text=>text.includes('Photos imported: 101 of 101 (100%)'))"));
+      assert.deepEqual(await client.eval("window.statusLog.slice(fixture.finalizedMark).filter(text=>text.includes('40 of 101'))"),[],'the snapshot from before the dataset finalized is not shown again');
+      await client.eval("delete fixture.finalizedMark;fixture.operationState=null;fixture.operationProgress=null;fixture.copyOperationSource=null;fixture.datasetMetadata={};document.querySelector('[data-cancel]')?.click()");
     });
     await t.test('duplicate choices offered for one selection are cleared and inert once the selection changes',async()=>{
       await delay(80);await client.eval("fixture.mount('server');fixture.copyReceipts=new Map();fixture.duplicates={count:3,repeated:'Map All',choices:[{label:'Map All',paths:['raw/flight/Map All']},{label:'The other 2 folders',paths:['raw/flight/DJI_1','raw/flight/DJI_2']}]};document.querySelector('[data-source=server]').click()");
