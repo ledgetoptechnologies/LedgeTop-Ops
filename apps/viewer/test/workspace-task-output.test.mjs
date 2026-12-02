@@ -19,14 +19,23 @@ test('stage is derived only from recognized processing start markers, with hones
  assert.match(stage({status:'running'},[{message:'--rerun-from odm_dem'}]),/not reported/);
  assert.equal(stage({status:'ingesting'},[{message:'Running odm_dem'}]),'Viewer is ingesting completed results');
 });
-test('the pre-upload check shows in every submission phase, including a resumed run, and its final state',()=>{
- const {context}=fixture();const stage=context.taskOutputStage,line=(n,m)=>({message:`Verifying files ${n} of ${m}`});
- assert.equal(stage({status:'admitted'},[line(0,7),line(3,7)]),'Verifying files 3 of 7');
- for(const status of ['pending','initializing','uploading','committed'])assert.equal(stage({status},[line(7,7),{message:'resumed'},line(0,7),line(2,7)]),'Verifying files 2 of 7',status);
- assert.equal(stage({status:'admitted'},[line(0,7),line(7,7)]),'All 7 files verified');
- assert.equal(stage({status:'uploading'},[line(0,7),line(7,7)]),'uploading','once sending starts the phase shows instead');
- assert.equal(stage({status:'failed'},[line(3,7)]),'failed');
- assert.equal(stage({status:'admitted'},[line(6,7),{level:'error',message:'EIO'}]),'Stopped by an error; waiting to retry','a failed check is not shown as running');
+test('the pre-upload check is shown only from the verification snapshot, never from log text',()=>{
+ const {context}=fixture();const stage=context.taskOutputStage,line={message:'Verifying photos 3 of 7'};
+ for(const status of ['pending','admitted','initializing','uploading','committed'])assert.equal(stage({status},[],{state:'verifying',verified:3,photoCount:7}),'Verifying photos 3 of 7',status);
+ assert.equal(stage({status:'admitted'},[],{state:'verified',photoCount:7}),'All 7 photos verified');
+ assert.equal(stage({status:'admitted'},[line],{state:'retry_wait',retryAt:'2026-12-03T00:00:00.000Z'}),'Waiting to retry');
+ assert.equal(stage({status:'admitted'},[line],{state:'stalled'}),'Worker stopped; waiting for a new worker');
+ assert.equal(stage({status:'admitted'},[line],null),'admitted','a historical count line is not active');
+ for(const bad of [{state:'verifying',verified:8,photoCount:7},{state:'verifying',verified:-1,photoCount:7},{state:'verifying',verified:1.5,photoCount:7},{state:'verifying'},{state:'verified'},{state:'other'}])assert.equal(stage({status:'admitted'},[],bad),'admitted',JSON.stringify(bad));
+ assert.equal(stage({status:'failed'},[],{state:'verifying',verified:3,photoCount:7}),'failed');
+});
+test('a full or quiet poll carries the snapshot; a failed refresh never shows verifying',async()=>{
+ let fail=false;const verification={state:'verifying',verified:2,photoCount:7};
+ const f=fixture(async path=>{if(path==='/api/v1/tasks/task')return{task:{...f.task,latestAttempt:{id:'attempt',status:'admitted'}}};if(path.includes('/attempts/attempt?')){if(fail)throw Error('offline');return{attempt:{id:'attempt',status:'admitted'},logs:[],verification};}return{}});
+ const shown=()=>f.context.logPanel(f.task,f.state.taskDetails.task.attempt,f.state.taskDetails.task.logs).match(/role="status"><strong>([^<]+)/)[1];
+ await f.context.refreshTaskDetails('task',false);assert.equal(shown(),'Verifying photos 2 of 7','full poll');
+ verification.verified=5;await f.context.refreshTaskDetails('task',true);assert.equal(shown(),'Verifying photos 5 of 7','quiet poll');
+ fail=true;await f.context.refreshTaskDetails('task',true);assert.equal(f.state.taskDetails.task.logsError,true);assert.equal(shown(),'admitted','failed refresh is not active');
 });
 test('output displays bounded source progress and escaped text, and obeys read permission',()=>{
  const {context,state,task}=fixture();const html=context.logPanel(task,task.latestAttempt,[{message:'<script>bad</script>'}]);

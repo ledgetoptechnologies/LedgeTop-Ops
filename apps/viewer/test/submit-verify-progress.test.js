@@ -35,7 +35,7 @@ function fixture(t,{extra=[]}={}){
 // The provider is asked for the task only after every file is verified; stopping there isolates the verification pass.
 const STOP=Object.assign(new Error('stop after verification'),{code:'test_stop'});
 async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}},controller=new AbortController(),config={}){
-  const job=c.processing.claimJob('worker-verify');
+  const job=c.processing.claimJob(`worker-verify:${crypto.randomUUID()}`); // a unique owner per claim, as processOne gives
   return processSubmit(job,{processing:c.processing,storage:c.storage,config,signal:controller.signal,adapterFactory:()=>adapter});
 }
 const logs=(c,id)=>c.database.prepare('SELECT message FROM processing_logs WHERE attempt_id=? ORDER BY id').all(id).map(row=>row.message);
@@ -182,14 +182,14 @@ test('a read error with a live lease queues a retry, and the task view says so i
   const source=fs.readFileSync(path.join(__dirname,'../workspace-projects.js'),'utf8');
   const ctx=vm.createContext({state:{taskDetails:{}},LIVE_ATTEMPT_STATUSES:new Set(['admitted']),can:()=>true,esc:String});
   for(const name of ['taskOutputStage','logPanel'])vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith(`function ${name}(`)),ctx);
-  const task=c.processing.getTask(c.attempt.taskId),stage=()=>ctx.logPanel(task,c.processing.getAttempt(c.attempt.id),c.processing.listLogs(c.attempt.id,100)).match(/class="task-output-status" role="status"><strong>([^<]+)/)?.[1];
+  const task=c.processing.getTask(c.attempt.taskId),stage=()=>{const attempt=c.processing.getAttempt(c.attempt.id);ctx.state.taskDetails[task.id]={attempt,verification:c.processing.submitVerificationState(attempt.id)};return ctx.logPanel(task,attempt,c.processing.listLogs(c.attempt.id,100)).match(/class="task-output-status" role="status"><strong>([^<]+)/)?.[1];};
   assert.equal(stage(),`Verifying photos ${PHOTOS-1} of ${PHOTOS}`,'while reading');
   failRead(Object.assign(new Error('controlled read error'),{code:'EIO'}));
   assert.equal(await run,true);
   const job=readJob(c);
   assert.equal(job.status,'pending');assert.equal(job.error_code,'EIO');assert.ok(Date.parse(job.available_at)>Date.now());
   assert.equal(c.processing.getAttempt(c.attempt.id).status,'admitted');
-  assert.equal(stage(),'Stopped by an error; waiting to retry','no longer shown as verifying');
+  assert.equal(stage(),'Waiting to retry','no longer shown as verifying');
   assert.ok(logs(c,c.attempt.id).includes(`Verifying photos ${PHOTOS-1} of ${PHOTOS}`),'the count stays in the log as history');
   assert.deepEqual(p.calls,[]);
 });
@@ -245,4 +245,92 @@ test('photos are counted, but every original is hashed, three at a time, before 
   fs.writeFileSync(path.join(changed.directory,'notes.json'),'{"x":1}');
   await assert.rejects(submitUntilProvider(changed,{status:async()=>{reached=true;throw STOP;}}),{code:'dataset_source_changed'});
   assert.equal(reached,false);
+});
+
+// Verification snapshot contract (reviews/gcp883-verification-contract-main/CONTRACT.md).
+const snapshot=c=>c.processing.submitVerificationState(c.attempt.id);
+test('the snapshot follows the exact current claim: a new claim is not active before its own start, even after a completed earlier claim',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let release;const gate=new Promise(resolve=>{release=resolve;});
+  storageManager.hashFile=async(file,...rest)=>{if(path.basename(file)==='DJI_0.JPG')await gate;return hash(file,...rest);};
+  t.after(()=>{storageManager.hashFile=hash;release();});
+  assert.equal(snapshot(c),null,'nothing before any claim');
+  const run=submitUntilProvider(c,undefined,undefined,{processingVerifyProgressMs:20});
+  await until(()=>snapshot(c)?.verified===PHOTOS-1);
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:PHOTOS-1,photoCount:PHOTOS});
+  release();await assert.rejects(run,{code:'test_stop'});
+  assert.deepEqual(snapshot(c),{state:'verified',photoCount:PHOTOS},'first claim completed, still holding its lease');
+  expire(c);assert.deepEqual(snapshot(c),{state:'stalled'});
+  assert.ok(c.processing.claimJob('successor'));
+  assert.equal(snapshot(c),null,'the earlier claim\'s start and completion do not certify the successor');
+});
+
+test('the snapshot fails closed on a pruned start or malformed counts, and never shows a count above its total',async(t)=>{
+  const c=fixture(t);
+  await assert.rejects(submitUntilProvider(c),{code:'test_stop'});
+  c.database.exec('DROP TRIGGER processing_events_no_update; DROP TRIGGER processing_events_no_delete'); // simulate retention pruning/corruption
+  c.database.prepare("DELETE FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.files_verified'").run(c.attempt.id);
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:PHOTOS,photoCount:PHOTOS});
+  const last=c.database.prepare("SELECT id FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_progress' ORDER BY rowid DESC LIMIT 1").get(c.attempt.id).id;
+  for(const bad of ['{"verified":9,"photoCount":7}','{"verified":-1,"photoCount":7}','{"verified":1.5,"photoCount":7}','not json','{}']){
+    c.database.prepare('UPDATE processing_events SET details_json=? WHERE id=?').run(bad,last);
+    assert.equal(snapshot(c),null,bad);
+  }
+  c.database.prepare("DELETE FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_files'").run(c.attempt.id);
+  assert.equal(snapshot(c),null,'pruned start');
+});
+
+test('a retry is shown from the job even when the log is full and holds no error line',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let failRead;
+  storageManager.hashFile=(file,...args)=>path.basename(file)==='DJI_0.JPG'?new Promise((_,reject)=>{failRead=reject;}):hash(file,...args);
+  t.after(()=>{storageManager.hashFile=hash;});
+  const run=processOne({processing:c.processing,storage:c.storage,config:{processingVerifyProgressMs:20},adapterFactory:()=>noProvider().adapter},'capped');
+  await until(()=>snapshot(c)?.verified===PHOTOS-1);
+  c.processing.logMaxBytes=c.database.prepare('SELECT SUM(byte_size) AS n FROM processing_logs WHERE attempt_id=?').get(c.attempt.id).n;
+  failRead(Object.assign(new Error('controlled read error'),{code:'EIO'}));assert.equal(await run,true);
+  assert.ok(!logs(c,c.attempt.id).includes('controlled read error'),'no error line (log full)');
+  const job=jobRow(c);assert.deepEqual(snapshot(c),{state:'retry_wait',retryAt:new Date(job.available_at).toISOString()});
+});
+
+test('verified waits for every original: a non-photo still being read keeps it at verifying',async(t)=>{
+  const c=fixture(t,{extra:[['notes.json','{}']]}),hash=storageManager.hashFile;let release;const gate=new Promise(resolve=>{release=resolve;});
+  storageManager.hashFile=async(file,...rest)=>{if(path.basename(file)==='notes.json')await gate;return hash(file,...rest);};
+  t.after(()=>{storageManager.hashFile=hash;release();});
+  const run=submitUntilProvider(c,undefined,undefined,{processingVerifyProgressMs:20});
+  await until(()=>snapshot(c)?.verified===PHOTOS);
+  await tick();await tick();
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:PHOTOS,photoCount:PHOTOS},'all photos done, one non-photo pending');
+  release();await assert.rejects(run,{code:'test_stop'});
+  assert.deepEqual(snapshot(c),{state:'verified',photoCount:PHOTOS});
+});
+
+test('GET /api/v1/attempts/:id adds only verification, exposes no claim data, and needs read permission',async(t)=>{
+  const c=fixture(t),express=require('express'),auth=require('../server/auth'),{ViewerRepository}=require('../server/repository'),{createProcessingApi}=require('../server/processingApi');
+  const session=(permissions)=>{const token=crypto.randomUUID();c.processing.createAdminSession({tokenHash:auth.hashToken(token),subject:'ops:reader',permissions,expiresAt:new Date(Date.now()+60_000).toISOString()});return`Bearer ${token}`;};
+  const app=express();app.use(createProcessingApi({repository:new ViewerRepository(c.database),processing:c.processing,storage:{}}));
+  const server=await new Promise(resolve=>{const listener=app.listen(0,'127.0.0.1',()=>resolve(listener));});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const job=c.processing.claimJob('api-owner');
+  c.processing.recordSubmitVerification(job.id,job.lease_owner,{eventType:'processing_attempt.verifying_files',details:{fileCount:PHOTOS,photoCount:PHOTOS}});
+  c.processing.recordSubmitVerification(job.id,job.lease_owner,{message:`Verifying photos 2 of ${PHOTOS}`,eventType:'processing_attempt.verifying_progress',details:{verified:2,photoCount:PHOTOS}});
+  const url=`http://127.0.0.1:${server.address().port}/api/v1/attempts/${c.attempt.id}`;
+  const denied=await fetch(url);assert.equal(denied.status,401);assert.ok(!('verification' in await denied.json()));
+  const forbidden=await fetch(url,{headers:{authorization:session(['viewer.processing.write'])}});assert.equal(forbidden.status,403);assert.ok(!('verification' in await forbidden.json()));
+  const response=await fetch(url,{headers:{authorization:session(['viewer.processing.read'])}}),text=await response.text(),body=JSON.parse(text);
+  assert.equal(response.status,200);
+  assert.deepEqual(Object.keys(body),['attempt','logs','verification']);
+  assert.deepEqual(body.verification,{state:'verifying',verified:2,photoCount:PHOTOS});
+  for(const secret of [job.lease_owner,job.id])assert.ok(!text.includes(secret),'no claim owner or job id in the response');
+});
+
+test('a claim that reuses an earlier owner string is not certified by that earlier claim\'s events',t=>{
+  const c=fixture(t),first=c.processing.claimJob('same-owner'),start={eventType:'processing_attempt.verifying_files',details:{fileCount:PHOTOS,photoCount:PHOTOS}};
+  assert.equal(c.processing.recordSubmitVerification(first.id,first.lease_owner,start),true);
+  c.processing.recordSubmitVerification(first.id,first.lease_owner,{eventType:'processing_attempt.verifying_progress',details:{verified:3,photoCount:PHOTOS}});
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:3,photoCount:PHOTOS});
+  expire(c);const again=c.processing.claimJob('same-owner');assert.equal(again.lease_owner,'same-owner');
+  assert.equal(snapshot(c),null,'not active before its own start');
+  assert.equal(c.processing.recordSubmitVerification(again.id,again.lease_owner,start),true,'its own start');
+  assert.equal(snapshot(c),null,'and no count until its own progress');
+  c.processing.recordSubmitVerification(again.id,again.lease_owner,{eventType:'processing_attempt.verifying_progress',details:{verified:0,photoCount:PHOTOS}});
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:0,photoCount:PHOTOS});
 });
