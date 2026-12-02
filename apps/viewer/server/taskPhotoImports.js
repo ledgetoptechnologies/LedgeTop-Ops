@@ -468,7 +468,7 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     files.push({ id: file.id || crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, hashState: sha256 ? 'verified' : 'pending', processingRole: file.role || 'image', destination,
       metadata: { sourcePath: file.sourcePath, ...(sha256 ? {} : { identity }) } });
     // The move phase runs from 5% to 95% over every moved file (photos and survey CSVs), the same count New task shows.
-    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 + 0.9 * (index + 1) / moves.length); }
+    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(Math.min(0.95, 0.05 + 0.9 * (index + 1) / moves.length)); }
   }
   // The last file's count is always reported, whatever the throttle skipped, before indexing and photo checks begin.
   if (moves.length) await updateProgress(0.95);
