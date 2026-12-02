@@ -415,7 +415,7 @@ async function hashMovedFile(storage, dataset, row, signal) {
 const manifestOf = (moves, hashes) => crypto.createHash('sha256').update(JSON.stringify(moves.map(({ relativePath, byteSize }) => ({ relativePath, byteSize, sha256: hashes.get(relativePath) })))).digest('hex');
 // Hash every pending row once, record results in batches, then store the manifest (same order and shape as
 // before: the payload's photos, then its sources). A failed row fails the operation; the dataset stays blocked.
-// Photo checks follow the move: 95-100% of the operation, which the operation's phase names checking_photos.
+// Photo checks follow the move: above 95% of the operation (95% itself is the move's final count), phase checking_photos.
 async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal, lease) {
   const total = rows.length, hashes = new Map(rows.filter(row => row.hashState === 'verified').map(row => [row.relativePath, row.sha256]));
   const pending = rows.filter(row => row.hashState === 'pending'), batch = [];
