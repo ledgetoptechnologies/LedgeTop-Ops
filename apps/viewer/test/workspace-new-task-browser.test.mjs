@@ -839,8 +839,12 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await calls(),3);
       await until(()=>client.eval("!document.querySelector('[data-ed-thumbs-retry]').hidden"));
       await delay(1500);assert.equal(await calls(),3,'no automatic try after the third failure');
+      // A short window (Chrome 156's default headless size): the map below must not cover Retry.
+      await client.command('Emulation.setDeviceMetricsOverride',{width:764,height:372,deviceScaleFactor:1,mobile:false});await delay(150);
+      await client.eval("document.querySelector('[data-ed-thumbs-retry]').scrollIntoView({block:'nearest'})");
+      assert.equal(await client.eval("(()=>{const b=document.querySelector('[data-ed-thumbs-retry]'),r=b.getBoundingClientRect();return b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})()"),true,'Retry is not covered');
       await press(await mapAt('[data-ed-thumbs-retry]'));
-      await until(async()=>(await calls())===4);
+      await until(async()=>(await calls())===4);await client.command('Emulation.clearDeviceMetricsOverride');
       const centre=()=>client.eval(`(()=>{const c=document.querySelector('[data-ed-thumb="${id}"]');const d=c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data;return d[0];})()`);
       await until(async()=>(await centre())>200);
       assert.equal(await client.eval("document.querySelector('[data-ed-thumbs-retry]').hidden"),true,'Retry goes away once loaded');

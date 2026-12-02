@@ -128,5 +128,6 @@
 .gcp-checkpoint-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .gcp-checkpoint-table th,.gcp-checkpoint-table td{padding:4px 6px;border-bottom:1px solid var(--border,#2e3238);text-align:left}
 @media (max-width:1100px){.gcp-ed-grid{grid-template-columns:260px minmax(0,1fr);grid-template-rows:minmax(0,1fr) 300px}.gcp-ed-map{grid-column:1/-1;border-left:0;border-top:1px solid var(--border,#2e3238)}}
-@media (max-width:720px){.gcp-editor{overflow:auto}.gcp-ed-grid{display:block;flex:none}.gcp-ed-grid>*{overflow:visible}.gcp-ed-points{border-right:0}.gcp-ed-map{height:340px}.gcp-ed-radius{margin-left:0}.gcp-ed-vhint{display:none}}
+/* Narrow, or short with the map below: one scrolling column, so the fixed map row never covers the photos or points. */
+@media (max-width:720px),(max-width:1100px) and (max-height:560px){.gcp-editor{overflow:auto}.gcp-ed-grid{display:block;flex:none}.gcp-ed-grid>*{overflow:visible}.gcp-ed-points{border-right:0}.gcp-ed-map{height:340px}.gcp-ed-radius{margin-left:0}.gcp-ed-vhint{display:none}}
 @media (prefers-reduced-motion:reduce){.gcp-ed-switch,.gcp-ed-switch::after{transition:none}}
