@@ -207,6 +207,23 @@ test('a live claim renews; an expired claim is never revived by its own heartbea
   assert.deepEqual(jobRow(c),expired);
 });
 
+test('lease times are read after the writer lock: a lease that expires while waiting is refused, and renewal counts from that instant',t=>{
+  const c=fixture(t);t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  let wait=0;const exec=c.database.exec.bind(c.database);
+  c.database.exec=sql=>{if(sql==='BEGIN IMMEDIATE')t.mock.timers.tick(wait);return exec(sql);}; // the clock moves while the lock is awaited
+  const job=c.processing.claimJob('lock-wait',5);
+  wait=2000;const locked=Date.now()+wait;
+  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),true);
+  assert.equal(jobRow(c).heartbeat_at,new Date(locked).toISOString());
+  assert.equal(jobRow(c).lease_expires_at,new Date(locked+60000).toISOString(),'deadline from the post-lock instant');
+  c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
+  wait=6000;const before=jobRow(c);
+  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),false,'expired during the lock wait: not revived');
+  assert.equal(c.processing.setSubmissionStateForJob(job.id,job.lease_owner,'initializing',0),false);
+  assert.equal(c.processing.failJob(job.id,job.lease_owner,'storage_io','x',new Date(Date.now()+60000).toISOString()),false);
+  assert.deepEqual(jobRow(c),before);
+});
+
 test('a reclaimed or cancelled old claim cannot renew, transition, record or hand off',t=>{
   const c=fixture(t),old=c.processing.claimJob('old');expire(c);
   const next=c.processing.claimJob('next');assert.equal(next.id,old.id);
