@@ -243,3 +243,51 @@ test('trashing the project later never shortens the keep-until-deleted deadline 
   assert.deepEqual(olderRetention.all(later), [], 'no root is due, for this or an older Viewer');
   assert.equal(f.processing.expiredTrash(Date.parse(later)).length, 0);
 });
+
+test('a draft task cannot take a source between the sweep committing its intent and the photos moving', t => {
+  const f = fixture(t), copied = f.source('Draft in the interval'), task = f.draftTask(copied.id);
+  const unit = f.processing.beginAbandonedNewTaskTrash(copied.id, hoursAgo(24), 'test-maintenance');
+  assert.ok(unit, 'the unit is open: task item and dataset intent committed, photos not moved yet');
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.throws(() => f.processing.createTask({ projectId: f.project.id, datasetId: copied.id, displayName: 'Late draft' }), { code: 'invalid_project_or_dataset' });
+  assert.throws(() => f.processing.createTaskDraft({ subject: 'ops:staff', submissionId: crypto.randomUUID(), requestHash: 'h', projectId: f.project.id, datasetId: copied.id, displayName: 'Late draft' }), { code: 'invalid_project_or_dataset' });
+  assert.deepEqual(f.sweep(), [copied.id], 'the unit settles with its own task only');
+  assert.equal(f.database.prepare('SELECT COUNT(*) AS n FROM processing_tasks WHERE dataset_id=?').get(copied.id).n, 1);
+  assert.ok(f.processing.activeTrashForEntity('task', task.id));
+});
+
+test('when the project is trashed first, the sweep opens no unit in it and the project trash completes', t => {
+  const f = fixture(t), copied = f.source('Project first');
+  assert.ok(f.processing.trashProject(f.project.id, 'ops:staff'), 'the project root commits first');
+  assert.deepEqual(f.sweep(), [], 'no unit opens in a project that is no longer active');
+  assert.deepEqual(f.audits('dataset.abandoned_new_task_trash_started'), []);
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.ok(trashProjectTree(f.processing, f.storage, f.project.id, 'ops:staff'), 'the project trash then completes normally');
+  assert.equal(f.processing.getDataset(copied.id).status, 'trashed');
+});
+
+test('a journal entry the sweep cancelled is never retried', t => {
+  const f = fixture(t), copied = f.source('Cancelled then retried'), task = f.draftTask(copied.id);
+  const move = f.storage.moveExact.bind(f.storage);
+  f.storage.moveExact = () => { throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' }); };
+  assert.deepEqual(f.sweep(), []);
+  f.storage.moveExact = move;
+  const cancelled = f.database.prepare("SELECT id FROM storage_mutations WHERE entity_id=? AND status='failed' AND error_code='abandoned_new_task_cancelled'").get(copied.id);
+  assert.ok(cancelled, 'the cancelled journal entry exists');
+  assert.equal(f.processing.retryStorageMutation(cancelled.id, 'ops:staff'), null, 'retry refuses it');
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized');
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo', 'the photos stay in place');
+});
+
+test('the documented pre-rollback restore leaves no auto-trashed moved originals for an older image to re-parent', t => {
+  const f = fixture(t), copied = f.source('Before rollback'), task = f.draftTask(copied.id);
+  assert.deepEqual(f.sweep(), [copied.id]);
+  // The RELEASING.md query for Recycle Bin items to restore before rolling back.
+  const toRestore = () => f.database.prepare("SELECT t.id, t.entity_type, t.entity_id FROM storage_trash t WHERE t.permanently_deleted_at IS NULL AND t.purge_after='9999-12-31T23:59:59.999Z' AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id)").all();
+  assert.deepEqual(toRestore().map(row => [row.entity_type, row.entity_id]), [['task', task.id]]);
+  for (const row of toRestore()) assert.ok(restoreContainerTrash(f.processing, f.storage, row.id, 'owner'));
+  assert.deepEqual(toRestore(), []);
+  assert.equal(f.processing.getDataset(copied.id).status, 'finalized', 'an ordinary dataset again, which older images handle normally');
+  assert.equal(fs.readFileSync(f.photoPath(copied), 'utf8'), 'photo');
+});
