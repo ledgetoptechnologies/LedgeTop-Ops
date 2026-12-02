@@ -221,6 +221,9 @@ function readProviderCredential(database, id) {
 // operation carries newTaskSource (server-written, never from a request), so legacy or uncertain datasets never qualify.
 // At most one never-started draft task, no attempt, no recent edit, GCP work, upload or import, never in the Recycle Bin
 // and never handled by this sweep before.
+// A failed journal entry of a sweep unit the sweep cancelled (only ever with proof the photos never moved): terminal, kept
+// for audit, never retried, and not outstanding work. Matched by the unit's exact journal id, whatever error survived.
+const SWEEP_CANCELLED_JOURNAL=`(m.status='failed' AND (m.error_code='abandoned_new_task_cancelled' OR EXISTS (SELECT 1 FROM audit_events x WHERE x.entity_type='dataset' AND x.action IN ('dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted') AND json_extract(x.details_json,'$.mutationId')=m.id)))`;
 const ABANDONED_NEW_TASK_SOURCE=`d.created_at<@cutoff AND d.updated_at<@cutoff AND d.status='finalized' AND d.storage_mode='managed' AND d.root_key='datasets'
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id=d.project_id AND p.status='active')
   AND EXISTS (SELECT 1 FROM dataset_operations o WHERE o.dataset_id=d.id AND o.operation_type='import_adopt' AND o.status='succeeded' AND json_extract(o.payload_json,'$.newTaskSource')=1)
@@ -234,7 +237,8 @@ const ABANDONED_NEW_TASK_SOURCE=`d.created_at<@cutoff AND d.updated_at<@cutoff A
   AND NOT EXISTS (SELECT 1 FROM gcp_sets s WHERE s.dataset_id=d.id AND s.updated_at>=@cutoff)
   AND NOT EXISTS (SELECT 1 FROM gcp_sets s JOIN gcp_points p ON p.set_id=s.id WHERE s.dataset_id=d.id AND p.updated_at>=@cutoff)
   AND NOT EXISTS (SELECT 1 FROM dataset_operations o WHERE o.dataset_id=d.id AND o.status IN ('queued','leased'))
-  AND NOT EXISTS (SELECT 1 FROM upload_sessions u WHERE u.dataset_id=d.id AND u.status IN ('open','finalizing'))`;
+  AND NOT EXISTS (SELECT 1 FROM upload_sessions u WHERE u.dataset_id=d.id AND u.status IN ('open','finalizing'))
+  AND NOT EXISTS (SELECT 1 FROM storage_mutations m WHERE m.entity_type='dataset' AND m.entity_id=d.id AND m.status IN ('intent','fs_applied','failed'))`;
 // Datasets the sweep put in the Recycle Bin whose photos were moved in from the import folder (the only copy, #847):
 // automatic retention never purges them; only a person deleting them permanently does.
 // A Recycle Bin row that is part of a sweep unit not yet finished, cancelled or aborted: its task item, or the dataset
@@ -478,7 +482,7 @@ class ProcessingRepository {
   // the assembly after a browser upload). Its submit job waits in claimJob until the dataset is finalized.
   // A finalized server import whose photos are still being hashed is still preparing.
   datasetPreparing(dataset){return Boolean(dataset&&(['draft','finalizing'].includes(dataset.status)||(dataset.status==='finalized'&&this.datasetHashState(dataset.id)==='pending'))&&this.database.prepare("SELECT 1 FROM dataset_operations WHERE dataset_id=? AND status IN ('queued','leased') AND operation_type IN ('upload_finalize','import_adopt') LIMIT 1").get(dataset.id));}
-  activeDatasetOperations(id){const operations=Number(this.database.prepare("SELECT COUNT(*) AS count FROM dataset_operations WHERE dataset_id=? AND status IN ('queued','leased')").get(id)?.count||0),mutations=Number(this.database.prepare("SELECT COUNT(*) AS count FROM storage_mutations WHERE entity_type='dataset' AND entity_id=? AND status IN ('intent','fs_applied','failed')").get(id)?.count||0);return operations+mutations;}
+  activeDatasetOperations(id){const operations=Number(this.database.prepare("SELECT COUNT(*) AS count FROM dataset_operations WHERE dataset_id=? AND status IN ('queued','leased')").get(id)?.count||0),mutations=Number(this.database.prepare(`SELECT COUNT(*) AS count FROM storage_mutations m WHERE m.entity_type='dataset' AND m.entity_id=? AND m.status IN ('intent','fs_applied','failed') AND NOT ${SWEEP_CANCELLED_JOURNAL}`).get(id)?.count||0);return operations+mutations;}
   archiveDataset(id) { if(this.activeDatasetOperations(id))return null;const t=now(),changed=this.database.prepare("UPDATE datasets SET status='archived',archived_at=?,updated_at=? WHERE id=? AND status='finalized'").run(t,t,id);return changed.changes?this.getDataset(id):null; }
   datasetReferences(id){return this.database.prepare("SELECT COUNT(*) AS count FROM processing_tasks WHERE dataset_id=? AND status<>'archived'").get(id).count;}
 trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const dataset=this.getDataset(id);if(!dataset||dataset.storageMode!=='external_reference'||!['draft','finalized','archived'].includes(dataset.status)||this.datasetReferences(id)>0||this.activeDatasetOperations(id)>0)return null;const t=now(),trashId=crypto.randomUUID(),changed=this.database.prepare("UPDATE datasets SET status='trashed',trashed_at=?,updated_at=? WHERE id=? AND status=?").run(t,t,id,dataset.status);if(changed.changes!==1)return null;this.database.prepare('INSERT INTO storage_trash(id,entity_type,entity_id,root_key,relative_path,byte_size,purge_after,created_by,created_at,original_status) VALUES (?,\'dataset\',?,?,?,?,?,?,?,?)').run(trashId,id,dataset.rootKey,trashRelative||'',dataset.byteSize,new Date(Date.now()+storageTrashRetentionMs(actor)).toISOString(),actor,t,dataset.status);this.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)').run(crypto.randomUUID(),'admin',actor||null,'dataset.trashed','dataset',id,JSON.stringify({trashId,metadataOnly:true}),t);return this.getTrash(trashId);});}
@@ -501,7 +505,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   // container scope applies only when the set's container is itself purging, i.e. the retry is part of that purge.
   storageRetryAdmissible(mutation){
     // The sweep undid this exact unit (its draft task is back), whatever error the journal kept: never reopen it.
-    if(mutation.errorCode==='abandoned_new_task_cancelled'||this.database.prepare("SELECT 1 FROM audit_events WHERE entity_type='dataset' AND action IN ('dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted') AND json_extract(details_json,'$.mutationId')=? LIMIT 1").get(mutation.id))return false;
+    if(this.database.prepare(`SELECT 1 FROM storage_mutations m WHERE m.id=? AND ${SWEEP_CANCELLED_JOURNAL}`).get(mutation.id))return false;
     const item=mutation.trashId?this.getTrash(mutation.trashId):null;
     if(mutation.type==='restore')return Boolean(item&&!item.permanentlyDeletedAt&&!this.trashPurgeLocked(item.id));
     if(mutation.type==='purge'&&mutation.entityType==='dataset'){

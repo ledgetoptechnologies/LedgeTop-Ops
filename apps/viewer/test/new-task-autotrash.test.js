@@ -333,3 +333,45 @@ test('an unrelated failed trash journal entry can still be retried', t => {
   f.database.prepare("UPDATE storage_mutations SET status='failed',error_code='lifecycle_cross_device' WHERE id=?").run(mutation.id);
   assert.equal(f.processing.retryStorageMutation(mutation.id, 'ops:test')?.status, 'intent');
 });
+
+// Journal ownership (reviews/gcp882-0e1ddf93-main): cancel only when nothing moved, never adopt, cancelled is terminal.
+test('a unit whose photos moved and whose journal later failed is not cancelled; it stays recoverable and finishes after a retry', t => {
+  const f = fixture(t), source = f.source('Moved then failed'), task = f.draftTask(source.id), complete = f.processing.completeStorageMutation;
+  f.processing.completeStorageMutation = () => { throw Object.assign(new Error('database busy'), { code: 'SQLITE_BUSY' }); };
+  assert.deepEqual(f.sweep(), []);
+  f.processing.completeStorageMutation = complete;
+  const [unit] = f.processing.unfinishedAbandonedNewTaskTrash();
+  assert.equal(f.processing.getStorageMutation(unit.mutationId).status, 'fs_applied');
+  f.processing.failStorageMutation(unit.mutationId, 'lifecycle_conflict', 'later conflict'); // a later pass marks it failed
+  assert.deepEqual(f.sweep(), []);
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 0, 'not cancelled');
+  assert.equal(f.processing.getTask(task.id).status, 'archived', 'task stays in the unit');
+  assert.ok(f.processing.getTrash(unit.taskTrashId), 'task item kept');
+  const moved = f.processing.getStorageMutation(unit.mutationId);
+  assert.equal(fs.readFileSync(path.join(f.config.trashMount, moved.destinationRelativePath, 'a.jpg'), 'utf8'), 'photo');
+  assert.equal(f.processing.retryStorageMutation(unit.mutationId, 'ops:test')?.status, 'intent', 'recoverable by retry');
+  assert.deepEqual(f.sweep(), [source.id]);
+  assert.equal(f.processing.activeTrashForEntity('task', task.id).purgeAfter, '9999-12-31T23:59:59.999Z');
+});
+
+test('the sweep never takes over an ordinary trash already in progress for the source', t => {
+  const f = fixture(t), source = f.source('Ordinary trash in progress');
+  const ordinary = f.processing.beginTrashMutation(source.id, 'owner');
+  assert.equal(ordinary.status, 'intent');
+  assert.deepEqual(f.sweep(), []);
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_started').length, 0, 'no unit opened');
+  const after = f.processing.getStorageMutation(ordinary.id);
+  assert.equal(after.actor, 'owner'); assert.equal(after.status, 'intent');
+});
+
+test('a cancelled unit is terminal: it no longer blocks archiving or trashing the source', t => {
+  const f = fixture(t), source = f.source('Cancelled then archived'), task = f.draftTask(source.id), move = f.storage.moveExact;
+  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic move failure'), { code: 'lifecycle_cross_device' }); };
+  assert.deepEqual(f.sweep(), []);
+  f.storage.moveExact = move;
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 1);
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  assert.equal(f.processing.activeDatasetOperations(source.id), 0, 'not outstanding work');
+  f.processing.trashTask(task.id, 'owner');
+  assert.equal(f.processing.beginTrashMutation(source.id, 'owner')?.type, 'trash', 'a person can still trash the source');
+});

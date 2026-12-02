@@ -45,21 +45,24 @@ function purgeContainerTrash(processing,storage,containerId,actor){
 // storage journal, and the unit is finished (dataset joins the task's item) or, if the files never moved, cancelled
 // whole. A unit left between steps (crash, transient error) is resumed on the next pass.
 const ABANDONED_NEW_TASK_SOURCE_MS=24*3600_000;
+// A unit is cancelled only with proof the photos never moved: the journal never reached fs_applied, the source is still
+// there and the destination is not. Anything else (moved, or unknown) stays open and recoverable through the journal.
+function sourceUntouched(storage,mutation){
+  if(!mutation||mutation.status==='fs_applied')return false;
+  try{return storage.pathExistsStrict(mutation.sourceRootKey,mutation.sourceRelativePath)&&!storage.pathExistsStrict(mutation.destinationRootKey,mutation.destinationRelativePath);}catch{return false;}
+}
 function settleAbandonedNewTaskTrash(processing,storage,unit,actor){
   let mutation=processing.getStorageMutation(unit.mutationId);
   if(mutation&&['intent','fs_applied'].includes(mutation.status)){
     try{applyStorageMutation(processing,storage,mutation);}catch(error){
       mutation=processing.getStorageMutation(unit.mutationId);
-      // The photos already moved (or might have): leave the journal to finish it; this unit resumes next pass.
-      const moved=mutation?.status==='fs_applied'||(mutation&&storage.pathExistsStrict(mutation.destinationRootKey,mutation.destinationRelativePath));
-      if(moved)return null;
-      processing.cancelAbandonedNewTaskTrash(unit,actor,error?.code||error?.message);
+      if(sourceUntouched(storage,mutation))processing.cancelAbandonedNewTaskTrash(unit,actor,error?.code||error?.message);
       return null;
     }
   }
   mutation=processing.getStorageMutation(unit.mutationId);
   if(mutation?.status==='complete')return processing.finishAbandonedNewTaskTrash(unit,actor);
-  if(mutation?.status==='failed')processing.cancelAbandonedNewTaskTrash(unit,actor,mutation.errorCode);
+  if(mutation?.status==='failed'&&sourceUntouched(storage,mutation))processing.cancelAbandonedNewTaskTrash(unit,actor,mutation.errorCode);
   return null;
 }
 function trashAbandonedNewTaskDatasets(processing,storage,{actor='viewer-new-task-maintenance',now=Date.now(),limit=20}={}){
