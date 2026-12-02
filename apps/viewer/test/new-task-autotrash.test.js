@@ -9,7 +9,7 @@ const path = require('node:path');
 const { StorageManager } = require('../server/storageManager');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
-const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash, trashProjectTree } = require('../server/containerLifecycle');
+const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash, trashProjectTree, trashTaskTree } = require('../server/containerLifecycle');
 const { purgeExpiredTrash } = require('../server/storageLifecycle');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -383,4 +383,64 @@ test('a failed journal entry with no error code still counts as active work and 
   assert.equal(f.processing.activeDatasetOperations(source.id), 1, 'NULL error code is not mistaken for a cancelled unit');
   assert.equal(f.processing.archiveDataset(source.id), null, 'still blocks archive');
   assert.equal(f.processing.retryStorageMutation(mutation.id, 'ops:test')?.status, 'intent');
+});
+
+// A unit opened and left at its committed intent, as between the sweep's transaction and the move.
+const openUnit = (f, source) => f.processing.beginAbandonedNewTaskTrash(source.id, hoursAgo(24), 'test-maintenance');
+
+test('a unit whose photos moved and whose journal failed admits no new task, run or submission until it settles', t => {
+  const f = fixture(t), source = f.source('Moved then failed, then asked for'), task = f.draftTask(source.id), complete = f.processing.completeStorageMutation;
+  f.processing.completeStorageMutation = () => { throw Object.assign(new Error('database busy'), { code: 'SQLITE_BUSY' }); };
+  f.sweep(); f.processing.completeStorageMutation = complete;
+  const [unit] = f.processing.unfinishedAbandonedNewTaskTrash();
+  f.processing.failStorageMutation(unit.mutationId, 'lifecycle_conflict', 'later conflict');
+  assert.equal(f.processing.getDataset(source.id).status, 'finalized', 'the set still looks usable');
+  assert.throws(() => f.draftTask(source.id), { code: 'invalid_project_or_dataset' });
+  assert.throws(() => f.submit(source.id), { code: 'submission_unavailable' });
+  // A task already on the set (from before the unit opened) cannot start a run on it either.
+  const other = crypto.randomUUID(); f.database.prepare("INSERT INTO processing_tasks(id,project_id,dataset_id,display_name,status,metadata_json,created_at,updated_at) VALUES (?,?,?,'Other','draft','{}',?,?)").run(other, f.project.id, source.id, hoursAgo(1), hoursAgo(1));
+  const provider = f.database.prepare('SELECT id FROM processing_providers').get().id;
+  assert.throws(() => f.processing.createAttempt({ taskId: other, providerId: provider, options: {} }), /dataset and project must be active and finalized/);
+  f.database.prepare('DELETE FROM processing_tasks WHERE id=?').run(other);
+  // Still recoverable: the retry finishes the unit, and nothing new was admitted onto the photos it trashed.
+  assert.equal(f.processing.retryStorageMutation(unit.mutationId, 'ops:test')?.status, 'intent');
+  assert.deepEqual(f.sweep(), [source.id]);
+  assert.equal(f.database.prepare("SELECT COUNT(*) n FROM processing_tasks WHERE dataset_id=? AND id<>?").get(source.id, task.id).n, 0);
+});
+
+test('an ordinary task delete never runs an open unit\'s journal; the sweep then finishes it', t => {
+  const f = fixture(t), source = f.source('Deleted while open'), task = f.draftTask(source.id);
+  const unit = openUnit(f, source), before = f.processing.getStorageMutation(unit.mutationId), moves = [], move = f.storage.moveExact;
+  f.storage.moveExact = (...args) => { moves.push(args); return move.apply(f.storage, args); };
+  assert.throws(() => trashTaskTree(f.processing, f.storage, task.id, 'owner'), { code: 'task_not_trashable' });
+  assert.equal(f.processing.beginTrashMutation(source.id, 'owner'), null, 'the dataset delete path is refused too');
+  assert.equal(moves.length, 0, 'no file moved');
+  assert.ok(fs.existsSync(f.photoPath(source)));
+  assert.deepEqual(f.processing.getStorageMutation(unit.mutationId), before, 'journal untouched');
+  assert.deepEqual(f.sweep(), [source.id]);
+  assert.equal(moves.length, 1);
+});
+
+test('cancelling re-checks under the writer lock: a journal a retry changed, or no file check, is not cancelled', t => {
+  const f = fixture(t), source = f.source('Cancel exclusivity'), task = f.draftTask(source.id), unit = openUnit(f, source);
+  f.processing.failStorageMutation(unit.mutationId, 'lifecycle_conflict', 'move failed');
+  assert.equal(f.processing.retryStorageMutation(unit.mutationId, 'ops:other-process')?.status, 'intent'); // after the sweep looked
+  assert.equal(f.processing.cancelAbandonedNewTaskTrash(unit, 'test', 'x', { expectStatus: 'failed', untouched: () => true }), false, 'status changed since observed');
+  assert.equal(f.processing.cancelAbandonedNewTaskTrash(unit, 'test', 'x', { expectStatus: 'intent' }), false, 'no file check: fail closed');
+  assert.equal(f.processing.cancelAbandonedNewTaskTrash(unit, 'test', 'x', { expectStatus: 'intent', untouched: () => false }), false, 'files moved');
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 0);
+  let locked = null;
+  assert.equal(f.processing.cancelAbandonedNewTaskTrash(unit, 'test', 'x', { expectStatus: 'intent', untouched: () => { locked = f.database.isTransaction; return true; } }), true);
+  assert.equal(locked, true, 'the file check ran inside the cancelling transaction');
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+});
+
+test('after a cancelled unit the source takes new work normally (positive control)', t => {
+  const f = fixture(t), source = f.source('Cancelled, then used'), move = f.storage.moveExact;
+  f.draftTask(source.id);
+  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic move failure'), { code: 'lifecycle_cross_device' }); };
+  f.sweep(); f.storage.moveExact = move;
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 1);
+  assert.ok(f.draftTask(source.id));
+  assert.ok(f.submit(source.id).attempt);
 });

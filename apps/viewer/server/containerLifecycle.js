@@ -56,13 +56,13 @@ function settleAbandonedNewTaskTrash(processing,storage,unit,actor){
   if(mutation&&['intent','fs_applied'].includes(mutation.status)){
     try{applyStorageMutation(processing,storage,mutation);}catch(error){
       mutation=processing.getStorageMutation(unit.mutationId);
-      if(sourceUntouched(storage,mutation))processing.cancelAbandonedNewTaskTrash(unit,actor,error?.code||error?.message);
+      if(mutation)processing.cancelAbandonedNewTaskTrash(unit,actor,error?.code||error?.message,{expectStatus:mutation.status,untouched:m=>sourceUntouched(storage,m)});
       return null;
     }
   }
   mutation=processing.getStorageMutation(unit.mutationId);
   if(mutation?.status==='complete')return processing.finishAbandonedNewTaskTrash(unit,actor);
-  if(mutation?.status==='failed'&&sourceUntouched(storage,mutation))processing.cancelAbandonedNewTaskTrash(unit,actor,mutation.errorCode);
+  if(mutation?.status==='failed')processing.cancelAbandonedNewTaskTrash(unit,actor,mutation.errorCode,{expectStatus:'failed',untouched:m=>sourceUntouched(storage,m)});
   return null;
 }
 function trashAbandonedNewTaskDatasets(processing,storage,{actor='viewer-new-task-maintenance',now=Date.now(),limit=20}={}){
