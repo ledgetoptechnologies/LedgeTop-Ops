@@ -5,6 +5,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const test=require('node:test');
+const util=require('node:util');
 const {openDatabase}=require('../server/database');
 const {ProcessingRepository}=require('../server/processingRepository');
 const storageManager=require('../server/storageManager');
@@ -212,24 +213,30 @@ test('lease times are read after the writer lock: a lease that expires while wai
   let wait=0;const exec=c.database.exec.bind(c.database);
   c.database.exec=sql=>{if(sql==='BEGIN IMMEDIATE')t.mock.timers.tick(wait);return exec(sql);}; // the clock moves while the lock is awaited
   const job=c.processing.claimJob('lock-wait',5);
-  wait=2000;const locked=Date.now()+wait;
-  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),true);
-  assert.equal(jobRow(c).heartbeat_at,new Date(locked).toISOString());
-  assert.equal(jobRow(c).lease_expires_at,new Date(locked+60000).toISOString(),'deadline from the post-lock instant');
-  c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
-  wait=6000;const before=jobRow(c);
-  assert.equal(c.processing.heartbeatJob(job.id,job.lease_owner,60),false,'expired during the lock wait: not revived');
-  assert.equal(c.processing.setSubmissionStateForJob(job.id,job.lease_owner,'initializing',0),false);
-  assert.equal(c.processing.failJob(job.id,job.lease_owner,'storage_io','x',new Date(Date.now()+60000).toISOString()),false);
-  assert.equal(c.processing.setAttemptResultForJob(job.id,job.lease_owner,'model','version'),null);
-  assert.deepEqual(jobRow(c),before);
-  // The reconcile renewal follows the same rule.
-  c.database.prepare("UPDATE processing_jobs SET job_type='reconcile',lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
-  wait=6000;assert.equal(c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60),false);
-  c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);
-  wait=2000;const relocked=Date.now()+wait;
-  assert.equal(c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60),true);
-  assert.equal(c.database.prepare('SELECT lease_expires_at FROM processing_jobs WHERE id=?').get(job.id).lease_expires_at,new Date(relocked+60000).toISOString());
+  // Each check starts from its own live lease (5 s left when called), so only a post-lock read refuses it. Every
+  // check runs and is reported by name.
+  const failed=[],arm=()=>{c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE id=?").run(new Date(Date.now()+5000).toISOString(),job.id);return jobRow(c);};
+  const lease=()=>c.database.prepare('SELECT heartbeat_at,lease_expires_at FROM processing_jobs WHERE id=?').get(job.id);
+  const releaseBack=()=>c.database.prepare("UPDATE processing_jobs SET status='leased',lease_owner=? WHERE id=?").run(job.lease_owner,job.id);
+  const renewsFromLock=(name,call)=>{arm();wait=2000;const locked=Date.now()+wait,result=call(),row=lease();
+    if(result!==true||row.heartbeat_at!==new Date(locked).toISOString()||row.lease_expires_at!==new Date(locked+60000).toISOString())failed.push(`${name} renewal not counted from the post-lock instant (${JSON.stringify(row)})`);};
+  const expiresWhileWaiting=(name,call,refused)=>{const before=arm();wait=6000;let result;try{result=call();}catch(error){result=error.code||error.message;}
+    if(result!==refused||!util.isDeepStrictEqual(jobRow(c),before)){failed.push(`${name} acted on a lease that expired during the lock wait (returned ${result})`);releaseBack();}};
+  const retryAt=()=>new Date(Date.now()+60000).toISOString();
+  renewsFromLock('heartbeatJob',()=>c.processing.heartbeatJob(job.id,job.lease_owner,60));
+  expiresWhileWaiting('heartbeatJob',()=>c.processing.heartbeatJob(job.id,job.lease_owner,60),false);
+  expiresWhileWaiting('setSubmissionStateForJob',()=>c.processing.setSubmissionStateForJob(job.id,job.lease_owner,'initializing',0),false);
+  expiresWhileWaiting('setAttemptResultForJob',()=>c.processing.setAttemptResultForJob(job.id,job.lease_owner,'model','version'),null);
+  expiresWhileWaiting('failJob',()=>c.processing.failJob(job.id,job.lease_owner,'storage_io','x',retryAt()),false);
+  c.database.prepare("UPDATE processing_jobs SET job_type='reconcile' WHERE id=?").run(job.id);
+  renewsFromLock('heartbeatReconcileJob',()=>c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60));
+  expiresWhileWaiting('heartbeatReconcileJob',()=>c.processing.heartbeatReconcileJob(job.id,job.lease_owner,60),false);
+  c.database.prepare("UPDATE processing_jobs SET job_type='submit' WHERE id=?").run(job.id);
+  assert.deepEqual(failed,[]);
+  // Positive controls: the same writers with a short wait still act on the live lease.
+  arm();wait=2000;assert.equal(c.processing.setSubmissionStateForJob(job.id,job.lease_owner,'initializing',0),true,'live phase write');
+  arm();wait=2000;assert.equal(c.processing.failJob(job.id,job.lease_owner,'storage_io','x',retryAt()),true,'live retry');
+  assert.equal(jobRow(c).status,'pending');
 });
 
 test('a reclaimed or cancelled old claim cannot renew, transition, record or hand off',t=>{
