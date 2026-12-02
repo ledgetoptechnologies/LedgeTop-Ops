@@ -148,3 +148,47 @@ test('a worker whose lease is gone does not write its failure into the log',asyn
   const job=c.database.prepare('SELECT status,lease_owner FROM processing_jobs WHERE attempt_id=?').get(c.attempt.id);
   assert.deepEqual({...job},{status:'leased',lease_owner:'worker-other'},'the new claim is untouched');
 });
+
+// Hermes probes (reviews/gcp883-85300cc4-main/focused-probe.append.js), as GREEN expectations.
+const vm=require('node:vm');
+const readJob=c=>({...c.database.prepare("SELECT status,lease_owner,lease_expires_at,error_code,available_at FROM processing_jobs WHERE attempt_id=? AND job_type='submit'").get(c.attempt.id)});
+const until=async(predicate)=>{for(const deadline=Date.now()+3000;Date.now()<deadline;){if(predicate())return;await tick();}assert.fail('did not reach the intended state');};
+const noProvider=()=>{const calls=[];return{calls,adapter:new Proxy({},{get:(_,key)=>async()=>{calls.push(key);throw STOP;}})};};
+
+test('an expired lease with no new owner: reads cancelled, no provider, and no failure line, requeue or terminal change',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let started=0,cancelled=0;const p=noProvider();
+  storageManager.hashFile=(_,{signal})=>new Promise((resolve,reject)=>{started++;signal.addEventListener('abort',()=>{cancelled++;reject(Object.assign(new Error('read cancelled'),{code:'lease_lost'}));},{once:true});});
+  t.after(()=>{storageManager.hashFile=hash;});
+  const run=processOne({processing:c.processing,storage:c.storage,config:{processingVerifyProgressMs:20},adapterFactory:()=>p.adapter},'expiry');
+  await until(()=>started===3);
+  const before=logs(c,c.attempt.id).length;
+  c.database.prepare('UPDATE processing_jobs SET lease_expires_at=? WHERE attempt_id=?').run(new Date(Date.now()-1000).toISOString(),c.attempt.id);
+  const expired=readJob(c);
+  assert.equal(await run,true);
+  assert.equal(cancelled,3);assert.deepEqual(p.calls,[]);
+  assert.deepEqual(logs(c,c.attempt.id).slice(before),[],'no line from the expired claim');
+  assert.deepEqual(readJob(c),expired,'job left exactly as it was, for the next claim');
+  assert.equal(c.processing.getAttempt(c.attempt.id).status,'admitted');
+  assert.ok(c.processing.claimJob('worker-next'),'a new worker can claim it');
+});
+
+test('a read error with a live lease queues a retry, and the task view says so instead of a running count',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let failRead;const p=noProvider();
+  storageManager.hashFile=(file,...args)=>path.basename(file)==='DJI_0.JPG'?new Promise((_,reject)=>{failRead=reject;}):hash(file,...args);
+  t.after(()=>{storageManager.hashFile=hash;});
+  const run=processOne({processing:c.processing,storage:c.storage,config:{processingVerifyProgressMs:20},adapterFactory:()=>p.adapter},'retry');
+  await until(()=>progressEvents(c,c.attempt.id).some(x=>x.verified===PHOTOS-1));
+  const source=fs.readFileSync(path.join(__dirname,'../workspace-projects.js'),'utf8');
+  const ctx=vm.createContext({state:{taskDetails:{}},LIVE_ATTEMPT_STATUSES:new Set(['admitted']),can:()=>true,esc:String});
+  for(const name of ['taskOutputStage','logPanel'])vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith(`function ${name}(`)),ctx);
+  const task=c.processing.getTask(c.attempt.taskId),stage=()=>ctx.logPanel(task,c.processing.getAttempt(c.attempt.id),c.processing.listLogs(c.attempt.id,100)).match(/class="task-output-status" role="status"><strong>([^<]+)/)?.[1];
+  assert.equal(stage(),`Verifying files ${PHOTOS-1} of ${PHOTOS}`,'while reading');
+  failRead(Object.assign(new Error('controlled read error'),{code:'EIO'}));
+  assert.equal(await run,true);
+  const job=readJob(c);
+  assert.equal(job.status,'pending');assert.equal(job.error_code,'EIO');assert.ok(Date.parse(job.available_at)>Date.now());
+  assert.equal(c.processing.getAttempt(c.attempt.id).status,'admitted');
+  assert.equal(stage(),'Stopped by an error; waiting to retry','no longer shown as verifying');
+  assert.ok(logs(c,c.attempt.id).includes(`Verifying files ${PHOTOS-1} of ${PHOTOS}`),'the count stays in the log as history');
+  assert.deepEqual(p.calls,[]);
+});

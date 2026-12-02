@@ -26,6 +26,7 @@ test('the pre-upload check shows in every submission phase, including a resumed 
  assert.equal(stage({status:'admitted'},[line(0,7),line(7,7)]),'All 7 files verified');
  assert.equal(stage({status:'uploading'},[line(0,7),line(7,7)]),'uploading','once sending starts the phase shows instead');
  assert.equal(stage({status:'failed'},[line(3,7)]),'failed');
+ assert.equal(stage({status:'admitted'},[line(6,7),{level:'error',message:'EIO'}]),'Stopped by an error; waiting to retry','a failed check is not shown as running');
 });
 test('output displays bounded source progress and escaped text, and obeys read permission',()=>{
  const {context,state,task}=fixture();const html=context.logPanel(task,task.latestAttempt,[{message:'<script>bad</script>'}]);
