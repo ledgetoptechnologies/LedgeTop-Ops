@@ -1699,6 +1699,15 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   appendLog(attemptId,level,message) { return this.appendLogs(attemptId,level,[message])>0; }
   // Reads the attempt's stored log size once per batch. Summing it once per line made a large
   // ODM output batch hold the shared write lock for seconds, failing Viewer API writes meanwhile.
+  // Pre-upload verification progress: written only while this submit job still holds its live lease and its attempt is
+  // still in submission (not cancelled or moved on), in one transaction; false means the claim is gone.
+  recordSubmitVerification(jobId,owner,{message=null,eventType=null,details={}}={}){return this.transaction(()=>{
+    const job=this.database.prepare("SELECT attempt_id FROM processing_jobs WHERE id=? AND job_type='submit' AND status='leased' AND lease_owner=? AND lease_expires_at>?").get(jobId,owner,now());
+    if(!job||!['pending','admitted','initializing','uploading','committed'].includes(this.getAttempt(job.attempt_id)?.status))return false;
+    if(message)this.appendLogs(job.attempt_id,'info',[message]);
+    if(eventType)this.recordProcessingEvent({attemptId:job.attempt_id,eventType,phase:'verifying',details});
+    return true;
+  });}
   appendLogs(attemptId,level,messages) {
     let used=this.database.prepare('SELECT COALESCE(SUM(byte_size),0) AS n FROM processing_logs WHERE attempt_id=?').get(attemptId).n,written=0;
     const insert=this.database.prepare('INSERT INTO processing_logs(attempt_id,level,message,byte_size,created_at) VALUES (?,?,?,?,?)'),safeLevel=bounded(level,20)||'info',t=now();

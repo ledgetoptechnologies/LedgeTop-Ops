@@ -40,16 +40,16 @@ async function submitUntilProvider(c,adapter={status:async()=>{throw STOP;}}){
 const logs=(c,id)=>c.database.prepare('SELECT message FROM processing_logs WHERE attempt_id=? ORDER BY id').all(id).map(row=>row.message);
 const events=(c,id)=>c.database.prepare('SELECT event_type FROM processing_events WHERE attempt_id=? ORDER BY created_at,rowid').all(id).map(row=>row.event_type);
 
-test('the pre-upload check shows Verifying photos N of M and reads three files at a time',async(t)=>{
+test('the pre-upload check shows Verifying files N of M and reads three files at a time',async(t)=>{
   const c=fixture(t),hash=storageManager.hashFile;let inFlight=0,most=0;
   storageManager.hashFile=async(...args)=>{inFlight++;most=Math.max(most,inFlight);await new Promise(resolve=>setTimeout(resolve,15));try{return await hash(...args);}finally{inFlight--;}};
   t.after(()=>{storageManager.hashFile=hash;});
   await assert.rejects(submitUntilProvider(c),{code:'test_stop'});
   const lines=logs(c,c.attempt.id);
-  assert.equal(lines[0],`Verifying photos 0 of ${PHOTOS}`);
-  assert.equal(lines.at(-1),`Verifying photos ${PHOTOS} of ${PHOTOS}`);
-  assert.ok(events(c,c.attempt.id).includes('processing_attempt.verifying_photos'));
-  assert.ok(events(c,c.attempt.id).includes('processing_attempt.photos_verified'));
+  assert.equal(lines[0],`Verifying files 0 of ${PHOTOS}`);
+  assert.equal(lines.at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+  assert.ok(events(c,c.attempt.id).includes('processing_attempt.verifying_files'));
+  assert.ok(events(c,c.attempt.id).includes('processing_attempt.files_verified'));
   assert.equal(most,3,'three reads at a time');
 });
 
@@ -58,5 +58,28 @@ test('a photo changed after import still fails the run before the provider is co
   fs.writeFileSync(path.join(c.directory,'DJI_3.JPG'),'jpeg X');
   await assert.rejects(submitUntilProvider(c,{status:async()=>{contacted=true;throw STOP;}}),{code:'dataset_source_changed'});
   assert.equal(contacted,false);
-  assert.ok(!logs(c,c.attempt.id).includes(`Verifying photos ${PHOTOS} of ${PHOTOS}`));
+  assert.ok(!logs(c,c.attempt.id).includes(`Verifying files ${PHOTOS} of ${PHOTOS}`));
+});
+
+test('a lease turnover mid-verify stops the old claim: no further progress, no completion, no provider; a new claim verifies',async(t)=>{
+  const c=fixture(t),hash=storageManager.hashFile;let started=0,release;const gate=new Promise(resolve=>{release=resolve;});
+  // Hold every read until the lease has moved, so reads are still pending when another worker takes the job over.
+  storageManager.hashFile=async(...args)=>{started++;await gate;return hash(...args);};
+  t.after(()=>{storageManager.hashFile=hash;});
+  let contacted=0;const adapter={status:async()=>{contacted++;throw STOP;}};
+  const first=submitUntilProvider(c,adapter);
+  while(started<3)await new Promise(resolve=>setImmediate(resolve));
+  const before=logs(c,c.attempt.id).length;
+  c.database.prepare("UPDATE processing_jobs SET lease_owner='worker-other',lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()+60_000).toISOString(),c.attempt.id);
+  release();
+  await assert.rejects(first,{code:'lease_lost'});
+  assert.equal(logs(c,c.attempt.id).length,before,'the old claim wrote no progress after the turnover');
+  assert.ok(!events(c,c.attempt.id).includes('processing_attempt.files_verified'),'and no completion');
+  assert.equal(contacted,0,'and never reached the provider');
+  // The lease expires and a new worker claims the job: it verifies every file.
+  storageManager.hashFile=hash;
+  c.database.prepare("UPDATE processing_jobs SET lease_expires_at=? WHERE attempt_id=?").run(new Date(Date.now()-1000).toISOString(),c.attempt.id);
+  await assert.rejects(submitUntilProvider(c,adapter),{code:'test_stop'});
+  assert.equal(logs(c,c.attempt.id).at(-1),`Verifying files ${PHOTOS} of ${PHOTOS}`);
+  assert.equal(contacted,1);
 });
