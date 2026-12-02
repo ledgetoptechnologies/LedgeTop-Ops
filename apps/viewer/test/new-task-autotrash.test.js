@@ -375,3 +375,12 @@ test('a cancelled unit is terminal: it no longer blocks archiving or trashing th
   f.processing.trashTask(task.id, 'owner');
   assert.equal(f.processing.beginTrashMutation(source.id, 'owner')?.type, 'trash', 'a person can still trash the source');
 });
+
+test('a failed journal entry with no error code still counts as active work and stays retryable', t => {
+  const f = fixture(t), source = f.source('Failed without a code');
+  const mutation = f.processing.beginTrashMutation(source.id, 'owner');
+  f.database.prepare("UPDATE storage_mutations SET status='failed',error_code=NULL WHERE id=?").run(mutation.id);
+  assert.equal(f.processing.activeDatasetOperations(source.id), 1, 'NULL error code is not mistaken for a cancelled unit');
+  assert.equal(f.processing.archiveDataset(source.id), null, 'still blocks archive');
+  assert.equal(f.processing.retryStorageMutation(mutation.id, 'ops:test')?.status, 'intent');
+});

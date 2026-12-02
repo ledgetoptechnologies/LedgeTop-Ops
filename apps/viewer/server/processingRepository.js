@@ -223,7 +223,8 @@ function readProviderCredential(database, id) {
 // and never handled by this sweep before.
 // A failed journal entry of a sweep unit the sweep cancelled (only ever with proof the photos never moved): terminal, kept
 // for audit, never retried, and not outstanding work. Matched by the unit's exact journal id, whatever error survived.
-const SWEEP_CANCELLED_JOURNAL=`(m.status='failed' AND (m.error_code='abandoned_new_task_cancelled' OR EXISTS (SELECT 1 FROM audit_events x WHERE x.entity_type='dataset' AND x.action IN ('dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted') AND json_extract(x.details_json,'$.mutationId')=m.id)))`;
+// Never NULL: a failed entry with no error code must still count as active (NOT NULL would drop it from the count).
+const SWEEP_CANCELLED_JOURNAL=`(m.status='failed' AND (COALESCE(m.error_code,'')='abandoned_new_task_cancelled' OR EXISTS (SELECT 1 FROM audit_events x WHERE x.entity_type='dataset' AND x.action IN ('dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted') AND json_extract(x.details_json,'$.mutationId')=m.id)))`;
 const ABANDONED_NEW_TASK_SOURCE=`d.created_at<@cutoff AND d.updated_at<@cutoff AND d.status='finalized' AND d.storage_mode='managed' AND d.root_key='datasets'
   AND EXISTS (SELECT 1 FROM projects p WHERE p.id=d.project_id AND p.status='active')
   AND EXISTS (SELECT 1 FROM dataset_operations o WHERE o.dataset_id=d.id AND o.operation_type='import_adopt' AND o.status='succeeded' AND json_extract(o.payload_json,'$.newTaskSource')=1)
