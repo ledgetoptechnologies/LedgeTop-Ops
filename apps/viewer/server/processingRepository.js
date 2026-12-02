@@ -1717,9 +1717,8 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     if(!job||!['pending','admitted','initializing','uploading','committed'].includes(this.getAttempt(job.attempt_id)?.status))return false;
     if(message)this.appendLogs(job.attempt_id,'info',[message]);
     const startId=eventType==='processing_attempt.verifying_files'?verificationStartId(jobId,owner,job.attempt_count):null;
-    // One start per claim: a start already recorded under this id (a reused owner) must not certify this claim.
-    if(startId&&this.database.prepare('SELECT 1 FROM processing_events WHERE id=?').get(startId))return false;
-    if(eventType)this.recordProcessingEvent({id:startId,attemptId:job.attempt_id,eventType,phase:'verifying',details});
+    // The same claim verifying again keeps its own start; its new counts follow it.
+    if(eventType&&!(startId&&this.database.prepare('SELECT 1 FROM processing_events WHERE id=?').get(startId)))this.recordProcessingEvent({id:startId,attemptId:job.attempt_id,eventType,phase:'verifying',details});
     return true;
   });}
   // The attempt's pre-upload check as of now, from one read snapshot of its submit job, current claim and that claim's own
