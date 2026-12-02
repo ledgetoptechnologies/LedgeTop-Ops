@@ -68,14 +68,31 @@ test('a recognized geographic label with an unsupported compound height stays ho
   assert.deepEqual(gcpOutputFrame(compound), { outputCrs: 'EPSG:6318', frameStatus: 'declared' });
 });
 
-function parsedEmlidRow(coordinateSystem, verticalDatum) {
+function parsedEmlidRow(coordinateSystem, verticalDatum, linearUnit = 'm') {
   const format = 'emlid-all-columns-v1';
   const content = `Name,Easting,Northing,Elevation,Latitude,Longitude,Ellipsoidal height,CS name\nA,1000,2000,271.25,43.25,-88.75,300,${coordinateSystem}\n`;
-  const { points: [point], provenance } = parseGcpInterchange({ format, content, declarations: { linearUnit: 'm', verticalDatum } });
+  const { points: [point], provenance } = parseGcpInterchange({ format, content, declarations: { linearUnit, verticalDatum } });
   assert.deepEqual([provenance.coordinateSystem, provenance.verticalDatum, provenance.linearUnit, provenance.elevationSource],
-    [coordinateSystem, verticalDatum ?? coordinateSystem, 'm', 'Elevation']);
+    [coordinateSystem, verticalDatum ?? coordinateSystem, linearUnit, 'Elevation']);
   return { ...row, ...point, ...provenance, sourceFormat: format };
 }
+
+test('explicit conflicting height units reject while matching and unspecified units preserve metric output', () => {
+  for (const [unit, otherUnit, metricElevation] of [
+    ['m', 'ftUS', '271.25'],
+    ['ftUS', 'm', '82.67716535'],
+  ]) {
+    const coordinateSystem = `WGS84 + NAVD88 height (${unit})`;
+    const expected = `EPSG:4326\n-88.75 43.25 ${metricElevation} 10 20 a.jpg A\n`;
+    for (const declared of [undefined, 'NAVD88', `NAVD88 height (${unit.toUpperCase()})`])
+      assert.equal(odmGcpList([parsedEmlidRow(coordinateSystem, declared, unit)]), expected);
+    assert.equal(odmGcpList([parsedEmlidRow('WGS84 + NAVD88 height', `NAVD88 height (${unit})`, unit)]), expected);
+
+    const conflicting = parsedEmlidRow(coordinateSystem, `NAVD88 height (${otherUnit})`, unit);
+    assert.deepEqual(gcpOutputFrame(conflicting), { outputCrs: 'EPSG:4326', frameStatus: 'declared' });
+    assert.throws(() => odmGcpList([conflicting]), { code: 'gcp_unsupported_frame' });
+  }
+});
 
 for (const [cs, verticalDatum] of [
   ['WGS84 + NGVD29 (m)'],

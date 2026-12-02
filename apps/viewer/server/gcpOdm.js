@@ -14,8 +14,11 @@ function labelToken(value) {
   return String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/\s+/g, '_').slice(0, 160);
 }
 
-const verticalPart = /^(NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)(?:\s+height)?(?:\s*\((?:m|ftUS)\))?$/i;
-const heightIdentity = label => verticalPart.exec(label)?.[1].toUpperCase() ?? null;
+const verticalPart = /^(NAVD88(?:\(GEOID18\))?|EGM96|EGM2008)(?:\s+height)?(?:\s*\((m|ftUS)\))?$/i;
+function declaredHeight(label) {
+  const match = verticalPart.exec(label);
+  return match ? { datum: match[1].toUpperCase(), unit: match[2]?.toLowerCase() } : null;
+}
 const wgs84 = /^(?:EPSG:4326|WGS ?84)$/i;
 const nad83 = /^(?:EPSG:6318|NAD83\s*\(2011\))$/i;
 const countyGrid = /^NAD83\s*\(2011\)\s*\/\s*WISCRS [a-z]+(?: [a-z]+)*\s+\((?:m|ftUS)\)$/i;
@@ -33,19 +36,21 @@ function parseDeclaration({ sourceFormat, coordinateSystem, verticalDatum }) {
   const isNad = emlid && (nad83.test(name) || countyGrid.test(name));
   if ((label && !isWgs && !isNad) || (suffix && competing.test(suffix))) return unsupported;
 
-  const compoundHeight = suffix === undefined ? null : heightIdentity(suffix);
+  const compoundHeight = suffix === undefined ? null : declaredHeight(suffix);
   // An exact copied CS is not independent evidence. Other non-placeholder
   // vertical declarations must match the full vertical grammar on their own.
   const separate = String(verticalDatum ?? '').trim();
   const independent = separate !== label && !/^(?:declared by source|unspecified)?$/i.test(separate);
-  const separateHeight = independent ? heightIdentity(separate) : null;
+  const separateHeight = independent ? declaredHeight(separate) : null;
+  // A missing unit is not evidence of a conflict.
+  const conflictingUnits = compoundHeight?.unit && separateHeight?.unit && compoundHeight.unit !== separateHeight.unit;
   const admissible = (suffix === undefined || Boolean(compoundHeight)) && (!independent ||
-    (Boolean(separateHeight) && (!compoundHeight || separateHeight === compoundHeight)));
+    (Boolean(separateHeight) && (!compoundHeight || separateHeight.datum === compoundHeight.datum) && !conflictingUnits));
 
   // Preview describes the horizontal part, not whether its vertical part can solve.
   const outputCrs = isNad ? 'EPSG:6318' : 'EPSG:4326';
   const frameStatus = label ? 'declared' : 'unverified_fallback';
-  return { frame: { outputCrs, frameStatus }, admissible, height: separateHeight || compoundHeight };
+  return { frame: { outputCrs, frameStatus }, admissible, height: separateHeight?.datum ?? compoundHeight?.datum ?? null };
 }
 
 function gcpOutputFrame(source) {
