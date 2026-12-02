@@ -517,4 +517,16 @@ test('a saved copy finds the survey CSVs beside its photos on the import mount a
   c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('true')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
   assert.deepEqual((await list()).map((source) => source.path), ['elsewhere/points.csv'], 'only the reuse-recorded CSV remains');
   assert.equal((await post({ path: 'site/survey/points.csv' })).status, 404);
+  // Each reuse-recorded CSV is the one file recorded: one gone, or replaced by a folder, is that row's error; the others
+  // still list and import, and nothing inside the folder is picked up.
+  put('elsewhere/dir.csv/inner.csv', EMLID);
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'gone/missing.csv' }, { sourcePath: 'elsewhere/dir.csv' }] }), at, at, at);
+  const recorded = await list();
+  assert.deepEqual(recorded.map((source) => [source.path, source.importable, source.errorCode || null]), [['elsewhere/dir.csv', false, 'gcp_source_unavailable'], ['elsewhere/points.csv', true, null], ['gone/missing.csv', false, 'gcp_source_unavailable']]);
+  assert.equal((await post({ path: 'elsewhere/dir.csv/inner.csv' })).status, 404, 'a folder in place of a recorded file is not searched');
+  // ?recorded=reuse lists only those, for a dataset whose own survey files came attached.
+  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('false')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
+  const reuseOnly = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources;
+  assert.deepEqual(reuseOnly.map((source) => source.path), ['elsewhere/dir.csv', 'elsewhere/points.csv', 'gone/missing.csv'], 'no legacy folder search');
 });

@@ -148,12 +148,11 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     return selectPhotos(storage, folders, 20000, { checkSpace: false, csvOnly: true }).sources.filter((file) => !copied.has(file.sourcePath));
   };
   // Survey CSVs that were new or changed when a later New task reused this dataset's photos (no recopy): they stay on the
-  // import mount, recorded on that reuse operation, and import from there by path like a recorded folder's CSVs.
-  const reusedSources = (datasetId) => {
-    const paths = [...new Set(processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
-      AND json_extract(payload_json,'$.reusedCopy')=1`).all(datasetId).flatMap((row) => (JSON.parse(row.payload_json).sources || []).map((file) => file.sourcePath)))].sort();
-    return paths.length ? selectPhotos(storage, paths, 20000, { checkSpace: false, csvOnly: true }).sources : [];
-  };
+  // import mount, recorded on that reuse operation, and import from there by path like a recorded folder's CSVs. Each is
+  // the one file recorded, never searched again: one gone or replaced (a folder now) is that row's error, not the list's.
+  const reusedSources = (datasetId) => [...new Set(processing.database.prepare(`SELECT payload_json FROM dataset_operations WHERE dataset_id=? AND status='succeeded'
+      AND json_extract(payload_json,'$.reusedCopy')=1`).all(datasetId).flatMap((row) => (JSON.parse(row.payload_json).sources || []).map((file) => file.sourcePath)))]
+    .filter((sourcePath) => typeof sourcePath === 'string').sort().map((sourcePath) => ({ sourcePath }));
   const allFolderSources = (datasetId) => {
     const seen = new Set(), list = [];
     for (const file of [...folderSources(datasetId), ...reusedSources(datasetId)]) if (!seen.has(file.sourcePath)) { seen.add(file.sourcePath); list.push(file); }
@@ -188,7 +187,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   router.get('/api/v1/datasets/:datasetId/gcp-folder-sources', authorize('viewer.gcp.read'), (req, res, next) => {
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
     try {
-      const sources = listFolderSources(req.params.datasetId).map((file) => {
+      // ?recorded=reuse: only the CSVs a reuse recorded, for a dataset whose own survey files are attached.
+      const sources = (req.query.recorded === 'reuse' ? reusedSources(req.params.datasetId) : listFolderSources(req.params.datasetId)).map((file) => {
         const source = { path: file.sourcePath, name: file.sourcePath, format: null, pointCount: 0, checkpointCount: 0, importable: false, error: null, importedSetId: null };
         try {
           const content = readFolderCsv(file.sourcePath);

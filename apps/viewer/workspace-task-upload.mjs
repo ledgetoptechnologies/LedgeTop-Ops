@@ -11,7 +11,11 @@ const digest = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA
 // A server import's move phase runs from 5% to 95% (server/taskPhotoImports.js). fileCount and that progress both count every
 // moved file: the photos plus the survey CSVs that move with them.
 export function serverImportText(operation){const source=operation?.source,count=source?.kind==='server_photos'?Number(source.fileCount)||0:0;if(!count)return 'Preparing source photos…';
-  const share=Math.min(1,Math.max(0,((Number(operation.progress)||0)-0.05)/0.9)),done=Math.round(share*count);return `Importing photos: ${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;}
+  const progress=Number(operation.progress)||0,share=Math.min(1,Math.max(0,(progress-0.05)/0.9)),done=Math.round(share*count),moved=`${done.toLocaleString()} of ${count.toLocaleString()} (${Math.round(share*100)}%)`;
+  // The move is 5-95%; photo checks after it are 95-100% and keep the final count in view.
+  if(operation.status==='succeeded')return `Photos imported: ${moved}`;
+  if(operation.phase==='checking_photos')return `Importing photos: ${moved} · Checking photos: ${Math.round(Math.min(1,Math.max(0,(progress-0.95)/0.05))*100)}%`;
+  return `Importing photos: ${moved}`;}
 
 export function inspectTaskPhotos(files,{limits=TASK_PHOTO_LIMITS}={}) {
   const selected=[],ignored=[];let totalBytes=0;

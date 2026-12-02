@@ -186,7 +186,8 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted||generation!==sourceGeneration||busy)return;
       try{const item=(await api(`/api/v1/operations/${encodeURIComponent(sourceOperation.id)}`,{signal})).operation;if(item?.id)sourceOperation=item;}catch{return;}
     }
-    if(!signal.aborted&&generation===sourceGeneration&&!busy)say(base);
+    // A finished import keeps its final count in view.
+    if(!signal.aborted&&generation===sourceGeneration&&!busy)say(sourceOperation?.status==='succeeded'&&sourceOperation.source?.kind==='server_photos'?`${base} ${serverImportText(sourceOperation)}`:base);
   }
   // Upload, copy or pick the source, and return its dataset (finished, or still preparing on the server).
   // A server import moves photos into the dataset as it goes; uploads and existing datasets touch no import folder.
@@ -208,12 +209,14 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
   // state (queued, running, ended, or none to follow), the whole wait is bounded and then stops with a way forward. A saved
   // source follows this person's own operation for that dataset, when the operations list shows one.
   const STOPPED_CHECKS='Photo checks stopped before finishing. Open Background work for this source, retry it there, then start again.';
+  // A reuse of an earlier copy is only a finished receipt: it does no photo checks, so it is never the operation followed.
+  const reuseReceipt=item=>item?.result?.reused===true;
   async function ownOperationFor(id){
-    try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string')||null;}
+    try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string'&&!reuseReceipt(item))||null;}
     catch(error){if(signal.aborted)throw error;return null;}
   }
   async function waitVerified(){
-    let followed=sourceOperation?.id?sourceOperation:null,looked=false;
+    let followed=sourceOperation?.id&&!reuseReceipt(sourceOperation)?sourceOperation:null,looked=false;
     for(let polls=0,idle=0;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
       if(!dataset?.hashState||dataset.hashState==='verified')return;
       if(dataset.hashState==='failed')throw new Error('Some photos changed or went missing after import. Import the source again.');
@@ -226,7 +229,7 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
       say(`Checking photos: ${(Number(dataset.hashVerifiedCount)||0).toLocaleString()} of ${(Number(dataset.fileCount)||0).toLocaleString()}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return;}
   }
-  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}return dataset;}
+  async function waitFinalized(dataset){while(dataset?.status!=='finalized'){say(preparingText());await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted)return dataset;await checkOperation(sourceOperation);dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;}if(sourceOperation?.source?.kind==='server_photos')say(serverImportText(sourceOperation));return dataset;}
   // GCP marks belong to a task, so the GCP step makes the task now; nothing runs until Start. If New task is left, the task
   // stays in the project as not started, with its marks, and can be started from its menu.
   async function createGcpTask(name,dataset){

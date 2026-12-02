@@ -240,9 +240,8 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
             .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id }, sources: earlier.sources }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
           processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
           processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: id, reusedOperationId: earlier.operationId, fileCount: selected.files.length } });
-          // Import alone does not grant reading that dataset: without viewer.datasets.read the reply names it by id only.
-          const canRead = req.adminPrincipal?.permissions?.includes('viewer.datasets.read');
-          return { dataset: canRead ? processing.getDataset(earlier.datasetId) : { id: earlier.datasetId }, operation: processing.getDatasetOperation(id), reused: true };
+          // The reply names the dataset by id only: it is stored for exact replay, which checks import but not dataset read.
+          return { dataset: { id: earlier.datasetId }, operation: processing.getDatasetOperation(id), reused: true };
         }
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
@@ -416,6 +415,7 @@ async function hashMovedFile(storage, dataset, row, signal) {
 const manifestOf = (moves, hashes) => crypto.createHash('sha256').update(JSON.stringify(moves.map(({ relativePath, byteSize }) => ({ relativePath, byteSize, sha256: hashes.get(relativePath) })))).digest('hex');
 // Hash every pending row once, record results in batches, then store the manifest (same order and shape as
 // before: the payload's photos, then its sources). A failed row fails the operation; the dataset stays blocked.
+// Photo checks follow the move: 95-100% of the operation, which the operation's phase names checking_photos.
 async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal, lease) {
   const total = rows.length, hashes = new Map(rows.filter(row => row.hashState === 'verified').map(row => [row.relativePath, row.sha256]));
   const pending = rows.filter(row => row.hashState === 'pending'), batch = [];
@@ -428,7 +428,7 @@ async function finishHashes(processing, storage, dataset, moves, rows, updatePro
       batch.push(result);
       if (result.hashState === 'verified') hashes.set(row.relativePath, result.sha256); else failed = true;
       if (batch.length >= HASH_BATCH_FILES || Date.now() - lastFlush >= HASH_BATCH_MS) flush();
-      if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(hashes.size / total); }
+      if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.95 + 0.05 * hashes.size / total); }
     });
   } finally { if (!signal?.aborted) flush(); }
   if (failed) fail('dataset_hash_failed');

@@ -113,9 +113,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(typeof page.nextCursor!=='string'||seen.has(page.nextCursor))throw new Error('Survey files could not be read. Try again.');
       seen.add(page.nextCursor);cursor=page.nextCursor;
     }
-    // No survey file came with the photos (the same rule New task uses): a legacy copy's CSVs beside them are imported the same way.
-    if(!survey){
-      if(!current())return {stale:true};const folder=await call(`${base}/gcp-folder-sources`);if(!current())return {stale:true};
+    // No survey file came with the photos (the same rule New task uses): a legacy copy's CSVs beside them are imported the
+    // same way. With one attached, only the CSVs a later reuse of these photos recorded are added; no folder is searched.
+    {
+      if(!current())return {stale:true};const folder=await call(`${base}/gcp-folder-sources${survey?'?recorded=reuse':''}`);if(!current())return {stale:true};
       if(!Array.isArray(folder?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of folder.sources){
         if(source.importedSetId)continue;
@@ -212,7 +213,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
           s.notice=`${entry.label} was refused: ${error.message}`;const observe=entry.refused;entry.request=null;entry.run=async()=>{await observe?.(error);};
           try{await entry.run();}catch{if(!live())return;entry.state='failed';entry.error='Refused; its current value could not be read.';s.notice=`${entry.label} was refused: ${error.message} Its current value could not be read; Retry to read it.`;paint();return;}
           if(!live())return;settle();paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);return;}
-        if(!live())return;await entry.apply(result);}
+        if(!live())return;await entry.apply(result,entry);}
       if(!live())return;settle();
     }catch(error){if(!live())return;if(!error.settled){entry.state='failed';entry.error=error.message;}}
     paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);
@@ -224,13 +225,16 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!fresh)throw new Error('The point could not be read. Try again.');
     const current=pointById(point.id);if(live()&&current){current[field]=field==='included'?fresh.included!==false:fresh.role||'control';if(field==='included')current.excludedByFile=fresh.excludedByFile===true;}
   }
-  // A read-back that failed leaves no confirmed file exclusion behind: a later file On will not restore that point.
-  async function observePoint(point,field){try{await rereadPoint(point,field);}catch{const current=pointById(point.id);if(live()&&field==='included'&&current)current.excludedByFile=false;if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
+  // A read-back that failed leaves no confirmed file exclusion. An Include change then stays open (Retry only reads, the
+  // change is not sent again), so a file switch and Save wait until the point's current value is known.
+  async function observePoint(point,field,entry=null){try{await rereadPoint(point,field);}catch{const current=pointById(point.id);if(live()&&field==='included'&&current)current.excludedByFile=false;
+    if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.${entry?' Retry to read it.':''}`;
+    if(entry){entry.request=null;entry.run=()=>rereadPoint(point,field);throw new Error(s.notice);}}}
   // Include and role of one point change one at a time.
   function setInclude(point,included,via=null){
     if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;point.excludedByFile=via==='file'&&!included;paint();
     send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:via==='file'?{included,via}:{included}},{endpoint:'include',
-      apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
+      apply:async(result,entry)=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included',entry);},
       refused:()=>rereadPoint(point,'included')});
   }
   function setRole(point,role){

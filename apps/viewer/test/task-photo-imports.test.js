@@ -438,7 +438,7 @@ test('the same photos as an earlier finalized copy reuse that dataset; changed p
     .run(operationId, earlier.id, JSON.stringify({ rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize }), at, at, at);
   const datasets = () => database.prepare('SELECT COUNT(*) n FROM datasets').get().n;
   const reused = await post('/dataset-imports/copy', 'copy-reuse-key-00000001', { projectId: project.id, displayName: 'Site photos', paths: ['raw/site'] }), body = await reused.json();
-  assert.equal(reused.status, 202); assert.equal(body.dataset.id, earlier.id); assert.equal(body.reused, true);
+  assert.equal(reused.status, 202); assert.deepEqual(body.dataset, { id: earlier.id }, 'by id only, even with dataset read'); assert.equal(body.reused, true);
   assert.equal(datasets(), 1, 'nothing copied again');
   // The requester gets its own finished operation for the reuse; the other operator's operation is never exposed.
   assert.notEqual(body.operation.id, operationId); assert.equal(body.operation.status, 'succeeded'); assert.equal(body.operation.datasetId, earlier.id);
@@ -491,6 +491,27 @@ test('an import-only operator reusing an earlier copy gets the dataset by id onl
   const recovered = await post('/dataset-imports/copy', 'import-only-reuse-0001', body), recoveredText = await recovered.text();
   assert.equal(recovered.status, 202); assert.equal(JSON.parse(recoveredText).operation.id, freshBody.operation.id); assert.equal(leaks(recoveredText), false);
   assert.equal((await get(`/operations/${foreign}`)).status, 403, 'the foreign operation stays refused');
+  assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 1, 'no copy');
+});
+
+test('a reuse reply replayed after the requester loses dataset read carries nothing that read granted', async t => {
+  const context = fixture(t); context.photo('raw/site/a.jpg');
+  const { database, processing, project, post, get } = await sourceServer(t, context.storage, { permissions: ['viewer.datasets.import', 'viewer.datasets.read'] });
+  const earlier = processing.createDataset({ projectId: project.id, displayName: 'Saved source', description: 'restricted-description-canary', metadata: { privateCanary: 'restricted-metadata-canary' }, status: 'finalizing', sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets' });
+  processing.finalizeDataset(earlier.id, [], 'a'.repeat(64));
+  const selected = selectPhotos(context.storage, ['raw/site']), at = new Date().toISOString();
+  database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:someone-else',NULL,?,?,'succeeded',?,?,?)")
+    .run(crypto.randomUUID(), earlier.id, JSON.stringify({ rawPhotoCopy: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize }), at, at, at);
+  const leaks = (text) => /restricted-(description|metadata)-canary/.test(text);
+  const body = { projectId: project.id, displayName: 'Saved source', paths: ['raw/site'] };
+  assert.equal((await get(`/datasets/${earlier.id}`)).status, 200, 'read is granted at first');
+  const fresh = await post('/dataset-imports/copy', 'read-revoked-reuse-01', body), freshText = await fresh.text();
+  assert.equal(fresh.status, 202); assert.deepEqual(JSON.parse(freshText).dataset, { id: earlier.id }); assert.equal(leaks(freshText), false);
+  database.prepare('UPDATE admin_sessions SET permissions_json=?').run(JSON.stringify(['viewer.datasets.import']));
+  assert.equal((await get(`/datasets/${earlier.id}`)).status, 403, 'read is gone');
+  const replay = await post('/dataset-imports/copy', 'read-revoked-reuse-01', body), replayText = await replay.text();
+  assert.equal(replay.status, 202); assert.equal(replay.headers.get('Idempotency-Replayed'), 'true'); assert.equal(replayText, freshText, 'the exact stored reply');
+  assert.equal(leaks(replayText), false, 'nothing the operator can no longer GET');
   assert.equal(database.prepare('SELECT COUNT(*) n FROM datasets').get().n, 1, 'no copy');
 });
 
@@ -690,6 +711,16 @@ test('import progress from the real move reaches New task as photos moved: emitt
   assert.equal(dto.source.kind, 'server_photos');
   assert.equal(dto.source.fileCount, selected.files.length + (selected.sources?.length || 0), 'the count is every moved file: photos plus survey CSVs');
   assert.deepEqual([1, 50, 100].map(shown), ['Importing photos: 1 of 100 (1%)', 'Importing photos: 50 of 100 (50%)', 'Importing photos: 100 of 100 (100%)']);
+  // Photo checks come after the move: their reports stay at or above the move's final 95%, so the final count stays in
+  // view, and the operation names that phase checking_photos.
+  const checks = reported.slice(reported.lastIndexOf(0.95) + 1);
+  assert.ok(checks.length >= 1, `photo checks reported: ${JSON.stringify(reported)}`);
+  assert.ok(checks.every(value => value > 0.95 && value <= 1), `checks run 95-100%: ${JSON.stringify(checks)}`);
+  const checking = ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: checks.at(-1), payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' });
+  assert.equal(checking.phase, 'checking_photos');
+  assert.match(serverImportText(checking), /^Importing photos: 100 of 100 \(100%\) · Checking photos: \d+%$/);
+  assert.equal(ProcessingRepository.prototype.datasetOperation.call({}, { id: 'op', operation_type: 'import_adopt', status: 'leased', progress: reported[49], payload_json: JSON.stringify(payload), created_at: 'x', updated_at: 'x' }).phase, 'copying_photos');
+  assert.equal(serverImportText({ ...checking, status: 'succeeded', phase: 'succeeded', progress: 1 }), 'Photos imported: 100 of 100 (100%)');
 });
 
 test('at the normal 2 s cadence, the last moved file is still reported: the final count reaches the screen', { skip: process.platform !== 'linux' && 'durable directory fsync requires Linux' }, async t => {
