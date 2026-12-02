@@ -31,6 +31,7 @@ function setup(root, label) {
     filler.writeUInt32BE(index, 0); // distinct content per photo
     const file = path.join(config.datasetImportMount, 'flight', `folder-${Math.floor(index / 500)}`, `DJI_${String(index).padStart(5, '0')}.JPG`);
     fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, filler);
+    if (dropCaches) { const fd = fs.openSync(file, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } } // dirty pages are not dropped, so a cold run syncs its own fixture first
   }
   const storage = new StorageManager(config), database = openDatabase(':memory:'), processing = new ProcessingRepository(database);
   const project = processing.createProject({ displayName: 'Benchmark' }), selected = selectPhotos(storage, ['flight'], count + 1);
@@ -48,9 +49,9 @@ function drop() {
   fs.writeFileSync('/proc/sys/vm/drop_caches', '3'); // throws (EACCES/EROFS/ENOENT) when the cache cannot be dropped
 }
 const seconds = (from, to) => (Number(to - from) / 1e9);
-const report = (label, toUsable, toVerified) => console.log(`${label.padEnd(9)} usable after ${toUsable.toFixed(2)} s, verified after ${toVerified.toFixed(2)} s, ${(count * bytes / 1048576 / toVerified).toFixed(1)} MB/s over the import`);
+const report = (label, toUsable, toVerified) => console.log(`${label.padEnd(9)} ${dropCaches ? 'page cache dropped, ' : ''}usable after ${toUsable.toFixed(2)} s, verified after ${toVerified.toFixed(2)} s, ${(count * bytes / 1048576 / toVerified).toFixed(1)} MB/s over the import`);
 
-console.log(`${count} photos x ${(bytes / 1048576).toFixed(2)} MiB = ${(count * bytes / 1073741824).toFixed(2)} GiB on ${base}${dropCaches ? ' (cold: page cache dropped before each timed run)' : ' (page cache warm)'}`);
+console.log(`${count} photos x ${(bytes / 1048576).toFixed(2)} MiB = ${(count * bytes / 1073741824).toFixed(2)} GiB on ${base}${dropCaches ? ' (cold: requesting a page cache drop before each timed run)' : ' (page cache warm)'}`);
 
 async function run(label, copy) {
   const root = fs.mkdtempSync(path.join(base, `bench-import-${label}-`));
