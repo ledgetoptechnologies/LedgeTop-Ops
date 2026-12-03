@@ -409,3 +409,38 @@ test('the snapshot read is bounded: it walks the attempt index newest-first and 
   for(let index=0;index<2048;index++)c.processing.recordProcessingEvent({attemptId:c.attempt.id,eventType:'processing_attempt.note',createdAt:new Date(later+index).toISOString()});
   assert.equal(snapshot(c),null,'start pushed past the newest 2048 events');
 });
+
+test('a verification event keeps its numeric count out of diagnostics; verified keeps its boolean meaning elsewhere',t=>{
+  const c=fixture(t),job=c.processing.claimJob('diagnostic');
+  c.processing.recordSubmitVerification(job.id,job.lease_owner,{eventType:'processing_attempt.verifying_files',details:{fileCount:PHOTOS,photoCount:PHOTOS}});
+  c.processing.recordSubmitVerification(job.id,job.lease_owner,{message:`Verifying photos 3 of ${PHOTOS}`,eventType:'processing_attempt.verifying_progress',details:{verified:3,photoCount:PHOTOS}});
+  c.processing.recordProcessingEvent({attemptId:c.attempt.id,eventType:'processing_attempt.output_checked',details:{verified:true}});
+  const shown=type=>c.processing.processingEvent(c.database.prepare('SELECT * FROM processing_events WHERE attempt_id=? AND event_type=?').get(c.attempt.id,type)).details;
+  assert.ok(!('verified' in shown('processing_attempt.verifying_progress')),'no numeric count on the diagnostic channel');
+  assert.deepEqual(shown('processing_attempt.output_checked'),{verified:true},'the older boolean use is unchanged');
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:3,photoCount:PHOTOS},'the attempt GET still has the count');
+  assert.ok(logs(c,c.attempt.id).includes(`Verifying photos 3 of ${PHOTOS}`),'and the log line');
+});
+
+test('every retained progress row is checked before a completion counts; sparse but consistent evidence still completes',t=>{
+  const run=(steps,{start={fileCount:PHOTOS,photoCount:PHOTOS},edit=null}={})=>{
+    const c=fixture(t),job=c.processing.claimJob(`proof:${crypto.randomUUID()}`),record=(eventType,details)=>c.processing.recordSubmitVerification(job.id,job.lease_owner,{eventType,details});
+    record('processing_attempt.verifying_files',start);
+    for(const step of steps)step==='done'?record('processing_attempt.files_verified',{fileCount:PHOTOS,photoCount:PHOTOS}):record('processing_attempt.verifying_progress',{verified:step,photoCount:PHOTOS});
+    if(edit){c.database.exec('DROP TRIGGER processing_events_no_update');const row=c.database.prepare('SELECT id,details_json FROM processing_events WHERE attempt_id=? AND event_type=? ORDER BY rowid LIMIT 1').get(c.attempt.id,edit.type);
+      c.database.prepare('UPDATE processing_events SET details_json=? WHERE id=?').run(JSON.stringify({...JSON.parse(row.details_json),...edit.details}),row.id);}
+    return snapshot(c);
+  };
+  const verified={state:'verified',photoCount:PHOTOS};
+  assert.deepEqual(run([4,'done']),verified,'a sparse 4 of 7 then a valid completion is not a contradiction');
+  assert.deepEqual(run([4,4,PHOTOS,PHOTOS,'done']),verified,'equal repeated samples are normal');
+  assert.deepEqual(run([4,PHOTOS]),{state:'verifying',verified:PHOTOS,photoCount:PHOTOS},'a live M of M stays verifying until completion');
+  assert.equal(run([5,3,'done']),null,'a falling count');
+  assert.equal(run([4,'done','done']),null,'a second completion');
+  assert.equal(run([4,'done',PHOTOS]),null,'progress after the completion');
+  for(const bad of [null,'4',-1,PHOTOS+1,2**53])
+    assert.equal(run([4,'done'],{edit:{type:'processing_attempt.verifying_progress',details:{verified:bad}}}),null,`an observed count of ${JSON.stringify(bad)} is checked even with a completion`);
+  assert.equal(run([4,'done'],{start:{fileCount:PHOTOS-1,photoCount:PHOTOS}}),null,'a start file total below its photos');
+  for(const bad of [PHOTOS+1,'7',null])
+    assert.equal(run([4,'done'],{edit:{type:'processing_attempt.files_verified',details:{fileCount:bad}}}),null,`a completion file total of ${JSON.stringify(bad)} that does not match the start`);
+});

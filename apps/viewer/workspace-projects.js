@@ -630,16 +630,20 @@ function taskEditActive(region){
   return region.contains(document.activeElement)||work.unsavedGcpMark||work.pendingGcpSave;
 }
 
+// Only the run summary and check status; the focusable log tail is left alone.
+function patchOutputStatus(panel,fresh){
+  for(const selector of ['.subsection-heading p','.task-output-status']){
+    const current=panel.querySelector(selector),next=fresh?.querySelector(selector);
+    if(current&&next&&current.innerHTML!==next.innerHTML)current.replaceChildren(...next.childNodes);
+  }
+}
+
 function patchTaskOutput(panel,task,attempt,logs){
   const template=document.createElement('template');
   template.innerHTML=logPanel(task,attempt,logs);
   const fresh=template.content.firstElementChild;
   if(!fresh)return;
-
-  for(const selector of ['.subsection-heading p','.task-output-status']){
-    const current=panel.querySelector(selector),next=fresh.querySelector(selector);
-    if(current.innerHTML!==next.innerHTML)current.replaceChildren(...next.childNodes);
-  }
+  patchOutputStatus(panel,fresh);
   const currentError=panel.querySelector('.form-note'),nextError=fresh.querySelector('.form-note');
   const tail=panel.querySelector('.log-tail'),nextTail=fresh.querySelector('.log-tail');
   if(nextError&&!currentError)tail.before(nextError);
@@ -659,7 +663,8 @@ function patchSelectedTaskDetail(){
   const dataset=state.datasets.find(item=>item.id===task.datasetId),template=document.createElement('template');
   template.innerHTML=state.taskPage?taskWorkspaceBody(task,dataset):taskDetail(task,dataset);
   if(region.innerHTML===template.innerHTML)return false;
-  if(taskEditActive(region))return true;
+  // A held region waits for a later paint, but a status the poll just made stale (an earlier run's check) is replaced now.
+  if(taskEditActive(region)){const output=region.querySelector('[data-task-output]');if(output)patchOutputStatus(output,template.content.querySelector(`[data-task-output="${CSS.escape(output.dataset.taskOutput)}"]`));return true;}
   const previousTail=region.querySelector('.log-tail'),tailTop=previousTail?.scrollTop||0;
   const atEnd=previousTail&&previousTail.scrollHeight-previousTail.clientHeight-tailTop<24;
   const scrollTop=content.scrollTop,pageTop=window.scrollY;
