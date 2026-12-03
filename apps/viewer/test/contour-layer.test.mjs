@@ -202,14 +202,14 @@ test('viewer wiring: Contours panel sits with the map layer panels; mode switche
   assert.match(exporter, /assertOrthoPrintAllowed\(orthoPrintPermissions\(\), \{ area: policyArea\(area\), format \}\)/);
   assert.match(exporter, /isMapMode\(state\.activeMode\)/, 'map areas follow any map view');
   assert.match(exporter, /printLongEdge\(\{ area: 'view', requested: VIEW_EXPORT_MAX_EDGE, policy, viewPixels \}\)/, 'map areas capped without download');
-  assert.match(exporter, /exportGrid\(ortho, clamped, \{ longEdge \}\)/, 'native resolution unless capped');
+  assert.match(exporter, /exportGrid\(ortho, covered, \{ longEdge, fill \}\)/, 'native resolution unless capped');
   // Identity continuity: `current()` checks the subject/model/version and the policy after every await.
   assert.match(exporter, /if \(planned\.native\) return now\.whole === true;/, 'native resolution keeps needing download');
   assert.match(exporter, /return planned\.grid\.width <= VIEW_EXPORT_MAX_EDGE && planned\.grid\.height <= VIEW_EXPORT_MAX_EDGE;/, 'capped plans stay capped');
   assert.match(exporter, /const current = \(\) => \{\s*if \(orthoPrintIdentity\(\) !== job\.identity \|\| !permitted\(\)\) controller\.abort\(\);\s*if \(signal\.aborted\) throw [^\n]*\s*\};/, 'identity and entitlement checked together');
   assert.match(main, /job\.identity !== identity \|\| !job\.permitted\(\)\) job\.cancel\(\);/, 'session changes cancel exports no longer permitted');
   const run = exporter.slice(exporter.indexOf('async function exportOrthoPrintFromViewer'));
-  assert.match(run, /await getDataset\([^\n]*\);\s*current\(\);\s*planned = planOrthoExport\(ortho, area\);\s*current\(\);/, 'checked after opening the orthophoto and planning');
+  assert.match(run, /await getDataset\([^\n]*\);\s*current\(\);\s*planned = planOrthoExport\(ortho, area, options\.fill\);\s*current\(\);/, 'checked after opening the orthophoto and planning');
   assert.match(run, /await orthoExportLayers\([^\n]*\);\s*current\(\);/, 'checked after tracing');
   assert.match(run, /onProgress: \(fraction\) => \{ current\(\);/, 'checked after every strip');
   // A chosen file is final once the stream closed it (beforeClose checked it); a blob is checked again before the dialog saves it.

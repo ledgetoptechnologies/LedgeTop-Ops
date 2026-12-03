@@ -68,6 +68,8 @@ export async function renderOrthoPixels({ ds, extent, width, height, signal, poo
     const ww = sx1 - sx0, wh = sy1 - sy0;
     const R = raster[0], G = raster[1] || R, B = raster[2] || R, A = raster.length >= 4 ? raster[3] : null;
     for (let y = r0; y < r1; y++) {
+      // Output beyond the orthophoto (satellite-fill grids) stays empty.
+      const rowInside = syOf(y) >= -0.5 && syOf(y) <= ih - 0.5;
       const fy = syOf(y) - sy0;
       const y0 = Math.max(0, Math.min(wh - 1, Math.floor(fy))), y1 = Math.min(wh - 1, y0 + 1);
       const ty = Math.max(0, Math.min(1, fy - y0));
@@ -76,7 +78,7 @@ export async function renderOrthoPixels({ ds, extent, width, height, signal, poo
         const x0 = Math.max(0, Math.min(ww - 1, Math.floor(fx))), x1 = Math.min(ww - 1, x0 + 1);
         const tx = Math.max(0, Math.min(1, fx - x0));
         let wSum = 0, r = 0, g = 0, b = 0;
-        for (let t = 0; t < 4; t++) {
+        if (rowInside && sxs[x] >= -0.5 && sxs[x] <= iw - 0.5) for (let t = 0; t < 4; t++) {
           const cx = t & 1 ? x1 : x0, cy = t & 2 ? y1 : y0;
           const w = (t & 1 ? tx : 1 - tx) * (t & 2 ? ty : 1 - ty);
           if (w <= 0) continue;

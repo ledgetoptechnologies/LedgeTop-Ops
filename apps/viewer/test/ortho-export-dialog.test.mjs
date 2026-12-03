@@ -302,6 +302,26 @@ test('the whole orthophoto as TIFF without layers is the original file; anything
   assert.equal(t.log.runs[0].options.filename, 'orthophoto-contours.tif');
 });
 
+test('satellite fill starts off; on, even the whole orthophoto as TIFF is rendered with the fill', async () => {
+  const products = productsStub();
+  const t = dialog({ pixels: 1_000_000, products });
+  await tick();
+  await press(rows(t)[0]);
+  await ready();
+  const { format, area, fill, dims, downloadButton } = t.api.controls;
+  assert.equal(fill.checked, false, 'off by default');
+  format.value = 'tif'; area.value = 'full';
+  fill.checked = true;
+  await fill.fire('change');
+  await ready();
+  assert.doesNotMatch(dims.textContent, /Original/);
+  await press(downloadButton);
+  await tick();
+  assert.deepEqual(products.downloads, [], 'not the original file');
+  assert.equal(t.log.runs.length, 1);
+  assert.equal(t.log.runs[0].options.fill, true);
+});
+
 test('JPEG is offered up to 65,535 px per side and says so beyond it', async () => {
   const t = dialog({ picker: false, size: [70_000, 400] });
   await ready();

@@ -7,6 +7,7 @@ import { drawContours } from './contours.mjs';
 import { isRgbNoData } from './orthophoto-mask.mjs';
 import { createJpegEncoder } from './ortho-export-jpeg.mjs';
 import { clampExtent, drawPrintLegend, printLayout, renderOrthoPixels } from './ortho-print-export.mjs';
+import { drawSatelliteAttribution, fillWithSatellite } from './ortho-export-satellite.mjs';
 
 export const TILE_WIDTH = 4096;
 export const STRIP_PIXELS = 8_000_000;
@@ -28,33 +29,50 @@ export function ringsExtent(rings) {
 /**
  * Output grid for an export. Native: the orthophoto's own full-resolution
  * pixels covering the extent (snapped to its grid). Otherwise `longEdge` px
- * on the long side (used only where access caps the size).
+ * on the long side (used only where access caps the size). `fill`: the
+ * grid covers the whole requested extent (it must still touch the
+ * orthophoto); pixels beyond the orthophoto are left for the satellite fill.
  */
-export function exportGrid(ds, requested, { longEdge = null } = {}) {
-  const extent = clampExtent(requested, ds);
+/** The pixel budget a fill export may always use, however small the orthophoto (8192 x 8192). */
+export const FILL_MIN_BUDGET_PIXELS = 8192 * 8192;
+export function exportGrid(ds, requested, { longEdge = null, fill = false } = {}) {
+  const extent = clampExtent(requested, ds) && (fill ? requested : clampExtent(requested, ds));
   if (!extent) return null;
   if (longEdge) return { ...printLayout(extent, longEdge), extent, native: false };
   const image = ds.images[0], iw = image.getWidth(), ih = image.getHeight();
   const cellE = (ds.maxE - ds.minE) / iw, cellN = (ds.maxN - ds.minN) / ih;
-  const x0 = Math.max(0, Math.floor((extent.minE - ds.minE) / cellE + 1e-6));
-  const x1 = Math.min(iw, Math.ceil((extent.maxE - ds.minE) / cellE - 1e-6));
-  const y0 = Math.max(0, Math.floor((ds.maxN - extent.maxN) / cellN + 1e-6));
-  const y1 = Math.min(ih, Math.ceil((ds.maxN - extent.minN) / cellN - 1e-6));
+  const lo = fill ? -Infinity : 0;
+  const x0 = Math.max(lo, Math.floor((extent.minE - ds.minE) / cellE + 1e-6));
+  const x1 = Math.min(fill ? Infinity : iw, Math.ceil((extent.maxE - ds.minE) / cellE - 1e-6));
+  const y0 = Math.max(lo, Math.floor((ds.maxN - extent.maxN) / cellN + 1e-6));
+  const y1 = Math.min(fill ? Infinity : ih, Math.ceil((ds.maxN - extent.minN) / cellN - 1e-6));
   if (x1 <= x0 || y1 <= y0) return null;
+  // Fill can reach past the orthophoto at its full resolution: it never makes an export larger than the whole
+  // orthophoto (or FILL_MIN_BUDGET_PIXELS for a small one). Checked on every plan, so a replan at export time is held to it too.
+  if (fill && (x1 - x0) * (y1 - y0) > Math.max(iw * ih, FILL_MIN_BUDGET_PIXELS)) {
+    throw Object.assign(new Error(`Satellite fill would make this export ${(x1 - x0).toLocaleString('en-US')} × ${(y1 - y0).toLocaleString('en-US')} px, larger than the whole orthophoto. Choose a smaller area or turn off Satellite fill.`), { code: 'print_too_large' });
+  }
   return {
     width: x1 - x0, height: y1 - y0, gsdE: cellE, gsdN: cellN, native: true, x0, y0,
     extent: { minE: ds.minE + x0 * cellE, maxE: ds.minE + x1 * cellE, maxN: ds.maxN - y0 * cellN, minN: ds.maxN - y1 * cellN },
   };
 }
 
-/** Native pixels for rows [r0, r1) of a native grid, copied without resampling. */
+/**
+ * Native pixels for rows [r0, r1) of a native grid, copied without
+ * resampling. Pixels beyond the orthophoto (fill grids) stay transparent.
+ */
 async function nativeRows(ds, grid, r0, r1, { background, signal, pool }) {
-  const { width, x0, y0 } = grid, rows = r1 - r0;
-  const raster = await ds.images[0].readRasters({ window: [x0, y0 + r0, x0 + width, y0 + r1], interleave: false, pool, signal });
+  const { width, x0, y0 } = grid, rows = r1 - r0, image = ds.images[0];
+  const out = new Uint8ClampedArray(width * rows * 4);
+  const ax0 = Math.max(0, x0), ax1 = Math.min(image.getWidth(), x0 + width), ay0 = Math.max(0, y0 + r0), ay1 = Math.min(image.getHeight(), y0 + r1);
+  if (ax1 <= ax0 || ay1 <= ay0) return out;
+  const raster = await image.readRasters({ window: [ax0, ay0, ax1, ay1], interleave: false, pool, signal });
   abortIf(signal);
   const R = raster[0], G = raster[1] || R, B = raster[2] || R, A = raster.length >= 4 ? raster[3] : null;
-  const out = new Uint8ClampedArray(width * rows * 4);
-  for (let i = 0, o = 0; i < width * rows; i++, o += 4) {
+  const ww = ax1 - ax0, whole = ww === width && ay1 - ay0 === rows;
+  for (let i = 0, o = 0; i < ww * (ay1 - ay0); i++, o += 4) {
+    if (!whole) o = ((ay0 - y0 - r0 + Math.floor(i / ww)) * width + (ax0 - x0) + (i % ww)) * 4;
     const alpha = A ? A[i] / 255 : (isRgbNoData(R[i], G[i], B[i], ds.nodata) ? 0 : 1);
     if (background) {
       out[o] = R[i] * alpha + background[0] * (1 - alpha); out[o + 1] = G[i] * alpha + background[1] * (1 - alpha);
@@ -117,6 +135,7 @@ function decorateTile(ctx, { tx, ty, tw, th, grid, layers, scale, print }) {
     }
     ctx.restore(); ctx.save(); ctx.translate(-tx, -ty);
   }
+  if (layers.fill) drawSatelliteAttribution(ctx, { width, height, scale });
   if (print && layers.legend !== false) drawPrintLegend(ctx, { width, height, gsdE, units: layers.contours?.units || layers.units, contours: layers.contours, scale, colors: layers.colors });
   ctx.restore();
 }
@@ -143,8 +162,9 @@ function stripLayers(layers, grid, r0, r1, scale) {
  */
 async function renderStrip({ ds, grid, r0, r1, layers, print, createCanvas, signal, pool, scale }) {
   const { width } = grid, rows = r1 - r0;
-  const rgba = await gridRows(ds, grid, r0, r1, { background: print ? [255, 255, 255] : null, signal, pool });
-  const decorate = layers.contours?.features?.length || layers.propertyLines?.length || layers.clip?.length || print;
+  const rgba = await gridRows(ds, grid, r0, r1, { background: print && !layers.fill ? [255, 255, 255] : null, signal, pool });
+  if (layers.fill) await fillWithSatellite(rgba, { grid, r0, r1, fill: layers.fill, signal });
+  const decorate = layers.contours?.features?.length || layers.propertyLines?.length || layers.clip?.length || print || layers.fill;
   if (!decorate) return rgba;
   const local = stripLayers(layers, grid, r0, r1, scale);
   for (let tx = 0; tx < width; tx += TILE_WIDTH) {
@@ -340,7 +360,7 @@ export function createFileSink(writable) {
 /**
  * Render and encode the whole export into `sink`. `layers`: { contours,
  * colors, propertyLines, propertyStyle, clip (UTM rings per parcel),
- * clipEdge, units }. `onProgress(fraction)` after each strip.
+ * clipEdge, units, fill (satellite under the orthophoto: { toLatLon, tiles }) }. `onProgress(fraction)` after each strip.
  */
 export async function streamOrthoExport({ ds, grid, format = 'png', epsg = null, layers = {}, sink, createCanvas, pool, signal, onProgress, beforeClose }) {
   const print = format !== 'tif';
@@ -368,7 +388,7 @@ export async function streamOrthoExport({ ds, grid, format = 'png', epsg = null,
 
 /** A small preview of the same export on one canvas (coarse overview levels, same overlays). */
 export async function renderExportPreview({ ds, extent, longEdge = 900, format = 'png', layers = {}, createCanvas, pool, signal }) {
-  const grid = exportGrid(ds, extent, { longEdge });
+  const grid = exportGrid(ds, extent, { longEdge, fill: Boolean(layers.fill) });
   if (!grid) return null;
   const print = format !== 'tif';
   const scale = overlayScale(grid.width, grid.height) * 0.5;
