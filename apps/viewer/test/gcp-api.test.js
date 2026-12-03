@@ -104,8 +104,77 @@ async function realInclude(t){
     const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});
     assert.equal(response.status,200);return (await response.json()).points[0].included;
   };
-  return {database,processing,dataset,point,patch,read,stored,audit,send,base};
+  return {database,processing,dataset,point,patch,read,stored,audit,send,base,route,set,auth};
 }
+
+test('a survey file exclusion (via file) is recorded in its Include audit and read back; a manual change after it wins; a missing or foreign audit is never a file exclusion',async t=>{
+  const {database,send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>{const response=await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth});assert.equal(response.status,200);return (await response.json()).points[0].excludedByFile===true;};
+  // Only an exclusion may carry via, and only the value file.
+  for(const body of [{included:false,via:'manual'},{included:false,via:null},{included:true,via:'other'},{included:false,via:'file',extra:1}])
+    assert.equal((await send(route,'PATCH',`via-invalid-${JSON.stringify(body).length}-${body.included}`,body)).status,400,JSON.stringify(body));
+  assert.equal(await flag(),false);
+  const off=await send(route,'PATCH','via-file-off-1',{included:false,via:'file'});assert.equal(off.status,200);
+  assert.equal(stored().included,0);assert.equal(JSON.parse(audit().at(-1).details_json).via,'file');assert.equal(await flag(),true);
+  // The same request again is its stored reply, with no second audit; the same key with a different via is a conflict.
+  const events=audit().length;
+  const replay=await send(route,'PATCH','via-file-off-1',{included:false,via:'file'});
+  assert.equal(replay.status,200);assert.equal(replay.headers.get('Idempotency-Replayed'),'true');assert.equal(audit().length,events);
+  const changed=await send(route,'PATCH','via-file-off-1',{included:false});
+  assert.equal(changed.status,409);assert.equal((await changed.json()).code,'idempotency_conflict');assert.equal(audit().length,events);
+  // An ordinary Include restores it; a manual exclusion after a file exclusion supersedes it.
+  assert.equal((await send(route,'PATCH','via-manual-on-2',{included:true})).status,200);assert.equal(await flag(),false);
+  assert.equal((await send(route,'PATCH','via-file-off-3',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  assert.equal((await send(route,'PATCH','via-manual-off-4',{included:false})).status,200);assert.equal(await flag(),false,'the manual exclusion is the latest choice');
+  // Back to a file exclusion, then damage its audit: missing, malformed or for another set is never a file exclusion.
+  assert.equal((await send(route,'PATCH','via-manual-on-5',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','via-file-off-6',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  const head=audit().at(-1);
+  database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run(JSON.stringify({...JSON.parse(head.details_json),setId:'another-set'}),head.id);assert.equal(await flag(),false,'another set');
+  database.prepare('UPDATE audit_events SET details_json=? WHERE id=?').run('{not json',head.id);assert.equal(await flag(),false,'malformed');
+  database.prepare("DELETE FROM audit_events WHERE entity_id=? AND action='gcp.point_inclusion_updated'").run(stored().id);assert.equal(await flag(),false,'missing');
+  assert.equal(stored().included,0,'the exclusion itself is untouched');
+});
+
+test('a file switch never takes over a point excluded by hand, and a stale file restore cannot undo a manual exclusion',async t=>{
+  const {send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>(await (await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth})).json()).points[0].excludedByFile===true;
+  // Excluded by hand, then a (stale) file Off arrives: the point is answered as it is, no audit, no file ownership.
+  assert.equal((await send(route,'PATCH','stale-manual-off-1',{included:false})).status,200);
+  let events=audit().length;
+  const takeover=await send(route,'PATCH','stale-file-off-2',{included:false,via:'file'});
+  assert.equal(takeover.status,200);const takeoverBody=await takeover.json();assert.equal(takeoverBody.unchanged,true);assert.equal(takeoverBody.point.included,false);
+  assert.equal(audit().length,events,'no audit');assert.equal(await flag(),false,'still a manual exclusion');
+  // A file On for it is refused the same way: it stays excluded.
+  const restore=await send(route,'PATCH','stale-file-on-3',{included:true,via:'file'});
+  assert.equal(restore.status,200);assert.equal((await restore.json()).unchanged,true);assert.equal(stored().included,0);assert.equal(audit().length,events);
+  // Owned by the file, then excluded again by hand: the later manual choice wins, and a stale file On cannot undo it.
+  assert.equal((await send(route,'PATCH','stale-manual-on-4',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','stale-file-off-5',{included:false,via:'file'})).status,200);assert.equal(await flag(),true);
+  assert.equal((await send(route,'PATCH','stale-manual-off-6',{included:false})).status,200);assert.equal(await flag(),false);
+  events=audit().length;
+  const stale=await send(route,'PATCH','stale-file-on-7',{included:true,via:'file'});
+  assert.equal((await stale.json()).unchanged,true);assert.equal(stored().included,0,'the manual exclusion stands');assert.equal(audit().length,events);
+  // A file On it does own restores it, as an audited file change.
+  assert.equal((await send(route,'PATCH','stale-manual-on-8',{included:true})).status,200);
+  assert.equal((await send(route,'PATCH','stale-file-off-9',{included:false,via:'file'})).status,200);
+  const owned=await send(route,'PATCH','stale-file-on-10',{included:true,via:'file'});
+  assert.equal(owned.status,200);assert.equal((await owned.json()).unchanged,undefined);assert.equal(stored().included,1);
+  assert.deepEqual(JSON.parse(audit().at(-1).details_json).via,'file');
+});
+
+test('a file exclusion whose receipt cannot be written changes nothing, and its replay then completes it once',async t=>{
+  const {database,send,route,set,base,auth,stored,audit}=await realInclude(t);
+  const flag=async()=>(await (await fetch(`${base}/api/v1/gcp-sets/${set.id}`,{headers:auth})).json()).points[0].excludedByFile===true;
+  const before=stored(),events=audit();
+  database.exec(`CREATE TEMP TRIGGER abort_include_receipt BEFORE UPDATE ON main.admin_idempotency WHEN NEW.response_status IS NOT NULL BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;`);
+  const failed=await send(route,'PATCH','via-receipt-fault',{included:false,via:'file'});
+  assert.equal(failed.status,503);assert.equal((await failed.json()).code,'gcp_inclusion_receipt_unavailable');
+  assert.deepEqual(stored(),before);assert.deepEqual(audit(),events);assert.equal(await flag(),false);
+  database.exec('DROP TRIGGER temp.abort_include_receipt');
+  const retried=await send(route,'PATCH','via-receipt-fault',{included:false,via:'file'});assert.equal(retried.status,200);
+  assert.equal(stored().included,0);assert.equal(audit().length,events.length+1);assert.equal(await flag(),true);
+});
 
 test('real Include audit abort rolls back the point and replays the same cached error without effects',async t=>{
   const {database,patch,read,stored,audit}=await realInclude(t);
@@ -264,6 +333,58 @@ test('omitted GCP search settings use 50 feet and never silently expand for fewe
   for(const radius of ['0','-1','NaN','Infinity','100001']) {
     const response=await fetch(`${route}&radiusM=${radius}`,{headers:auth});assert.equal(response.status,400);
   }
+});
+
+test('a radius read lists every photo within the radius, past the 200 nearest, a page at a time with no overall cap',async(t)=>{
+  const {base,dataset,database}=await fixture(t),headers={authorization:'Bearer admin','content-type':'application/json','idempotency-key':'radius-control'};
+  const imported=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers,
+    body:JSON.stringify({displayName:'Control',format:'generic-csv-v1',fileName:'control.csv',content:'point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n'})});
+  const pointId=(await imported.json()).points[0].id,timestamp=new Date().toISOString(),sha='a'.repeat(64);
+  const insert=database.prepare(`INSERT INTO dataset_files(id,dataset_id,relative_path,byte_size,sha256,content_type,metadata_json,created_at,mime_type,latitude,longitude)
+    VALUES (?,?,?,?,?,?,'{}',?,?,?,?)`);
+  // 250 cameras within about 10 m of the point; one 40 m east; one 60 m north.
+  for(let index=0;index<250;index+=1)insert.run(`near-${index}`,dataset.id,`near-${index}.jpg`,1,sha,'image/jpeg',timestamp,'image/jpeg',44.5+((index%16)-8)*0.000005,-88.1+(Math.floor(index/16)-8)*0.000007);
+  insert.run('oblique',dataset.id,'oblique.jpg',1,sha,'image/jpeg',timestamp,'image/jpeg',44.5,-88.1+40/(111195*Math.cos(44.5*Math.PI/180)));
+  insert.run('beyond',dataset.id,'beyond.jpg',1,sha,'image/jpeg',timestamp,'image/jpeg',44.5+60/111195,-88.1);
+  const route=`${base}/api/v1/datasets/${dataset.id}/gcp-images?pointId=${pointId}`,auth={authorization:'Bearer admin'};
+  const read=async(query)=>{const images=[],cursors=[];for(let cursor=null;;){const page=await (await fetch(`${route}&${query}${cursor?`&cursor=${cursor}`:''}`,{headers:auth})).json();images.push(...page.images);if(!page.nextCursor)return {images,pages:cursors.length+1};cursors.push(cursor=page.nextCursor);}};
+  const whole=await (await fetch(`${route}&mode=radius&radiusM=45&limit=1000`,{headers:auth})).json();
+  assert.equal(whole.images.length,251,'every camera within 45 m, not just the 200 nearest');assert.equal(whole.nextCursor,null);
+  assert.equal(whole.images.at(-1).id,'oblique');assert.ok(whole.images.every(image=>image.distanceM<=45));
+  assert.deepEqual(whole.images.map(image=>image.distanceM),[...whole.images.map(image=>image.distanceM)].sort((a,b)=>a-b),'nearest first');
+  const paged=await read('mode=radius&radiusM=45&limit=60');
+  assert.equal(paged.pages,5);assert.deepEqual(paged.images.map(image=>image.id).sort(),whole.images.map(image=>image.id).sort(),'pages hold every photo once');
+  const narrow=await read('mode=radius&radiusM=30&limit=100');
+  assert.equal(narrow.images.length,250);assert.ok(!narrow.images.some(image=>image.id==='oblique'));
+  for(const query of ['mode=radius&radiusM=45&limit=1001','mode=radius&radiusM=45&cursor=bad','mode=nearest&cursor='+Buffer.from(JSON.stringify({rank:0,id:'near-0'})).toString('base64url')])
+    assert.equal((await fetch(`${route}&${query}`,{headers:auth})).status,400,query);
+  const nearest=await (await fetch(`${route}&mode=nearest&limit=1000`,{headers:auth})).json();
+  assert.equal(nearest.images.length,200,'the other modes still rank the 200 nearest');assert.equal(nearest.nextCursor,null);
+});
+
+// Fictional open-water positions. far-a is nearer than near-b on a flat map scaled at the point, but farther on the sphere.
+const radiusPhotos=async(t,point,photos)=>{
+  const {base,dataset,database}=await fixture(t),headers={authorization:'Bearer admin','content-type':'application/json','idempotency-key':'radius-edge'};
+  const imported=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers,
+    body:JSON.stringify({displayName:'Control',format:'generic-csv-v1',fileName:'control.csv',content:`point_id,label,latitude,longitude,elevation_m\nA,A,${point[0]},${point[1]},10\n`})});
+  const pointId=(await imported.json()).points[0].id,timestamp=new Date().toISOString(),sha='a'.repeat(64);
+  const insert=database.prepare(`INSERT INTO dataset_files(id,dataset_id,relative_path,byte_size,sha256,content_type,metadata_json,created_at,mime_type,latitude,longitude)
+    VALUES (?,?,?,?,?,?,'{}',?,?,?,?)`);
+  for(const [id,latitude,longitude] of photos)insert.run(id,dataset.id,`${id}.jpg`,1,sha,'image/jpeg',timestamp,'image/jpeg',latitude,longitude);
+  return `${base}/api/v1/datasets/${dataset.id}/gcp-images?pointId=${pointId}`;
+};
+
+test('radius pages are in sphere-distance order across pages, not only within each page',async(t)=>{
+  const route=await radiusPhotos(t,[60,-30],[['far-a',59.6,-28.8],['near-b',60.7215,-30]]),auth={authorization:'Bearer admin'},ids=[],distances=[];
+  for(let cursor=null;;){const page=await (await fetch(`${route}&mode=radius&radiusM=90000&limit=1${cursor?`&cursor=${cursor}`:''}`,{headers:auth})).json();
+    ids.push(...page.images.map(image=>image.id));distances.push(...page.images.map(image=>image.distanceM));if(!(cursor=page.nextCursor))break;}
+  assert.deepEqual(ids,['near-b','far-a']);assert.ok(distances[0]<distances[1]);
+});
+
+test('a radius read finds a photo across the ±180° meridian',async(t)=>{
+  const route=await radiusPhotos(t,[10,179.9999],[['across',10,-179.9999]]);
+  const read=await (await fetch(`${route}&mode=radius&radiusM=50`,{headers:{authorization:'Bearer admin'}})).json();
+  assert.deepEqual(read.images.map(image=>image.id),['across']);assert.ok(read.images[0].distanceM<30);
 });
 
 test('attempt checkpoint report waits for output, then compares the DSM with surveyed NAVD88 elevations',async(t)=>{

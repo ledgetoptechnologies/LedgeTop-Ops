@@ -449,3 +449,105 @@ test('every imported point starts included, instant reads and averages alike; st
   const included = Object.fromEntries(created.points.map((point) => [point.externalId, point.included]));
   assert.deepEqual(included, { '1a': true, 1: true, '2a': true, 3: true, '10a': true, 10: true, '1ab': true });
 });
+
+test('a saved copy finds the survey CSVs beside its photos on the import mount and imports only those, by path', async (t) => {
+  const c = await fixture(t, [['photo', 'a.jpg', 'jpeg', 'image/jpeg']]);
+  const mount = path.join(c.root, 'imports'), put = (name, content) => { fs.mkdirSync(path.dirname(path.join(mount, name)), { recursive: true }); fs.writeFileSync(path.join(mount, name), content); };
+  put('site/a.jpg', 'jpeg'); put('site/survey/points.csv', EMLID); put('site/flight.csv', NOT_GCP); put('elsewhere/points.csv', EMLID);
+  // The same name and bytes at another path in the recorded folder: a different file.
+  put('site/other/points.csv', EMLID);
+  // A survey file in a recognized format that does not parse (units not stated): its format is kept.
+  put('site/units/needs-units.csv', NO_UNITS);
+  // A CSV whose header cannot be read at all: a failed survey file, never a readable non-survey negative.
+  put('site/broken/broken.csv', '"unterminated\n1,2');
+  const app = express(); app.use(express.json()); const router = express.Router();
+  const respond = (res, status, code, message = code) => res.status(status).json({ code, error: message });
+  // Audit rows are written as in the server, in the import's transaction: they record which path a folder set came from.
+  const audit = (event) => c.database.prepare('INSERT INTO audit_events(id,actor_type,actor_id,action,entity_type,entity_id,details_json,created_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run(crypto.randomUUID(), event.actorType, event.actorId || null, event.action, event.entityType, event.entityId || null, JSON.stringify(event.details || {}), new Date().toISOString());
+  mountGcpRoutes(router, { repository: { audit }, processing: c.processing,
+    storage: { resolve: StorageManager.prototype.resolve, roots: { datasets: path.join(c.root, 'datasets'), dataset_import: mount } },
+    authorize: () => (req, res, next) => { req.actorId = 'ops:1'; next(); }, mutate: (req, res, next) => next(), error: respond });
+  app.use(router);
+  const server = await new Promise((resolve) => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/api/v1/datasets/${c.dataset.id}`;
+  const list = async () => (await (await fetch(`${base}/gcp-folder-sources`)).json()).sources;
+  const post = (body) => fetch(`${base}/gcp-sets/import-folder-source`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.deepEqual(await list(), [], 'no copy operation, nothing to look at');
+  const at = new Date().toISOString();
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ rawPhotoCopy: true, files: [{ sourcePath: 'site/a.jpg', relativePath: 'site/a.jpg' }], sources: [] }), at, at, at);
+  const sources = await list();
+  assert.deepEqual(sources.map((source) => [source.path, source.importable, source.pointCount]), [['site/broken/broken.csv', false, 0], ['site/flight.csv', false, 0], ['site/other/points.csv', true, 3], ['site/survey/points.csv', true, 3], ['site/units/needs-units.csv', false, 0]]);
+  const broken = sources.find((source) => source.path === 'site/broken/broken.csv');
+  assert.deepEqual([broken.format, broken.errorCode], [null, 'gcp_header_unreadable'], 'a malformed header is not unsupported_gcp_format');
+  assert.equal(sources.find((source) => source.path === 'site/flight.csv').errorCode, 'unsupported_gcp_format', 'a readable non-survey CSV stays the known negative');
+  const unparsed = sources.find((source) => source.path === 'site/units/needs-units.csv');
+  assert.equal(unparsed.errorCode, 'gcp_units_required'); assert.equal(unparsed.format, 'emlid-all-columns-v1', 'a recognized format survives a parse failure');
+  assert.equal(sources.find((source) => source.path === 'site/flight.csv').format, null, 'a readable non-survey CSV stays a negative');
+  // Identity is path plus bytes: importing the same-name, same-bytes file at another path does not mark this one imported.
+  const alias = await post({ path: 'site/other/points.csv' });
+  assert.equal(alias.status, 201); const aliasSet = (await alias.json()).set.id;
+  assert.equal((await list()).find((source) => source.path === 'site/survey/points.csv').importedSetId, null, 'another path with the same name and bytes is not this file');
+  const first = await post({ path: 'site/survey/points.csv' });
+  assert.equal(first.status, 201, 'its own set, not the alias'); const firstBody = await first.json();
+  assert.equal(firstBody.set.sourceFilename, 'points.csv'); assert.notEqual(firstBody.set.id, aliasSet);
+  const again = await post({ path: 'site/survey/points.csv' });
+  assert.equal(again.status, 200, 'the same file again reuses its set'); assert.equal((await again.json()).set.id, firstBody.set.id);
+  assert.equal((await list()).find((source) => source.path === 'site/survey/points.csv').importedSetId, firstBody.set.id, 'GET and POST agree on the set');
+  // No photo left beside the CSVs (moved or deleted since): the CSVs are still found.
+  fs.unlinkSync(path.join(mount, 'site/a.jpg'));
+  assert.deepEqual((await list()).map((source) => source.path), ['site/broken/broken.csv', 'site/flight.csv', 'site/other/points.csv', 'site/survey/points.csv', 'site/units/needs-units.csv']);
+  assert.equal((await post({ path: 'site/flight.csv' })).status, 400);
+  assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 404, 'only CSVs beside the copied photos');
+  // A later New task that reused these photos recorded a CSV new since (no recopy): it is found and imports by path.
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'elsewhere/points.csv', relativePath: 'elsewhere/points.csv' }] }), at, at, at);
+  assert.equal((await list()).find((source) => source.path === 'elsewhere/points.csv')?.importable, true, 'the reuse-recorded CSV is listed');
+  assert.equal((await post({ path: 'elsewhere/points.csv' })).status, 201, 'and imports');
+  assert.equal((await post({ path: '../outside.csv' })).status, 404);
+  assert.equal((await post({ path: 'site/survey/points.csv', extra: 1 })).status, 400);
+  // A recorded folder that can no longer be searched is a visible failure, never an empty list.
+  fs.renameSync(path.join(mount, 'site'), path.join(mount, 'site-moved'));
+  const faulted = await fetch(`${base}/gcp-folder-sources`);
+  assert.equal(faulted.status, 503); assert.equal((await faulted.json()).code, 'gcp_folder_scan_failed');
+  fs.renameSync(path.join(mount, 'site-moved'), path.join(mount, 'site'));
+  // A move import already brought every CSV its folder had: its folder is never searched again.
+  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('true')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
+  assert.deepEqual((await list()).map((source) => source.path), ['elsewhere/points.csv'], 'only the reuse-recorded CSV remains');
+  assert.equal((await post({ path: 'site/survey/points.csv' })).status, 404);
+  // Each reuse-recorded CSV is the one file recorded: one gone, or replaced by a folder, is that row's error; the others
+  // still list and import, and nothing inside the folder is picked up.
+  put('elsewhere/dir.csv/inner.csv', EMLID);
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'gone/missing.csv' }, { sourcePath: 'elsewhere/dir.csv' }] }), at, at, at);
+  const recorded = await list();
+  assert.deepEqual(recorded.map((source) => [source.path, source.importable, source.errorCode || null]), [['elsewhere/dir.csv', false, 'gcp_source_unavailable'], ['elsewhere/points.csv', true, null], ['gone/missing.csv', false, 'gcp_source_unavailable']]);
+  assert.equal((await post({ path: 'elsewhere/dir.csv/inner.csv' })).status, 404, 'a folder in place of a recorded file is not searched');
+  // ?recorded=reuse lists only those, for a dataset whose own survey files came attached.
+  c.database.prepare("UPDATE dataset_operations SET payload_json=json_set(payload_json,'$.moveSources',json('false')) WHERE dataset_id=? AND json_extract(payload_json,'$.rawPhotoCopy')=1").run(c.dataset.id);
+  const reuseOnly = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources;
+  assert.deepEqual(reuseOnly.map((source) => source.path), ['elsewhere/dir.csv', 'elsewhere/points.csv', 'gone/missing.csv'], 'no legacy folder search');
+  // The joined list-to-import path: a recorded CSV the reuse-only list offers imports while an unrelated legacy folder
+  // cannot be searched; a legacy path still needs that search.
+  put('elsewhere/new.csv', EMLID);
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: 'elsewhere/new.csv' }] }), at, at, at);
+  fs.renameSync(path.join(mount, 'site'), path.join(mount, 'site-moved'));
+  assert.equal((await fetch(`${base}/gcp-folder-sources`)).status, 503, 'the legacy folder cannot be searched');
+  const offered = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources.find((source) => source.path === 'elsewhere/new.csv');
+  assert.equal(offered?.importable, true, 'the reuse-only list offers it');
+  assert.equal((await post({ path: offered.path })).status, 201, 'and its import is not blocked by the legacy folder');
+  assert.ok((await post({ path: 'site/survey/points.csv' })).status >= 400, 'a legacy path is still checked against its folder search');
+  // A readable recorded CSV whose path is over the import's 1000-character limit is offered as a failed row, never as
+  // importable, and its import is refused as before.
+  const longPath = `deep/${Array.from({ length: 5 }, (_, n) => `${n}`.repeat(200)).join('/')}/points.csv`;
+  assert.ok(longPath.length > 1000);
+  put(longPath, EMLID);
+  c.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,available_at,created_at,updated_at) VALUES (?,'import_adopt','ops:1',NULL,?,?,'succeeded',1,?,?,?)")
+    .run(crypto.randomUUID(), c.dataset.id, JSON.stringify({ reusedCopy: true, sources: [{ sourcePath: longPath }] }), at, at, at);
+  const tooLong = (await (await fetch(`${base}/gcp-folder-sources?recorded=reuse`)).json()).sources.find((source) => source.path === longPath);
+  assert.deepEqual([tooLong?.importable, tooLong?.errorCode], [false, 'gcp_source_path_too_long'], 'a path the import would refuse is not offered');
+  assert.equal((await post({ path: longPath })).status, 400);
+});
