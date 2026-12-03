@@ -475,3 +475,43 @@ test('the same rule lets the current intent run: an ordinary retry after a failu
   assert.equal(applyStorageMutation(f.processing, f.storage, retried).status, 'complete');
   assert.throws(() => applyStorageMutation(f.processing, f.storage, mutation), { code: 'lifecycle_superseded' }, 'the first intent snapshot cannot run again');
 });
+
+test('journal tokens never repeat: fail and retry at one frozen clock value still give each admission its own token', t => {
+  const f = fixture(t), source = f.source('Frozen clock'), first = f.processing.beginTrashMutation(source.id, 'owner');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(first.updatedAt) });
+  const tokens = [first.updatedAt];
+  f.processing.failStorageMutation(first.id, 'lifecycle_conflict', 'fail 1'); tokens.push(f.processing.getStorageMutation(first.id).updatedAt);
+  const a = f.processing.retryStorageMutation(first.id, 'ops:a'); tokens.push(a.updatedAt);
+  f.processing.failStorageMutation(first.id, 'lifecycle_conflict', 'fail 2'); tokens.push(f.processing.getStorageMutation(first.id).updatedAt);
+  const b = f.processing.retryStorageMutation(first.id, 'ops:b'); tokens.push(b.updatedAt);
+  assert.deepEqual([...tokens].sort(), tokens, 'strictly increasing'); assert.equal(new Set(tokens).size, tokens.length, 'no token repeats');
+  t.mock.timers.reset();
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, a), { code: 'lifecycle_superseded' }, 'A cannot run as B');
+  assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete');
+});
+
+test('an older executor cannot fail a newer retry: its late failure lands nowhere and the retry still completes', t => {
+  const f = fixture(t), source = f.source('Late failure'), a = f.processing.beginTrashMutation(source.id, 'owner'), fail = f.processing.failStorageMutation, move = f.storage.moveExact;
+  let b = null;
+  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
+  // Before A records its failure, a peer already recorded one and an operator retry B was admitted.
+  f.processing.failStorageMutation = (id, code, message, options) => { if (!b) { fail.call(f.processing, id, 'lifecycle_conflict', 'peer failure'); b = f.processing.retryStorageMutation(id, 'ops:b'); } return fail.call(f.processing, id, code, message, options); };
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, a), { code: 'lifecycle_conflict' });
+  f.processing.failStorageMutation = fail; f.storage.moveExact = move;
+  const now = f.processing.getStorageMutation(a.id);
+  assert.equal(now.status, 'intent'); assert.equal(now.updatedAt, b.updatedAt, 'B is untouched by A\'s late failure');
+  assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete');
+});
+
+test('an older executor cannot advance a newer retry: its late applied write is refused and the retry finishes truthfully', t => {
+  const f = fixture(t), source = f.source('Late applied'), a = f.processing.beginTrashMutation(source.id, 'owner'), mark = f.processing.markStorageMutationFsApplied;
+  let b = null;
+  // A renamed the photos; before it records that, a peer failed the entry and retry B was admitted.
+  f.processing.markStorageMutationFsApplied = (id, options) => { if (!b) { f.processing.failStorageMutation(id, 'lifecycle_conflict', 'peer failure'); b = f.processing.retryStorageMutation(id, 'ops:b'); } return mark.call(f.processing, id, options); };
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, a), { code: 'lifecycle_superseded' });
+  f.processing.markStorageMutationFsApplied = mark;
+  const now = f.processing.getStorageMutation(a.id);
+  assert.equal(now.status, 'intent'); assert.equal(now.updatedAt, b.updatedAt, 'A did not publish into B, and did not mark it failed');
+  assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete', 'B finds the photos already moved and completes');
+  assert.equal(f.processing.getDataset(source.id).status, 'trashed');
+});
