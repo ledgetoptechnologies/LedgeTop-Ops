@@ -8,7 +8,7 @@ function fixture(api){
  const state={token:'session',tasks:[task],taskDetails:{task:{attempt:task.latestAttempt,logs:[{message:'old tail'}]}},expandedTaskId:null};
  const context=vm.createContext({state,api,ACTIVE:new Set(['running']),LIVE_ATTEMPT_STATUSES:new Set(['pending','admitted','initializing','uploading','committed','queued_upstream','running','ingesting','derivatives']),can:()=>true,esc:value=>String(value).replaceAll('<','&lt;'),refreshGcpWorkspace:async()=>{},content:{querySelector:()=>null},render:()=>{},CSS:{escape:x=>x},projectDataGeneration:0});
  for(const name of ['taskOutputStage','logPanel'])vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith(`function ${name}(`)),context);
- vm.runInContext(source.slice(source.indexOf('function patchTaskOutput('),source.indexOf('function patchSelectedTaskDetail(')),context);
+ vm.runInContext(source.slice(source.indexOf('function taskEditActive('),source.indexOf('function patchSelectedTaskDetail(')),context);
  vm.runInContext(source.slice(source.indexOf('const taskDetailRefreshes='),source.indexOf('function newProjectModal(')),context);
  return{state,context,task};
 }
@@ -90,4 +90,28 @@ test('a cached active check for run A is not shown once a project poll names run
  assert.doesNotMatch(shown(),/Verifying photos/,'painted before B\'s details: A\'s check is not shown as active');
  await f.context.refreshTaskDetails('task',true);
  assert.doesNotMatch(shown(),/Verifying photos/,'B\'s detail read failed: still not active');
+});
+
+test('a project poll that names run B clears run A\'s painted check in a focused panel, before B\'s details and without touching the tail',()=>{
+ const f=fixture(async()=>{throw Error('B details are still pending');});
+ vm.runInContext(source.slice(source.indexOf('function patchSelectedTaskDetail('),source.indexOf('// Updates one row in place from fresh markup')),f.context);
+ Object.assign(f.state,{selectedProjectId:'p',expandedTaskId:'task',taskPage:null,datasets:[]});
+ f.state.tasks=[{...f.task,projectId:'p',latestAttempt:{id:'attempt',status:'admitted'}}];
+ f.state.taskDetails.task={attempt:{id:'attempt',status:'admitted'},logs:[{message:'Verifying photos 2 of 7'}],verification:{state:'verifying',verified:2,photoCount:7}};
+ f.context.taskDetail=(task)=>`<div>${f.context.logPanel(task,f.state.taskDetails.task.attempt,f.state.taskDetails.task.logs)}</div>`;
+ f.context.currentWorkspaceNavigationState=()=>({});
+ const node=html=>html==null?null:{innerHTML:html,childNodes:[html],replaceChildren(...nodes){this.innerHTML=nodes.join('')}};
+ const pick=(html,re)=>html.match(re)?.[1]??null;
+ const panelOf=html=>({dataset:{taskOutput:'task'},parts:{'.subsection-heading p':node(pick(html,/<h3>Task output<\/h3><p>([\s\S]*?)<\/p>/)),'.task-output-status':node(pick(html,/<div class="task-output-status" role="status">([\s\S]*?)<\/div>/))},querySelector(selector){return this.parts[selector]??null;}});
+ const painted=panelOf(f.context.taskDetail(f.state.tasks[0])),tail={textContent:'[] INFO Verifying photos 2 of 7',scrollTop:80};
+ assert.match(painted.parts['.task-output-status'].innerHTML,/Verifying photos 2 of 7/,'run A\'s check is painted');
+ const region={innerHTML:'painted',contains:element=>element===tail,querySelector:selector=>selector==='[data-task-output]'?painted:selector==='.log-tail'?tail:null,replaceChildren:()=>assert.fail('a focused region is never rebuilt')};
+ f.context.content={querySelector:selector=>selector==='[data-project-task="task"]'?{querySelector:inner=>inner==='.task-detail-motion'?region:null}:null};
+ f.context.document={activeElement:tail,createElement:()=>{const template={content:{querySelector:selector=>selector==='[data-task-output="task"]'?panelOf(template.html):null}};Object.defineProperty(template,'innerHTML',{get:()=>template.html,set:html=>{template.html=html;}});return template;}};
+ assert.equal(f.context.patchSelectedTaskDetail(),true,'held while focused');
+ assert.match(painted.parts['.task-output-status'].innerHTML,/Verifying photos 2 of 7/,'control: the same run keeps its live check');
+ f.state.tasks=[{...f.state.tasks[0],latestAttempt:{id:'b',status:'pending'}}]; // the warm project poll names run B; A's detail is still cached
+ assert.equal(f.context.patchSelectedTaskDetail(),true,'still held while focused');
+ assert.doesNotMatch(painted.parts['.task-output-status'].innerHTML,/Verifying photos/,'A\'s check is no longer shown as active');
+ assert.equal(tail.textContent,'[] INFO Verifying photos 2 of 7','the historical log text stays');assert.equal(tail.scrollTop,80);assert.equal(f.context.document.activeElement,tail);
 });
