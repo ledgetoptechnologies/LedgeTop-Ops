@@ -6,6 +6,10 @@ const SHA = /^[a-f0-9]{40}$/u;
 // The Operations unit suite runs as 4 shards (see the packages matrix in .github/workflows/ci.yml).
 export const REQUIRED_MAIN_JOBS = Object.freeze(['changes','source-invariants','incoming-pickup-alpine','client','operations-1','operations-2','operations-3','operations-4','ops-sync','thumbnail-renderer',
   'operations-browser-desktop-edge','operations-browser-mobile-edge','client-browser-desktop-edge','client-browser-mobile-edge'].sort());
+// A suite selector skip still reports a green job, so the fence also needs the Ops test steps themselves to have run
+// and passed in that exact attempt (step names as in .github/workflows/ci.yml).
+export const REQUIRED_OPS_TEST_STEPS = Object.freeze({'operations-1':'Test','operations-2':'Test','operations-3':'Test','operations-4':'Test',
+  'operations-browser-desktop-edge':'Run Operations browser acceptance suite','operations-browser-mobile-edge':'Run Operations browser acceptance suite'});
 const need = ok => { if (!ok) throw Object.assign(Error('Exact successful main CI is required; automatic release held'),
   { code: 'production_auto_ci_required' }); };
 export function isExactMainCiWorkflowPath(value) {
@@ -59,7 +63,9 @@ export class ProductionMainCI {
     const jobs=await this.get(`/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
     need(jobs.total_count===REQUIRED_MAIN_JOBS.length&&Array.isArray(jobs.jobs)&&jobs.jobs.length===jobs.total_count
       &&new Set(jobs.jobs.map(j=>j.name)).size===jobs.jobs.length&&JSON.stringify(jobs.jobs.map(j=>j.name).sort())===JSON.stringify(REQUIRED_MAIN_JOBS)
-      &&jobs.jobs.every(j=>j.status==='completed'&&j.conclusion==='success'&&j.run_id===run.id&&j.head_sha===sourceCommit));
+      &&jobs.jobs.every(j=>j.status==='completed'&&j.conclusion==='success'&&j.run_id===run.id&&j.run_attempt===run.run_attempt&&j.head_sha===sourceCommit)
+      &&jobs.jobs.every(j=>!REQUIRED_OPS_TEST_STEPS[j.name]||Array.isArray(j.steps)&&j.steps.filter(s=>s?.name===REQUIRED_OPS_TEST_STEPS[j.name]).length===1
+        &&j.steps.some(s=>s.name===REQUIRED_OPS_TEST_STEPS[j.name]&&s.status==='completed'&&s.conclusion==='success')));
     need(await this.mainCommit()===sourceCommit);
     return Object.freeze({sourceCommit,passed:true,runId:run.id,runAttempt:run.run_attempt});
   }
