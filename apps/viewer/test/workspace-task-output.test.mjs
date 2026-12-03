@@ -77,3 +77,17 @@ test('quiet output refresh preserves scroll and focus without rebuilding the wor
  tail.scrollTop=700;await f.context.refreshTaskDetails('task',true);
  assert.match(tail.textContent,/fresh 2$/);assert.equal(tail.scrollTop,900,'tail follows new output only when already at end');assert.equal(f.context.document.activeElement,tail);
 });
+
+test('a cached active check for run A is not shown once a project poll names run B, even before or without B\'s details',async()=>{
+ let failB=true;const verification={state:'verifying',verified:2,photoCount:7};
+ const f=fixture(async path=>{if(path==='/api/v1/tasks/task')throw Error('task read failed');if(path.includes('/attempts/attempt?'))return{attempt:{id:'attempt',status:'admitted'},logs:[],verification};if(path.includes('/attempts/b?')){if(failB)throw Error('offline');return{attempt:{id:'b',status:'pending'},logs:[],verification:null};}return{}});
+ const shown=()=>{const task=f.state.tasks[0],detail=f.state.taskDetails.task;return f.context.logPanel(task,detail.attempt||task.latestAttempt,detail.logs).match(/role="status"><strong>([^<]+)/)[1];};
+ f.state.tasks=[{...f.task,latestAttempt:{id:'attempt',status:'admitted'}}];
+ await f.context.refreshTaskDetails('task',true);
+ assert.equal(shown(),'Verifying photos 2 of 7','a fresh same-run response shows even though the ancillary task read failed');
+ f.state.tasks=[{...f.state.tasks[0],latestAttempt:{id:'b',status:'pending'}}]; // the warm project poll names run B
+ assert.equal(f.state.taskDetails.task.attempt.id,'attempt','run A is still the cached detail');
+ assert.doesNotMatch(shown(),/Verifying photos/,'painted before B\'s details: A\'s check is not shown as active');
+ await f.context.refreshTaskDetails('task',true);
+ assert.doesNotMatch(shown(),/Verifying photos/,'B\'s detail read failed: still not active');
+});
