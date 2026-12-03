@@ -6,6 +6,8 @@ import {presetOptionGroups} from './workspace-preset-request.mjs';
 // changed here. The task's published model stays published until a new run is published.
 // A run awaiting review is not replaced: publish only accepts the active run, so it would be lost.
 export const REPROCESSABLE_STATUSES=new Set(['failed','cancelled','published']);
+const RUN_ERRORS={attempt_in_progress:'A newer run is already in progress.',attempt_superseded:'A newer run has replaced this one.'};
+export const runErrorMessage=error=>RUN_ERRORS[error?.code]||error.message;
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const compatiblePreset=(preset,provider)=>Boolean(provider&&preset.enabled&&(!preset.providerType||preset.providerType===provider.type)&&(!preset.capabilityFingerprint||preset.capabilityFingerprint===provider.capabilityFingerprint));
 
@@ -46,7 +48,7 @@ export function mountTaskReprocess({container,task,attempt={},submitLabel='Repro
     let options;try{options=taskOptions.getOptions();}catch(error){return say(error.message);}
     busy=true;for(const element of form.querySelectorAll('select,button'))element.disabled=true;taskOptions.setDisabled(true);say('');
     try{await beforeSubmit();if(signal.aborted)return;const result=await api(`/api/v1/tasks/${encodeURIComponent(task.id)}/attempts`,{method:'POST',body:{providerId,...(presetId?{presetId}:{}),options,...extraBody},signal});if(signal.aborted)return;dispose();await onComplete(result);}
-    catch(error){if(!signal.aborted){say(error.message);busy=false;for(const element of form.querySelectorAll('select,button'))element.disabled=false;taskOptions.setDisabled(false);}}
+    catch(error){if(!signal.aborted){say(runErrorMessage(error));busy=false;for(const element of form.querySelectorAll('select,button'))element.disabled=false;taskOptions.setDisabled(false);}}
   };
   // Fresh node options, without blocking the form.
   void(async()=>{try{if(node.value)await api(`/api/v1/processing/providers/${encodeURIComponent(node.value)}/capabilities/refresh`,{method:'POST',body:{},signal});const [nodes,result]=await Promise.all([api('/api/v1/processing/providers?limit=100',{signal}),api('/api/v1/processing/presets',{signal})]);if(signal.aborted||busy)return;const kept=preset.value;currentProviders=nodes.providers||currentProviders;currentPresets=result.presets||currentPresets;fillNodes();sync();if(kept&&kept===attempt.presetId&&preset.value!==kept&&!edited){restoreOptions();say('The earlier preset no longer matches this node.');}}catch{/* Cached nodes stay usable; the server checks again on submit. */}})();
