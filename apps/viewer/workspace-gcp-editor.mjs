@@ -11,8 +11,8 @@ const enc=encodeURIComponent;
 export const RADIUS_PRESETS={imperial:[5,25,50,100],metric:[2,8,15,30]};
 // A point whose nearest camera is farther than this (or than that photo's recorded footprint) is outside the photo area.
 const OUTSIDE_M=100;
-// The most photos one point's radius read asks for (the server's limit too).
-const IMAGE_LIMIT=1000;
+// Photos per page of a point's radius read (the server's page limit).
+const IMAGE_PAGE=1000;
 const pointName=point=>String(point?.label||point?.externalId||point?.id||'Point');
 const imageName=image=>image?.relativePath?String(image.relativePath).split('/').at(-1):`Marked photo ${String(image?.id||'').slice(0,8)}`;
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
@@ -38,7 +38,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Write authority is read at every use, so a same-session downgrade turns the editor read-only at once.
   let closed=false;const writable=()=>!closed&&Boolean(typeof canWrite==='function'?canWrite():canWrite);
   const controller=new AbortController(),{signal}=controller,unit=units==='metric'?'m':'ft',base=`/api/v1/datasets/${enc(task.datasetId)}`;
-  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesRadius:null,imagesTruncated:false,imagesError:'',
+  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesRadius:null,imagesError:'',
     loading:true,error:'',problems:[],unitsSource:null,importDraft:null,checkpoints:null,writes:new Map(),notice:'',closing:false,leaveAsk:false};
   let readGeneration=0,imageGeneration=0,lastWritable=writable();
   const dialog=doc.createElement('dialog');dialog.className='gcp-editor';dialog.setAttribute('aria-label','Edit GCPs');
@@ -150,16 +150,23 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(acked.length&&live())paint();
     }
   }
-  // The selected point's photos are every photo whose camera is within the radius (up to the server's limit). A wider
+  // The selected point's photos are every photo whose camera is within the radius, read a page at a time. A wider
   // radius reads them again; a narrower one filters what is loaded.
   async function loadImages(){
-    const pointId=s.selected,radiusM=s.radiusM,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesRadius=radiusM;s.imagesTruncated=false;s.imagesError='';paintPhotos();paintMap();
+    const pointId=s.selected,radiusM=s.radiusM,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesRadius=radiusM;s.imagesError='';paintPhotos();paintMap();
     if(!pointId)return;
     try{
-      const result=await call(`${base}/gcp-images?pointId=${enc(pointId)}&mode=radius&radiusM=${radiusM}&limit=${IMAGE_LIMIT}`);
-      if(!live()||generation!==imageGeneration||s.selected!==pointId)return;
-      if(!Array.isArray(result?.images))throw new Error('Photos could not be read. Try again.');
-      s.imagesTruncated=result.ranking?.truncated===true;s.images=result.images.filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;
+      const images=[],seen=new Set();
+      for(let cursor=null;;){
+        const result=await call(`${base}/gcp-images?pointId=${enc(pointId)}&mode=radius&radiusM=${radiusM}&limit=${IMAGE_PAGE}${cursor?`&cursor=${enc(cursor)}`:''}`);
+        if(!live()||generation!==imageGeneration||s.selected!==pointId)return;
+        if(!Array.isArray(result?.images))throw new Error('Photos could not be read. Try again.');
+        images.push(...result.images);
+        if(result.nextCursor==null)break;
+        if(typeof result.nextCursor!=='string'||seen.has(result.nextCursor))throw new Error('Photos could not be read. Try again.');
+        seen.add(result.nextCursor);cursor=result.nextCursor;
+      }
+      s.images=images.filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;
     }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
     paintPhotos();paintMap();
   }
@@ -297,6 +304,16 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(focus)(host.querySelector(`[data-ed-select="${CSS.escape(focus)}"]`)||host.querySelector(`[data-ed-role="${CSS.escape(focus)}"]`)||doc.getElementById(focus))?.focus();
   }
   const thumbs=new Map(),thumbQueue=[];let thumbActive=0;
+  // A thumbnail is drawn (and its photo fetched) only once it comes near the view, so a radius with thousands of photos
+  // stays quick.
+  let thumbView=null;
+  function watchThumbs(host,list){
+    thumbView?.disconnect();thumbView=null;const byId=new Map(list.map(image=>[image.id,image]));
+    const show=canvas=>{const image=byId.get(canvas.dataset.edThumb);if(image)drawThumb(canvas,image);};
+    if(typeof IntersectionObserver!=='function'){host.querySelectorAll('[data-ed-thumb]').forEach(show);return;}
+    const view=thumbView=new IntersectionObserver(entries=>{for(const entry of entries)if(entry.isIntersecting){view.unobserve(entry.target);show(entry.target);}},{rootMargin:'300px'});
+    host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>view.observe(canvas));
+  }
   function paintPhotos(){
     const point=pointById(s.selected),host=$('[data-ed-photos]');
     $('[data-ed-thumbs-retry]').hidden=true;
@@ -317,8 +334,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(nearestM,units)/step)*step;
       host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(nearestM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
     host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
-    if(s.imagesTruncated)host.insertAdjacentHTML('afterbegin',`<p class="gcp-ed-empty gcp-ed-wide">Showing the nearest ${IMAGE_LIMIT.toLocaleString()} photos within ${esc(formatGcpDistance(s.imagesRadius,units))}.</p>`);
-    host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});paintThumbRetry();
+    watchThumbs(host,list);paintThumbRetry();
   }
   // Thumbnails decode the private photo once, three at a time, and keep a small copy. Only photos still on screen are
   // fetched; a thumbnail shows that it is loading, and one that failed is tried again (three times, further apart each
@@ -443,7 +459,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function finish(saved){if(closed)return;closed=true;
     // Leaflet may still have a drag-inertia pan (next frame) or a zoom animation end (250 ms) queued; removing the map
     // before they run makes them throw, so stop it and remove it once they have passed.
-    const map=mapState.map;mapState.map=null;if(map){map.stop();requestAnimationFrame(()=>setTimeout(()=>map.remove(),300));}clearInterval(watch);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
+    const map=mapState.map;mapState.map=null;if(map){map.stop();requestAnimationFrame(()=>setTimeout(()=>map.remove(),300));}clearInterval(watch);thumbView?.disconnect();doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
   function askLeave(){const failed=[...s.writes.values()].filter(write=>write.state==='failed').length,saving=[...s.writes.values()].filter(write=>write.state==='saving').length;
     $('[data-ed-leave-text]').textContent=failed?`${plural(failed,'change')} could not be saved. Leave anyway?`:`${plural(saving,'change')} ${saving===1?'is':'are'} still saving. Leave anyway?`;
     $('[data-ed-leave]').hidden=false;$('[data-ed-stay]').focus();}

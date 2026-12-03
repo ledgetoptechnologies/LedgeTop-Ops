@@ -266,7 +266,7 @@ test('omitted GCP search settings use 50 feet and never silently expand for fewe
   }
 });
 
-test('a radius read lists every photo within the radius, past the 200 nearest, up to 1000, and says when it stopped short',async(t)=>{
+test('a radius read lists every photo within the radius, past the 200 nearest, a page at a time with no overall cap',async(t)=>{
   const {base,dataset,database}=await fixture(t),headers={authorization:'Bearer admin','content-type':'application/json','idempotency-key':'radius-control'};
   const imported=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers,
     body:JSON.stringify({displayName:'Control',format:'generic-csv-v1',fileName:'control.csv',content:'point_id,label,latitude,longitude,elevation_m\nA,A,44.5,-88.1,250\n'})});
@@ -278,19 +278,19 @@ test('a radius read lists every photo within the radius, past the 200 nearest, u
   insert.run('oblique',dataset.id,'oblique.jpg',1,sha,'image/jpeg',timestamp,'image/jpeg',44.5,-88.1+40/(111195*Math.cos(44.5*Math.PI/180)));
   insert.run('beyond',dataset.id,'beyond.jpg',1,sha,'image/jpeg',timestamp,'image/jpeg',44.5+60/111195,-88.1);
   const route=`${base}/api/v1/datasets/${dataset.id}/gcp-images?pointId=${pointId}`,auth={authorization:'Bearer admin'};
-  const wide=await (await fetch(`${route}&mode=radius&radiusM=45&limit=1000`,{headers:auth})).json();
-  assert.equal(wide.images.length,251,'every camera within 45 m, not just the 200 nearest');
-  assert.equal(wide.images.at(-1).id,'oblique');assert.ok(wide.images.every(image=>image.distanceM<=45));
-  assert.deepEqual(wide.images.map(image=>image.distanceM),[...wide.images.map(image=>image.distanceM)].sort((a,b)=>a-b),'nearest first');
-  assert.equal(wide.ranking.truncated,false);assert.equal(wide.ranking.radiusM,45);
-  const short=await (await fetch(`${route}&mode=radius&radiusM=45&limit=100`,{headers:auth})).json();
-  assert.equal(short.images.length,100);assert.equal(short.ranking.truncated,true,'more were within the radius');
-  assert.ok(short.images.every(image=>image.distanceM<=wide.images[100].distanceM+0.01),'the nearest ones');
-  const narrow=await (await fetch(`${route}&mode=radius&radiusM=30&limit=1000`,{headers:auth})).json();
+  const read=async(query)=>{const images=[],cursors=[];for(let cursor=null;;){const page=await (await fetch(`${route}&${query}${cursor?`&cursor=${cursor}`:''}`,{headers:auth})).json();images.push(...page.images);if(!page.nextCursor)return {images,pages:cursors.length+1};cursors.push(cursor=page.nextCursor);}};
+  const whole=await (await fetch(`${route}&mode=radius&radiusM=45&limit=1000`,{headers:auth})).json();
+  assert.equal(whole.images.length,251,'every camera within 45 m, not just the 200 nearest');assert.equal(whole.nextCursor,null);
+  assert.equal(whole.images.at(-1).id,'oblique');assert.ok(whole.images.every(image=>image.distanceM<=45));
+  assert.deepEqual(whole.images.map(image=>image.distanceM),[...whole.images.map(image=>image.distanceM)].sort((a,b)=>a-b),'nearest first');
+  const paged=await read('mode=radius&radiusM=45&limit=60');
+  assert.equal(paged.pages,5);assert.deepEqual(paged.images.map(image=>image.id).sort(),whole.images.map(image=>image.id).sort(),'pages hold every photo once');
+  const narrow=await read('mode=radius&radiusM=30&limit=100');
   assert.equal(narrow.images.length,250);assert.ok(!narrow.images.some(image=>image.id==='oblique'));
-  assert.equal((await fetch(`${route}&mode=radius&radiusM=45&limit=1001`,{headers:auth})).status,400);
+  for(const query of ['mode=radius&radiusM=45&limit=1001','mode=radius&radiusM=45&cursor=bad','mode=nearest&cursor='+Buffer.from(JSON.stringify({rank:0,id:'near-0'})).toString('base64url')])
+    assert.equal((await fetch(`${route}&${query}`,{headers:auth})).status,400,query);
   const nearest=await (await fetch(`${route}&mode=nearest&limit=1000`,{headers:auth})).json();
-  assert.equal(nearest.images.length,200,'the other modes still rank the 200 nearest');
+  assert.equal(nearest.images.length,200,'the other modes still rank the 200 nearest');assert.equal(nearest.nextCursor,null);
 });
 
 test('attempt checkpoint report waits for output, then compares the DSM with surveyed NAVD88 elevations',async(t)=>{

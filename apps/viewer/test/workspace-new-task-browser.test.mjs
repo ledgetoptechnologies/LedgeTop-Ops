@@ -72,7 +72,7 @@ fixture.startRecoveryUpload=()=>{
 };
 // GCP mocks: a synthetic site near 10N 20E with 48 photos on a 12 m grid. Never a real survey.
 const gcpState={sets:[],points:[],marks:[],sources:[],images:[],calls:[],fail:null,nextId:1,receipts:new Map(),attempt:null};
-function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],calls:[],fail:null,loseReply:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
+function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],calls:[],fail:null,loseReply:null,imagePage:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
 function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,dy,role,included)=>({id,setId:'set',label,externalId:label,latitude:10+dy*m,longitude:20+dx*m/c,elevationM:250,easting:1000+dx,northing:2000+dy,role,included});
   gcpState.sets=[{id:'set',displayName:'Site points.csv',sourceFilename:'Site points.csv',pointCount:5}];
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
@@ -116,9 +116,12 @@ function gcpHandle(method,u,path,opts){
   if(path.endsWith('/import-source-preview'))return{confirmationToken:'token-'+opts.body.declarations.linearUnit,pointCount:5};
   if(path.endsWith('/import-source')){if(opts.body.fileId==='b'){gcpState.sources.find(x=>x.fileId==='b').importedSetId='set-b';gcpState.sets.push({id:'set-b',displayName:'B.csv',sourceFilename:'B.csv',pointCount:1});gcpState.points.push({id:'pb1',setId:'set-b',label:'B1',externalId:'B1',latitude:10,longitude:20,elevationM:250,role:'control',included:true});return{set:gcpState.sets.at(-1)};}
   gcpState.sources.find(x=>x.fileId===opts.body.fileId).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
-  // Like the server: mode=radius returns every photo within radiusM (nearest first) up to the limit, and says if more were.
-  if(path.endsWith('/gcp-images')){const p=gcpState.points.find(x=>x.id===u.searchParams.get('pointId')),limit=Number(u.searchParams.get('limit')||100),radius=u.searchParams.get('mode')==='radius'?Number(u.searchParams.get('radiusM')):Infinity;
-    const ranked=gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).filter(i=>i.distanceM<=radius).sort((a,b)=>a.distanceM-b.distanceM);return{images:ranked.slice(0,limit),ranking:{truncated:ranked.length>limit}};}
+  // Like the server: mode=radius returns the photos within radiusM (nearest first) a page at a time (imagePage, when set,
+  // makes pages smaller than the limit asked for); nextCursor is the next page's start.
+  if(path.endsWith('/gcp-images')){const p=gcpState.points.find(x=>x.id===u.searchParams.get('pointId')),radius=u.searchParams.get('mode')==='radius'?Number(u.searchParams.get('radiusM')):Infinity;
+    const limit=Math.min(Number(u.searchParams.get('limit')||100),radius<Infinity&&gcpState.imagePage||Infinity),start=Number(u.searchParams.get('cursor')||0);
+    const ranked=gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).filter(i=>i.distanceM<=radius).sort((a,b)=>a.distanceM-b.distanceM);
+    return{images:ranked.slice(start,start+limit),nextCursor:radius<Infinity&&ranked.length>start+limit?String(start+limit):null};}
   if(path.endsWith('/gcp-checkpoints'))return{reportStatus:'no_checkpoints',checkpoints:[]};
   if(path==='/api/v1/tasks/draft-task/attempts'){if(gcpState.attempt?.active)throw fixture.refuse('This task already has a run.',409,'attempt_in_progress');gcpState.attempt={id:'attempt-'+(gcpState.nextId++),status:'pending'};return{attempt:Object.assign({},gcpState.attempt)};}
   if(path==='/api/v1/tasks/draft-task'&&method==='GET')return{task:{id:'draft-task',status:gcpState.attempt?'pending':'draft',latestAttempt:gcpState.attempt||null}};
@@ -240,21 +243,22 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text,fixture.closed.block]'),[false,'2 controls, 1 checkpoint, 1 mark',"Can't start: 2a and 8a are included but have no marks. Mark them, exclude them, or skip GCPs."]);
       assert.equal(await client.eval("document.querySelector('dialog.gcp-editor')"),null);
     });
-    await t.test('GCP editor: a wider radius reads the photos again and lists every photo within it, past the 200 nearest; a narrower one filters what is read',async()=>{
-      // 210 photos within about 2 m of point 1a, and one taken from 25 m (82 ft) away.
-      await client.eval("fixture.gcpReset();fixture.gcpSite();{const p=fixture.gcp.points.find(x=>x.id==='p1a'),m=1/111320,c=Math.cos(p.latitude*Math.PI/180);fixture.gcp.images=Array.from({length:210},(_,k)=>({id:'near-'+k,relativePath:'flight/N_'+String(k).padStart(4,'0')+'.JPG',latitude:p.latitude+((k%15)-7)*0.2*m,longitude:p.longitude+(Math.floor(k/15)-7)*0.2*m/c,width:400,height:300}));fixture.gcp.images.push({id:'oblique',relativePath:'flight/OBLIQUE.JPG',latitude:p.latitude,longitude:p.longitude+25*m/c,width:400,height:300});}fixture.editor()");
+    await t.test('GCP editor: a wider radius reads the photos again, page by page, and lists every photo within it, past the 200 nearest; a narrower one filters what is read; thumbnails load as they come into view',async()=>{
+      // 210 photos within about 2 m of point 1a, and one taken from 25 m (82 ft) away; the server answers 50 per page.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.imagePage=50;fixture.thumbCalls=[];{const p=fixture.gcp.points.find(x=>x.id==='p1a'),m=1/111320,c=Math.cos(p.latitude*Math.PI/180);fixture.gcp.images=Array.from({length:210},(_,k)=>({id:'near-'+k,relativePath:'flight/N_'+String(k).padStart(4,'0')+'.JPG',latitude:p.latitude+((k%15)-7)*0.2*m,longitude:p.longitude+(Math.floor(k/15)-7)*0.2*m/c,width:400,height:300}));fixture.gcp.images.push({id:'oblique',relativePath:'flight/OBLIQUE.JPG',latitude:p.latitude,longitude:p.longitude+25*m/c,width:400,height:300});}fixture.editor()");
       await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')&&document.querySelector('[data-ed-select=p1a]').getAttribute('aria-pressed')==='true'"));
       const count=()=>client.eval("document.querySelectorAll('.gcp-editor [data-ed-photo]').length"),oblique=()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo=oblique]')");
       assert.equal(await count(),210,'50 ft lists every photo within it');assert.equal(await oblique(),false);
+      assert.ok(await client.eval("new Set(fixture.thumbCalls).size<100"),'only thumbnails near the view are fetched');
       await client.eval("document.querySelector('[data-ed-radius=\"100\"]').click()");
       await until(oblique);
       assert.equal(await count(),211,'100 ft adds the photo taken 82 ft away');
       const reads=(await gcpCalls('GET','/gcp-images')).map(call=>new URL(call.url,'http://x').searchParams).filter(q=>q.get('mode')==='radius');
-      assert.deepEqual(reads.map(q=>q.get('radiusM')),['15.24','30.48'],'one read at 50 ft, one at 100 ft');
+      assert.deepEqual(reads.map(q=>[q.get('radiusM'),q.get('cursor')]),[['15.24',null],['15.24','50'],['15.24','100'],['15.24','150'],['15.24','200'],['30.48',null],['30.48','50'],['30.48','100'],['30.48','150'],['30.48','200']],'every page at 50 ft, then every page at 100 ft');
       // Narrower than what was read: filtered here, no new read.
       await client.eval("document.querySelector('[data-ed-radius=\"50\"]').click()");
       assert.equal(await count(),210);assert.equal(await oblique(),false);
-      assert.equal((await gcpCalls('GET','/gcp-images')).filter(call=>call.url.includes('mode=radius')).length,2);
+      assert.equal((await gcpCalls('GET','/gcp-images')).filter(call=>call.url.includes('mode=radius')).length,10);
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('GCP editor: Include and role save at once, an unsaved mark warns on Cancel and retries with its key, units are asked, read-only staff cannot write',async()=>{

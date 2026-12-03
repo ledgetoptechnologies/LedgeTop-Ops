@@ -21,7 +21,7 @@ function haversineMeters(latitude1, longitude1, latitude2, longitude2) {
   const a = Math.sin(deltaPhi / 2) ** 2 + Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLambda / 2) ** 2;
   return 6371008.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-// The most photos one ranked read returns.
+// The most photos one ranked read (one page of a radius read) returns.
 const MAX_RANKED_IMAGES = 1000;
 const METERS_PER_DEGREE = 6371008.8 * Math.PI / 180;
 
@@ -189,30 +189,31 @@ class GcpRepository {
   deletePoint(id) { return this.database.prepare('DELETE FROM gcp_points WHERE id=?').run(id).changes === 1; }
   deleteSet(id) { return this.database.prepare('DELETE FROM gcp_sets WHERE id=?').run(id).changes === 1; }
 
-  // With radiusM, every photo whose camera is within that distance of the point, nearest first, up to the limit
-  // (truncated says more were within it). Without it, the nearest photos up to the limit.
-  listRankedImages(datasetId, selectedPointId, limit = 100, radiusM = null) {
+  // With radiusM, one page of the photos whose camera is within that distance of the point, nearest first; next (when
+  // set) is passed back as after for the following page. Without it, the nearest photos up to the limit.
+  listRankedImages(datasetId, selectedPointId, limit = 100, { radiusM = null, after = null } = {}) {
     const point = selectedPointId ? this.database.prepare(`SELECT points.* FROM gcp_points points JOIN gcp_sets sets ON sets.id=points.set_id
       WHERE points.id=? AND sets.dataset_id=?`).get(selectedPointId, datasetId) : null;
     if (selectedPointId && !point) throw Object.assign(new Error('GCP point is not in this dataset'), { code: 'invalid_gcp_point' });
     const count = Math.max(1, Math.min(MAX_RANKED_IMAGES, Number(limit) || 100)), within = point && Number.isFinite(radiusM) ? radiusM : null;
-    let rows;
+    let rows, next = null;
     if (point) {
       const longitudeScale = Math.max(0.01, Math.cos(Number(point.latitude) * Math.PI / 180));
-      // Squared distance in degrees of latitude (flat, longitude scaled at the point); the radius bound is padded by 10%
-      // plus a metre to cover the flat approximation, and the exact haversine distance decides below.
-      const bound = within == null ? '' : 'AND ((latitude-?)*(latitude-?))+(((longitude-?)*?)*((longitude-?)*?)) <= ?';
+      // rank: squared distance in degrees of latitude (flat, longitude scaled at the point). The radius bound is padded by
+      // 10% plus a metre to cover the flat approximation; the exact haversine distance decides below. Pages follow rank, id.
       const near = [point.latitude, point.latitude, point.longitude, longitudeScale, point.longitude, longitudeScale];
-      rows = this.database.prepare(`SELECT files.*,ranking.horizontal_accuracy_m,ranking.footprint_radius_m FROM dataset_files files
+      const bound = within == null ? '' : 'AND rank <= ?', page = after ? 'AND (rank > ? OR (rank = ? AND id > ?))' : '';
+      rows = this.database.prepare(`SELECT * FROM (SELECT files.*,ranking.horizontal_accuracy_m,ranking.footprint_radius_m,
+          ((latitude-?)*(latitude-?))+(((longitude-?)*?)*((longitude-?)*?)) rank FROM dataset_files files
         LEFT JOIN gcp_image_ranking_metadata ranking ON ranking.dataset_file_id=files.id
         WHERE files.dataset_id=? AND latitude IS NOT NULL AND longitude IS NOT NULL
-        AND COALESCE(mime_type,content_type) LIKE 'image/%' ${bound} ORDER BY ((latitude-?)*(latitude-?))+(((longitude-?)*?)*((longitude-?)*?)) ASC,files.id ASC LIMIT ?`)
-        .all(datasetId, ...(within == null ? [] : [...near, ((within * 1.1 + 1) / METERS_PER_DEGREE) ** 2]), ...near, count + 1);
+        AND COALESCE(mime_type,content_type) LIKE 'image/%') WHERE 1 ${bound} ${page} ORDER BY rank ASC,id ASC LIMIT ?`)
+        .all(...near, datasetId, ...(within == null ? [] : [((within * 1.1 + 1) / METERS_PER_DEGREE) ** 2]), ...(after ? [after.rank, after.rank, after.id] : []), count + 1);
+      if (rows.length > count) { rows = rows.slice(0, count); next = { rank: rows.at(-1).rank, id: rows.at(-1).id }; }
     } else {
       rows = this.database.prepare(`SELECT * FROM dataset_files WHERE dataset_id=? AND latitude IS NOT NULL AND longitude IS NOT NULL
-        AND COALESCE(mime_type,content_type) LIKE 'image/%' ORDER BY captured_at,relative_path,id LIMIT ?`).all(datasetId, count + 1);
+        AND COALESCE(mime_type,content_type) LIKE 'image/%' ORDER BY captured_at,relative_path,id LIMIT ?`).all(datasetId, count);
     }
-    const truncated = rows.length > count;rows = rows.slice(0, count);
     const images = rows.map((row) => ({
       id: row.id, datasetId: row.dataset_id, relativePath: row.relative_path,
       mimeType: row.mime_type || row.content_type, capturedAt: row.captured_at,
@@ -224,7 +225,7 @@ class GcpRepository {
       distanceM: point ? haversineMeters(Number(point.latitude), Number(point.longitude), Number(row.latitude), Number(row.longitude)) : null,
     }));
     if (point) images.sort((left, right) => left.distanceM - right.distanceM || left.id.localeCompare(right.id));
-    return { images: within == null ? images : images.filter((image) => image.distanceM <= within), selectedPoint: point ? this.point(point) : null, truncated };
+    return { images: within == null ? images : images.filter((image) => image.distanceM <= within), selectedPoint: point ? this.point(point) : null, next };
   }
 
   getDatasetImage(datasetId, fileId) {

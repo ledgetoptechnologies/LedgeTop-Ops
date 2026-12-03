@@ -414,9 +414,16 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       if (!['auto', 'radius', 'nearest'].includes(mode)) return error(res, 400, 'invalid_candidate_mode');
       const radiusM = req.query.radiusM == null ? (mode === 'radius' ? DEFAULT_GCP_RADIUS_M : null) : Number(req.query.radiusM);
       if (radiusM != null && (!Number.isFinite(radiusM) || radiusM <= 0 || radiusM > MAX_GCP_RADIUS_M)) return error(res, 400, 'invalid_radius');
-      // A radius read returns every photo within the radius (up to the limit); the other modes rank the 200 nearest.
+      // A radius read returns every photo within the radius, a page (up to the limit) at a time: nextCursor asks for the
+      // next page. The other modes rank the 200 nearest.
       const requested = Number(rawLimit), pointId = req.query.pointId ? String(req.query.pointId) : null;
-      const ranked = mode === 'radius' ? gcp.listRankedImages(req.params.datasetId, pointId, requested, radiusM) : gcp.listRankedImages(req.params.datasetId, pointId, 200);
+      let after = null;
+      if (req.query.cursor !== undefined) {
+        try { after = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8')); } catch { after = null; }
+        if (mode !== 'radius' || !after || !Number.isFinite(after.rank) || after.rank < 0 || typeof after.id !== 'string' || !after.id) return error(res, 400, 'invalid_cursor');
+        after = { rank: after.rank, id: after.id };
+      }
+      const ranked = mode === 'radius' ? gcp.listRankedImages(req.params.datasetId, pointId, requested, { radiusM, after }) : gcp.listRankedImages(req.params.datasetId, pointId, 200);
       let images = ranked.images;
       let appliedMode = ranked.selectedPoint ? mode : 'capture_time';
       let appliedRadius = radiusM, reason = 'explicit_mode', confidence = 'user_selected';
@@ -439,12 +446,12 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         else appliedMode = 'nearest_fallback';
       }
       images = images.slice(0, appliedMode === 'nearest_fallback' ? Math.min(requested, 12) : requested);
-      const result = { ...ranked, images };
+      const { next, ...result } = { ...ranked, images };
       return res.json({
-        ...result,
+        ...result, nextCursor: mode === 'radius' && next ? Buffer.from(JSON.stringify(next)).toString('base64url') : null,
         ranking: {
           basis: result.selectedPoint ? mode === 'auto' ? 'adaptive_camera_proximity' : 'camera_proximity' : 'capture_time', mode: appliedMode,
-          radiusM: appliedRadius, reason, confidence, truncated: mode === 'radius' && ranked.truncated,
+          radiusM: appliedRadius, reason, confidence,
           targetCount: 5, warnings: images.length < 3 ? ['Fewer than 3 candidate images were found.'] : [],
           visibilityConfirmed: false,
           notice: result.selectedPoint

@@ -62,7 +62,6 @@
 .gcp-ed-units select,.gcp-ed-import select,.gcp-ed-import input{min-height:32px;border:1px solid var(--border,#3a3f47);border-radius:6px;background:#1d2126;padding:4px 6px}
 .gcp-ed-note{color:var(--muted,#aab1bb)}
 .gcp-ed-empty{margin:0;padding:10px 12px;color:var(--muted,#aab1bb);font-size:13px}
-.gcp-ed-wide{grid-column:1/-1}
 .gcp-ed-link{padding:0;border:0;background:none;color:var(--orange-bright,#ff6b24);text-decoration:underline;font-size:inherit}
 .gcp-ed-radius{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-left:auto}
 .gcp-ed-radius span{margin-right:2px;color:var(--muted,#aab1bb);font-size:12px}
