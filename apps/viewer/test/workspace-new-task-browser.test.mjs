@@ -85,7 +85,7 @@ async function gcpApi(url,opts={}){
   if(!(path.includes('/gcp-')||path.endsWith('/inclusion')||path.startsWith('/api/v1/tasks/draft-task')))return undefined;
   gcpState.calls.push({url,method,body:opts.body,headers:opts.headers||{}});
   // holdImages: the selected point's photo list (not the nearest-photo checks) arrives only when the test calls fixture.releaseImages().
-  if(path.endsWith('/gcp-images')&&u.searchParams.get('limit')==='200'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
+  if(path.endsWith('/gcp-images')&&u.searchParams.get('mode')==='radius'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   if(gcpState.preReceipt){const refused=gcpState.preReceipt(path,method);if(refused)throw refused;}
   // Like the server middleware, a key belongs to one request: the same method, path and body. Another request under it is
@@ -116,7 +116,9 @@ function gcpHandle(method,u,path,opts){
   if(path.endsWith('/import-source-preview'))return{confirmationToken:'token-'+opts.body.declarations.linearUnit,pointCount:5};
   if(path.endsWith('/import-source')){if(opts.body.fileId==='b'){gcpState.sources.find(x=>x.fileId==='b').importedSetId='set-b';gcpState.sets.push({id:'set-b',displayName:'B.csv',sourceFilename:'B.csv',pointCount:1});gcpState.points.push({id:'pb1',setId:'set-b',label:'B1',externalId:'B1',latitude:10,longitude:20,elevationM:250,role:'control',included:true});return{set:gcpState.sets.at(-1)};}
   gcpState.sources.find(x=>x.fileId===opts.body.fileId).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
-  if(path.endsWith('/gcp-images')){const p=gcpState.points.find(x=>x.id===u.searchParams.get('pointId')),limit=Number(u.searchParams.get('limit')||100);return{images:gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).sort((a,b)=>a.distanceM-b.distanceM).slice(0,limit)};}
+  // Like the server: mode=radius returns every photo within radiusM (nearest first) up to the limit, and says if more were.
+  if(path.endsWith('/gcp-images')){const p=gcpState.points.find(x=>x.id===u.searchParams.get('pointId')),limit=Number(u.searchParams.get('limit')||100),radius=u.searchParams.get('mode')==='radius'?Number(u.searchParams.get('radiusM')):Infinity;
+    const ranked=gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).filter(i=>i.distanceM<=radius).sort((a,b)=>a.distanceM-b.distanceM);return{images:ranked.slice(0,limit),ranking:{truncated:ranked.length>limit}};}
   if(path.endsWith('/gcp-checkpoints'))return{reportStatus:'no_checkpoints',checkpoints:[]};
   if(path==='/api/v1/tasks/draft-task/attempts'){if(gcpState.attempt?.active)throw fixture.refuse('This task already has a run.',409,'attempt_in_progress');gcpState.attempt={id:'attempt-'+(gcpState.nextId++),status:'pending'};return{attempt:Object.assign({},gcpState.attempt)};}
   if(path==='/api/v1/tasks/draft-task'&&method==='GET')return{task:{id:'draft-task',status:gcpState.attempt?'pending':'draft',latestAttempt:gcpState.attempt||null}};
@@ -189,9 +191,10 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-widen]').click()");
       const widened=Number(await client.eval("document.querySelector('[data-ed-radius-custom]').value"));assert.ok(widened>5&&widened%5===0);assert.equal((await shown()).length,await within(widened));
       await client.eval("{const input=document.querySelector('[data-ed-radius-custom]');input.focus();input.value='100';input.dispatchEvent(new Event('input',{bubbles:true}));input.blur();}");
-      assert.equal((await shown()).length,await within(100),'a custom radius in feet');
+      // A wider radius than the one read reads the photos again.
+      await until(async()=>(await shown()).length===await within(100));
       assert.equal(await client.eval("document.querySelector('[data-ed-radius=\"100\"]').getAttribute('aria-pressed')"),'true');
-      assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),48,'every camera position is on the map');
+      assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),await within(100),'every camera position within the radius is on the map');
       assert.equal(Number(await client.eval("document.querySelector('[data-ed-map]').dataset.radiusM")),30.48,'the radius circle is drawn to scale in metres');assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .gcp-ed-ring')"));
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam].on').length"),await within(100));
       await client.eval("document.querySelector('[data-ed-select=pbase]').click()");
@@ -236,6 +239,23 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval('!!fixture.closed'));
       assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text,fixture.closed.block]'),[false,'2 controls, 1 checkpoint, 1 mark',"Can't start: 2a and 8a are included but have no marks. Mark them, exclude them, or skip GCPs."]);
       assert.equal(await client.eval("document.querySelector('dialog.gcp-editor')"),null);
+    });
+    await t.test('GCP editor: a wider radius reads the photos again and lists every photo within it, past the 200 nearest; a narrower one filters what is read',async()=>{
+      // 210 photos within about 2 m of point 1a, and one taken from 25 m (82 ft) away.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();{const p=fixture.gcp.points.find(x=>x.id==='p1a'),m=1/111320,c=Math.cos(p.latitude*Math.PI/180);fixture.gcp.images=Array.from({length:210},(_,k)=>({id:'near-'+k,relativePath:'flight/N_'+String(k).padStart(4,'0')+'.JPG',latitude:p.latitude+((k%15)-7)*0.2*m,longitude:p.longitude+(Math.floor(k/15)-7)*0.2*m/c,width:400,height:300}));fixture.gcp.images.push({id:'oblique',relativePath:'flight/OBLIQUE.JPG',latitude:p.latitude,longitude:p.longitude+25*m/c,width:400,height:300});}fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')&&document.querySelector('[data-ed-select=p1a]').getAttribute('aria-pressed')==='true'"));
+      const count=()=>client.eval("document.querySelectorAll('.gcp-editor [data-ed-photo]').length"),oblique=()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo=oblique]')");
+      assert.equal(await count(),210,'50 ft lists every photo within it');assert.equal(await oblique(),false);
+      await client.eval("document.querySelector('[data-ed-radius=\"100\"]').click()");
+      await until(oblique);
+      assert.equal(await count(),211,'100 ft adds the photo taken 82 ft away');
+      const reads=(await gcpCalls('GET','/gcp-images')).map(call=>new URL(call.url,'http://x').searchParams).filter(q=>q.get('mode')==='radius');
+      assert.deepEqual(reads.map(q=>q.get('radiusM')),['15.24','30.48'],'one read at 50 ft, one at 100 ft');
+      // Narrower than what was read: filtered here, no new read.
+      await client.eval("document.querySelector('[data-ed-radius=\"50\"]').click()");
+      assert.equal(await count(),210);assert.equal(await oblique(),false);
+      assert.equal((await gcpCalls('GET','/gcp-images')).filter(call=>call.url.includes('mode=radius')).length,2);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('GCP editor: Include and role save at once, an unsaved mark warns on Cancel and retries with its key, units are asked, read-only staff cannot write',async()=>{
       await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");

@@ -11,6 +11,8 @@ const enc=encodeURIComponent;
 export const RADIUS_PRESETS={imperial:[5,25,50,100],metric:[2,8,15,30]};
 // A point whose nearest camera is farther than this (or than that photo's recorded footprint) is outside the photo area.
 const OUTSIDE_M=100;
+// The most photos one point's radius read asks for (the server's limit too).
+const IMAGE_LIMIT=1000;
 const pointName=point=>String(point?.label||point?.externalId||point?.id||'Point');
 const imageName=image=>image?.relativePath?String(image.relativePath).split('/').at(-1):`Marked photo ${String(image?.id||'').slice(0,8)}`;
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
@@ -36,7 +38,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Write authority is read at every use, so a same-session downgrade turns the editor read-only at once.
   let closed=false;const writable=()=>!closed&&Boolean(typeof canWrite==='function'?canWrite():canWrite);
   const controller=new AbortController(),{signal}=controller,unit=units==='metric'?'m':'ft',base=`/api/v1/datasets/${enc(task.datasetId)}`;
-  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesError:'',
+  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesRadius:null,imagesTruncated:false,imagesError:'',
     loading:true,error:'',problems:[],unitsSource:null,importDraft:null,checkpoints:null,writes:new Map(),notice:'',closing:false,leaveAsk:false};
   let readGeneration=0,imageGeneration=0,lastWritable=writable();
   const dialog=doc.createElement('dialog');dialog.className='gcp-editor';dialog.setAttribute('aria-label','Edit GCPs');
@@ -148,17 +150,20 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(acked.length&&live())paint();
     }
   }
+  // The selected point's photos are every photo whose camera is within the radius (up to the server's limit). A wider
+  // radius reads them again; a narrower one filters what is loaded.
   async function loadImages(){
-    const pointId=s.selected,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesError='';paintPhotos();paintMap();
+    const pointId=s.selected,radiusM=s.radiusM,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesRadius=radiusM;s.imagesTruncated=false;s.imagesError='';paintPhotos();paintMap();
     if(!pointId)return;
     try{
-      const result=await call(`${base}/gcp-images?pointId=${enc(pointId)}&mode=nearest&limit=200`);
+      const result=await call(`${base}/gcp-images?pointId=${enc(pointId)}&mode=radius&radiusM=${radiusM}&limit=${IMAGE_LIMIT}`);
       if(!live()||generation!==imageGeneration||s.selected!==pointId)return;
       if(!Array.isArray(result?.images))throw new Error('Photos could not be read. Try again.');
-      s.images=result.images.filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;
+      s.imagesTruncated=result.ranking?.truncated===true;s.images=result.images.filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;
     }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
     paintPhotos();paintMap();
   }
+  function setRadius(radiusM){s.radiusM=radiusM;if(s.selected&&!(radiusM<=s.imagesRadius))void loadImages();else{paintPhotos();paintMap();}}
   function visible(){
     if(s.imagesFor!==s.selected)return [];const list=s.images.filter(image=>image.distanceM<=s.radiusM),ids=new Set(list.map(image=>image.id));
     for(const mark of marksFor(s.selected))if(!ids.has(mark.imageFileId)){ids.add(mark.imageFileId);list.push(s.images.find(image=>image.id===mark.imageFileId)||{id:mark.imageFileId,relativePath:null,distanceM:null,unranked:true});}
@@ -304,11 +309,15 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(s.imagesError){host.innerHTML=`<p class="gcp-ed-empty" role="alert">${esc(s.imagesError)} <button type="button" class="gcp-ed-link" data-ed-images-retry>Try again</button></p>`;return;}
     if(s.imagesFor!==point.id){host.innerHTML='<p class="gcp-ed-empty">Loading photos…</p>';return;}
     const list=visible();
-    if(!list.length&&!s.images.length){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
-    if(near?.outside&&!list.length){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(s.images[0].distanceM,units))}).${writable()&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
-    if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
-      host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(s.images[0].distanceM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
+    // Only photos within the radius are loaded: the nearest photo's distance comes from the point's own nearest read.
+    const nearestM=Number.isFinite(near?.distanceM)?near.distanceM:null;
+    if(!list.length&&near&&!near.unknown&&nearestM==null){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
+    if(near?.outside&&nearestM!=null&&!list.length){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(nearestM,units))}).${writable()&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
+    if(!list.length&&nearestM==null){host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))}.</p>`;return;}
+    if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(nearestM,units)/step)*step;
+      host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(nearestM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
     host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
+    if(s.imagesTruncated)host.insertAdjacentHTML('afterbegin',`<p class="gcp-ed-empty gcp-ed-wide">Showing the nearest ${IMAGE_LIMIT.toLocaleString()} photos within ${esc(formatGcpDistance(s.imagesRadius,units))}.</p>`);
     host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});paintThumbRetry();
   }
   // Thumbnails decode the private photo once, three at a time, and keep a small copy. Only photos still on screen are
@@ -457,8 +466,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const target=event.target.closest('button,[data-ed-cam],[data-ed-map-point]');if(!target||!dialog.contains(target))return;const data=target.dataset;
     if(data.edSelect||data.edMapPoint){const id=data.edSelect||data.edMapPoint;if(id!==s.selected){s.selected=id;paint();void loadImages();}return;}
     if(data.edRole){const point=pointById(data.edRole);if(point)setRole(point,point.role==='checkpoint'?'control':'checkpoint');return;}
-    if(data.edRadius){s.radiusM=gcpRadiusMeters(data.edRadius,units);paintPhotos();paintMap();return;}
-    if(data.edWiden){s.radiusM=gcpRadiusMeters(data.edWiden,units);paintPhotos();paintMap();return;}
+    if(data.edRadius){setRadius(gcpRadiusMeters(data.edRadius,units));return;}
+    if(data.edWiden){setRadius(gcpRadiusMeters(data.edWiden,units));return;}
     if(data.edExclude){const point=pointById(data.edExclude);if(point)setInclude(point,false);return;}
     if(data.edPhoto){const list=visible();openViewer(list,Math.max(0,list.findIndex(image=>image.id===data.edPhoto)));return;}
     if(data.edCam){const list=visible(),index=list.findIndex(image=>image.id===data.edCam);if(index>=0)openViewer(list,index);else{const image=s.images.find(item=>item.id===data.edCam);if(image)openViewer([image],0);}return;}
@@ -473,7 +482,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const include=event.target.closest('[data-ed-include]');if(include){const point=pointById(include.dataset.edInclude);if(point)setInclude(point,include.checked);}
     if(event.target.matches('[data-ed-import-form] input[type=file],[data-ed-import-form] select[name=format]')){s.importDraft=null;}
   });
-  $('[data-ed-radius-custom]').addEventListener('input',event=>{try{s.radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');paintPhotos();paintMap();}catch{event.target.setAttribute('aria-invalid','true');}});
+  $('[data-ed-radius-custom]').addEventListener('input',event=>{try{const radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');setRadius(radiusM);}catch{event.target.setAttribute('aria-invalid','true');}});
   dialog.addEventListener('submit',event=>{if(event.target.matches('[data-ed-import-form]')){event.preventDefault();void importFile(event.target);}});
 
   // ---------- imports that need a person ----------
