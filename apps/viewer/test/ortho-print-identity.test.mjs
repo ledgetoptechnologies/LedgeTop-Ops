@@ -273,6 +273,23 @@ test('satellite fill: a parcel export is the whole bounding rectangle, filled be
   assert.ok(p.log.tiles > 0, 'satellite tiles loaded for the missing part');
 });
 
+test('satellite fill: an export planned larger than the pixel budget is refused at its own plan, before contours, tiles, reads or a file', async () => {
+  const p = page({ permissions: WITH_DOWNLOAD });
+  p.context.utmToLatLon = createUtmProjection({ zoneLon0Deg: -87, hemisphere: 'N' }).utmToLatLon;
+  pickParcels(p, parcelRing(500300, 4700100, 500500, 4700300));
+  assert.ok(await p.exportNow({ area: 'parcels', contours: true, fill: true }), 'in budget: exported as before');
+  const before = { traces: p.log.traces.length, tiles: p.log.tiles, reads: p.log.reads.length };
+  // The selection grows after that: about 9,850 x 9,950 px at 2 m, over the 8192 x 8192 floor (the orthophoto is 200 x 100).
+  pickParcels(p, parcelRing(500300, 4700100, 520000, 4720000));
+  let aborted = 0;
+  const writable = { abort: () => { aborted++; return Promise.resolve(); } };
+  await assert.rejects(p.context.exportOrthoPrintFromViewer({ area: 'parcels', format: 'png', contours: true, property: false, fill: true, filename: 'x.png' }, p.dialog.signal, { writable }),
+    (error) => error.code === 'print_too_large');
+  assert.deepEqual({ traces: p.log.traces.length, tiles: p.log.tiles, reads: p.log.reads.length }, before, 'no contour, tile or orthophoto work for the refused export');
+  assert.equal(aborted, 1, 'the chosen file is discarded');
+  assert.equal(p.inFlight(), 0);
+});
+
 test('a committed file is final: a late check after the file sink closed does not turn it into a cancel', async () => {
   const p = page({ permissions: WITH_DOWNLOAD });
   const writes = [];

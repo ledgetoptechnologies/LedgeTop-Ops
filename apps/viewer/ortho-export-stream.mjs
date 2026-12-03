@@ -33,6 +33,8 @@ export function ringsExtent(rings) {
  * grid covers the whole requested extent (it must still touch the
  * orthophoto); pixels beyond the orthophoto are left for the satellite fill.
  */
+/** The pixel budget a fill export may always use, however small the orthophoto (8192 x 8192). */
+export const FILL_MIN_BUDGET_PIXELS = 8192 * 8192;
 export function exportGrid(ds, requested, { longEdge = null, fill = false } = {}) {
   const extent = clampExtent(requested, ds) && (fill ? requested : clampExtent(requested, ds));
   if (!extent) return null;
@@ -45,6 +47,11 @@ export function exportGrid(ds, requested, { longEdge = null, fill = false } = {}
   const y0 = Math.max(lo, Math.floor((ds.maxN - extent.maxN) / cellN + 1e-6));
   const y1 = Math.min(fill ? Infinity : ih, Math.ceil((ds.maxN - extent.minN) / cellN - 1e-6));
   if (x1 <= x0 || y1 <= y0) return null;
+  // Fill can reach past the orthophoto at its full resolution: it never makes an export larger than the whole
+  // orthophoto (or FILL_MIN_BUDGET_PIXELS for a small one). Checked on every plan, so a replan at export time is held to it too.
+  if (fill && (x1 - x0) * (y1 - y0) > Math.max(iw * ih, FILL_MIN_BUDGET_PIXELS)) {
+    throw Object.assign(new Error(`Satellite fill would make this export ${(x1 - x0).toLocaleString('en-US')} × ${(y1 - y0).toLocaleString('en-US')} px, larger than the whole orthophoto. Choose a smaller area or turn off Satellite fill.`), { code: 'print_too_large' });
+  }
   return {
     width: x1 - x0, height: y1 - y0, gsdE: cellE, gsdN: cellN, native: true, x0, y0,
     extent: { minE: ds.minE + x0 * cellE, maxE: ds.minE + x1 * cellE, maxN: ds.maxN - y0 * cellN, minN: ds.maxN - y1 * cellN },

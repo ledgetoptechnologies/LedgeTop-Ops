@@ -59,8 +59,11 @@ export async function loadEsriTile(z, x, y, signal) {
   return ctx.getImageData(0, 0, TILE, TILE).data;
 }
 
-/** LRU tile cache (`limit` tiles) with at most `concurrency` loads in flight. */
-export function createSatelliteTiles({ loadTile = loadEsriTile, limit = 128, concurrency = 6 } = {}) {
+/** A tile still loading after this long fails the export (a stalled request must not hang it). */
+export const TILE_DEADLINE_MS = 20000;
+
+/** LRU tile cache (`limit` tiles) with at most `concurrency` loads in flight, each given `deadlineMs`. */
+export function createSatelliteTiles({ loadTile = loadEsriTile, limit = 128, concurrency = 6, deadlineMs = TILE_DEADLINE_MS } = {}) {
   const cache = new Map(); let active = 0; const queue = [];
   const slot = () => (active < concurrency ? (active++, Promise.resolve()) : new Promise(resolve => queue.push(resolve)));
   const release = () => { const next = queue.shift(); if (next) next(); else active--; };
@@ -69,12 +72,19 @@ export function createSatelliteTiles({ loadTile = loadEsriTile, limit = 128, con
     let entry = cache.get(key);
     if (entry) { cache.delete(key); cache.set(key, entry); return entry; }
     entry = slot().then(async () => {
+      // The load gets its own signal: cancelled with the export, or when its deadline passes.
+      const own = new AbortController(), stop = () => own.abort();
+      signal?.addEventListener('abort', stop, { once: true });
+      let timer;
       try {
         if (signal?.aborted) throw new DOMException('Export cancelled.', 'AbortError');
-        const data = await loadTile(z, x, y, signal);
+        const late = new Promise((_, reject) => { timer = setTimeout(() => { own.abort(); reject(new Error('tile timed out')); }, deadlineMs); });
+        const loading = Promise.resolve().then(() => loadTile(z, x, y, own.signal));
+        loading.catch(() => {}); // a load that ends after its deadline has nobody left to tell
+        const data = await Promise.race([loading, late]);
         if (!(data?.length === TILE * TILE * 4)) throw new Error('bad tile');
         return data;
-      } finally { release(); }
+      } finally { clearTimeout(timer); signal?.removeEventListener('abort', stop); release(); }
     });
     entry.catch(() => cache.delete(key)); // a failed tile is retried next time, never kept
     cache.set(key, entry);

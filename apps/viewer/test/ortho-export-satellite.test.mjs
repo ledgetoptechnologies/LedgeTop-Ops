@@ -146,3 +146,28 @@ test('a tile that fails to load fails the export visibly; nothing is written', a
     (error) => error.code === 'print_satellite' && /Satellite imagery could not be loaded/.test(error.message));
   assert.ok(aborted >= 1 && closed === 0);
 });
+
+test('a fill grid is never larger than the whole orthophoto (or 8192 x 8192 for a small one): bigger plans are refused', () => {
+  const ds = ortho(); // 3000 x 2000 px at 0.1 m, so the budget is the 8192 x 8192 floor
+  const fits = exportGrid(ds, { minE: 500000, maxE: 500800, minN: 4700000, maxN: 4700800 }, { fill: true });
+  assert.deepEqual([fits.width, fits.height], [8000, 8000], 'in budget: planned as before');
+  assert.throws(() => exportGrid(ds, { minE: 500000, maxE: 501000, minN: 4700000, maxN: 4700700 }, { fill: true }),
+    (error) => error.code === 'print_too_large' && /10,000 × 7,000 px/.test(error.message) && /smaller area or turn off Satellite fill/.test(error.message));
+  assert.equal(exportGrid(ds, { minE: 500000, maxE: 501000, minN: 4700000, maxN: 4700700 }).width, 3000, 'without fill the grid stays cut to the orthophoto');
+  assert.equal(exportGrid(ds, { minE: 500000, maxE: 501000, minN: 4700000, maxN: 4700700 }, { fill: true, longEdge: 2048 }).width, 2048, 'capped plans are already bounded');
+});
+
+test('a tile still loading at its deadline fails the export visibly, its load is aborted, and its slot is freed', async () => {
+  const signals = [];
+  let stalls = 1;
+  const cache = createSatelliteTiles({ concurrency: 1, deadlineMs: 30, loadTile: (z, x, y, signal) => {
+    signals.push(signal);
+    if (stalls-- > 0) return new Promise(() => {}); // never answers
+    return Promise.resolve(new Uint8ClampedArray(256 * 256 * 4));
+  } });
+  await assert.rejects(cache.mosaic({ z: 5, x0: 0, x1: 0, y0: 0, y1: 0 }), (error) => error.code === 'print_satellite' && /Satellite imagery could not be loaded/.test(error.message));
+  assert.equal(signals[0].aborted, true, 'the stalled request is aborted');
+  const next = await cache.mosaic({ z: 5, x0: 1, x1: 1, y0: 0, y1: 0 });
+  assert.equal(next.width, 256, 'the next tile still loads: the stalled one gave its slot back');
+  assert.equal(signals[1].aborted, false);
+});
