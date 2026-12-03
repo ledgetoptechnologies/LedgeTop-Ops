@@ -10,7 +10,7 @@ const { StorageManager } = require('../server/storageManager');
 const { openDatabase } = require('../server/database');
 const { ProcessingRepository } = require('../server/processingRepository');
 const { trashAbandonedNewTaskDatasets, restoreContainerTrash, purgeContainerTrash, trashProjectTree, trashTaskTree } = require('../server/containerLifecycle');
-const { purgeExpiredTrash } = require('../server/storageLifecycle');
+const { purgeExpiredTrash, applyStorageMutation, reconcileStorageMutations } = require('../server/storageLifecycle');
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const hoursAgo = hours => new Date(Date.now() - hours * 3600_000).toISOString();
@@ -443,4 +443,35 @@ test('after a cancelled unit the source takes new work normally (positive contro
   assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 1);
   assert.ok(f.draftTask(source.id));
   assert.ok(f.submit(source.id).attempt);
+});
+
+test('a retry admitted while the sweep fails, then cancelled by the sweep, can never move the photos with its stale intent', t => {
+  const f = fixture(t), source = f.source('Retry, cancel, stale executor'), task = f.draftTask(source.id);
+  const move = f.storage.moveExact, fail = f.processing.failStorageMutation;
+  let retried = null;
+  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
+  // Another process retries right after the sweep's move fails: its intent commits and its executor holds that snapshot.
+  f.processing.failStorageMutation = (...args) => { const out = fail.apply(f.processing, args); retried ??= f.processing.retryStorageMutation(args[0], 'ops:api'); return out; };
+  assert.deepEqual(f.sweep(), []);
+  f.storage.moveExact = move; f.processing.failStorageMutation = fail;
+  assert.equal(retried?.status, 'intent', 'the retry was admitted');
+  assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 1, 'the sweep catch reloaded that intent and cancelled the unit');
+  assert.equal(f.processing.getTask(task.id).status, 'draft');
+  // The admitted executor resumes with its old intent: refused before any file moves.
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, retried), { code: 'lifecycle_superseded' });
+  assert.ok(fs.existsSync(f.photoPath(source)), 'photos still in place');
+  assert.deepEqual(fs.readdirSync(f.config.trashMount), [], 'nothing moved into the trash');
+  const after = f.processing.getStorageMutation(retried.id);
+  assert.equal(after.status, 'failed'); assert.equal(after.errorCode, 'abandoned_new_task_cancelled', 'the cancel stands');
+  assert.deepEqual(reconcileStorageMutations(f.processing, f.storage), [], 'nothing left for the reconciler');
+  assert.ok(f.draftTask(source.id), 'the source is usable again');
+});
+
+test('the same rule lets the current intent run: an ordinary retry after a failure moves and completes', t => {
+  const f = fixture(t), source = f.source('Ordinary retry'), mutation = f.processing.beginTrashMutation(source.id, 'owner');
+  const failed = f.processing.failStorageMutation(mutation.id, 'lifecycle_conflict', 'first try failed');
+  const retried = f.processing.retryStorageMutation(mutation.id, 'ops:api');
+  assert.ok(retried.updatedAt > failed.updatedAt && failed.updatedAt >= mutation.updatedAt, 'each admitted intent is a strictly newer version');
+  assert.equal(applyStorageMutation(f.processing, f.storage, retried).status, 'complete');
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, mutation), { code: 'lifecycle_superseded' }, 'the first intent snapshot cannot run again');
 });

@@ -22,13 +22,19 @@ function applyStorageMutation(processing,storage,input,{faultAt=null,supersessio
   try{
     if(mutation.status==='intent'){
       if(mutation.type==='trash'||mutation.type==='restore'){
-        const sourceExists=exists(storage,mutation.sourceRootKey,mutation.sourceRelativePath),destinationExists=exists(storage,mutation.destinationRootKey,mutation.destinationRelativePath);
-        if(sourceExists&&destinationExists)throw conflict('lifecycle source and destination both exist');
-        if(sourceExists&&!destinationExists){require('./outputSupersession').requireSupersessionMutationProof(processing,mutation,supersessionProof);storage.moveExact(mutation.sourceRootKey,mutation.sourceRelativePath,mutation.destinationRootKey,mutation.destinationRelativePath);}
-        else if(!sourceExists&&!destinationExists&&!mutation.allowAbsentSource)throw conflict('lifecycle source and destination are both absent');
+        // The rename runs inside the lock that confirmed this intent is still current (withCurrentIntent).
+        const {sourceExists,destinationExists}=processing.withCurrentIntent(mutation,()=>{
+          const sourceExists=exists(storage,mutation.sourceRootKey,mutation.sourceRelativePath),destinationExists=exists(storage,mutation.destinationRootKey,mutation.destinationRelativePath);
+          if(sourceExists&&destinationExists)throw conflict('lifecycle source and destination both exist');
+          if(sourceExists&&!destinationExists){require('./outputSupersession').requireSupersessionMutationProof(processing,mutation,supersessionProof);storage.moveExact(mutation.sourceRootKey,mutation.sourceRelativePath,mutation.destinationRootKey,mutation.destinationRelativePath);}
+          return{sourceExists,destinationExists};});
+        if(!sourceExists&&!destinationExists&&!mutation.allowAbsentSource)throw conflict('lifecycle source and destination are both absent');
         if(faultAt==='after_filesystem')throw Object.assign(new Error('injected failure after lifecycle filesystem effect'),{code:'fault_injected'});
         markApplied(processing,mutation,{destinationRelativePath:!sourceExists&&!destinationExists?'':mutation.destinationRelativePath});
       }else if(mutation.type==='purge'){
+        // Same check; the removal itself runs after the lock (a large tree must not hold writers), which is safe because
+        // nothing cancels a purge journal and removing what is already gone is a no-op.
+        processing.withCurrentIntent(mutation,()=>true);
         if(exists(storage,mutation.sourceRootKey,mutation.sourceRelativePath)){require('./outputSupersession').requireSupersessionMutationProof(processing,mutation,supersessionProof);storage.removeExact(mutation.sourceRootKey,mutation.sourceRelativePath);}
         if(faultAt==='after_filesystem')throw Object.assign(new Error('injected failure after lifecycle filesystem effect'),{code:'fault_injected'});
         markApplied(processing,mutation);
