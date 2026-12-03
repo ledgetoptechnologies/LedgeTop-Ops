@@ -556,3 +556,22 @@ test('a failed dataset purge is retried only when no active or restorable task n
   assert.equal(context.processing.getStorageMutation(id).status, 'complete'); assert.equal(photosInTrash(context), false);
   assert.deepEqual(purgeExpiredTrash(context.processing, context.storage).map(item => [item.trashId, item.status]), [[secondTrash.id, 'complete']]);
 });
+
+test('the managed delete, restore and permanent-delete routes answer 409 only for lifecycle conflicts; other executor faults reach the error handler', async t => {
+  const context = await fixture(t), project = context.processing.createProject({ displayName: 'Fault mapping' }), move = context.storage.moveExact, remove = context.storage.removeExact;
+  const fault = code => () => { throw Object.assign(new Error(`synthetic ${code}`), { code }); };
+  const trashed = async name => { const dataset = finalizedDataset(context, project, name), response = await context.request('DELETE', `/api/v1/datasets/${dataset.id}`, {}); assert.equal(response.status, 200); return { dataset, trash: (await response.json()).trash }; };
+  const cases = [
+    ['dataset delete', name => { const dataset = finalizedDataset(context, project, name); return () => context.request('DELETE', `/api/v1/datasets/${dataset.id}`, {}); }, fn => { context.storage.moveExact = fn; }],
+    ['restore', async name => { const { trash } = await trashed(name); return () => context.request('POST', `/api/v1/storage/trash/${trash.id}/restore`, {}); }, fn => { context.storage.moveExact = fn; }],
+    ['permanent delete', async name => { const { dataset, trash } = await trashed(name); return () => context.request('DELETE', `/api/v1/storage/trash/${trash.id}`, { typedId: dataset.id }); }, fn => { context.storage.removeExact = fn; }],
+  ];
+  for (const [label, setup, inject] of cases) {
+    const unexpected = await setup(`${label} io`); inject(fault('EIO'));
+    const io = await unexpected(); context.storage.moveExact = move; context.storage.removeExact = remove;
+    assert.equal(io.status, 500, `${label}: an I/O fault is not a cached client conflict`);
+    const expected = await setup(`${label} conflict`); inject(fault('lifecycle_conflict'));
+    const conflict = await expected(); context.storage.moveExact = move; context.storage.removeExact = remove;
+    assert.equal(conflict.status, 409, `${label}: a lifecycle conflict is still 409`); assert.equal((await conflict.json()).code, 'lifecycle_conflict');
+  }
+});

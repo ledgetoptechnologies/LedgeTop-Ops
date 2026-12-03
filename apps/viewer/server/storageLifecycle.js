@@ -60,14 +60,19 @@ function applyStorageMutation(processing,storage,input,{faultAt=null,supersessio
     if(faultAt==='after_fs')throw Object.assign(new Error('injected failure after lifecycle filesystem effect'),{code:'fault_injected'});
     return processing.completeStorageMutation(mutation.id,{token})||peerOutcome(processing,mutation.id,token)||(()=>{throw superseded();})();
   }catch(error){
-    if(error.code==='fault_injected'||error.code==='lifecycle_superseded')throw error;
+    if(error.code==='fault_injected')throw error;
+    // An early refusal (a stale intent, or a newer admission seen later) still honours the same journal's durable outcome.
+    if(error.code==='lifecycle_superseded'){const current=processing.getStorageMutation(mutation.id);if(current?.status==='complete')return current;throw error;}
     // Deterministic state/configuration conflicts require operator repair. Database,
     // process, and transient filesystem errors intentionally leave the durable
     // intent/applied state recoverable on the next reconciliation pass.
     if(['lifecycle_conflict','lifecycle_cross_device'].includes(error.code)){
-      const peer=peerOutcome(processing,mutation.id,token); // a peer's completion, or a newer admission, decides instead
-      if(peer)return peer;
-      processing.failStorageMutation(mutation.id,error.code,sanitizeLogMessage(error.message),{token});
+      // Decided in one lock from the durable row: still this admission, so its own failure is recorded and its error thrown;
+      // otherwise the same journal complete is a peer's result, and anything else (newer, cancelled, missing) is lost ownership.
+      const refused=processing.locked(()=>{const before=processing.getStorageMutation(mutation.id);
+        if(!before||before.updatedAt!==token||!['intent','fs_applied'].includes(before.status))return{row:before};
+        processing.failStorageMutation(mutation.id,error.code,sanitizeLogMessage(error.message),{token});return null;});
+      if(refused){if(refused.row?.status==='complete')return refused.row;throw superseded();}
     }
     throw error;
   }
