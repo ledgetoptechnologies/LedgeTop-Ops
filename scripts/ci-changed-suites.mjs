@@ -45,9 +45,10 @@ export function comparisonProvesAncestor(body, base) {
 }
 
 /** Every step is injected for tests. Any failure, or a base not proven to be an ancestor of head, selects every suite. */
-export async function selectSuites({ head, greenBase, isAncestor, changedFiles, referenced, log = () => {} }) {
+export async function selectSuites({ resolveHead, greenBase, isAncestor, changedFiles, referenced, log = () => {} }) {
   let base = 'none';
   try {
+    const head = await resolveHead();
     base = await greenBase(head);
     if (await isAncestor(base, head) !== true) throw Error('base not proven ancestor');
     const files = await changedFiles(base, head);
@@ -74,9 +75,10 @@ async function greenBase(head) {
   return run.head_sha;
 }
 
-async function main() {
+/** Prints one name=true|false line per suite. Every step, HEAD included, runs inside selectSuites' fallback. */
+export async function main(steps = {}, write = line => console.log(line)) {
   const result = await selectSuites({
-    head: git('rev-parse', 'HEAD').trim(),
+    resolveHead: () => git('rev-parse', 'HEAD').trim(),
     greenBase,
     isAncestor: async (base, head) => comparisonProvesAncestor(await github(`/compare/${base}...${head}?per_page=1`), base),
     changedFiles: (base, head) => {
@@ -89,8 +91,9 @@ async function main() {
       catch (error) { return error.status !== 1; } // git grep exits 1 for no match; anything else counts as referenced.
     },
     log: message => console.error(message),
+    ...steps,
   });
-  for (const name of SUITES) console.log(`${name}=${result[name]}`);
+  for (const name of SUITES) write(`${name}=${result[name]}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
