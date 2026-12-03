@@ -3,7 +3,7 @@
 // it is made, through the same routes as before (inclusion, role, correspondences), so gcp_list.txt is still written by
 // createAttempt from the stored marks. The editor owns only what it shows; closing it aborts its reads.
 import {DEFAULT_GCP_RADIUS_M,gcpRadiusValue,gcpRadiusMeters,formatGcpDistance} from './server/gcpSearchPolicy.mjs';
-import {gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from './workspace-gcp-start.mjs';
+import {attachedSurveyFile,gcpStartBlock,gcpStartWarning,gcpSummary,settledRefusal} from './workspace-gcp-start.mjs';
 import './workspace-gcp-editor.css';
 
 const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -11,6 +11,8 @@ const enc=encodeURIComponent;
 export const RADIUS_PRESETS={imperial:[5,25,50,100],metric:[2,8,15,30]};
 // A point whose nearest camera is farther than this (or than that photo's recorded footprint) is outside the photo area.
 const OUTSIDE_M=100;
+// The nearest photos read for a point (the map shows them around the radius), and photos per page of a radius read.
+const NEAREST=200,IMAGE_PAGE=1000;
 const pointName=point=>String(point?.label||point?.externalId||point?.id||'Point');
 const imageName=image=>image?.relativePath?String(image.relativePath).split('/').at(-1):`Marked photo ${String(image?.id||'').slice(0,8)}`;
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
@@ -36,7 +38,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Write authority is read at every use, so a same-session downgrade turns the editor read-only at once.
   let closed=false;const writable=()=>!closed&&Boolean(typeof canWrite==='function'?canWrite():canWrite);
   const controller=new AbortController(),{signal}=controller,unit=units==='metric'?'m':'ft',base=`/api/v1/datasets/${enc(task.datasetId)}`;
-  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesError:'',
+  const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesCover:0,imagesError:'',
     loading:true,error:'',problems:[],unitsSource:null,importDraft:null,checkpoints:null,writes:new Map(),notice:'',closing:false,leaveAsk:false};
   let readGeneration=0,imageGeneration=0,lastWritable=writable();
   const dialog=doc.createElement('dialog');dialog.className='gcp-editor';dialog.setAttribute('aria-label','Edit GCPs');
@@ -77,10 +79,19 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // One key per survey file for the life of the editor, so an import whose reply was lost is answered, not repeated.
   const importKeys=new Map(),importKey=id=>{if(!importKeys.has(id))importKeys.set(id,crypto.randomUUID());return importKeys.get(id);};
+  // A definite refusal of an automatic import, by key, as its problem line (file and reason): it stays listed whatever later discovery
+  // says of the file, and is never sent again while the editor is open.
+  const refusedImports=new Map();
+  // Files whose automatic import the server acknowledged: never sent again while the editor is open, whatever later
+  // discovery says of them (changed bytes have no association yet). Retry of such an import only reads.
+  const ackedImports=new Set();
+  // Named row problems shown by the last discovery: a later one that is interrupted keeps them beside what it found; a
+  // completed one replaces them.
+  let rowProblems=[];
   // Every import, first send and Retry alike, is admitted here, after its preview or file read: never while an edit or the
   // same import is open. It keeps its place in the ledger until its reload has read the new points, so no edit can start in
   // between and Save never closes on the old summary. A refusal the endpoint records ends it; anything else keeps its key.
-  async function trackedImport(key,label,{endpoint,dispatch,reload}){
+  async function trackedImport(key,label,{name,endpoint,dispatch,reload}){
     const owner=s.writes.get(key);if(owner&&owner.state!=='done')throw new Error(`${owner.label} is not settled yet. Retry it first.`);
     if(openEdits())throw new Error('Save or retry the open changes first.');
     const entry={key,label,kind:'import',state:'saving',idempotency:importKey(key),endpoint,imported:false};
@@ -88,10 +99,15 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(openEdits())throw new Error('Save or retry the open changes first.');
       if(!entry.imported){
         let result;try{result=await dispatch(idempotency);}
-        catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);throw Object.assign(error,{settled:true});}
-        if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
+        catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);if(name)refusedImports.set(key,`${name}: ${error.message}`);
+          // A Retry refused: read again, so the refusal is listed with the others and later survey files still import.
+          if(!first)await load({importSources:reload!==true});
+          throw Object.assign(error,{settled:true});}
+        if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;ackedImports.add(key);}
       // A first send inside the initial load is read by that load; any other send, and every Retry, reads the points again.
-      if(reload||!first){await load({importSources:reload!==true});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
+      // Only a load that adopted its read settles it (load retires it then); a stale or failed one leaves it open.
+      if(reload||!first){const adopted=await load({importSources:reload!==true});if(entry.state==='done')return;
+        if(!adopted)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
     };
     s.writes.set(key,entry);paintStatus();
     try{await entry.run(entry.idempotency,true);if(!reload)return entry;if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
@@ -99,21 +115,56 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(current=()=>true,acked=[]){
-    const problems=[];let unitsSource=null;const seen=new Set();
+    // Each problem is {key,line}: key is its source's exact identity (import:fileId or folder:path), so a later scan can tell
+    // which one it answers. superseded: the sources this scan found imported, whose earlier refusal no longer holds.
+    const problems=[],listed=new Set(),superseded=new Set();let unitsSource=null,survey=false;const seen=new Set();
+    // A definite refusal of one file's import (the endpoint settled it) is that row's error, and later files still import.
+    // Anything uncertain stops here with its write kept open for Retry.
+    // Problems found so far travel with an uncertain result, so they stay in view while it waits for Retry.
+    // Refusals not met in this discovery (the file changed, is no longer importable, or is gone) are listed after the rows.
+    const all=()=>[...problems,...[...refusedImports].filter(([key])=>!listed.has(key)).map(([key,line])=>({key,line}))];
+    // A refused file's row shows its refusal; one imported since (by anyone) shows nothing. One this editor's import already
+    // acknowledged (its points still to be read) is that import's: it is not sent again, and Retry reads it.
+    const settledRow=(source,key)=>{if(source.importedSetId){listed.add(key);superseded.add(key);return true;}
+      if(ackedImports.has(key))return true;
+      if(!refusedImports.has(key))return false;listed.add(key);problems.push({key,line:refusedImports.get(key)});return true;};
+    // No automatic import is sent while another is unresolved: one whose request may have reached the server but is not
+    // acknowledged (its points already read do not settle it). It is sent once that one settles. Its own key still goes
+    // to trackedImport, which says to Retry it.
+    const waiting=key=>[...s.writes.values()].some(entry=>entry.kind==='import'&&entry.key!==key&&entry.state!=='done'&&!entry.imported);
+    const importRow=async(key,send)=>{if(waiting(key))return;
+      try{acked.push(await send(key));}catch(error){if(!error?.settled)throw Object.assign(error,{problems:all(),superseded});listed.add(key);problems.push({key,line:refusedImports.get(key)});}};
+    // Whatever stops discovery (a failed read of a page, a cursor or the folder) carries the problems known so far.
+    try{return await discover();}catch(error){if(error&&typeof error==='object'&&!error.problems)Object.assign(error,{problems:all(),superseded});throw error;}
+    async function discover(){
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
-      if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');
+      if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');if(page.sources.some(attachedSurveyFile))survey=true;
       for(const source of page.sources){
-        if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
+        if(settledRow(source,`import:${source.fileId}`))continue;
+        if(source.importable===true){if(!current())return {stale:true};await importRow(`import:${source.fileId}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{name:imageName({relativePath:source.name}),endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
-        if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
+        if(source.format||source.errorCode==='invalid_gcp_input')problems.push({key:`import:${source.fileId}`,line:`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`});
       }
       if(page.nextCursor===null||page.nextCursor===undefined)break;
       if(typeof page.nextCursor!=='string'||seen.has(page.nextCursor))throw new Error('Survey files could not be read. Try again.');
       seen.add(page.nextCursor);cursor=page.nextCursor;
     }
-    return {problems,unitsSource};
+    // No survey file came with the photos (the same rule New task uses): a legacy copy's CSVs beside them are imported the
+    // same way. With one attached, only the CSVs a later reuse of these photos recorded are added; no folder is searched.
+    {
+      if(!current())return {stale:true};const folder=await call(`${base}/gcp-folder-sources${survey?'?recorded=reuse':''}`);if(!current())return {stale:true};
+      if(!Array.isArray(folder?.sources))throw new Error('Survey files could not be read. Try again.');
+      for(const source of folder.sources){
+        if(settledRow(source,`folder:${source.path}`))continue;
+        if(source.importable===true){if(!current())return {stale:true};await importRow(`folder:${source.path}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{name:imageName({relativePath:source.name}),endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
+        // Every failed row stays in view (a recorded CSV gone, replaced or unreadable is uncertain); only a readable CSV that
+        // is not a survey file is left out.
+        if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push({key:`folder:${source.path}`,line:`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`});
+      }
+    }
+    return {problems:all(),unitsSource};
+    }
   }
   async function nearestFor(point){
     const result=await call(`${base}/gcp-images?pointId=${enc(point.id)}&mode=nearest&limit=1`);
@@ -124,12 +175,20 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     // Automatic imports this load sends are settled only when this load has read their points; if it does not (it failed,
     // or a newer load took over), they stay open and Retry reads again.
     const acked=[];let read=false;
+    // Imports acknowledged before this load started: its adopted read is their readback, so it settles them too.
+    const owed=[...s.writes.values()].filter(entry=>entry.kind==='import'&&entry.imported&&entry.state!=='done');
     try{
       let data=await readAll();
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
-        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
-        if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;data=await readAll();}
+        // A failed scan keeps what it found before it stopped and every recorded refusal.
+        // An interrupted scan keeps the row problems already shown beside what it found, except those of a source it found
+        // imported; a completed one replaces them.
+        let found,interrupted=false;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}
+        catch(error){const kept=[...new Map([...rowProblems.filter(item=>!error?.superseded?.has(item.key)),...(error?.problems||[])].map(item=>[`${item.key} ${item.line}`,item])).values()];
+          if(!live()||generation!==readGeneration)throw error;rowProblems=kept;const lines=kept.map(item=>item.line);
+          if(!data.points.length){s.problems=lines;throw error;}found={problems:[...lines,error.message],unitsSource:null};interrupted=true;}
+        if(found.stale||!live()||generation!==readGeneration)return;if(!interrupted){rowProblems=found.problems;found.problems=found.problems.map(item=>item.line);}s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
       const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];
@@ -140,25 +199,44 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(task.latestAttempt?.id)call(`/api/v1/attempts/${enc(task.latestAttempt.id)}/gcp-checkpoints`).then(result=>{if(live()){s.checkpoints=result;paintPoints();}},()=>{});
       s.loading=false;
       if(!pointById(s.selected)){const open=s.points.find(point=>point.included!==false&&!marksFor(point.id).length&&!s.nearest.get(point.id)?.outside);s.selected=(open||s.points.find(point=>point.included!==false)||s.points[0])?.id||null;}
-      paint();if(s.selected)void loadImages();
+      paint();if(s.selected)void loadImages();return true;
     }catch(error){if(!live()||generation!==readGeneration)return;s.loading=false;s.error=error.message||'Ground control points could not be read.';paint();}
     finally{
+      if(read)for(const entry of owed){entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);}
       for(const entry of acked){if(!entry||s.writes.get(entry.key)!==entry||entry.state!=='saving')continue;
         if(read){entry.state='done';s.writes.delete(entry.key);}else{entry.state='failed';entry.error='Imported, but its points are not read yet. Retry to read them.';}}
-      if(acked.length&&live())paint();
+      if((acked.length||read&&owed.length)&&live())paint();
     }
   }
+  // The selected point's photos: its nearest 200, and when those all lie within the radius there may be more, so every
+  // photo within it is read a page at a time. imagesCover is the distance within which the read is complete; a wider
+  // radius reads again, a narrower one filters what is loaded.
   async function loadImages(){
-    const pointId=s.selected,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesError='';paintPhotos();paintMap();
+    const pointId=s.selected,radiusM=s.radiusM,generation=++imageGeneration;s.images=[];s.imagesFor=null;s.imagesCover=0;s.imagesError='';paintPhotos();paintMap();
     if(!pointId)return;
+    const read=async url=>{const result=await call(url);if(!live()||generation!==imageGeneration||s.selected!==pointId)return null;
+      if(!Array.isArray(result?.images))throw new Error('Photos could not be read. Try again.');return result;};
     try{
-      const result=await call(`${base}/gcp-images?pointId=${enc(pointId)}&mode=nearest&limit=200`);
-      if(!live()||generation!==imageGeneration||s.selected!==pointId)return;
-      if(!Array.isArray(result?.images))throw new Error('Photos could not be read. Try again.');
-      s.images=result.images.filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;
+      const first=await read(`${base}/gcp-images?pointId=${enc(pointId)}&mode=nearest&limit=${NEAREST}`);if(!first)return;
+      const byId=new Map(first.images.map(image=>[image.id,image]));
+      let cover=first.images.length<NEAREST?Infinity:Math.max(0,...first.images.map(image=>Number.isFinite(image.distanceM)?image.distanceM:0));
+      if(radiusM>=cover){
+        for(let cursor=null,seen=new Set();;){
+          const page=await read(`${base}/gcp-images?pointId=${enc(pointId)}&mode=radius&radiusM=${radiusM}&limit=${IMAGE_PAGE}${cursor?`&cursor=${enc(cursor)}`:''}`);if(!page)return;
+          for(const image of page.images)byId.set(image.id,image);
+          if(page.nextCursor==null)break;
+          if(typeof page.nextCursor!=='string'||seen.has(page.nextCursor))throw new Error('Photos could not be read. Try again.');
+          seen.add(page.nextCursor);cursor=page.nextCursor;
+        }
+        cover=radiusM;
+      }
+      // The radius was widened while this read was out: read again for it.
+      if(s.radiusM>cover){void loadImages();return;}
+      s.images=[...byId.values()].filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;s.imagesCover=cover;
     }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
     paintPhotos();paintMap();
   }
+  function setRadius(radiusM){s.radiusM=radiusM;if(s.selected&&s.imagesFor===s.selected&&radiusM>s.imagesCover)void loadImages();else{paintPhotos();paintMap();}}
   function visible(){
     if(s.imagesFor!==s.selected)return [];const list=s.images.filter(image=>image.distanceM<=s.radiusM),ids=new Set(list.map(image=>image.id));
     for(const mark of marksFor(s.selected))if(!ids.has(mark.imageFileId)){ids.add(mark.imageFileId);list.push(s.images.find(image=>image.id===mark.imageFileId)||{id:mark.imageFileId,relativePath:null,distanceM:null,unranked:true});}
@@ -202,7 +280,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
           s.notice=`${entry.label} was refused: ${error.message}`;const observe=entry.refused;entry.request=null;entry.run=async()=>{await observe?.(error);};
           try{await entry.run();}catch{if(!live())return;entry.state='failed';entry.error='Refused; its current value could not be read.';s.notice=`${entry.label} was refused: ${error.message} Its current value could not be read; Retry to read it.`;paint();return;}
           if(!live())return;settle();paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);return;}
-        if(!live())return;await entry.apply(result);}
+        if(!live())return;await entry.apply(result,entry);}
       if(!live())return;settle();
     }catch(error){if(!live())return;if(!error.settled){entry.state='failed';entry.error=error.message;}}
     paint();if(s.closing&&!unsaved()&&!s.loading&&!s.error)finish(true);
@@ -212,14 +290,18 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   async function rereadPoint(point,field){
     const page=await call(`/api/v1/gcp-sets/${enc(point.setId)}`),fresh=page?.points?.find(item=>item.id===point.id);
     if(!fresh)throw new Error('The point could not be read. Try again.');
-    const current=pointById(point.id);if(live()&&current)current[field]=field==='included'?fresh.included!==false:fresh.role||'control';
+    const current=pointById(point.id);if(live()&&current){current[field]=field==='included'?fresh.included!==false:fresh.role||'control';if(field==='included')current.excludedByFile=fresh.excludedByFile===true;}
   }
-  async function observePoint(point,field){try{await rereadPoint(point,field);}catch{if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.`;}}
+  // A read-back that failed leaves no confirmed file exclusion. An Include change then stays open (Retry only reads, the
+  // change is not sent again), so a file switch and Save wait until the point's current value is known.
+  async function observePoint(point,field,entry=null){try{await rereadPoint(point,field);}catch{const current=pointById(point.id);if(live()&&field==='included'&&current)current.excludedByFile=false;
+    if(live())s.notice=`${pointName(point)} was saved, but its current value could not be read.${entry?' Retry to read it.':''}`;
+    if(entry){entry.request=null;entry.run=()=>rereadPoint(point,field);throw new Error(s.notice);}}}
   // Include and role of one point change one at a time.
-  function setInclude(point,included){
-    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;paint();
-    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:{included}},{endpoint:'include',
-      apply:async result=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included');},
+  function setInclude(point,included,via=null){
+    if(!writable()||reloading()||unresolved(`include:${point.id}`,`role:${point.id}`))return;point.included=included;point.excludedByFile=via==='file'&&!included;paint();
+    send(`include:${point.id}`,`${pointName(point)} include`,{method:'PATCH',path:`${base}/gcp-sets/${enc(point.setId)}/points/${enc(point.id)}/inclusion`,body:via==='file'?{included,via}:{included}},{endpoint:'include',
+      apply:async(result,entry)=>{if(typeof result?.point?.included!=='boolean')throw new Error('The change was not confirmed by the server.');await observePoint(point,'included',entry);},
       refused:()=>rereadPoint(point,'included')});
   }
   function setRole(point,role){
@@ -273,6 +355,26 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       <span class="gcp-ed-marks ${markClass}" title="${esc(plural(marks,'mark'))}">${marks}</span>
       <input type="checkbox" class="gcp-ed-switch" id="gcp-ed-inc-${esc(point.id)}" data-ed-include="${esc(point.id)}" ${included?'checked':''} ${writable()?'':'disabled'} aria-label="Include ${esc(pointName(point))}"></li>`;
   }
+  // One switch per imported survey file (its set), one file or many: off excludes that file's included points, each through
+  // its own Include change marked as the file's (the server keeps that in the point's inclusion record); on includes again
+  // only the points the server reports as excluded by their file, also after a reload or reopen. Points excluded one by
+  // one, and every role, stay as they were. Files with the same name are told apart.
+  function fileSwitches(){
+    if(!s.sets.length)return '';
+    const names=new Map();
+    return `<ul class="gcp-ed-files">${s.sets.map(set=>{const on=s.points.some(point=>point.setId===set.id&&point.included!==false),name=set.sourceFilename||set.displayName||'Survey file',seen=(names.get(name)||0)+1;names.set(name,seen);
+      return `<li><label><input type="checkbox" class="gcp-ed-switch" data-ed-set-include="${esc(set.id)}" ${on?'checked':''} ${writable()?'':'disabled'}>${esc(name)}${seen>1?` (${seen})`:''}</label></li>`;}).join('')}</ul>`;
+  }
+  // A file action applies to every point it names or to none: with a point's Include or role change still saving or
+  // unsaved, it waits (the switch shows the points as they are). The server answers a stale action with the point as is.
+  function setFileIncluded(setId,on){
+    const points=s.points.filter(point=>point.setId===setId);
+    if(!writable()||reloading())return paint();
+    const open=points.find(point=>[`include:${point.id}`,`role:${point.id}`].some(key=>{const entry=s.writes.get(key);return entry&&entry.state!=='done';}));
+    if(open){s.notice=`${pointName(open)} has a change that is not saved yet. Save or retry it first.`;return paint();}
+    if(!on){for(const point of points.filter(point=>point.included!==false))setInclude(point,false,'file');return;}
+    for(const point of points.filter(point=>point.included===false&&point.excludedByFile===true))setInclude(point,true,'file');
+  }
   function paintPoints(){
     const host=$('[data-ed-points]'),included=s.points.filter(point=>point.included!==false),excluded=s.points.filter(point=>point.included===false);
     $('[data-ed-point-count]').textContent=s.points.length?`${included.length} of ${s.points.length} included`:'';
@@ -286,12 +388,25 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(s.loading&&!s.points.length)body='<p class="gcp-ed-empty">Loading points…</p>';
     else if(s.error)body=`<p class="gcp-ed-empty" role="alert">${esc(s.error)} <button type="button" class="gcp-ed-link" data-ed-reload>Try again</button></p>`;
     else if(!s.points.length)body=`<p class="gcp-ed-empty">${s.unitsSource?'':'No survey points yet.'}</p>`;
-    else body=`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
+    else body=fileSwitches()+`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
     const focus=doc.activeElement&&dialog.contains(doc.activeElement)?doc.activeElement.getAttribute('data-ed-select')||doc.activeElement.getAttribute('data-ed-role')||doc.activeElement.id:null;
     host.innerHTML=problems+unitsPrompt+body+importer+gcpCheckpointSection(s.checkpoints,units);
     if(focus)(host.querySelector(`[data-ed-select="${CSS.escape(focus)}"]`)||host.querySelector(`[data-ed-role="${CSS.escape(focus)}"]`)||doc.getElementById(focus))?.focus();
   }
   const thumbs=new Map(),thumbQueue=[];let thumbActive=0;
+  // A thumbnail is drawn (and its photo fetched) only once it is within a screen of the view, so a radius with thousands
+  // of photos stays quick. Checked on paint, scroll and resize.
+  let thumbWaiting=[];
+  function showNearThumbs(){
+    if(!thumbWaiting.length)return;const reach=(globalThis.innerHeight||800)+300;
+    thumbWaiting=thumbWaiting.filter(([canvas,image])=>{if(!canvas.isConnected)return false;const r=canvas.getBoundingClientRect();
+      if(!r.width||r.bottom<-300||r.top>reach)return true;drawThumb(canvas,image);return false;});
+  }
+  function watchThumbs(host,list){
+    const byId=new Map(list.map(image=>[image.id,image]));
+    thumbWaiting=[...host.querySelectorAll('[data-ed-thumb]')].map(canvas=>[canvas,byId.get(canvas.dataset.edThumb)]).filter(([,image])=>image);
+    showNearThumbs();requestAnimationFrame(showNearThumbs);
+  }
   function paintPhotos(){
     const point=pointById(s.selected),host=$('[data-ed-photos]');
     $('[data-ed-thumbs-retry]').hidden=true;
@@ -309,7 +424,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
       host.innerHTML=`<p class="gcp-ed-empty">No photos within ${esc(formatGcpDistance(s.radiusM,units))} (nearest ${esc(formatGcpDistance(s.images[0].distanceM,units))}). <button type="button" class="gcp-ed-link" data-ed-widen="${next}">Show ${next} ${unit}</button></p>`;return;}
     host.innerHTML=list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
-    host.querySelectorAll('[data-ed-thumb]').forEach(canvas=>{const image=list.find(item=>item.id===canvas.dataset.edThumb);drawThumb(canvas,image);});paintThumbRetry();
+    watchThumbs(host,list);paintThumbRetry();
   }
   // Thumbnails decode the private photo once, three at a time, and keep a small copy. Only photos still on screen are
   // fetched; a thumbnail shows that it is loading, and one that failed is tried again (three times, further apart each
@@ -434,7 +549,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function finish(saved){if(closed)return;closed=true;
     // Leaflet may still have a drag-inertia pan (next frame) or a zoom animation end (250 ms) queued; removing the map
     // before they run makes them throw, so stop it and remove it once they have passed.
-    const map=mapState.map;mapState.map=null;if(map){map.stop();requestAnimationFrame(()=>setTimeout(()=>map.remove(),300));}clearInterval(watch);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
+    const map=mapState.map;mapState.map=null;if(map){map.stop();requestAnimationFrame(()=>setTimeout(()=>map.remove(),300));}clearInterval(watch);thumbWaiting=[];globalThis.removeEventListener?.('resize',showNearThumbs);doc.removeEventListener('keydown',onKey);controller.abort();viewer.generation++;img.removeAttribute('src');if(viewer.url){URL.revokeObjectURL(viewer.url);viewer.url=null;}thumbs.clear();thumbQueue.length=0;dialog.querySelectorAll('canvas').forEach(canvas=>{canvas.width=0;canvas.height=0;});const summary=gcpSummary(gate());if(dialog.open)dialog.close();dialog.remove();onClose({saved,summary,block:gcpStartBlock(gate()),warning:gcpStartWarning(gate())});}
   function askLeave(){const failed=[...s.writes.values()].filter(write=>write.state==='failed').length,saving=[...s.writes.values()].filter(write=>write.state==='saving').length;
     $('[data-ed-leave-text]').textContent=failed?`${plural(failed,'change')} could not be saved. Leave anyway?`:`${plural(saving,'change')} ${saving===1?'is':'are'} still saving. Leave anyway?`;
     $('[data-ed-leave]').hidden=false;$('[data-ed-stay]').focus();}
@@ -457,8 +572,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const target=event.target.closest('button,[data-ed-cam],[data-ed-map-point]');if(!target||!dialog.contains(target))return;const data=target.dataset;
     if(data.edSelect||data.edMapPoint){const id=data.edSelect||data.edMapPoint;if(id!==s.selected){s.selected=id;paint();void loadImages();}return;}
     if(data.edRole){const point=pointById(data.edRole);if(point)setRole(point,point.role==='checkpoint'?'control':'checkpoint');return;}
-    if(data.edRadius){s.radiusM=gcpRadiusMeters(data.edRadius,units);paintPhotos();paintMap();return;}
-    if(data.edWiden){s.radiusM=gcpRadiusMeters(data.edWiden,units);paintPhotos();paintMap();return;}
+    if(data.edRadius){setRadius(gcpRadiusMeters(data.edRadius,units));return;}
+    if(data.edWiden){setRadius(gcpRadiusMeters(data.edWiden,units));return;}
     if(data.edExclude){const point=pointById(data.edExclude);if(point)setInclude(point,false);return;}
     if(data.edPhoto){const list=visible();openViewer(list,Math.max(0,list.findIndex(image=>image.id===data.edPhoto)));return;}
     if(data.edCam){const list=visible(),index=list.findIndex(image=>image.id===data.edCam);if(index>=0)openViewer(list,index);else{const image=s.images.find(item=>item.id===data.edCam);if(image)openViewer([image],0);}return;}
@@ -471,9 +586,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   });
   dialog.addEventListener('change',event=>{
     const include=event.target.closest('[data-ed-include]');if(include){const point=pointById(include.dataset.edInclude);if(point)setInclude(point,include.checked);}
+    const file=event.target.closest('[data-ed-set-include]');if(file)setFileIncluded(file.dataset.edSetInclude,file.checked);
     if(event.target.matches('[data-ed-import-form] input[type=file],[data-ed-import-form] select[name=format]')){s.importDraft=null;}
   });
-  $('[data-ed-radius-custom]').addEventListener('input',event=>{try{s.radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');paintPhotos();paintMap();}catch{event.target.setAttribute('aria-invalid','true');}});
+  $('[data-ed-radius-custom]').addEventListener('input',event=>{try{const radiusM=gcpRadiusMeters(event.target.value,units);event.target.removeAttribute('aria-invalid');setRadius(radiusM);}catch{event.target.setAttribute('aria-invalid','true');}});
+  dialog.addEventListener('scroll',showNearThumbs,{capture:true,passive:true});globalThis.addEventListener?.('resize',showNearThumbs);
   dialog.addEventListener('submit',event=>{if(event.target.matches('[data-ed-import-form]')){event.preventDefault();void importFile(event.target);}});
 
   // ---------- imports that need a person ----------
