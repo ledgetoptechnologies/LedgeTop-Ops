@@ -91,6 +91,7 @@ import { createContourController, dtmVerticalScale } from './contour-layer.mjs';
 import { VIEW_EXPORT_MAX_EDGE, assertOrthoPrintAllowed, clampExtent, orthoPrintPolicy, printLongEdge, verifyOrthoCrs } from './ortho-print-export.mjs';
 import { createBlobSink, createFileSink, exportGrid, renderExportPreview, ringsExtent, streamOrthoExport } from './ortho-export-stream.mjs';
 import { mountOrthoExportDialog } from './ortho-export-dialog.mjs';
+import { createSatelliteTiles } from './ortho-export-satellite.mjs';
 import { createParcelPicker } from './ortho-export-parcels.mjs';
 import { homeViewForBounds, tilesetWorldBounds } from './viewer-framing.mjs';
 import { createViewerSlice } from './viewer-slice.mjs';
@@ -4359,9 +4360,11 @@ const policyArea = (area) => (area === 'parcels' ? 'view' : area);
 /**
  * Where and at what size an export renders. Full native resolution with
  * download permission; without it, view and parcel exports stay at the
- * screen pixels the area covers (at most VIEW_EXPORT_MAX_EDGE).
+ * screen pixels the area covers (at most VIEW_EXPORT_MAX_EDGE). With
+ * satellite fill the area's whole bounding rectangle is exported and parcels
+ * are not cut out: the orthophoto is kept wherever it exists.
  */
-function planOrthoExport(ortho, area) {
+function planOrthoExport(ortho, area, fill = false) {
   const policy = orthoPrintPermissions();
   // Ortho, DSM and DTM share the map, so the current view is the same area in each.
   const viewExtent = () => {
@@ -4375,6 +4378,7 @@ function planOrthoExport(ortho, area) {
   } else if (area === 'parcels') {
     clip = orthoParcelPicker.rings().map((rings) => rings.map((ring) => ring.map(([lon, lat]) => latLonToUtm(lat, lon))));
     extent = ringsExtent(clip.flat());
+    if (fill) clip = null;
     if (!extent) throw Object.assign(new Error('Pick parcels on the map first.'), { code: 'print_no_parcels' });
     // Without download permission an export is never more than the viewer
     // can see: the parcels are cut to the current view.
@@ -4385,15 +4389,16 @@ function planOrthoExport(ortho, area) {
   }
   const clamped = clampExtent(extent, ortho);
   if (!clamped) throw Object.assign(new Error('The selected area is outside the orthophoto.'), { code: 'print_outside' });
+  const covered = fill ? extent : clamped;
   let viewPixels = NaN, longEdge = null;
   if (!policy.whole) {
     // Screen pixels the exported area covers on the map, clipped to the orthophoto.
     const dpr = window.devicePixelRatio || 1;
-    const nw = map.latLngToContainerPoint(utmToLatLon(clamped.minE, clamped.maxN)), se = map.latLngToContainerPoint(utmToLatLon(clamped.maxE, clamped.minN));
+    const nw = map.latLngToContainerPoint(utmToLatLon(covered.minE, covered.maxN)), se = map.latLngToContainerPoint(utmToLatLon(covered.maxE, covered.minN));
     viewPixels = dpr * Math.max(Math.abs(se.x - nw.x), Math.abs(se.y - nw.y));
     longEdge = printLongEdge({ area: 'view', requested: VIEW_EXPORT_MAX_EDGE, policy, viewPixels });
   }
-  const grid = exportGrid(ortho, clamped, { longEdge });
+  const grid = exportGrid(ortho, covered, { longEdge, fill });
   if (!grid) throw Object.assign(new Error('The selected area is outside the orthophoto.'), { code: 'print_outside' });
   return { grid, clip, viewPixels, native: grid.native };
 }
@@ -4406,17 +4411,20 @@ function checkOrthoExport({ area, format }) {
   if (area !== 'full' && !(map && isMapMode(state.activeMode))) throw Object.assign(new Error('Open a map view to export this area.'), { code: 'print_no_view' });
 }
 
-async function orthoExportLayers(ortho, { format, contours, property }, plan, targetCell, signal) {
+async function orthoExportLayers(ortho, { format, contours, property, fill }, plan, targetCell, signal) {
   const drawn = property ? propertyLinesForPrint() : { lines: [], color: null };
   const traced = contours && DTM_URL ? await contourLines.computeForExtent(plan.grid.extent, targetCell, { signal }) : null;
   // Overlays and the parcel crop are placed in the model's UTM frame, so the
   // orthophoto must be north-up in that same CRS (GeoTIFF must declare it).
   const epsg = printEpsg();
-  if (format === 'tif' || (epsg && (traced || drawn.lines.length || plan.clip))) verifyOrthoCrs(ortho, epsg, { requireDeclared: format === 'tif' });
+  // The satellite is placed through the model's UTM zone: it needs a verified one.
+  if (fill && !epsg) throw Object.assign(new Error('Satellite fill needs a verified coordinate reference for this model.'), { code: 'print_crs' });
+  if (format === 'tif' || (epsg && (traced || drawn.lines.length || plan.clip || fill))) verifyOrthoCrs(ortho, epsg, { requireDeclared: format === 'tif' });
   return {
     contours: traced, colors: contourLines?.colors(), units: DISPLAY_UNITS,
     propertyLines: drawn.lines.length ? drawn.lines : null, propertyStyle: drawn.color ? { color: drawn.color } : null,
     clip: plan.clip, clipEdge: Boolean(plan.clip && property),
+    fill: fill ? { toLatLon: utmToLatLon, tiles: createSatelliteTiles() } : null,
   };
 }
 
@@ -4424,7 +4432,7 @@ async function previewOrthoExport(options, signal) {
   checkOrthoExport(options);
   const ortho = await getDataset(ORTHO_URL, false, { signal });
   checkOrthoExport(options);
-  const plan = planOrthoExport(ortho, options.area);
+  const plan = planOrthoExport(ortho, options.area, options.fill);
   // Never finer than the export itself: capped exports preview at their own size.
   const previewEdge = plan.native ? 900 : Math.min(900, Math.max(plan.grid.width, plan.grid.height)), previewCell = Math.max(plan.grid.extent.maxE - plan.grid.extent.minE, plan.grid.extent.maxN - plan.grid.extent.minN) / previewEdge;
   const layers = await orthoExportLayers(ortho, options, plan, previewCell * 2.5, signal);
@@ -4432,7 +4440,7 @@ async function previewOrthoExport(options, signal) {
   const result = await renderExportPreview({ ds: ortho, extent: plan.grid.extent, longEdge: previewEdge, format: options.format, layers,
     createCanvas: () => document.createElement('canvas'), pool: ensureGeoTiffPool(), signal });
   checkOrthoExport(options);
-  if (planOrthoExport(ortho, options.area).native !== plan.native) throw new DOMException('Access changed.', 'AbortError');
+  if (planOrthoExport(ortho, options.area, options.fill).native !== plan.native) throw new DOMException('Access changed.', 'AbortError');
   if (!result) throw Object.assign(new Error('The selected area is outside the orthophoto.'), { code: 'print_outside' });
   return { canvas: result.canvas, width: plan.grid.width, height: plan.grid.height };
 }
@@ -4468,7 +4476,7 @@ async function exportOrthoPrintFromViewer(options, dialogSignal, { writable = nu
   try {
     const ortho = await getDataset(ORTHO_URL, false, { signal });
     current();
-    planned = planOrthoExport(ortho, area);
+    planned = planOrthoExport(ortho, area, options.fill);
     current();
     // Trace about one DTM cell per 2.5 output pixels: smooth at full size.
     const layers = await orthoExportLayers(ortho, options, planned, planned.grid.gsdE * 2.5, signal);

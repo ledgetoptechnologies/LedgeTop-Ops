@@ -11,6 +11,8 @@ import vm from 'node:vm';
 import { CONTOUR_COLORS } from '../contours.mjs';
 import { VIEW_EXPORT_MAX_EDGE, assertOrthoPrintAllowed, clampExtent, orthoPrintPolicy, printLongEdge, verifyOrthoCrs } from '../ortho-print-export.mjs';
 import { createBlobSink, createFileSink, exportGrid, ringsExtent, streamOrthoExport } from '../ortho-export-stream.mjs';
+import { createSatelliteTiles } from '../ortho-export-satellite.mjs';
+import { createUtmProjection } from '../utm-conversion.mjs';
 
 globalThis.ImageData ||= class ImageData { constructor(data, width, height) { this.data = data; this.width = width; this.height = height; } };
 
@@ -43,7 +45,7 @@ function session({ subject = 'person-one', version = 'v1', permissions = { view:
 }
 
 function page({ holdOpen = false, holdTrace = false, holdRead = false, permissions = undefined } = {}) {
-  const log = { opens: [], traces: [], reads: [], canvases: [] };
+  const log = { opens: [], traces: [], reads: [], canvases: [], tiles: 0 };
   const hold = (enabled, list, value, extra) => {
     if (!enabled) { list.push({ ...extra }); return Promise.resolve(value); }
     const d = deferred();
@@ -79,6 +81,8 @@ function page({ holdOpen = false, holdTrace = false, holdRead = false, permissio
   const context = vm.createContext({
     orthoPrintPolicy, assertOrthoPrintAllowed, clampExtent, printLongEdge, verifyOrthoCrs, VIEW_EXPORT_MAX_EDGE,
     exportGrid, ringsExtent, streamOrthoExport, createBlobSink, createFileSink, orthoParcelPicker: null,
+    // Mocked satellite tiles: no network in tests.
+    createSatelliteTiles: () => createSatelliteTiles({ loadTile: async () => { log.tiles += 1; return new Uint8ClampedArray(256 * 256 * 4).fill(90); } }),
     AbortController, DOMException, console: { warn() {} }, reviewSessionChannel: null,
     VIEW_MODE: 'session', PROJECT: first.model, activeViewerSession: first, SHARE_PERMISSIONS: first.permissions,
     sessionAccessState: 'active', sessionAccessReason: null, sessionRenewalBlocked: false,
@@ -255,6 +259,18 @@ test('without download a parcel export stays inside the current view; with downl
   const outside = page({ permissions: WITHOUT_DOWNLOAD });
   pickParcels(outside, parcelRing(500385, 4700000, 500400, 4700015));
   await assert.rejects(outside.exportNow({ area: 'parcels', contours: false }), { code: 'print_outside_view' });
+});
+
+test('satellite fill: a parcel export is the whole bounding rectangle, filled beyond the orthophoto and not cut out', async () => {
+  const p = page({ permissions: WITH_DOWNLOAD });
+  // The satellite needs real UTM 16N latitudes (the page's map stub is not a projection).
+  p.context.utmToLatLon = createUtmProjection({ zoneLon0Deg: -87, hemisphere: 'N' }).utmToLatLon;
+  // E 500300–500500, N 4700100–4700300: half of it beyond the orthophoto.
+  pickParcels(p, parcelRing(500300, 4700100, 500500, 4700300));
+  assert.deepEqual(await pngSize((await p.exportNow({ area: 'parcels', contours: false })).blob), [50, 50], 'without fill: cut to the orthophoto');
+  const filled = await p.exportNow({ area: 'parcels', contours: false, fill: true });
+  assert.deepEqual(await pngSize(filled.blob), [100, 100], 'with fill: the whole rectangle at 2 m');
+  assert.ok(p.log.tiles > 0, 'satellite tiles loaded for the missing part');
 });
 
 test('a committed file is final: a late check after the file sink closed does not turn it into a cancel', async () => {

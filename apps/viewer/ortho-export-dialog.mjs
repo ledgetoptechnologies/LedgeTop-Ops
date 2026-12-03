@@ -1,7 +1,7 @@
 // Download dialog: one place for the model's products and the orthophoto
 // image. The first page lists what can be downloaded; Orthophoto opens its
 // own page with the area (whole, current view, selected parcels), the format
-// (TIFF, JPEG, PNG), layers, a preview of the whole area and progress.
+// (TIFF, JPEG, PNG), layers, satellite fill to the area's rectangle, a preview of the whole area and progress.
 // Rendered images are always full native resolution where access allows it;
 // the whole orthophoto as TIFF without layers is the original file. The work
 // itself is done by the callbacks.
@@ -50,7 +50,7 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
   };
 
   const area = segmented('area', AREAS), format = segmented('format', FORMATS);
-  const contours = toggle('Contour lines'), property = toggle('Property lines');
+  const contours = toggle('Contour lines'), property = toggle('Property lines'), fill = toggle('Satellite fill');
   const parcelCount = el('span', { className: 'oe-parcel-count' });
   const pickButton = el('button', { type: 'button', className: 'oe-btn', textContent: 'Pick on map' });
   const parcelRow = el('div', { className: 'oe-parcels' }, [parcelCount, pickButton]);
@@ -77,7 +77,7 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
     el('div', { className: 'oe-controls' }, [
       field('Area', area.group, parcelRow),
       field('Format', format.group),
-      field('Layers', contours.row, property.row),
+      field('Layers', contours.row, property.row, fill.row),
     ]),
   ]);
   const dialog = el('dialog', { className: 'oe-dialog' }, [
@@ -90,11 +90,11 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
 
   let available = {}, previewController = null, exportController = null, previewTimer = null, last = null, picking = null, committing = null; // committing: the export whose chosen file is being written
   let page = 'list', listController = null, orthoProduct = null, productRequest = null, armed = false, settledAt = 0;
-  const options = () => ({ area: area.value, format: format.value, contours: contours.input.checked, property: property.input.checked });
+  const options = () => ({ area: area.value, format: format.value, contours: contours.input.checked, property: property.input.checked, fill: fill.input.checked });
   const busy = () => Boolean(exportController);
   const exportAvailable = () => Object.values(available.areas || {}).some(Boolean);
   // The whole orthophoto as TIFF without layers is the original file, not a rendering.
-  const useOriginal = () => Boolean(orthoProduct) && format.value === 'tif' && area.value === 'full' && !contours.input.checked && !property.input.checked;
+  const useOriginal = () => Boolean(orthoProduct) && format.value === 'tif' && area.value === 'full' && !contours.input.checked && !property.input.checked && !fill.input.checked;
   const tiffBlocked = () => format.value === 'tif' && !useOriginal() && !available.geotiffAvailable;
   // Baseline JPEG holds at most 65,535 px per side.
   const jpegTooLarge = () => format.value === 'jpg' && Boolean(last) && (last.width > JPEG_MAX_SIDE || last.height > JPEG_MAX_SIDE);
@@ -252,6 +252,7 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
     if (!keepStatus) {
       // Property lines start off; contours follow the map.
       property.input.checked = false;
+      fill.input.checked = false;
       contours.input.checked = Boolean(available.contoursAvailable && available.contoursOn);
       if (!area.value) area.value = AREAS.map(([v]) => v).find(v => available.areas?.[v]) || 'view';
       if (!format.value) format.value = 'png';
@@ -265,7 +266,7 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
     schedulePreview();
   }
 
-  for (const input of [...Object.values(area.inputs), ...Object.values(format.inputs), contours.input, property.input]) {
+  for (const input of [...Object.values(area.inputs), ...Object.values(format.inputs), contours.input, property.input, fill.input]) {
     input.addEventListener('change', () => { status.textContent = ''; if (area.value === 'parcels' && !(available.parcelCount > 0) && input === area.inputs.parcels) { void startPicking(); return; } syncControls(); if (tiffBlocked() && orthoProduct) status.textContent = 'A TIFF of part of the orthophoto, or with layers, needs a declared coordinate system. Choose the whole orthophoto without layers, or JPEG or PNG.'; schedulePreview(); });
   }
 
@@ -346,5 +347,5 @@ export function mountOrthoExportDialog({ documentRef = document, windowRef = glo
     }
   });
 
-  return { dialog, open, controls: { area, format, contours: contours.input, property: property.input, exportButton: downloadButton, downloadButton, cancel, status, pickButton, dims, back, list, title } };
+  return { dialog, open, controls: { area, format, contours: contours.input, property: property.input, fill: fill.input, exportButton: downloadButton, downloadButton, cancel, status, pickButton, dims, back, list, title } };
 }
