@@ -287,6 +287,67 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.ok((await gcpCalls('GET','/gcp-images')).some(call=>call.url.includes('mode=radius')&&call.url.includes('radiusM=30.48')),'the wider radius was read');
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
+    // 198 photos within about 2 m of point 1a and three taken from one spot exactly 100 ft (30.48 m) away: the nearest 200
+    // end part way through that tie, so 100 ft is not yet completely read and must be read by radius.
+    const tiedSite="fixture.gcpReset();fixture.gcpSite();{const p=fixture.gcp.points.find(x=>x.id==='p1a'),m=1/111320,c=Math.cos(p.latitude*Math.PI/180);fixture.gcp.images=Array.from({length:198},(_,k)=>({id:'near-'+k,relativePath:'flight/N_'+String(k).padStart(4,'0')+'.JPG',latitude:p.latitude+((k%15)-7)*0.2*m,longitude:p.longitude+(Math.floor(k/15)-7)*0.2*m/c,width:400,height:300}));for(const k of [0,1,2])fixture.gcp.images.push({id:'tied-'+k,relativePath:'flight/T_'+k+'.JPG',latitude:p.latitude,longitude:p.longitude+30.48*m/c,distanceM:30.48,width:400,height:300});}";
+    const shownPhotos=()=>client.eval("[...document.querySelectorAll('.gcp-editor [data-ed-photo]')].map(b=>b.dataset.edPhoto)");
+    const radiusReads=async()=>(await gcpCalls('GET','/gcp-images')).filter(call=>call.url.includes('mode=radius')).map(call=>new URL(call.url,'http://x').searchParams.get('radiusM'));
+    const everyTiedOnce=async()=>{const ids=await shownPhotos();assert.equal(ids.length,201,'198 near and all three tied photos');assert.equal(new Set(ids).size,ids.length,'no photo listed twice');for(const k of [0,1,2])assert.ok(ids.includes('tied-'+k),'tied-'+k+' is listed');};
+    await t.test('GCP editor: widening to exactly the farthest of the nearest 200 reads again when photos tie at that distance; a radius already read completely is not read again',async()=>{
+      await client.eval(tiedSite+";fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')&&document.querySelector('[data-ed-select=p1a]').getAttribute('aria-pressed')==='true'"));
+      assert.equal((await shownPhotos()).length,198,'50 ft lists the near photos');assert.deepEqual(await radiusReads(),[]);
+      await client.eval("document.querySelector('[data-ed-radius=\"100\"]').click()");
+      await until(async()=>(await shownPhotos()).length===201);
+      await everyTiedOnce();assert.deepEqual(await radiusReads(),['30.48'],'100 ft was read by radius once');
+      // Equality after a complete radius read: 50 ft filters, 100 ft again is already complete, so no new read.
+      await client.eval("document.querySelector('[data-ed-radius=\"50\"]').click()");assert.equal((await shownPhotos()).length,198);
+      await client.eval("document.querySelector('[data-ed-radius=\"100\"]').click()");await delay(300);
+      await everyTiedOnce();assert.deepEqual(await radiusReads(),['30.48'],'no further read');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: widening to exactly the tied cutoff while the nearest photos are still being read reads again for it',async()=>{
+      await client.eval(tiedSite+";fixture.releaseImages=null;fixture.holdImages=true;fixture.editor()");
+      await until(()=>client.eval("typeof fixture.releaseImages==='function'&&!!document.querySelector('[data-ed-radius=\"100\"]')"));
+      await client.eval("document.querySelector('[data-ed-radius=\"100\"]').click();fixture.releaseImages();fixture.releaseImages=null");
+      await until(async()=>(await shownPhotos()).length===201);
+      await everyTiedOnce();assert.deepEqual(await radiusReads(),['30.48']);
+      await delay(300);assert.deepEqual(await radiusReads(),['30.48'],'no read loop once 100 ft is complete');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: when a later page of a wider read fails, the point\'s marked photos stay listed and open beside the error and while Try again is pending, and Try again lists every photo once',async()=>{
+      try{
+      // 210 photos within about 2 m of point 1a and one 25 m (82 ft) away; one near photo, the far one and a photo without GPS are marked; pages of 50.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.imagePage=50;{const p=fixture.gcp.points.find(x=>x.id==='p1a'),m=1/111320,c=Math.cos(p.latitude*Math.PI/180);fixture.gcp.images=Array.from({length:210},(_,k)=>({id:'near-'+k,relativePath:'flight/N_'+String(k).padStart(4,'0')+'.JPG',latitude:p.latitude+((k%15)-7)*0.2*m,longitude:p.longitude+(Math.floor(k/15)-7)*0.2*m/c,width:400,height:300}));fixture.gcp.images.push({id:'oblique',relativePath:'flight/OBLIQUE.JPG',latitude:p.latitude,longitude:p.longitude+25*m/c,width:400,height:300});}fixture.gcp.marks=[{id:'m-near',pointId:'p1a',imageFileId:'near-5',pixelX:200,pixelY:150},{id:'m-far',pointId:'p1a',imageFileId:'oblique',pixelX:200,pixelY:150},{id:'m-nogps',pointId:'p1a',imageFileId:'nogps-1',pixelX:200,pixelY:150}];fixture.editor()");
+      // A marked point is not the one the editor opens on: choose 1a.
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-select=p1a]')"));
+      await client.eval("document.querySelector('[data-ed-select=p1a]').click()");
+      await until(async()=>(await shownPhotos()).length===212&&await client.eval("document.querySelector('[data-ed-select=p1a]').getAttribute('aria-pressed')==='true'"));
+      // The far mark (outside 50 ft) and the no-GPS mark open and their full photos decode: before the failure, beside the
+      // error, and while Try again is pending.
+      const openFar=async()=>{for(const id of ['oblique','nogps-1']){await client.eval(`document.querySelector('.gcp-editor [data-ed-photo="${id}"]').click()`);
+        await until(()=>client.eval("!document.querySelector('[data-ed-viewer]').hidden&&document.querySelector('[data-ed-vimg]').naturalWidth===400&&/^x 200/.test(document.querySelector('[data-ed-vcoord]').textContent)"));
+        await client.eval("document.querySelector('[data-ed-vdone]').click()");await until(()=>client.eval("document.querySelector('[data-ed-viewer]').hidden"));}};
+      await openFar();
+      // 100 ft: the nearest page and the first radius page are read, the second radius page fails.
+      await client.eval("{let n=0;fixture.gcp.dropBefore=path=>path.endsWith('/gcp-images')&&++n===3;}document.querySelector('[data-ed-radius=\"100\"]').click()");
+      await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-images-retry]')"));
+      assert.deepEqual((await shownPhotos()).sort(),['near-5','nogps-1','oblique'],'the marked photos stay listed beside the error');
+      assert.ok(await client.eval("document.querySelector('.gcp-editor [data-ed-photo=\"near-5\"]').classList.contains('marked')&&document.querySelector('.gcp-editor [data-ed-photo=\"near-5\"]').textContent.includes('N_0005.JPG')"),'named from the last complete read');
+      assert.equal(await client.eval("document.querySelector('.gcp-editor [data-ed-photos]').textContent.includes('Loading photos')"),false,'the error is shown, not a load');
+      await openFar();
+      await client.eval("fixture.gcp.hold=[{match:(path,method)=>method==='GET'&&path.endsWith('/gcp-images')}];document.querySelector('.gcp-editor [data-ed-images-retry]').click()");
+      await until(()=>client.eval('fixture.gcp.hold[0].waiting===true'));
+      assert.ok(await client.eval("document.querySelector('.gcp-editor [data-ed-photos]').textContent.includes('Loading photos')"),'Try again shows the read');
+      assert.deepEqual((await shownPhotos()).sort(),['near-5','nogps-1','oblique'],'the marked photos stay listed while Try again is pending');
+      await openFar();
+      await client.eval('fixture.gcp.hold[0].release()');
+      await until(async()=>(await shownPhotos()).length===212&&!await client.eval("!!document.querySelector('.gcp-editor [data-ed-images-retry]')"));
+      const ids=await shownPhotos();assert.equal(new Set(ids).size,212,'every photo once');
+      assert.equal(await client.eval("document.querySelectorAll('.gcp-editor [data-ed-photo].marked').length"),3);
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+      }finally{await client.eval("fixture.gcp.imagePage=null;fixture.gcp.dropBefore=null;fixture.gcp.hold=null;document.querySelector('[data-ed-cancel]')?.click()");}
+    });
     await t.test('GCP editor: Include and role save at once, an unsaved mark warns on Cancel and retries with its key, units are asked, read-only staff cannot write',async()=>{
       await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.editor()");
       await until(()=>client.eval("!!document.querySelector('.gcp-editor [data-ed-photo]')"));
