@@ -255,6 +255,25 @@ test('an externally removed selected task waits for an active editor and then cl
   assert.equal(rewrites, 1); assert.equal(renders, 1);
 });
 
+test('a list refresh keeps the survey metrics only the task detail carries', () => {
+  const start = source.indexOf('function syncSelectedTaskFolder('), end = source.indexOf('\nfunction taskEditActive(', start);
+  // The task list's metrics omit GSD, area, points and CRS; the expanded panel must not fall back to Unavailable.
+  const listed = { id: 'one', projectId: 'p', folderId: null, status: 'published', metrics: { sourceImageCount: 160 } };
+  const detailTask = { ...listed, status: 'ready_for_review', metrics: { sourceImageCount: 150, averageGsdM: 0.0116, surveyedAreaM2: 10993, reconstructedPointCount: 8844834, georeferencingCrs: 'WGS 84 / UTM zone 16N' } };
+  const context = {
+    state: { tasks: [listed], selectedProjectId: 'p', expandedTaskId: 'one', taskPage: null, taskDetails: { one: { task: detailTask } } },
+    CSS: { escape: String }, content: { querySelector: () => null }, taskEditActive: () => false,
+    syncWorkspaceView: () => {}, render: () => {}, treeReveals: new Map(), revealTreeFolder: () => {}
+  };
+  vm.createContext(context); vm.runInContext(source.slice(start, end), context);
+  assert.equal(context.syncSelectedTaskFolder('p'), false);
+  const merged = context.state.taskDetails.one.task;
+  assert.equal(merged.status, 'published');
+  assert.equal(merged.metrics.sourceImageCount, 160);
+  assert.equal(merged.metrics.averageGsdM, 0.0116); assert.equal(merged.metrics.surveyedAreaM2, 10993);
+  assert.equal(merged.metrics.reconstructedPointCount, 8844834); assert.equal(merged.metrics.georeferencingCrs, 'WGS 84 / UTM zone 16N');
+});
+
 test('Undo follows the server window after a slow response despite browser clock skew', async () => {
   const start = source.indexOf('function clearFolderUndo('), end = source.indexOf('\n// ---- Drag and drop', start);
   const task = { id: 'one', projectId: 'p', folderId: null, folderRevision: 0, displayName: 'One' };

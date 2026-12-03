@@ -627,7 +627,8 @@ function syncSelectedTaskFolder(projectId){
   const detail=selected&&state.taskDetails[selected.id];
   if(detail?.task){
     if((detail.task.folderId||null)!==(selected.folderId||null)&&selected.folderId){treeReveals.set(projectId,selected.folderId);revealTreeFolder(projectId);}
-    detail.task={...detail.task,...selected};
+    // The list's metrics lack the survey fields (GSD, area, points, CRS) only the detail read carries; keep them.
+    detail.task={...detail.task,...selected,metrics:{...detail.task.metrics,...selected.metrics}};
   }
   return false;
 }
