@@ -85,7 +85,7 @@ async function gcpApi(url,opts={}){
   if(!(path.includes('/gcp-')||path.endsWith('/inclusion')||path.startsWith('/api/v1/tasks/draft-task')))return undefined;
   gcpState.calls.push({url,method,body:opts.body,headers:opts.headers||{}});
   // holdImages: the selected point's photo list (not the nearest-photo checks) arrives only when the test calls fixture.releaseImages().
-  if(path.endsWith('/gcp-images')&&u.searchParams.get('mode')==='radius'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
+  if(path.endsWith('/gcp-images')&&u.searchParams.get('limit')==='200'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   if(gcpState.preReceipt){const refused=gcpState.preReceipt(path,method);if(refused)throw refused;}
   // Like the server middleware, a key belongs to one request: the same method, path and body. Another request under it is
@@ -194,10 +194,9 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-widen]').click()");
       const widened=Number(await client.eval("document.querySelector('[data-ed-radius-custom]').value"));assert.ok(widened>5&&widened%5===0);assert.equal((await shown()).length,await within(widened));
       await client.eval("{const input=document.querySelector('[data-ed-radius-custom]');input.focus();input.value='100';input.dispatchEvent(new Event('input',{bubbles:true}));input.blur();}");
-      // A wider radius than the one read reads the photos again.
-      await until(async()=>(await shown()).length===await within(100));
+      assert.equal((await shown()).length,await within(100),'a custom radius in feet');
       assert.equal(await client.eval("document.querySelector('[data-ed-radius=\"100\"]').getAttribute('aria-pressed')"),'true');
-      assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),await within(100),'every camera position within the radius is on the map');
+      assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam]').length"),48,'every camera position is on the map');
       assert.equal(Number(await client.eval("document.querySelector('[data-ed-map]').dataset.radiusM")),30.48,'the radius circle is drawn to scale in metres');assert.ok(await client.eval("!!document.querySelector('[data-ed-map] .gcp-ed-ring')"));
       assert.equal(await client.eval("document.querySelectorAll('[data-ed-cam].on').length"),await within(100));
       await client.eval("document.querySelector('[data-ed-select=pbase]').click()");
