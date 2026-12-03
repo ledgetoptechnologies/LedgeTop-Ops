@@ -390,4 +390,4 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
   return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal, operationLease(operation)) };
 }
-module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };
+module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, pooled };
