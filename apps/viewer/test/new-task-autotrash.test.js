@@ -447,13 +447,13 @@ test('after a cancelled unit the source takes new work normally (positive contro
 
 test('a retry admitted while the sweep fails, then cancelled by the sweep, can never move the photos with its stale intent', t => {
   const f = fixture(t), source = f.source('Retry, cancel, stale executor'), task = f.draftTask(source.id);
-  const move = f.storage.moveExact, fail = f.processing.failStorageMutation;
+  const move = f.storage.moveExact, locked = f.processing.locked;
   let retried = null;
   f.storage.moveExact = () => { throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
-  // Another process retries right after the sweep's move fails: its intent commits and its executor holds that snapshot.
-  f.processing.failStorageMutation = (...args) => { const out = fail.apply(f.processing, args); retried ??= f.processing.retryStorageMutation(args[0], 'ops:api'); return out; };
+  // Another process retries right after the sweep's failure commits: its intent commits and its executor holds that snapshot.
+  f.processing.locked = function (fn) { const out = locked.call(this, fn); const failed = !retried && !this.database.isTransaction && this.database.prepare("SELECT id FROM storage_mutations WHERE status='failed'").get(); if (failed) retried = this.retryStorageMutation(failed.id, 'ops:api'); return out; };
   assert.deepEqual(f.sweep(), []);
-  f.storage.moveExact = move; f.processing.failStorageMutation = fail;
+  f.storage.moveExact = move; f.processing.locked = locked;
   assert.equal(retried?.status, 'intent', 'the retry was admitted');
   assert.equal(f.audits('dataset.abandoned_new_task_trash_cancelled').length, 1, 'the sweep catch reloaded that intent and cancelled the unit');
   assert.equal(f.processing.getTask(task.id).status, 'draft');
@@ -473,7 +473,10 @@ test('the same rule lets the current intent run: an ordinary retry after a failu
   const retried = f.processing.retryStorageMutation(mutation.id, 'ops:api');
   assert.ok(retried.updatedAt > failed.updatedAt && failed.updatedAt >= mutation.updatedAt, 'each admitted intent is a strictly newer version');
   assert.equal(applyStorageMutation(f.processing, f.storage, retried).status, 'complete');
-  assert.throws(() => applyStorageMutation(f.processing, f.storage, mutation), { code: 'lifecycle_superseded' }, 'the first intent snapshot cannot run again');
+  const moved = fs.readdirSync(f.config.trashMount);
+  f.storage.moveExact = () => assert.fail('a stale intent never moves files');
+  assert.equal(applyStorageMutation(f.processing, f.storage, mutation).status, 'complete', 'the first intent snapshot cannot run again; it reports the journal\'s completion');
+  assert.deepEqual(fs.readdirSync(f.config.trashMount), moved);
 });
 
 test('journal tokens never repeat: fail and retry at one frozen clock value still give each admission its own token', t => {
@@ -491,13 +494,13 @@ test('journal tokens never repeat: fail and retry at one frozen clock value stil
 });
 
 test('an older executor cannot fail a newer retry: its late failure lands nowhere and the retry still completes', t => {
-  const f = fixture(t), source = f.source('Late failure'), a = f.processing.beginTrashMutation(source.id, 'owner'), fail = f.processing.failStorageMutation, move = f.storage.moveExact;
-  let b = null;
-  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
-  // Before A records its failure, a peer already recorded one and an operator retry B was admitted.
-  f.processing.failStorageMutation = (id, code, message, options) => { if (!b) { fail.call(f.processing, id, 'lifecycle_conflict', 'peer failure'); b = f.processing.retryStorageMutation(id, 'ops:b'); } return fail.call(f.processing, id, code, message, options); };
-  assert.throws(() => applyStorageMutation(f.processing, f.storage, a), { code: 'lifecycle_conflict' });
-  f.processing.failStorageMutation = fail; f.storage.moveExact = move;
+  const f = fixture(t), source = f.source('Late failure'), a = f.processing.beginTrashMutation(source.id, 'owner'), locked = f.processing.locked, move = f.storage.moveExact;
+  let b = null, conflicted = false;
+  f.storage.moveExact = () => { conflicted = true; throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
+  // After A's conflict and before A's failure lock, a peer recorded a failure and an operator retry B was admitted.
+  f.processing.locked = function (fn) { if (conflicted && !b && !this.database.isTransaction) { conflicted = false; this.failStorageMutation(a.id, 'lifecycle_conflict', 'peer failure'); b = this.retryStorageMutation(a.id, 'ops:b'); } return locked.call(this, fn); };
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, a), { code: 'lifecycle_superseded' }, 'A reports lost ownership, not its own failure');
+  f.processing.locked = locked; f.storage.moveExact = move;
   const now = f.processing.getStorageMutation(a.id);
   assert.equal(now.status, 'intent'); assert.equal(now.updatedAt, b.updatedAt, 'B is untouched by A\'s late failure');
   assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete');
@@ -555,4 +558,47 @@ test('a peer\'s completion stands even if a later restore changed the paths befo
   fs.mkdirSync(path.join(f.config.trashMount, own.destinationRelativePath), { recursive: true });
   assert.throws(() => applyStorageMutation(f.processing, f.storage, own), { code: 'lifecycle_conflict' });
   assert.equal(f.processing.getStorageMutation(own.id).status, 'failed');
+});
+
+test('the failure decision reads the durable row: a peer that completed the journal before A\'s failure lock is reported, not failed', t => {
+  const f = fixture(t), source = f.source('Gap complete'), first = f.processing.beginTrashMutation(source.id, 'owner');
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, first, { faultAt: 'after_fs' }), { code: 'fault_injected' });
+  const a = f.processing.getStorageMutation(first.id), locked = f.processing.locked;
+  fs.mkdirSync(path.dirname(f.photoPath(source)), { recursive: true }); fs.writeFileSync(f.photoPath(source), 'photo'); // A's check will find the source again
+  let peer = false;
+  f.processing.locked = function (fn) { if (!peer && !this.database.isTransaction) { peer = true; assert.equal(this.completeStorageMutation(a.id, { token: a.updatedAt }).status, 'complete', 'peer B completes'); } return locked.call(this, fn); };
+  const outcome = applyStorageMutation(f.processing, f.storage, a);
+  f.processing.locked = locked;
+  assert.equal(outcome.status, 'complete', 'completed by a peer, not a conflict');
+  const journal = f.processing.getStorageMutation(a.id);
+  assert.equal(journal.status, 'complete'); assert.equal(journal.errorCode ?? null, null);
+});
+
+test('an early stale-intent refusal reports a journal a peer already completed; a still-open newer one stays lost ownership', t => {
+  const f = fixture(t), source = f.source('Early complete'), a = f.processing.beginTrashMutation(source.id, 'owner');
+  assert.equal(applyStorageMutation(f.processing, f.storage, { ...a }).status, 'complete', 'peer completes the same journal');
+  const moved = fs.readdirSync(f.config.trashMount); f.storage.moveExact = () => assert.fail('no stale filesystem effect');
+  assert.equal(applyStorageMutation(f.processing, f.storage, { ...a, status: 'intent', updatedAt: 'stale-token' }).status, 'complete');
+  assert.deepEqual(fs.readdirSync(f.config.trashMount), moved);
+  const other = f.source('Early open'), c = f.processing.beginTrashMutation(other.id, 'owner');
+  f.processing.failStorageMutation(c.id, 'lifecycle_conflict', 'peer'); f.processing.retryStorageMutation(c.id, 'ops:b');
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, c), { code: 'lifecycle_superseded' }, 'newer and still open: never success');
+});
+
+test('readiness ignores journals the sweep cancelled but still lists them; a genuine failed journal still blocks', t => {
+  const f = fixture(t), blocked = () => f.processing.storageMutationSummary().some(row => row.status === 'failed' && Number(row.count) - Number(row.cancelled || 0) > 0);
+  // Cancelled at intent: the sweep's move fails and the unit is cancelled.
+  const intent = f.source('Cancelled intent'); f.draftTask(intent.id);
+  const move = f.storage.moveExact; f.storage.moveExact = () => { throw Object.assign(new Error('simulated I/O error'), { code: 'EIO' }); };
+  assert.deepEqual(f.sweep(), []); f.storage.moveExact = move;
+  // Cancelled after a deterministic conflict, keeping that conflict's error code.
+  const conflict = f.source('Cancelled conflict'); f.draftTask(conflict.id);
+  f.storage.moveExact = () => { throw Object.assign(new Error('synthetic conflict'), { code: 'lifecycle_conflict' }); };
+  assert.deepEqual(f.sweep(), []); f.storage.moveExact = move;
+  const failed = f.processing.storageMutationSummary().find(row => row.status === 'failed');
+  assert.equal(failed.count, 2, 'both stay visible as failed history'); assert.equal(failed.cancelled, 2);
+  assert.equal(blocked(), false, 'cancelled sweep journals do not block');
+  const genuine = f.source('Genuine'), m = f.processing.beginTrashMutation(genuine.id, 'owner');
+  f.processing.failStorageMutation(m.id, 'lifecycle_conflict', 'real failure');
+  assert.equal(blocked(), true, 'a genuine failure still blocks');
 });
