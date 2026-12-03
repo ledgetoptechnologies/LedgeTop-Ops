@@ -76,6 +76,23 @@ export async function requestCloudCancellation(env: CloudTransferEnv, jobId: str
   return result.meta.changes > 0;
 }
 
+export async function cloudTransferWriteBlockReason(
+  env: CloudTransferEnv, job: Pick<CloudTransferJob, "id" | "share_id" | "share_version">,
+): Promise<"cancelled" | "share-revoked" | null> {
+  const state = await cloudDb(env).prepare(`SELECT j.status,j.cancel_requested_at,EXISTS(
+    SELECT 1 FROM shares s JOIN projects p ON p.id=s.project_id
+    WHERE s.id=j.share_id AND s.share_version=j.share_version AND s.revoked_at IS NULL AND p.active=1
+      AND (s.expires_at IS NULL OR datetime(s.expires_at)>datetime('now'))
+  ) AS share_active
+  FROM cloud_transfer_jobs j WHERE j.id=? AND j.share_id=? AND j.share_version=?`)
+    .bind(job.id, job.share_id, job.share_version)
+    .first<{status: CloudTransferJob["status"]; cancel_requested_at: string | null; share_active: number}>();
+  if (!state || state.status !== "running" || state.cancel_requested_at) return "cancelled";
+  if (state.share_active) return null;
+  await requestCloudCancellation(env, job.id, job.share_id, job.share_version);
+  return "share-revoked";
+}
+
 export async function markCloudItemRunning(env: CloudTransferEnv, itemId: string): Promise<void> {
   await cloudDb(env).prepare(`UPDATE cloud_transfer_items SET status='running',attempts=attempts+1,error_code=NULL,error_message=NULL,updated_at=datetime('now')
     WHERE id=? AND status IN ('queued','retrying')`).bind(itemId).run();

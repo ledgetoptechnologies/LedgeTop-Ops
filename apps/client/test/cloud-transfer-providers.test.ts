@@ -166,6 +166,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
       destination: { path: "/LTDS Delivery/" },
       conflictMode: "skip",
       signalCancelled: async () => false,
+      assertProviderWriteAllowed: async () => undefined,
       loadUploadState: async () => null,
       saveUploadState: async () => undefined,
     });
@@ -176,15 +177,17 @@ describe("Dropbox staged-beta transfer behavior", () => {
 
   it("resumes a saved Dropbox session and applies the destination root once", async () => {
     const requests: Array<{ url: string; argument: Record<string, unknown> }> = [];
+    const boundary: string[] = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push({ url: String(input), argument: JSON.parse(new Headers(init?.headers).get("Dropbox-API-Arg") || "{}") as Record<string, unknown> });
+      boundary.push(String(input).endsWith("/finish") ? "finish" : "append");
       return String(input).endsWith("/finish") ? Response.json({ id: "dbid:done" }) : new Response(null, { status: 200 });
     });
     vi.stubGlobal("fetch", fetcher);
-    const get = vi.fn(async (_key: string, options: { range: { offset: number; length: number } }) => ({
-      body: new ReadableStream(),
-      arrayBuffer: async () => new Uint8Array(options.range.length).buffer,
-    }));
+    const get = vi.fn(async (_key: string, options: { range: { offset: number; length: number } }) => {
+      boundary.push("source");
+      return { body: new ReadableStream(), arrayBuffer: async () => new Uint8Array(options.range.length).buffer };
+    });
     const adapter = createCloudProviderAdapter("dropbox", { DATA_BUCKET: { get } } as never);
     const saved: Array<{ state: unknown; bytes: number }> = [];
     const result = await adapter.transfer({
@@ -195,6 +198,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
       destination: { path: "/LTDS Delivery/" },
       conflictMode: "autorename",
       signalCancelled: async () => false,
+      assertProviderWriteAllowed: async () => { boundary.push("share"); },
       loadUploadState: async () => ({ state: { provider: "dropbox", sessionId: "saved-session" }, uploadedBytes: 2 }),
       saveUploadState: async (state, bytes) => { saved.push({ state, bytes }); },
     });
@@ -206,6 +210,7 @@ describe("Dropbox staged-beta transfer behavior", () => {
     const finish = requests.find(request => request.url.endsWith("/finish"));
     expect(finish?.argument).toMatchObject({ commit: { path: "/LTDS Delivery/nested/file.bin", mode: "add", autorename: true } });
     expect(saved.at(-1)?.bytes).toBe(6);
+    expect(boundary).toEqual(["source", "share", "append", "share", "finish"]);
     vi.unstubAllGlobals();
   });
 
@@ -232,8 +237,43 @@ describe("Dropbox staged-beta transfer behavior", () => {
       env: {} as never, job: {} as never,
       item: { id: "item", source_key: "source", source_etag: "etag", source_size: 0, destination_path: "file.bin" } as never,
       credential: { accessToken: "token" }, destination: { path: "/Delivery" }, conflictMode: "skip",
-      signalCancelled: async () => false, loadUploadState: async () => null, saveUploadState: async () => undefined,
+      signalCancelled: async () => false, assertProviderWriteAllowed: async () => undefined,
+      loadUploadState: async () => null, saveUploadState: async () => undefined,
     })).resolves.toEqual({ status: "skipped", uploadedBytes: 0 });
     vi.unstubAllGlobals();
   });
+});
+
+it("checks the share immediately before Google upload setup and the data write", async () => {
+  const boundary: string[] = [];
+  const session = "https://www.googleapis.com/upload/test-session";
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      boundary.push("start");
+      return new Response(null, { headers: { Location: session } });
+    }
+    if (init?.method === "PUT") {
+      boundary.push("chunk");
+      return Response.json({ id: "file" });
+    }
+    return Response.json({ files: [] });
+  }));
+  try {
+    const get = vi.fn(async () => {
+      boundary.push("source");
+      return { body: new ReadableStream(), arrayBuffer: async () => new Uint8Array(4).buffer };
+    });
+    const adapter = createCloudProviderAdapter("google", { DATA_BUCKET: { get } } as never);
+    await expect(adapter.transfer({
+      env: {} as never, job: {} as never,
+      item: { id: "item", source_key: "source", source_etag: "etag", source_size: 4, destination_path: "file.bin" } as never,
+      credential: { accessToken: "token" }, destination: { folderId: "folder" }, conflictMode: "autorename",
+      signalCancelled: async () => false,
+      assertProviderWriteAllowed: async () => { boundary.push("share"); },
+      loadUploadState: async () => null, saveUploadState: async () => undefined,
+    })).resolves.toMatchObject({ status: "completed", providerFileId: "file", uploadedBytes: 4 });
+    expect(boundary).toEqual(["share", "start", "source", "share", "chunk"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
