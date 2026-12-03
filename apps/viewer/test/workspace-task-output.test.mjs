@@ -115,3 +115,37 @@ test('a project poll that names run B clears run A\'s painted check in a focused
  assert.doesNotMatch(painted.parts['.task-output-status'].innerHTML,/Verifying photos/,'A\'s check is no longer shown as active');
  assert.equal(tail.textContent,'[] INFO Verifying photos 2 of 7','the historical log text stays');assert.equal(tail.scrollTop,80);assert.equal(f.context.document.activeElement,tail);
 });
+
+test('a warm poll to a failed run B clears run A\'s painted check even though the real task layout has no output panel for B',()=>{
+ const f=fixture(async()=>{throw Error('unused');});
+ vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith('function taskDetail(')),f.context);
+ vm.runInContext(source.slice(source.indexOf('function patchSelectedTaskDetail('),source.indexOf('// Updates one row in place from fresh markup')),f.context);
+ Object.assign(f.context,{empty:text=>`<p>${text}</p>`,button:()=>'',dangerButton:()=>'',activeTaskAction:()=>'',datasetActions:()=>'',taskFact:()=>'',formatGsd:String,formatArea:String,bytes:String,orthophotoPreview:()=>'',currentWorkspaceNavigationState:()=>({})});
+ Object.assign(f.state,{selectedProjectId:'p',expandedTaskId:'task',taskPage:null,datasets:[],outputs:[],projects:[{id:'p',status:'active'}]});
+ f.state.tasks=[{...f.task,projectId:'p',status:'active',latestAttempt:{id:'b',status:'failed'}}]; // the warm project poll names failed run B
+ f.state.taskDetails.task={attempt:{id:'attempt',status:'admitted'},logs:[{message:'Verifying photos 2 of 7'}],verification:{state:'verifying',verified:2,photoCount:7}};
+ const status={innerHTML:'<strong>Verifying photos 2 of 7</strong>'},tail={textContent:'[] INFO Verifying photos 2 of 7',scrollTop:80};
+ const region={innerHTML:'painted',contains:element=>element===tail,querySelector:selector=>selector==='.log-tail'?tail:null,replaceChildren:()=>assert.fail('a focused region is never rebuilt')};
+ f.context.content={querySelector:selector=>selector==='[data-task-output="task"] .task-output-status'?status:selector==='[data-project-task="task"]'?{querySelector:inner=>inner==='.task-detail-motion'?region:null}:null};
+ let fresh='';f.context.document={activeElement:tail,createElement:()=>{const template={content:{querySelector:()=>null}};Object.defineProperty(template,'innerHTML',{get:()=>fresh,set:html=>{fresh=html;}});return template;}};
+ assert.equal(f.context.patchSelectedTaskDetail(),true,'held while focused');
+ assert.doesNotMatch(fresh,/data-task-output/,'the real layout for a failed run has no output panel');
+ assert.doesNotMatch(status.innerHTML,/Verifying photos/,'A\'s check is cleared anyway');assert.equal(f.state.taskDetails.task.verification,null);
+ assert.equal(tail.textContent,'[] INFO Verifying photos 2 of 7','the historical tail stays');assert.equal(tail.scrollTop,80);assert.equal(f.context.document.activeElement,tail);
+});
+
+test('a quiet refresh that learns of run B clears run A\'s check before B\'s own details arrive',async()=>{
+ let releaseB,askedB=false;const heldB=new Promise(resolve=>releaseB=resolve);
+ const f=fixture(async path=>{if(path==='/api/v1/tasks/task')return{task:{...f.task,latestAttempt:{id:'b',status:'pending'}}};if(path.includes('/attempts/attempt?'))return{attempt:{id:'attempt',status:'admitted'},logs:[],verification:{state:'verifying',verified:2,photoCount:7}};if(path.includes('/attempts/b?')){askedB=true;return heldB;}return{};});
+ f.state.tasks=[{...f.task,latestAttempt:{id:'attempt',status:'admitted'}}];
+ f.state.taskDetails.task={attempt:{id:'attempt',status:'admitted'},logs:[],verification:{state:'verifying',verified:2,photoCount:7}};
+ const status={innerHTML:'<strong>Verifying photos 2 of 7</strong>'};
+ f.context.content={querySelector:selector=>selector==='[data-task-output="task"] .task-output-status'?status:null};
+ const run=f.context.refreshTaskDetails('task',true);
+ for(let i=0;i<20&&!askedB;i++)await new Promise(resolve=>setImmediate(resolve));
+ assert.ok(askedB,'B\'s details are requested and still held');
+ assert.equal(f.state.taskDetails.task.verification,null,'A\'s check is gone from state at once');
+ assert.doesNotMatch(status.innerHTML,/Verifying photos/,'and from the painted status');
+ releaseB({attempt:{id:'b',status:'pending'},logs:[]});await run;
+ assert.equal(f.state.taskDetails.task.attempt.id,'b');
+});

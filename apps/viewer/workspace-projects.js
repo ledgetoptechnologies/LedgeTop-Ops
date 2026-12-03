@@ -630,6 +630,16 @@ function taskEditActive(region){
   return region.contains(document.activeElement)||work.unsavedGcpMark||work.pendingGcpSave;
 }
 
+// The one current-run rule: as soon as any refresh knows the task's current run (runId) is not the cached detail's run,
+// that run's check is dropped from state and from an already-painted status, whatever the new layout shows and before
+// the new run's details arrive. The focusable log tail is never touched.
+function forgetEarlierRunCheck(taskId,runId){
+  const detail=state.taskDetails[taskId];
+  if(runId==null||!detail?.verification||!detail.attempt||detail.attempt.id===runId)return;
+  detail.verification=null;
+  const status=content.querySelector(`[data-task-output="${CSS.escape(taskId)}"] .task-output-status`);
+  if(status)status.innerHTML=`<strong>${esc(taskOutputStage(detail.attempt,detail.logs||[],null))}</strong>`;
+}
 // Only the run summary and check status; the focusable log tail is left alone.
 function patchOutputStatus(panel,fresh){
   for(const selector of ['.subsection-heading p','.task-output-status']){
@@ -657,6 +667,7 @@ function patchTaskOutput(panel,task,attempt,logs){
 function patchSelectedTaskDetail(){
   const task=state.tasks.find(item=>item.id===state.expandedTaskId&&item.projectId===state.selectedProjectId);
   if(!task||state.taskPage==='gcp')return false;
+  forgetEarlierRunCheck(task.id,task.latestAttempt?.id);
   const row=content.querySelector(`[data-project-task="${CSS.escape(task.id)}"]`);
   const region=state.taskPage?content.querySelector('.task-workspace-page'):row?.querySelector('.task-detail-motion');
   if(!region)return false;
@@ -1173,6 +1184,7 @@ async function refreshTaskDetails(taskId,quiet=false){
     if(refreshedTask.projectId!==task.projectId||refreshedTask.datasetId!==task.datasetId)return;
     let attemptResult=attemptId&&freshAttemptId===attemptId?results[3]?.value:null,logsError=Boolean(attemptId&&results[3]?.status==='rejected');
     if(freshAttemptId&&freshAttemptId!==attemptId){
+      forgetEarlierRunCheck(taskId,freshAttemptId);
       try{attemptResult=await api(`/api/v1/attempts/${encodeURIComponent(freshAttemptId)}?logLimit=100`,options);logsError=false}catch{logsError=true}
       if(!current())return;
     }
