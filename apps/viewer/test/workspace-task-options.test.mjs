@@ -23,7 +23,7 @@ test('validation rejects malformed numeric, enum and unsupported settings instea
   for(const value of ['', 'NaN','Infinity','1.2','11',true])assert.throws(()=>parseTaskOption(specs[1],value));
   assert.throws(()=>parseTaskOption(specs[0],'yes'));assert.throws(()=>parseTaskOption(specs[3],'other'));
   assert.throws(()=>parseTaskOption(specs[4],'x'.repeat(4001)));
-  assert.deepEqual(taskOptionDomain({domain:'positive integer'}),{min:0,minExclusive:true});
+  assert.deepEqual(taskOptionDomain({domain:'positive integer'}),{min:0});
   const model=createTaskOptionsModel({provider});model.setOverride('count','invalid');assert.equal(model.validate().valid,false);assert.throws(()=>model.getOptions());
   assert.throws(()=>model.setOverride('unknown',2));
 });
@@ -102,7 +102,11 @@ test('mounted editor directly edits effective values, resets, searches and prese
 });
 
 test('known descriptive numeric domains are validated without executing arbitrary domain text',()=>{
-  for(const domain of ['positive integer','positive float','float > 0.0'])assert.throws(()=>parseTaskOption({name:'numeric',type:'float',domain},0));
+  // ODM's "positive integer/float" is a label on a plain int/float whose 0 is meaningful (matcher-neighbors 0, crop 0).
+  assert.equal(parseTaskOption({name:'matcher-neighbors',type:'int',domain:'positive integer'},'0'),0);
+  assert.equal(parseTaskOption({name:'crop',type:'float',domain:'positive float'},'0'),0);
+  for(const domain of ['positive integer','positive float'])assert.throws(()=>parseTaskOption({name:'numeric',type:'float',domain},-1));
+  assert.throws(()=>parseTaskOption({name:'numeric',type:'float',domain:'float > 0.0'},0));
   assert.equal(parseTaskOption({name:'numeric',type:'float',domain:'non-negative float'},0),0);
   for(const value of [-1,11])assert.throws(()=>parseTaskOption({name:'numeric',type:'float',domain:'0 <= x <= 10'},value));
   assert.equal(parseTaskOption({name:'numeric',type:'float',domain:'0 <= x <= 10'},10),10);

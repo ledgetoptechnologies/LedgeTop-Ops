@@ -8,8 +8,8 @@ export function taskOptionDomain(spec) {
   if (typeof domain === 'string') {
     try { domain = JSON.parse(domain); } catch {
       const text = domain.trim().toLowerCase();
-      if (/^positive (?:integer|int|float|number)$/.test(text)) return { min: 0, minExclusive: true };
-      if (/^non[- ]?negative (?:integer|int|float|number)$/.test(text)) return { min: 0 };
+      // ODM's "positive integer/float" is only a label on a plain int/float: 0 is valid there (matcher-neighbors 0, crop 0).
+      if (/^(?:positive|non[- ]?negative) (?:integer|int|float|number)$/.test(text)) return { min: 0 };
       const bound = text.match(/^(?:int|integer|float|number|x)\s*(>=|>|<=|<)\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$/);
       if (bound && Number.isFinite(Number(bound[2]))) return bound[1].startsWith('>') ? { min: Number(bound[2]), minExclusive: bound[1] === '>' } : { max: Number(bound[2]), maxExclusive: bound[1] === '<' };
       const range = text.match(/^(-?(?:\d+(?:\.\d*)?|\.\d+))\s*(<=|<)\s*(?:x|int|integer|float|number)\s*(<=|<)\s*(-?(?:\d+(?:\.\d*)?|\.\d+))$/);
