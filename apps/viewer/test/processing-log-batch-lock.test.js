@@ -76,5 +76,15 @@ test('the newest provider line is kept whole after reserving space for staff row
     assert.ok(!logs.some(row=>row.message.startsWith('b')),'the older provider row was dropped');
     assert.ok(bytes()<=100);
     assert.equal(processing.getAttempt(attempt.id).providerOutputCursor,3);
+    // Staging QA sequence: worker rows already exist, then one poll brings a provider batch far past the cap.
+    processing.appendLog(attempt.id,'error','w'.repeat(9)); // the log is full, so this worker row is clipped to the 1 byte left
+    const batch=Array.from({length:20},(_,index)=>`p${String(index).padStart(2,'0')}-xxxxxx`); // 20 lines of 10 bytes
+    assert.equal(processing.persistReconcileObservation(job.id,job.lease_owner,attempt.id,{lines:batch,nextLine:23}),true);
+    logs=processing.listLogs(attempt.id,2000);
+    assert.deepEqual(logs.filter(row=>row.level==='provider').map(row=>row.message),batch.slice(-3),'the newest provider lines survive whole');
+    assert.equal(logs.at(-1).message,batch.at(-1));
+    assert.ok(logs.some(row=>row.level==='error'&&row.message==='w')&&logs.some(row=>row.message==='s'.repeat(61)),'worker rows are kept');
+    assert.ok(bytes()<=100);
+    assert.equal(processing.getAttempt(attempt.id).providerOutputCursor,23);
   }finally{db.close();}
 });

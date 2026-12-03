@@ -135,13 +135,18 @@ async function processReconcile(job,{processing,config,providerCredentials,signa
   }
 }
 
-// Names the real ODM failure: the provider's errorMessage plus the last error line saved from its output.
+// Names the real ODM failure: the stage, the provider's errorMessage, and the last error line saved from its output.
 function providerFailureMessage(status,logs){
   const output=logs.filter(log=>log.level==='provider').map(log=>log.message);
   // The exception line names the cause; ODM's closing [ERROR] line is only a fallback.
-  const line=output.findLast(message=>/RuntimeError:|Exception/.test(message))||output.findLast(message=>message.includes('[ERROR]'));
+  let at=output.findLastIndex(message=>/RuntimeError:|Exception/.test(message));
+  if(at<0)at=output.findLastIndex(message=>message.includes('[ERROR]'));
+  const line=output[at];
+  // ODM logs "[INFO]    Running opensfm stage" as each stage starts; take the last one before the error.
+  const stage=output.slice(0,at<0?output.length:at).map(message=>/\bRunning ([A-Za-z0-9_]{1,40}) stage\b/.exec(message)?.[1]).findLast(Boolean);
   const detail=[status.errorMessage,line].filter(Boolean).map(text=>String(text).trim().slice(0,400).replace(/[\uD800-\uDBFF]$/,'')).join(' — ');
-  return detail?`ODM processing failed: ${detail}`:'ODM processing failed';
+  const head=stage?`ODM processing failed in the ${stage} stage`:'ODM processing failed';
+  return detail?`${head}: ${detail}`:head;
 }
 
 async function processIngest(job,{processing,repository,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){

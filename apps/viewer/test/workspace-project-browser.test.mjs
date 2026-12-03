@@ -397,7 +397,7 @@ function apiResponse(url, runtime, method = 'GET', body = {}) {
   if (pathname === '/api/v1/attempts/attempt-johnson-old/diagnostics') return json({ diagnostics: {
     ...(runtime.testIngestRecovery ? {recovery:{kind:'ingest',available:!runtime.recoveryDone,remainingRequests:3}} : {}),
     attempt: { id: 'attempt-johnson-old', attemptNumber: 1, status: 'failed' },
-    errorDetail: { errorCode: 'obj2tiles_exit_nonzero', errorMessage: 'Textured tile conversion failed.', stage: 'obj2tiles_generate', diagnosticId: 'diag-browser-41' },
+    errorDetail: { errorCode: 'obj2tiles_exit_nonzero', errorMessage: 'ODM processing failed in the opensfm stage: RuntimeError: Accessing invalid ShotID <img src=x onerror="window.__odmXss=1">', stage: 'obj2tiles_generate', diagnosticId: 'diag-browser-41' },
     events: [
       { stage: 'source_validate', state: 'succeeded', summary: 'Textured OBJ source verified.', createdAt: '2026-08-17T12:02:00.000Z' },
       { stage: 'obj2tiles_generate', state: 'failed', summary: 'Obj2Tiles exited with code 1.', createdAt: '2026-08-17T12:04:00.000Z' },
@@ -814,6 +814,9 @@ async function verifyViewport(devTools, origin, viewport, runtime) {
     await waitFor(client, "document.querySelector('#global-attempt-diagnostic-attempt-johnson-old')?.textContent.includes('Obj2Tiles exited with code 1')", `${viewport.name}: historical run diagnostics did not load`);
     const runDiagnosticText = await client.evaluate(`document.querySelector('#global-attempt-diagnostic-attempt-johnson-old').textContent`);
     for (const expected of ['obj2tiles_exit_nonzero', 'obj2tiles generate', 'diag-browser-41', '[REDACTED PATH]']) assert.equal(runDiagnosticText.toLowerCase().includes(expected.toLowerCase()), true, `${viewport.name}: missing run diagnostic ${expected}`);
+    // The ODM failure (stage, exception, provider text) renders as escaped text, never as markup.
+    assert.equal(runDiagnosticText.includes('ODM processing failed in the opensfm stage: RuntimeError: Accessing invalid ShotID <img src=x'), true, `${viewport.name}: ODM failure detail was not shown as text`);
+    assert.equal(await client.evaluate(`document.querySelector('#global-attempt-diagnostic-attempt-johnson-old img') === null && window.__odmXss === undefined`), true, `${viewport.name}: ODM failure detail was rendered as markup`);
     await waitForRequest(runtime, requestStart, 'GET', '/api/v1/attempts/attempt-johnson-old/diagnostics');
     await client.evaluate(`document.querySelector('[data-diagnostic-attempt-id="attempt-johnson-old"] [data-action="open-global-attempt-diagnostics"]').click(); history.back()`);
     await waitFor(client, "document.querySelector('[data-action=\"task-settings\"]') !== null", `${viewport.name}: returning from Diagnostics did not restore task tools`);
