@@ -6,7 +6,7 @@ import {presetOptionGroups} from './workspace-preset-request.mjs';
 // changed here. The task's published model stays published until a new run is published.
 // A run awaiting review is not replaced: publish only accepts the active run, so it would be lost.
 export const REPROCESSABLE_STATUSES=new Set(['failed','cancelled','published']);
-const RUN_ERRORS={attempt_in_progress:'A newer run is already in progress.',attempt_superseded:'A newer run has replaced this one.'};
+const RUN_ERRORS={attempt_in_progress:'A newer run is already in progress. Close this and open the latest run.',attempt_superseded:'A newer run has replaced this one. Close this and open the latest run.'};
 export const runErrorMessage=error=>RUN_ERRORS[error?.code]||error.message;
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const compatiblePreset=(preset,provider)=>Boolean(provider&&preset.enabled&&(!preset.providerType||preset.providerType===provider.type)&&(!preset.capabilityFingerprint||preset.capabilityFingerprint===provider.capabilityFingerprint));
