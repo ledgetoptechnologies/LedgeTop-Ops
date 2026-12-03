@@ -137,7 +137,9 @@ async function processReconcile(job,{processing,config,providerCredentials,signa
 
 // Names the real ODM failure: the provider's errorMessage plus the last error line saved from its output.
 function providerFailureMessage(status,logs){
-  const line=logs.filter(log=>log.level==='provider').map(log=>log.message).findLast(message=>/RuntimeError:|Traceback|\[ERROR\]/.test(message));
+  const output=logs.filter(log=>log.level==='provider').map(log=>log.message);
+  // The exception line names the cause; ODM's closing [ERROR] line is only a fallback.
+  const line=output.findLast(message=>/RuntimeError:|Exception/.test(message))||output.findLast(message=>message.includes('[ERROR]'));
   const detail=[status.errorMessage,line].filter(Boolean).map(text=>String(text).trim().slice(0,400)).join(' — ');
   return detail?`ODM processing failed: ${detail}`:'ODM processing failed';
 }

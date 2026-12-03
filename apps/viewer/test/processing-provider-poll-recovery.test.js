@@ -27,11 +27,14 @@ test('transient poll failures must not mark a still-running provider task failed
 });
 
 test('a failed provider task records the ODM error and the last error line from its output',async t=>{
- const f=fixture(t),lines=['[INFO] running reconstruct','Traceback (most recent call last):','RuntimeError: Accessing invalid ShotID DJI_0001.JPG','[INFO] cleanup'];
+ const f=fixture(t),lines=['[INFO] running reconstruct','Traceback (most recent call last):','RuntimeError: Accessing invalid ShotID DJI_0001.JPG','[ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.','[INFO] cleanup'];
  await processOne({processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4,errorMessage:'Cannot process dataset'}),output:async()=>({lines,nextLine:lines.length})})},'failed-worker');
  const attempt=f.processing.getAttempt(f.attempt.id);
  assert.equal(attempt.status,'failed');assert.equal(attempt.errorCode,'provider_failed');
- assert.equal(attempt.errorMessage,'ODM processing failed: Cannot process dataset — RuntimeError: Accessing invalid ShotID DJI_0001.JPG');
+ assert.equal(attempt.errorMessage,'ODM processing failed: Cannot process dataset — RuntimeError: Accessing invalid ShotID DJI_0001.JPG','the exception line wins over the later [ERROR] line');
+ const g=fixture(t),only=['[INFO] reconstruct','[ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.'];
+ await processOne({processing:g.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4}),output:async()=>({lines:only,nextLine:only.length})})},'failed-worker');
+ assert.equal(g.processing.getAttempt(g.attempt.id).errorMessage,'ODM processing failed: [ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.','[ERROR] is the fallback');
 });
 
 test('unknown upstream status must not become a storage constraint error',async t=>{
