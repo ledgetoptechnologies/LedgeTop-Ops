@@ -52,7 +52,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  if(url.startsWith('/api/v1/operations/')&&window.fixture.operationState){const operation={id:url.split('/').pop(),type:url.endsWith('/copy')?'raw_photo_copy':'upload_finalize',datasetId:'dataset',status:window.fixture.operationState,progress:window.fixture.operationProgress??0.5,...(window.fixture.operationPhase?{phase:window.fixture.operationPhase}:{}),...(window.fixture.copyOperationSource?{source:window.fixture.copyOperationSource}:{})};if(window.fixture.holdProgress){window.fixture.holdProgress=false;await new Promise(resolve=>window.fixture.releaseProgress=resolve);}return{operation};}
  if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',type:'upload_finalize',datasetId:'dataset',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
  if(url==='/api/v1/datasets/dataset/gcp-sets')return window.fixture.gcpSetsMissing?{}:{sets:window.fixture.gcpSets||[]};
- if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50'){if(window.fixture.failDiscovery)throw new Error('Discovery failed');return window.fixture.gcpCursorMissing?{sources:window.fixture.gcpSources||[]}:{sources:window.fixture.gcpSources||[],nextCursor:window.fixture.gcpSourcesNext?'page-2':null};}
+ if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50'){if(window.fixture.holdDiscovery){window.fixture.holdDiscovery=false;await new Promise(resolve=>window.fixture.releaseDiscovery=resolve);}if(window.fixture.failDiscovery)throw new Error('Discovery failed');return window.fixture.gcpCursorMissing?{sources:window.fixture.gcpSources||[]}:{sources:window.fixture.gcpSources||[],nextCursor:window.fixture.gcpSourcesNext?'page-2':null};}
  if(url==='/api/v1/datasets/dataset/gcp-folder-sources')return{sources:window.fixture.folderSources||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50&cursor=page-2')return{sources:window.fixture.gcpSourcesNext,nextCursor:window.fixture.gcpRepeatCursor?'page-2':null};
  if(url==='/api/v1/tasks'&&opts.method==='POST')return{task:{id:'draft-task',status:'draft'}};
@@ -100,6 +100,7 @@ async function gcpApi(url,opts={}){
     if(prior.signature!==signature)throw fixture.refuse('This key was used for a different request.',409,'idempotency_conflict');
     if(prior.inProgress)throw fixture.refuse('The original request is still in progress.',409,'idempotency_in_progress');
     return structuredClone(prior.result);}
+  if(gcpState.dropBefore&&gcpState.dropBefore(path,method)){gcpState.dropBefore=null;throw new Error('The connection failed.');}
   // holdCommit: the reply is lost while the server is still working; fixture.commitHeld() completes the original later.
   if(gcpState.holdCommit&&gcpState.holdCommit(path,method)){gcpState.holdCommit=null;gcpState.held={method,u,path,opts,key,signature};if(key)gcpState.receipts.set(key,{signature,inProgress:true});throw new Error('Reply lost');}
   const result=gcpHandle(method,u,path,opts);if(key)gcpState.receipts.set(key,{signature,result:structuredClone(result)});
@@ -743,6 +744,25 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/refused.csv'],'no later file after an uncertain write');
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
+    await t.test('GCP editor: row errors stay through an uncertain import; its exact-key Retry refused keeps the file and reason, and later files then import and are read',async()=>{
+      const rows="[{path:'site/a/bad-row.csv',name:'site/a/bad-row.csv',importable:false,format:null,error:'The CSV header could not be read.',errorCode:'gcp_header_unreadable'},{path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
+      await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')"));
+      const shownUnsure=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      assert.ok(shownUnsure.some(text=>text.includes('bad-row.csv')&&text.includes('header could not be read')),'the earlier row error stays while the import is uncertain');
+      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv'],'nothing after the uncertain import is sent');
+      // Retry sends the same request under the same key; the server now refuses it definitely.
+      await client.eval("fixture.gcp.refuseFolder='site/b/unsure.csv';document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('unsure.csv'))"));
+      const posts=await gcpCalls('POST','/import-folder-source');
+      assert.deepEqual(posts.map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv','site/c/good.csv'],'the refused file is not sent again; the later file is');
+      assert.equal(posts[0].headers['Idempotency-Key'],posts[1].headers['Idempotency-Key'],'Retry used the exact key');
+      const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      assert.ok(shown.some(text=>text.includes('bad-row.csv')),'the earlier row error stays');
+      assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),'the refused file and its reason stay');
+      assert.ok((await gcpCalls('GET','/gcp-sets')).length>=2,'the later import is read back');
+      await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
+    });
     // Real input (CDP mouse events at screen points) so hit-testing, Leaflet's drag/wheel handlers and stacking are exercised.
     const mapAt=async(selector,index=0)=>client.eval(`(()=>{const r=document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
     const press=async(at,extra={})=>{for(const type of ['mousePressed','mouseReleased'])await client.command('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,...at,...extra});};
@@ -1192,6 +1212,29 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(later.includes('/api/v1/operations/copy'),false,'the operation of source A is not followed for source B');
       assert.ok(later.includes('/api/v1/operations/op-saved'),'source B follows its own preparation operation');
       await client.eval("fixture.operationsList=null;fixture.hashStates=[];fixture.nextOperation=null");
+    });
+    await t.test('a change of source clears the earlier source\'s progress from the form and the tray, even while the new source is still read',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true,allowBackground:true,datasets:[{id:'dataset',projectId:'project',status:'finalized',displayName:'Saved'}]});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 40 of 101 (40%)')&&!!document.querySelector('.task-transfer-tray')&&document.querySelector('.task-transfer-tray p').textContent.includes('40 of 101')"));
+      await client.eval("fixture.operationState=null;fixture.copyOperationSource=null;fixture.datasetMetadata={};fixture.setDatasetStatus('finalized');fixture.gcpSources=[];fixture.holdDiscovery=true;fixture.releaseDiscovery=null;document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}");
+      await until(()=>client.eval("typeof fixture.releaseDiscovery==='function'"));
+      assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('40 of 101')"),false,'the form no longer shows the earlier source');
+      assert.equal(await client.eval("document.querySelector('.task-transfer-tray p').textContent.includes('40 of 101')"),false,'nor does the tray');
+      await client.eval("fixture.releaseDiscovery();document.querySelector('[data-discard-upload]')?.click()");
+    });
+    await t.test('Skip retires the Edit/Skip prompt: a progress reply held across Skip does not bring it back',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 40 of 101 (40%)')"));
+      await client.eval("fixture.releaseProgress=null;fixture.holdProgress=true");
+      await until(()=>client.eval("typeof fixture.releaseProgress==='function'"));
+      await client.eval("document.querySelector('[data-gcp-skip]').click()");
+      await client.eval("fixture.operationProgress=0.05+0.9*60/101;fixture.releaseProgress()");
+      await delay(400);
+      assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('Edit them or skip them')"),false,'the prompt stays retired');
+      assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('Importing photos')"),false,'and so does its progress line');
+      await client.eval("fixture.operationState=null;fixture.operationProgress=null;fixture.copyOperationSource=null;fixture.datasetMetadata={}");
     });
     await t.test('while the GCP decision waits on a server import, New task shows how many photos are in, then the photo checks, then the final count',async()=>{
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");

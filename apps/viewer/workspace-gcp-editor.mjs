@@ -77,6 +77,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // One key per survey file for the life of the editor, so an import whose reply was lost is answered, not repeated.
   const importKeys=new Map(),importKey=id=>{if(!importKeys.has(id))importKeys.set(id,crypto.randomUUID());return importKeys.get(id);};
+  // A definite refusal of an import, by key, with its reason: it stays listed and is never sent again while the editor is open.
+  const refusedImports=new Map();
   // Every import, first send and Retry alike, is admitted here, after its preview or file read: never while an edit or the
   // same import is open. It keeps its place in the ledger until its reload has read the new points, so no edit can start in
   // between and Save never closes on the old summary. A refusal the endpoint records ends it; anything else keeps its key.
@@ -88,7 +90,10 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(openEdits())throw new Error('Save or retry the open changes first.');
       if(!entry.imported){
         let result;try{result=await dispatch(idempotency);}
-        catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);throw Object.assign(error,{settled:true});}
+        catch(error){if(!settledRefusal(error,endpoint))throw error;entry.state='done';if(s.writes.get(key)===entry)s.writes.delete(key);importKeys.delete(key);refusedImports.set(key,error.message);
+          // A Retry refused: read again, so the refusal is listed with the others and later survey files still import.
+          if(!first)await load({importSources:reload!==true});
+          throw Object.assign(error,{settled:true});}
         if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
       // A first send inside the initial load is read by that load; any other send, and every Retry, reads the points again.
       if(reload||!first){await load({importSources:reload!==true});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
@@ -102,13 +107,16 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const problems=[];let unitsSource=null,survey=false;const seen=new Set();
     // A definite refusal of one file's import (the endpoint settled it) is that row's error, and later files still import.
     // Anything uncertain stops here with its write kept open for Retry.
-    const importRow=async(source,send)=>{try{acked.push(await send());}catch(error){if(!error?.settled)throw error;problems.push(`${imageName({relativePath:source.name})}: ${error.message||'The import was refused.'}`);}};
+    // Problems found so far travel with an uncertain result, so they stay in view while it waits for Retry.
+    const refusal=(source,key)=>`${imageName({relativePath:source.name})}: ${refusedImports.get(key)||'The import was refused.'}`;
+    const importRow=async(source,key,send)=>{if(refusedImports.has(key)){problems.push(refusal(source,key));return;}
+      try{acked.push(await send(key));}catch(error){if(!error?.settled)throw Object.assign(error,{problems:[...problems]});problems.push(refusal(source,key));}};
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');if(page.sources.some(attachedSurveyFile))survey=true;
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};await importRow(source,()=>trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
+        if(source.importable===true){if(!current())return {stale:true};await importRow(source,`import:${source.fileId}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -123,7 +131,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(!Array.isArray(folder?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of folder.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};await importRow(source,()=>trackedImport(`folder:${source.path}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
+        if(source.importable===true){if(!current())return {stale:true};await importRow(source,`folder:${source.path}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
         // Every failed row stays in view (a recorded CSV gone, replaced or unreadable is uncertain); only a readable CSV that
         // is not a survey file is left out.
         if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
@@ -144,7 +152,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       let data=await readAll();
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
-        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){if(!data.points.length)throw error;found={problems:[error.message],unitsSource:null};}
+        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){const kept=error?.problems||[];if(!data.points.length){s.problems=kept;throw error;}found={problems:[...kept,error.message],unitsSource:null};}
         if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
