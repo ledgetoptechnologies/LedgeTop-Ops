@@ -56,3 +56,14 @@ test('an earlier explicit GCP Skip carries over to Run again, as it does for Res
   assert.equal(created.status,202,JSON.stringify(created.body));
   assert.equal(f.processing.getAttemptProvenance(created.body.attempt.id)?.submission?.gcpSkipped,true);
 });
+
+test('a stale dialog while the successor is still live gets attempt_in_progress first, then attempt_superseded once it ends',async t=>{
+  const f=await fixture(t),first=f.processing.createAttempt({taskId:f.task.id,providerId:f.provider.id,options:{'matcher-neighbors':8}});
+  f.processing.transitionAttempt(first.id,'failed');
+  const successor=f.processing.retryAttempt(first.id,'ops:other'),before=f.count(),body={providerId:f.provider.id,options:{'matcher-neighbors':12},sourceAttemptId:first.id};
+  const live=await f.request(`/api/v1/tasks/${f.task.id}/attempts`,{method:'POST',body});
+  assert.equal(live.status,409);assert.equal(live.body.code,'attempt_in_progress');assert.equal(f.count(),before);
+  f.processing.cancelAttempt(successor.id);
+  const ended=await f.request(`/api/v1/tasks/${f.task.id}/attempts`,{method:'POST',body});
+  assert.equal(ended.status,409);assert.equal(ended.body.code,'attempt_superseded');assert.equal(f.count(),before);
+});
