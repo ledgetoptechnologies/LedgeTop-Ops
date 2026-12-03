@@ -80,6 +80,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // A definite refusal of an automatic import, by key, as its problem line (file and reason): it stays listed whatever later discovery
   // says of the file, and is never sent again while the editor is open.
   const refusedImports=new Map();
+  // Files whose automatic import the server acknowledged: never sent again while the editor is open, whatever later
+  // discovery says of them (changed bytes have no association yet). Retry of such an import only reads.
+  const ackedImports=new Set();
+  // Named row problems shown by the last discovery: a later one that is interrupted keeps them beside what it found; a
+  // completed one replaces them.
+  let rowProblems=[];
   // Every import, first send and Retry alike, is admitted here, after its preview or file read: never while an edit or the
   // same import is open. It keeps its place in the ledger until its reload has read the new points, so no edit can start in
   // between and Save never closes on the old summary. A refusal the endpoint records ends it; anything else keeps its key.
@@ -95,9 +101,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
           // A Retry refused: read again, so the refusal is listed with the others and later survey files still import.
           if(!first)await load({importSources:reload!==true});
           throw Object.assign(error,{settled:true});}
-        if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;}
+        if(!result?.set?.id)throw new Error('The import was not confirmed by the server. Retry it.');entry.imported=true;ackedImports.add(key);}
       // A first send inside the initial load is read by that load; any other send, and every Retry, reads the points again.
-      if(reload||!first){await load({importSources:reload!==true});if(s.error)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
+      // Only a load that adopted its read settles it (load retires it then); a stale or failed one leaves it open.
+      if(reload||!first){const adopted=await load({importSources:reload!==true});if(entry.state==='done')return;
+        if(!adopted)throw new Error('The import was saved, but the points could not be read. Retry to read them.');}
     };
     s.writes.set(key,entry);paintStatus();
     try{await entry.run(entry.idempotency,true);if(!reload)return entry;if(s.writes.get(key)===entry)s.writes.delete(key);paint();}
@@ -114,7 +122,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     // A refused file's row shows its refusal; one imported since (by anyone) shows nothing. One this editor's import already
     // acknowledged (its points still to be read) is that import's: it is not sent again, and Retry reads it.
     const settledRow=(source,key)=>{if(source.importedSetId){listed.add(key);return true;}
-      const owner=s.writes.get(key);if(owner?.kind==='import'&&owner.imported&&owner.state!=='done')return true;
+      if(ackedImports.has(key))return true;
       if(!refusedImports.has(key))return false;listed.add(key);problems.push(refusedImports.get(key));return true;};
     // No automatic import is sent while another is unresolved: one whose request may have reached the server but is not
     // acknowledged (its points already read do not settle it). It is sent once that one settles. Its own key still goes
@@ -163,13 +171,18 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     // Automatic imports this load sends are settled only when this load has read their points; if it does not (it failed,
     // or a newer load took over), they stay open and Retry reads again.
     const acked=[];let read=false;
+    // Imports acknowledged before this load started: its adopted read is their readback, so it settles them too.
+    const owed=[...s.writes.values()].filter(entry=>entry.kind==='import'&&entry.imported&&entry.state!=='done');
     try{
       let data=await readAll();
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
         // A failed scan keeps what it found before it stopped and every recorded refusal.
-        let found;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}catch(error){const kept=error?.problems||[];if(!data.points.length){s.problems=kept;throw error;}found={problems:[...kept,error.message],unitsSource:null};}
-        if(found.stale||!live()||generation!==readGeneration)return;s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
+        // An interrupted scan keeps the row problems already shown beside what it found; a completed one replaces them.
+        let found,interrupted=false;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}
+        catch(error){const kept=[...new Set([...rowProblems,...(error?.problems||[])])];if(!live()||generation!==readGeneration)throw error;rowProblems=kept;
+          if(!data.points.length){s.problems=kept;throw error;}found={problems:[...kept,error.message],unitsSource:null};interrupted=true;}
+        if(found.stale||!live()||generation!==readGeneration)return;if(!interrupted)rowProblems=found.problems;s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
       const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];
@@ -180,12 +193,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(task.latestAttempt?.id)call(`/api/v1/attempts/${enc(task.latestAttempt.id)}/gcp-checkpoints`).then(result=>{if(live()){s.checkpoints=result;paintPoints();}},()=>{});
       s.loading=false;
       if(!pointById(s.selected)){const open=s.points.find(point=>point.included!==false&&!marksFor(point.id).length&&!s.nearest.get(point.id)?.outside);s.selected=(open||s.points.find(point=>point.included!==false)||s.points[0])?.id||null;}
-      paint();if(s.selected)void loadImages();
+      paint();if(s.selected)void loadImages();return true;
     }catch(error){if(!live()||generation!==readGeneration)return;s.loading=false;s.error=error.message||'Ground control points could not be read.';paint();}
     finally{
+      if(read)for(const entry of owed){entry.state='done';if(s.writes.get(entry.key)===entry)s.writes.delete(entry.key);}
       for(const entry of acked){if(!entry||s.writes.get(entry.key)!==entry||entry.state!=='saving')continue;
         if(read){entry.state='done';s.writes.delete(entry.key);}else{entry.state='failed';entry.error='Imported, but its points are not read yet. Retry to read them.';}}
-      if(acked.length&&live())paint();
+      if((acked.length||read&&owed.length)&&live())paint();
     }
   }
   async function loadImages(){

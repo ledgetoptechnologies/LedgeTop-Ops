@@ -77,7 +77,7 @@ fixture.startRecoveryUpload=()=>{
 };
 // GCP mocks: a synthetic site near 10N 20E with 48 photos on a 12 m grid. Never a real survey.
 const gcpState={sets:[],points:[],marks:[],sources:[],images:[],calls:[],fail:null,nextId:1,receipts:new Map(),attempt:null};
-function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],folderSources:[],reusedSources:[],calls:[],fail:null,loseReply:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
+function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],folderSources:[],reusedSources:[],calls:[],fail:null,loseReply:null,hold:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
 function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,dy,role,included)=>({id,setId:'set',label,externalId:label,latitude:10+dy*m,longitude:20+dx*m/c,elevationM:250,easting:1000+dx,northing:2000+dy,role,included});
   gcpState.sets=[{id:'set',displayName:'Site points.csv',sourceFilename:'Site points.csv',pointCount:5}];
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
@@ -91,6 +91,8 @@ async function gcpApi(url,opts={}){
   gcpState.calls.push({url,method,body:opts.body,headers:opts.headers||{}});
   // holdImages: the selected point's photo list (not the nearest-photo checks) arrives only when the test calls fixture.releaseImages().
   if(path.endsWith('/gcp-images')&&u.searchParams.get('limit')==='200'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
+  // hold: one-shot gates [{match(path,method)}]; a matching request waits until the test calls that gate's release().
+  {const gate=(gcpState.hold||[]).find(h=>!h.waiting&&h.match(path,method));if(gate)await new Promise(resolve=>{gate.waiting=true;gate.release=resolve;});}
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   if(gcpState.preReceipt){const refused=gcpState.preReceipt(path,method);if(refused)throw refused;}
   // Like the server middleware, a key belongs to one request: the same method, path and body. Another request under it is
@@ -119,7 +121,10 @@ function gcpHandle(method,u,path,opts){
   if(path.endsWith('/gcp-sources'))return{sources:gcpState.sources,nextCursor:null};
   if(path.endsWith('/gcp-folder-sources'))return{sources:u.searchParams.get('recorded')==='reuse'?gcpState.reusedSources||[]:gcpState.folderSources};
   if(path.endsWith('/import-folder-source')&&gcpState.refuseFolder===opts.body.path)throw fixture.refuse('GCP coordinates or units are invalid or ambiguous.',400,'invalid_gcp_input');
-  if(path.endsWith('/import-folder-source')){[...gcpState.folderSources,...(gcpState.reusedSources||[])].find(x=>x.path===opts.body.path).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
+  if(path.endsWith('/import-folder-source')){const own=[...gcpState.folderSources,...(gcpState.reusedSources||[])].find(x=>x.path===opts.body.path&&x.newSet);
+    // A folder file with newSet brings its own set and one point (distinct data per file).
+    if(own){const id=own.newSet,set={id,displayName:id+'.csv',sourceFilename:id+'.csv',pointCount:1};own.importedSetId=id;gcpState.sets.push(set);gcpState.points.push({id:id+'-p',setId:id,label:id.toUpperCase(),externalId:id.toUpperCase(),latitude:10,longitude:20,elevationM:250,role:'control',included:true});return{set};}
+    [...gcpState.folderSources,...(gcpState.reusedSources||[])].find(x=>x.path===opts.body.path).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
   if(path.endsWith('/gcp-sets/import-preview'))return{pointCount:1,controlCount:1,checkpointCount:0,confirmationToken:'manual-token'};
   if(path.endsWith('/gcp-sets/import')){const set={id:'manual-'+(gcpState.nextId++),displayName:opts.body.displayName,pointCount:0};gcpState.sets.push(set);return{set};}
   if(path.endsWith('/import-source-preview'))return{confirmationToken:'token-'+opts.body.declarations.linearUnit,pointCount:5};
@@ -771,21 +776,24 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
       }
     });
-    await t.test('GCP editor: a refusal settled on exact-key Retry stays named when the discovery after it fails, and nothing is resent',async()=>{
-      const rows="[{path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
-      // Points are already imported, so the editor reads them while the folder import is uncertain.
+    await t.test('GCP editor: a named row problem already shown and a refusal settled on exact-key Retry both stay when the discovery after it fails, and nothing is resent',async()=>{
+      const rows="[{path:'site/a/bad-row.csv',name:'site/a/bad-row.csv',importable:false,format:null,error:'The header row could not be read.',errorCode:'gcp_header_unreadable'},{path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
+      // Points are already imported. bad-row is listed; unsure's first request never reaches the server, so it waits for Retry.
       await client.eval(`fixture.gcpReset();fixture.gcpSite();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
       await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')&&document.querySelectorAll('.gcp-ed-pt').length===5"));
-      // Retry is refused definitely; the folder read after it fails.
+      const lines=()=>client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      assert.ok((await lines()).some(text=>text.includes('bad-row.csv')&&text.includes('header row')),'bad-row is shown before Retry');
+      // Retry is refused definitely; the folder read after it fails before bad-row is read again.
       await client.eval("fixture.gcp.refuseFolder='site/b/unsure.csv';fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-folder-sources')&&fixture.gcp.calls.filter(call=>call.method==='POST').length>=2;document.querySelector('[data-ed-retry]').click()");
-      await until(()=>client.eval("[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('Connection lost'))"));
-      const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
-      assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),'the refused file and its reason stay through the failed read');
-      assert.equal(await client.eval("document.querySelectorAll('.gcp-ed-pt').length"),5,'the points read stays');
+      await until(async()=>(await lines()).some(text=>text.includes('Connection lost')));
+      const shown=await lines();
+      assert.ok(shown.some(text=>text.includes('bad-row.csv')&&text.includes('header row')),'the row problem already shown stays');
+      assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),'the refused file and its reason stay');
+      assert.equal(await client.eval("document.querySelectorAll('.gcp-ed-pt').length"),5,'the points read stay');
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv'],'the refused file is not sent again');
       await client.eval("fixture.gcp.refuseFolder=null;fixture.gcp.fail=null;document.querySelector('[data-ed-cancel]')?.click()");
     });
-    await t.test('GCP editor: an acknowledged import whose points were not read does not hold back a later file: B is sent once, A is never resent, and Retry reads A before Save',async()=>{
+    await t.test('GCP editor: an acknowledged import whose points were not read is settled by the next read and never sent again; a later file B is sent once',async()=>{
       const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent");
       // A is accepted; reading its points fails.
       await client.eval("fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=[{path:'site/a/A.csv',name:'site/a/A.csv',importable:true,format:'emlid-all-columns-v1'}];fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-sets')&&fixture.gcp.calls.some(call=>call.method==='POST');fixture.editor()");
@@ -795,11 +803,32 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("{const a=fixture.gcp.folderSources[0];delete a.importedSetId;fixture.gcp.folderSources.push({path:'site/b/B.csv',name:'site/b/B.csv',importable:true,format:'emlid-all-columns-v1'});}document.querySelector('[data-ed-reload]').click()");
       await until(async()=>(await gcpCalls('POST','/import-folder-source')).length===2&&!(await status()).startsWith('Loading')&&await client.eval("document.querySelectorAll('.gcp-ed-pt').length===5"));
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/a/A.csv','site/b/B.csv'],'B is sent once; A is not resent');
-      // A's readback is still owed: Save waits for it, and Retry only reads.
-      assert.ok((await status()).includes('not saved'),'A still owes its readback');
-      await client.eval("document.querySelector('[data-ed-retry]').click()");
-      await until(async()=>!(await status()).includes('not saved')&&!(await status()).startsWith('Loading'));
-      assert.equal((await gcpCalls('POST','/import-folder-source')).length,2,'Retry of A reads; it sends nothing');
+      assert.ok(!(await status()).includes('not saved'),'the read that adopted the points settled A');
+      // Another read finds A changed and unassociated: still not sent again.
+      await client.eval("delete fixture.gcp.folderSources[0].importedSetId;document.querySelector('[data-ed-reload]')?.click()");
+      await delay(300);assert.equal((await gcpCalls('POST','/import-folder-source')).length,2,'A is never sent again while the editor is open');
+      await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+      assert.equal(await client.eval('fixture.closed.saved'),true);
+    });
+    await t.test('GCP editor: one Retry of an acknowledged A (points not read) and a B whose reply was lost: a stale read never settles A, A is not sent again, B is replayed with its own key, and Save waits for the read',async()=>{
+      const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent"),posts=()=>gcpCalls('POST','/import-folder-source');
+      // A and B each bring their own point. A is accepted; B commits but its reply is lost; then reading the points fails.
+      await client.eval("fixture.gcpReset();fixture.gcpSite();fixture.gcp.sources=[];fixture.gcp.folderSources=[{path:'site/a/A.csv',name:'site/a/A.csv',importable:true,format:'emlid-all-columns-v1',newSet:'set-a'},{path:'site/b/B.csv',name:'site/b/B.csv',importable:true,format:'emlid-all-columns-v1',newSet:'set-b'}];"+
+        "const posts=()=>fixture.gcp.calls.filter(call=>call.method==='POST').length;fixture.gcp.loseReply=(path,method)=>method==='POST'&&posts()===2;fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-sets')&&posts()===2;fixture.editor()");
+      await until(async()=>(await status()).includes('2 changes not saved'));
+      assert.deepEqual((await posts()).map(call=>call.body.path),['site/a/A.csv','site/b/B.csv']);
+      // A's bytes change (no association for them). Hold A's read of the marks and B's read of the stored files.
+      await client.eval("delete fixture.gcp.folderSources[0].importedSetId;fixture.gcp.hold=[{name:'a',match:(path,method)=>method==='GET'&&path.endsWith('/gcp-correspondences')},{name:'b',match:(path,method)=>method==='GET'&&path.endsWith('/gcp-sources')}];document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("fixture.gcp.hold.every(h=>h.waiting)"));
+      // A's read finishes after B's newer read began: it is stale and settles nothing.
+      await client.eval("fixture.gcp.hold[0].release()");await delay(300);
+      assert.match(await status(),/not saved|Loading|Saving/,'A is not settled by a stale read');
+      await client.eval("fixture.gcp.hold[1].release()");
+      await until(async()=>{const text=await status();return !/not saved|Loading|Saving/.test(text)&&await client.eval("document.querySelectorAll('.gcp-ed-pt').length===7");});
+      const sent=await posts();
+      assert.deepEqual(sent.map(call=>call.body.path),['site/a/A.csv','site/b/B.csv','site/b/B.csv'],'A is never sent again; B is replayed');
+      assert.equal(sent[2].headers['Idempotency-Key'],sent[1].headers['Idempotency-Key'],'B is replayed with its own key');
+      assert.ok(await client.eval("['SET-A','SET-B'].every(name=>[...document.querySelectorAll('.gcp-ed-pt')].some(row=>row.textContent.includes(name)))"),'both files\u2019 points are read');
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.equal(await client.eval('fixture.closed.saved'),true);
     });
