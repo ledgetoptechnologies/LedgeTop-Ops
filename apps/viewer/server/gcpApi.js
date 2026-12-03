@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pipeline } = require('node:stream');
 const crypto = require('node:crypto');
-const { GcpRepository } = require('./gcpRepository');
+const { GcpRepository, MAX_RANKED_IMAGES } = require('./gcpRepository');
 const storageManager = require('./storageManager');
 const hashFile = (...args) => storageManager.hashFile(...args);
 const { gcpOutputFrame } = require('./gcpOdm');
@@ -566,14 +566,23 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   router.get('/api/v1/datasets/:datasetId/gcp-images', authorize('viewer.gcp.read'), (req, res) => {
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
     const rawLimit = String(req.query.limit || '100');
-    if (!/^\d{1,3}$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 200)
+    if (!/^\d{1,4}$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > MAX_RANKED_IMAGES)
       return error(res, 400, 'invalid_limit');
     try {
       const mode = String(req.query.mode || DEFAULT_GCP_SEARCH_MODE);
       if (!['auto', 'radius', 'nearest'].includes(mode)) return error(res, 400, 'invalid_candidate_mode');
       const radiusM = req.query.radiusM == null ? (mode === 'radius' ? DEFAULT_GCP_RADIUS_M : null) : Number(req.query.radiusM);
       if (radiusM != null && (!Number.isFinite(radiusM) || radiusM <= 0 || radiusM > MAX_GCP_RADIUS_M)) return error(res, 400, 'invalid_radius');
-      const requested = Number(rawLimit), ranked = gcp.listRankedImages(req.params.datasetId, req.query.pointId ? String(req.query.pointId) : null, 200);
+      // A radius read returns every photo within the radius, a page (up to the limit) at a time: nextCursor asks for the
+      // next page. The other modes rank the 200 nearest.
+      const requested = Number(rawLimit), pointId = req.query.pointId ? String(req.query.pointId) : null;
+      let after = null;
+      if (req.query.cursor !== undefined) {
+        try { after = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8')); } catch { after = null; }
+        if (mode !== 'radius' || !after || !Number.isFinite(after.rank) || after.rank < 0 || typeof after.id !== 'string' || !after.id) return error(res, 400, 'invalid_cursor');
+        after = { rank: after.rank, id: after.id };
+      }
+      const ranked = mode === 'radius' ? gcp.listRankedImages(req.params.datasetId, pointId, requested, { radiusM, after }) : gcp.listRankedImages(req.params.datasetId, pointId, 200);
       let images = ranked.images;
       let appliedMode = ranked.selectedPoint ? mode : 'capture_time';
       let appliedRadius = radiusM, reason = 'explicit_mode', confidence = 'user_selected';
@@ -596,9 +605,9 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
         else appliedMode = 'nearest_fallback';
       }
       images = images.slice(0, appliedMode === 'nearest_fallback' ? Math.min(requested, 12) : requested);
-      const result = { ...ranked, images };
+      const { next, ...result } = { ...ranked, images };
       return res.json({
-        ...result,
+        ...result, nextCursor: mode === 'radius' && next ? Buffer.from(JSON.stringify(next)).toString('base64url') : null,
         ranking: {
           basis: result.selectedPoint ? mode === 'auto' ? 'adaptive_camera_proximity' : 'camera_proximity' : 'capture_time', mode: appliedMode,
           radiusM: appliedRadius, reason, confidence,
