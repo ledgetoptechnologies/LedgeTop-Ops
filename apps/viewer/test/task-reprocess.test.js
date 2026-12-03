@@ -22,7 +22,7 @@ for(const status of ['published','failed','cancelled']){
     const next=f.processing.createAttempt({taskId:f.task.id,providerId:f.provider.id,options:{dsm:false}});
     assert.equal(next.attemptNumber,2);assert.equal(next.datasetId,f.dataset.id);assert.deepEqual(next.options,{dsm:false});
     assert.equal(f.processing.getTask(f.task.id).activeAttemptId,next.id);
-    assert.equal(f.processing.getAttempt(f.first.id).status,status,'the earlier run is kept as it was');
+    assert.equal(f.processing.getAttempt(f.first.id).status,status,'the earlier run is kept as it was');assert.deepEqual(f.processing.getAttempt(f.first.id).options,{dsm:true},'the earlier run keeps its options');
   });
 }
 

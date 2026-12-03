@@ -362,3 +362,27 @@ test('authoritative active latestAttempt, not newest history failure, selects ta
   assert.match(html,/data-action="cancel-attempt" data-id="active"/);assert.doesNotMatch(html,/restart-task|retry-attempt|trash-task/);
   f.state.taskPage='files';assert.doesNotMatch(f.context.taskWorkspacePage(),/publish-attempt/);
 });
+
+test('a failed or cancelled run offers Edit options bound to that run; Run again sends its exact saved options',()=>{
+  const {context,task}=fixture();
+  for(const status of ['failed','cancelled']){
+    const html=context.activeTaskAction(task,{id:'run',status,providerId:'provider'});
+    assert.match(html,/data-action="edit-options" data-id="run"[^>]*data-task-id="task"[^>]*>Edit options</);
+    assert.match(html,/data-action="retry-attempt"/);
+  }
+  assert.doesNotMatch(context.activeTaskAction(task,{id:'run',status:'running',providerId:'provider'}),/edit-options/);
+  const route=lines.find(line=>line.trimStart().startsWith("if(action==='edit-options')"));assert.ok(route,'Missing edit-options route');
+  const opened=[],toasts=[],failed={id:'run',status:'failed',providerId:'provider',presetId:'standard',options:{'matcher-neighbors':8}};
+  const sandbox=vm.createContext({state:{tasks:[{id:'task',latestAttempt:failed}]},reprocessTask:(...args)=>opened.push(args),toast:(...args)=>toasts.push(args),load:()=>{}});
+  vm.runInContext(sourceBetween('function editRunOptions(','\nfunction duplicateTask('),sandbox);
+  const run=vm.runInContext(`(action,id,taskId)=>{${route}}`,sandbox);
+  run('edit-options','run','task');assert.deepEqual(opened,[['task',null,undefined,undefined,failed]]);
+  // Another retry replaced the run on screen (even with a newer published run): nothing opens.
+  for(const latest of [{id:'newer',status:'failed',providerId:'provider'},{id:'newer',status:'published',providerId:'provider'},{...failed,status:'running'}]){
+    sandbox.state.tasks[0].latestAttempt=latest;run('edit-options','run','task');}
+  assert.equal(opened.length,1);assert.equal(toasts.length,3);assert.match(toasts[0][0],/latest run/);
+  const dialog=sourceBetween('function reprocessTask(','\nfunction duplicateTask(');
+  assert.match(dialog,/edit\?'Edit options'/);assert.match(dialog,/submitLabel:edit\?'Run again':title/);
+  assert.match(dialog,/attempt=start\|\|\(edit\?\{\.\.\.edit,presetId:null\}:task\?\.latestAttempt\)/,'the run\'s options are restored exactly, not overlaid on today\'s preset');
+  assert.match(dialog,/sourceAttemptId:edit\.id/);
+});
