@@ -10,10 +10,11 @@ const { confirmedScope, ...scope } = input;
 const grant = { ...scope, grantId: 'grant-one', grantVersion: 1, revokedAt: null, clientDisplayName: 'Synthetic client', createdAt: new Date().toISOString() };
 const list = { clients: [{ sourceId: input.sourceId, workspaceId: input.workspaceId, displayName: 'Synthetic client', businessName: 'Drone Services' }], grants: [grant], clientsNextCursor: null };
 async function fixture(t, respond, allowed = true) {
-  const envelopes = [], app = express(); app.use(express.json());
+  const envelopes = [], diagnostics = [], app = express(); app.use(express.json());
   createClientGrantProxy({ config: { opsAutomationBaseUrl: 'https://incoming.example.test', viewerEventSecret: 's'.repeat(32), viewerEventKeyId: 'viewer-v1' },
     authorize: permission => (req, res, next) => { assert.equal(permission, 'viewer.client_grants.manage');
-      if (!allowed) return res.sendStatus(403); req.adminPrincipal = { subject: 'ops:staff-one' }; next(); }, diagnostic() {},
+      if (!allowed) return res.sendStatus(403); req.adminPrincipal = { subject: 'ops:staff-one' }; next(); },
+    diagnostic: record => diagnostics.push(record),
     fetchImpl: async (url, request) => { assert.equal(url.href, 'https://incoming.example.test/api/viewer/workspace/client-grants');
       assert.equal(request.method, 'POST'); assert.equal(request.redirect, 'error');
       assert.ok(request.headers['X-LTDS-Viewer-Signature']);
@@ -21,7 +22,7 @@ async function fixture(t, respond, allowed = true) {
   }).mount(app);
   const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
   t.after(() => new Promise(resolve => server.close(resolve)));
-  return { envelopes, request: (path = PATH, { method = 'GET', body, key = 'direct-proxy-idempotency-0001' } = {}) => fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+  return { envelopes, diagnostics, request: (path = PATH, { method = 'GET', body, key = 'direct-proxy-idempotency-0001' } = {}) => fetch(`http://127.0.0.1:${server.address().port}${path}`, {
     method, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, Authorization: 'Bearer browser-private' }, ...(body ? { body: JSON.stringify(body) } : {}),
   }) };
 }
@@ -117,6 +118,46 @@ test('direct list forwards the name-ordered picker and grant paging fields and a
     { ...named, clients: [{ ...named.clients[0], email: 'x@example.test' }] }, { ...named, grantsNextCursor: 'v1.notagrant' }]) {
     const rejected = await fixture(t, () => json(bad)); assert.equal((await rejected.request()).status, 502);
   }
+});
+
+test('named picker preserves optional boolean sign-in readiness and rejects malformed rows', async t => {
+  const path = PATH + '?include=clients&q=Synthetic&limit=10&viewerProjectId=viewer-project';
+  const empty = { clients: [], grants: [], clientsNextCursor: null };
+  const envelope = { subject: 'ops:staff-one', action: 'list', connection: 'direct',
+    listQuery: { include: 'clients', q: 'Synthetic', limit: 10, viewerProjectId: 'viewer-project' } };
+  const cases = [['empty page', empty, 200]];
+  for (const [rootType, workspaceId, organizationName] of [
+    ['organization', 'workspace-one', 'Synthetic Org'], ['standalone_client', 'workspace-two', null],
+  ]) {
+    const row = { ...list.clients[0], rootType, workspaceId, organizationName };
+    for (const [name, metadata, status] of [
+      ['omitted', {}, 200], ['true', { signInReady: true }, 200], ['false', { signInReady: false }, 200],
+      ...[null, 'true', 1, [], {}].map(value => [JSON.stringify(value), { signInReady: value }, 502]),
+      ['unknown field', { signInReady: true, extra: true }, 502],
+      ['invalid source', { signInReady: true, sourceId: 'other-tenant' }, 502],
+    ]) cases.push([`${rootType}: ${name}`, { ...empty, clients: [{ ...row, ...metadata }] }, status]);
+  }
+  for (const [name, payload, status] of cases) await t.test(name, async t => {
+    const { request, envelopes, diagnostics } = await fixture(t, () => json(payload));
+    const response = await request(path);
+    const body = await response.json();
+    assert.deepEqual(envelopes, [envelope]);
+    assert.equal(response.status, status, diagnostics[0]?.stage);
+    if (status === 200) {
+      assert.deepEqual(body, payload);
+      assert.deepEqual(diagnostics, []);
+    } else {
+      assert.equal(body.code, 'operations_unavailable');
+      assert.equal(diagnostics.length, 1);
+      assert.equal(diagnostics[0].stage, 'response_schema');
+      assert.equal(diagnostics[0].upstreamStatus, 200);
+    }
+  });
+  await t.test('permission denied before upstream call', async t => {
+    const denied = await fixture(t, () => { throw new Error('must not reach network'); }, false);
+    assert.equal((await denied.request(path)).status, 403);
+    assert.deepEqual(denied.envelopes, []);
+  });
 });
 
 test('a selection is checked before signing and on the way back, only on a whole-project grant', async t => {
