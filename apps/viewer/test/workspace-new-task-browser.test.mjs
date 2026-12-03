@@ -120,6 +120,7 @@ function gcpHandle(method,u,path,opts){
   if(path.startsWith('/api/v1/gcp-points/')){const p=gcpState.points.find(x=>x.id===path.split('/').pop());p.role=opts.body.role;return{point:Object.assign({},p)};}
   if(path.endsWith('/gcp-sources'))return{sources:gcpState.sources,nextCursor:null};
   if(path.endsWith('/gcp-folder-sources'))return{sources:u.searchParams.get('recorded')==='reuse'?gcpState.reusedSources||[]:gcpState.folderSources};
+  if(path.endsWith('/import-source')&&gcpState.refuseSource===opts.body.fileId)throw fixture.refuse('The file changed after upload.',409,'gcp_source_changed');
   if(path.endsWith('/import-folder-source')&&gcpState.refuseFolder===opts.body.path)throw fixture.refuse('GCP coordinates or units are invalid or ambiguous.',400,'invalid_gcp_input');
   if(path.endsWith('/import-folder-source')){const own=[...gcpState.folderSources,...(gcpState.reusedSources||[])].find(x=>x.path===opts.body.path&&x.newSet);
     // A folder file with newSet brings its own set and one point (distinct data per file).
@@ -792,6 +793,28 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await client.eval("document.querySelectorAll('.gcp-ed-pt').length"),5,'the points read stay');
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv'],'the refused file is not sent again');
       await client.eval("fixture.gcp.refuseFolder=null;fixture.gcp.fail=null;document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: a refusal the current scan finds answered (the same stored file imported since) is not shown again when a later read fails; other row problems and the read error stay, and nothing is resent',async()=>{
+      const lines=()=>client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      // No points yet. A's first request never reaches the server; bad-row is an unrelated row problem.
+      await client.eval("fixture.gcpReset();fixture.gcp.sources=[{fileId:'a',name:'flight/A.csv',importable:true,format:'emlid-all-columns-v1'},{fileId:'bad',name:'flight/bad-row.csv',importable:false,format:'emlid-all-columns-v1',errorCode:'invalid_gcp_input',error:'The header row could not be read.'}];fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-source');fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')"));
+      // A's bytes changed: its exact-key Retry is refused, and the read after it fails at the folder, leaving Try again.
+      await client.eval("fixture.gcp.refuseSource='a';fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-folder-sources');document.querySelector('[data-ed-retry]').click()");
+      await until(async()=>!!await client.eval("document.querySelector('[data-ed-reload]')")&&(await lines()).some(text=>text.includes('A.csv')));
+      let shown=await lines();
+      assert.ok(shown.some(text=>text.includes('A.csv')&&text.includes('changed after upload')),"A's refusal is shown");
+      assert.ok(shown.some(text=>text.includes('bad-row.csv')),'bad-row is shown');
+      // A's original bytes are back and another authorized request imported exact A; this Try again sees that, then the folder read fails.
+      await client.eval("fixture.gcp.refuseSource=null;{const a=fixture.gcp.sources[0];a.importedSetId='set-a';fixture.gcp.sets.push({id:'set-a',displayName:'A.csv',sourceFilename:'A.csv',pointCount:1});fixture.gcp.points.push({id:'pa1',setId:'set-a',label:'A1',externalId:'A1',latitude:10,longitude:20,elevationM:250,role:'control',included:true});}"+
+        "fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-folder-sources');document.querySelector('[data-ed-reload]').click()");
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===1&&[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('Connection lost'))"));
+      shown=await lines();
+      assert.ok(!shown.some(text=>text.includes('A.csv')),"A's old refusal is not shown again");
+      assert.ok(shown.some(text=>text.includes('bad-row.csv')&&text.includes('header row')),'the unrelated row problem stays');
+      assert.ok(shown.some(text=>text.includes('Connection lost')),'the read error stays');
+      assert.deepEqual((await gcpCalls('POST','/import-source')).map(call=>call.body.fileId),['a','a'],'A is not sent again');
+      await client.eval("fixture.gcp.fail=null;document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('GCP editor: an acknowledged import whose points were not read is settled by the next read and never sent again; a later file B is sent once',async()=>{
       const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent");

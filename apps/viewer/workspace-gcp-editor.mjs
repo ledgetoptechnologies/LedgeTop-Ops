@@ -113,25 +113,27 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   }
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(current=()=>true,acked=[]){
-    const problems=[],listed=new Set();let unitsSource=null,survey=false;const seen=new Set();
+    // Each problem is {key,line}: key is its source's exact identity (import:fileId or folder:path), so a later scan can tell
+    // which one it answers. superseded: the sources this scan found imported, whose earlier refusal no longer holds.
+    const problems=[],listed=new Set(),superseded=new Set();let unitsSource=null,survey=false;const seen=new Set();
     // A definite refusal of one file's import (the endpoint settled it) is that row's error, and later files still import.
     // Anything uncertain stops here with its write kept open for Retry.
     // Problems found so far travel with an uncertain result, so they stay in view while it waits for Retry.
     // Refusals not met in this discovery (the file changed, is no longer importable, or is gone) are listed after the rows.
-    const all=()=>[...problems,...[...refusedImports].filter(([key])=>!listed.has(key)).map(([,line])=>line)];
+    const all=()=>[...problems,...[...refusedImports].filter(([key])=>!listed.has(key)).map(([key,line])=>({key,line}))];
     // A refused file's row shows its refusal; one imported since (by anyone) shows nothing. One this editor's import already
     // acknowledged (its points still to be read) is that import's: it is not sent again, and Retry reads it.
-    const settledRow=(source,key)=>{if(source.importedSetId){listed.add(key);return true;}
+    const settledRow=(source,key)=>{if(source.importedSetId){listed.add(key);superseded.add(key);return true;}
       if(ackedImports.has(key))return true;
-      if(!refusedImports.has(key))return false;listed.add(key);problems.push(refusedImports.get(key));return true;};
+      if(!refusedImports.has(key))return false;listed.add(key);problems.push({key,line:refusedImports.get(key)});return true;};
     // No automatic import is sent while another is unresolved: one whose request may have reached the server but is not
     // acknowledged (its points already read do not settle it). It is sent once that one settles. Its own key still goes
     // to trackedImport, which says to Retry it.
     const waiting=key=>[...s.writes.values()].some(entry=>entry.kind==='import'&&entry.key!==key&&entry.state!=='done'&&!entry.imported);
     const importRow=async(key,send)=>{if(waiting(key))return;
-      try{acked.push(await send(key));}catch(error){if(!error?.settled)throw Object.assign(error,{problems:all()});listed.add(key);problems.push(refusedImports.get(key));}};
+      try{acked.push(await send(key));}catch(error){if(!error?.settled)throw Object.assign(error,{problems:all(),superseded});listed.add(key);problems.push({key,line:refusedImports.get(key)});}};
     // Whatever stops discovery (a failed read of a page, a cursor or the folder) carries the problems known so far.
-    try{return await discover();}catch(error){if(error&&typeof error==='object'&&!error.problems)error.problems=all();throw error;}
+    try{return await discover();}catch(error){if(error&&typeof error==='object'&&!error.problems)Object.assign(error,{problems:all(),superseded});throw error;}
     async function discover(){
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
@@ -140,7 +142,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         if(settledRow(source,`import:${source.fileId}`))continue;
         if(source.importable===true){if(!current())return {stale:true};await importRow(`import:${source.fileId}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{name:imageName({relativePath:source.name}),endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
-        if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
+        if(source.format||source.errorCode==='invalid_gcp_input')problems.push({key:`import:${source.fileId}`,line:`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`});
       }
       if(page.nextCursor===null||page.nextCursor===undefined)break;
       if(typeof page.nextCursor!=='string'||seen.has(page.nextCursor))throw new Error('Survey files could not be read. Try again.');
@@ -156,7 +158,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         if(source.importable===true){if(!current())return {stale:true};await importRow(`folder:${source.path}`,key=>trackedImport(key,`${imageName({relativePath:source.name})} import`,{name:imageName({relativePath:source.name}),endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
         // Every failed row stays in view (a recorded CSV gone, replaced or unreadable is uncertain); only a readable CSV that
         // is not a survey file is left out.
-        if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
+        if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push({key:`folder:${source.path}`,line:`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`});
       }
     }
     return {problems:all(),unitsSource};
@@ -178,11 +180,13 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(importSources&&writable()){
         // With points already imported, a survey file that could not be checked is a note, not a stop.
         // A failed scan keeps what it found before it stopped and every recorded refusal.
-        // An interrupted scan keeps the row problems already shown beside what it found; a completed one replaces them.
+        // An interrupted scan keeps the row problems already shown beside what it found, except those of a source it found
+        // imported; a completed one replaces them.
         let found,interrupted=false;try{found=await importFoundSources(()=>live()&&generation===readGeneration,acked);}
-        catch(error){const kept=[...new Set([...rowProblems,...(error?.problems||[])])];if(!live()||generation!==readGeneration)throw error;rowProblems=kept;
-          if(!data.points.length){s.problems=kept;throw error;}found={problems:[...kept,error.message],unitsSource:null};interrupted=true;}
-        if(found.stale||!live()||generation!==readGeneration)return;if(!interrupted)rowProblems=found.problems;s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
+        catch(error){const kept=[...new Map([...rowProblems.filter(item=>!error?.superseded?.has(item.key)),...(error?.problems||[])].map(item=>[`${item.key} ${item.line}`,item])).values()];
+          if(!live()||generation!==readGeneration)throw error;rowProblems=kept;const lines=kept.map(item=>item.line);
+          if(!data.points.length){s.problems=lines;throw error;}found={problems:[...lines,error.message],unitsSource:null};interrupted=true;}
+        if(found.stale||!live()||generation!==readGeneration)return;if(!interrupted){rowProblems=found.problems;found.problems=found.problems.map(item=>item.line);}s.problems=found.problems;s.unitsSource=found.unitsSource;if(acked.length)data=await readAll();}
       if(!live()||generation!==readGeneration)return;
       // Marks still saving stay as placed; the read may not include them yet.
       const pending=s.marks.filter(mark=>mark.pending);data.marks=[...data.marks.filter(mark=>!pending.some(item=>item.pointId===mark.pointId&&item.imageFileId===mark.imageFileId)),...pending];
