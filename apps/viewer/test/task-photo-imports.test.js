@@ -749,10 +749,13 @@ test('Background work and a waiting task row show the moved count, photo checks 
   vm.runInContext(`${slice('const serverPhotoCounts=', 'function backgroundMatches(')}\n${slice('function taskSourceNotice(', 'function patchTaskSourceNotices(')}\nthis.api={operationProgress,taskSourceNotice};`, context);
   const { operationProgress, taskSourceNotice } = context.api;
   const op = (fields) => ({ id: 'copy', datasetId: 'd', type: 'raw_photo_copy', createdAt: '2026-12-02T00:00:01Z', source: { kind: 'server_photos', fileCount: 101 }, ...fields });
-  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.05 + 0.9 * 40 / 101 })).phase, 'Importing photos: 40 of 101 (40%)');
-  assert.equal(operationProgress(op({ status: 'leased', phase: 'checking_photos', progress: 0.975 })).phase, 'Importing photos: 101 of 101 (100%) · Checking photos: 50%');
-  assert.equal(operationProgress(op({ status: 'succeeded', phase: 'succeeded', progress: 1 })).phase, 'Photos imported: 101 of 101 (100%)', 'the final count stays');
-  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.5, source: { kind: 'browser_upload' } })).phase, 'Phase: copying photos', 'other sources keep the phase');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.05 + 0.9 * 40 / 101 })).counts, 'Importing photos: 40 of 101 (40%)');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'checking_photos', progress: 0.975 })).counts, 'Importing photos: 101 of 101 (100%) · Checking photos: 50%');
+  assert.equal(operationProgress(op({ status: 'succeeded', phase: 'succeeded', progress: 1 })).counts, 'Photos imported: 101 of 101 (100%)', 'the final count stays');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'checking_photos', progress: 0.975 })).phase, 'checking photos', 'the phase stays beside the counts');
+  assert.equal(operationProgress(op({ status: 'leased', phase: 'copying_photos', progress: 0.5, source: { kind: 'browser_upload' } })).counts, '', 'other sources show no count');
+  // The row renders the counts beside the phase.
+  assert.match(source, /<span>Phase: \$\{esc\(progress\.phase\)\}<\/span>\$\{progress\.counts\?`<span>\$\{esc\(progress\.counts\)\}<\/span>`:''\}/);
   // A finalized dataset whose photos are still checked keeps the task row; a newer reuse receipt or another kind of
   // operation for the same dataset is not the one shown.
   const task = { id: 't', datasetId: 'd', latestAttempt: { status: 'pending' } };
