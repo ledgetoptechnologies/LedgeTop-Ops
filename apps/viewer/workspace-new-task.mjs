@@ -183,10 +183,14 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
   }
   // While the GCP decision waits, a server import still moving photos shows how many are in (the same count as the wait
   // after a decision); any change of source or a decision ends it.
+  // The prompt's current watch: Skip or Edit retires it for good (Use GCPs after Skip does not revive it); a new prompt
+  // starts its own.
+  let importWatch=null;
   async function watchImport(){
+    const own={};importWatch=own;
     const generation=sourceGeneration,base='Ground control points found. Edit them or skip them before starting.',moving=()=>sourceOperation?.id&&sourceOperation.source?.kind==='server_photos'&&['queued','leased'].includes(sourceOperation.status),
       // The watch belongs to the undecided prompt: Skip (or any decision) ends it, as a change of source does.
-      live=()=>!signal.aborted&&generation===sourceGeneration&&!busy&&!gcp.decision;
+      live=()=>!signal.aborted&&importWatch===own&&generation===sourceGeneration&&!busy&&!gcp.decision;
     while(live()&&moving()){
       sayProgress(`${base} ${serverImportText(sourceOperation)}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(!live())return;
@@ -324,6 +328,7 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
     finally{if(!signal.aborted&&busy)setBusy(false);}
   }
   gcpCard?.addEventListener('click',event=>{const button=event.target.closest('button');if(!button||busy)return;
+    if(button.matches('[data-gcp-skip],[data-gcp-edit]'))importWatch=null;
     if(button.matches('[data-gcp-edit]'))void openGcpEditor();
     else if(button.matches('[data-gcp-skip]')){if(gcp.result?.marks){say('This task has saved marks. Remove them in Edit GCPs to skip GCPs.');return;}gcp.decision='skip';say('');paintGcp();}
     else if(button.matches('[data-gcp-use]')){gcp.decision=gcp.task?'edit':null;if(gcp.task)void refreshGcpResult();paintGcp();}

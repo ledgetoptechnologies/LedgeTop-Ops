@@ -586,7 +586,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
       assert.deepEqual(await client.eval('[fixture.closed.saved,fixture.closed.summary.text]'),[true,'2 controls, 1 checkpoint, 0 marks']);
     });
-    await t.test('GCP editor: two stored sources, A lost its reply; Retry and Try again never overlap, and Save counts every acknowledged import',async()=>{
+    await t.test('GCP editor: two stored sources, A lost its reply; Try again only reads while A is unresolved (B waits for A), Retry and Try again never overlap, and Save counts every acknowledged import',async()=>{
       const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent");
       const sources="[{fileId:'a',name:'flight/a/A.csv',format:'emlid-all-columns-v1',importable:true},{fileId:'b',name:'flight/b/B.csv',format:'emlid-all-columns-v1',importable:true}]";
       for(const order of ['try-again-first','retry-first']){
@@ -594,14 +594,18 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         await until(async()=>(await status()).startsWith('1 change not saved')&&await client.eval("!!document.querySelector('[data-ed-reload]')"));
         assert.equal((await gcpCalls('POST','/import-source')).length,1,`${order}: A sent; B not yet`);
         if(order==='try-again-first'){
-          // Try again starts a load that sends B; while B is in flight, Retry of A waits.
-          await client.eval("fixture.holdDispatch=(url,method)=>method==='POST'&&url.endsWith('/import-source');document.querySelector('[data-ed-reload]').click()");
+          // Try again starts a load; while it reads, Retry of A waits.
+          await client.eval("fixture.holdDispatch=(url,method)=>method==='GET'&&url.includes('/gcp-sources');document.querySelector('[data-ed-reload]').click()");
           await until(()=>client.eval('!!fixture.releaseDispatch'));
           // The load hides Retry; a stale click (if any button is still there) is refused.
           await client.eval("document.querySelector('[data-ed-retry]')?.click()");
           assert.equal((await gcpCalls('POST','/import-source')).length,1,'no Retry over the load');
           await client.eval('fixture.releaseDispatch();fixture.releaseDispatch=null');
-          await until(async()=>(await gcpCalls('POST','/import-source')).length===2&&!(await status()).startsWith('Loading'));
+          // A was committed but is not acknowledged (its points are listed): the load reads them, and B waits for A.
+          await until(async()=>!(await status()).startsWith('Loading')&&await client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&!!document.querySelector('[data-ed-retry]')"));
+          await delay(200);
+          assert.equal((await gcpCalls('POST','/import-source')).length,1,'B is not sent while A is unresolved');
+          // A's exact-key Retry settles it; only then is B sent, once.
           await client.eval("document.querySelector('[data-ed-retry]').click()");
         }else{
           // Retry of A is in flight; Try again waits instead of starting a load over it.
@@ -744,24 +748,28 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/refused.csv'],'no later file after an uncertain write');
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
-    await t.test('GCP editor: row errors stay through an uncertain import; its exact-key Retry refused keeps the file and reason, and later files then import and are read',async()=>{
+    await t.test('GCP editor: row errors stay through an uncertain import; its exact-key Retry refused keeps the file and reason (still importable, no longer importable, or gone), and later files then import and are read',async()=>{
       const rows="[{path:'site/a/bad-row.csv',name:'site/a/bad-row.csv',importable:false,format:null,error:'The CSV header could not be read.',errorCode:'gcp_header_unreadable'},{path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
-      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
-      await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')"));
-      const shownUnsure=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
-      assert.ok(shownUnsure.some(text=>text.includes('bad-row.csv')&&text.includes('header could not be read')),'the earlier row error stays while the import is uncertain');
-      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv'],'nothing after the uncertain import is sent');
-      // Retry sends the same request under the same key; the server now refuses it definitely.
-      await client.eval("fixture.gcp.refuseFolder='site/b/unsure.csv';document.querySelector('[data-ed-retry]').click()");
-      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('unsure.csv'))"));
-      const posts=await gcpCalls('POST','/import-folder-source');
-      assert.deepEqual(posts.map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv','site/c/good.csv'],'the refused file is not sent again; the later file is');
-      assert.equal(posts[0].headers['Idempotency-Key'],posts[1].headers['Idempotency-Key'],'Retry used the exact key');
-      const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
-      assert.ok(shown.some(text=>text.includes('bad-row.csv')),'the earlier row error stays');
-      assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),'the refused file and its reason stay');
-      assert.ok((await gcpCalls('GET','/gcp-sets')).length>=2,'the later import is read back');
-      await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
+      // What discovery says of the refused file afterwards: unchanged, changed so it no longer imports, or gone.
+      const after={importable:'',changed:"fixture.gcp.folderSources[1]={path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:false,format:null};",gone:"fixture.gcp.folderSources.splice(1,1);"};
+      for(const [variant,rediscover] of Object.entries(after)){
+        await client.eval(`fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
+        await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')"));
+        const shownUnsure=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+        assert.ok(shownUnsure.some(text=>text.includes('bad-row.csv')&&text.includes('header could not be read')),`${variant}: the earlier row error stays while the import is uncertain`);
+        assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv'],`${variant}: nothing after the uncertain import is sent`);
+        // Retry sends the same request under the same key; the server now refuses it definitely.
+        await client.eval(`fixture.gcp.refuseFolder='site/b/unsure.csv';${rediscover}document.querySelector('[data-ed-retry]').click()`);
+        await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('unsure.csv'))"));
+        const posts=await gcpCalls('POST','/import-folder-source');
+        assert.deepEqual(posts.map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv','site/c/good.csv'],`${variant}: the refused file is not sent again; the later file is`);
+        assert.equal(posts[0].headers['Idempotency-Key'],posts[1].headers['Idempotency-Key'],`${variant}: Retry used the exact key`);
+        const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+        assert.ok(shown.some(text=>text.includes('bad-row.csv')),`${variant}: the earlier row error stays`);
+        assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),`${variant}: the refused file and its reason stay`);
+        assert.ok((await gcpCalls('GET','/gcp-sets')).length>=2,`${variant}: the later import is read back`);
+        await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
+      }
     });
     // Real input (CDP mouse events at screen points) so hit-testing, Leaflet's drag/wheel handlers and stacking are exercised.
     const mapAt=async(selector,index=0)=>client.eval(`(()=>{const r=document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
@@ -1235,6 +1243,24 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('Edit them or skip them')"),false,'the prompt stays retired');
       assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('Importing photos')"),false,'and so does its progress line');
       await client.eval("fixture.operationState=null;fixture.operationProgress=null;fixture.copyOperationSource=null;fixture.datasetMetadata={}");
+    });
+    await t.test('Skip then Use GCPs does not revive the earlier watch: a progress reply held across both is not adopted or shown; a new prompt watches again',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 40 of 101 (40%)')"));
+      await client.eval("fixture.releaseProgress=null;fixture.holdProgress=true");
+      await until(()=>client.eval("typeof fixture.releaseProgress==='function'"));
+      await client.eval("document.querySelector('[data-gcp-skip]').click();document.querySelector('[data-gcp-use]').click()");
+      assert.equal(await client.eval("document.querySelector('[data-gcp-edit]')?document.querySelector('[data-gcp-skip]')&&true:!document.querySelector('[data-gcp-use]')"),true,'Use GCPs reopens the choice');
+      await client.eval("fixture.operationProgress=0.05+0.9*60/101;fixture.releaseProgress()");
+      await delay(2600);
+      assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('Importing photos')"),false,'the old watch shows no progress');
+      assert.equal(await client.eval("document.querySelector('[data-status]').textContent.includes('60 of 101')"),false,'and its held reply is not adopted');
+      assert.equal(await client.eval("!!document.querySelector('.task-transfer-tray p')?.textContent.includes('Importing photos')"),false,'nor in the tray');
+      // A fresh prompt (Start again with the decision open) watches the source again.
+      await client.eval("fixture.holdProgress=false;fixture.releaseProgress=null;fixture.operationProgress=0.05+0.9*70/101;fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 70 of 101 (69%)')"));
+      await client.eval("document.querySelector('[data-gcp-skip]')?.click();fixture.operationState=null;fixture.operationProgress=null;fixture.copyOperationSource=null;fixture.datasetMetadata={}");
     });
     await t.test('while the GCP decision waits on a server import, New task shows how many photos are in, then the photo checks, then the final count',async()=>{
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
