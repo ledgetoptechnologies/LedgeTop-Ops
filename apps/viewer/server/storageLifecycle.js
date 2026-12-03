@@ -8,13 +8,18 @@ function conflict(message){return Object.assign(new Error(message),{code:'lifecy
 
 function superseded(){return Object.assign(new Error('lifecycle journal superseded by a newer admission'),{code:'lifecycle_superseded'});}
 
-// Publishes this executor's applied step only on its own admission (token); a peer's finished result is accepted as is.
-function markApplied(processing,mutation,options,token){
-  const applied=processing.markStorageMutationFsApplied(mutation.id,{...options,token});
-  if(applied)return applied;
-  const current=processing.getStorageMutation(mutation.id);
+// The executor's one outcome rule once its own conditional write is refused or its check fails: the same journal already
+// complete is a peer's finished result and is returned as such; the journal under a newer admission (any status) is lost
+// ownership and throws lifecycle_superseded, never success; still on this admission returns null (the error is its own).
+function peerOutcome(processing,id,token){
+  const current=processing.getStorageMutation(id);
   if(current?.status==='complete')return current;
-  throw superseded();
+  if(!current||current.updatedAt!==token)throw superseded();
+  return null;
+}
+// Publishes this executor's applied step only on its own admission (token).
+function markApplied(processing,mutation,options,token){
+  return processing.markStorageMutationFsApplied(mutation.id,{...options,token})||peerOutcome(processing,mutation.id,token)||(()=>{throw superseded();})();
 }
 
 function applyStorageMutation(processing,storage,input,{faultAt=null,supersessionProof=null}={}){
@@ -53,13 +58,17 @@ function applyStorageMutation(processing,storage,input,{faultAt=null,supersessio
       }else if(current.type==='purge'&&exists(storage,current.sourceRootKey,current.sourceRelativePath))throw conflict('purged lifecycle source still exists');
     }
     if(faultAt==='after_fs')throw Object.assign(new Error('injected failure after lifecycle filesystem effect'),{code:'fault_injected'});
-    return processing.completeStorageMutation(mutation.id,{token});
+    return processing.completeStorageMutation(mutation.id,{token})||peerOutcome(processing,mutation.id,token)||(()=>{throw superseded();})();
   }catch(error){
-    if(error.code==='fault_injected')throw error;
+    if(error.code==='fault_injected'||error.code==='lifecycle_superseded')throw error;
     // Deterministic state/configuration conflicts require operator repair. Database,
     // process, and transient filesystem errors intentionally leave the durable
     // intent/applied state recoverable on the next reconciliation pass.
-    if(['lifecycle_conflict','lifecycle_cross_device'].includes(error.code))processing.failStorageMutation(mutation.id,error.code,sanitizeLogMessage(error.message),{token});
+    if(['lifecycle_conflict','lifecycle_cross_device'].includes(error.code)){
+      const peer=peerOutcome(processing,mutation.id,token); // a peer's completion, or a newer admission, decides instead
+      if(peer)return peer;
+      processing.failStorageMutation(mutation.id,error.code,sanitizeLogMessage(error.message),{token});
+    }
     throw error;
   }
 }

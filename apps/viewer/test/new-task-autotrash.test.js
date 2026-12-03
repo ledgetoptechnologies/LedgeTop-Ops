@@ -515,3 +515,44 @@ test('an older executor cannot advance a newer retry: its late applied write is 
   assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete', 'B finds the photos already moved and completes');
   assert.equal(f.processing.getDataset(source.id).status, 'trashed');
 });
+
+test('a lost completion is not success: with a newer retry still open, the executor and its restore caller both report failure', t => {
+  const f = fixture(t), copied = f.source('Lost completion'), task = f.draftTask(copied.id);
+  assert.deepEqual(f.sweep(), [copied.id]);
+  const container = f.processing.activeTrashForEntity('task', task.id), complete = f.processing.completeStorageMutation;
+  let b = null;
+  // A moved the photos back and holds its applied token; before its completion, a peer failed the journal and retry B was admitted.
+  f.processing.completeStorageMutation = (id, options) => { if (!b) { f.processing.failStorageMutation(id, 'lifecycle_conflict', 'peer failure'); b = f.processing.retryStorageMutation(id, 'ops:b'); } return complete.call(f.processing, id, options); };
+  assert.equal(restoreContainerTrash(f.processing, f.storage, container.id, 'ops:staff'), null, 'the restore is not reported as done');
+  f.processing.completeStorageMutation = complete;
+  const now = f.processing.getStorageMutation(b.id);
+  assert.equal(now.status, 'intent'); assert.equal(now.updatedAt, b.updatedAt, 'B is still open and untouched');
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, { ...b, status: 'fs_applied', updatedAt: 'stale-applied-token' }), { code: 'lifecycle_superseded' }, 'the executor itself: lost ownership throws');
+  assert.equal(applyStorageMutation(f.processing, f.storage, b).status, 'complete', 'B finishes truthfully');
+});
+
+test('a peer\'s completion stands even if a later restore changed the paths before this executor checked them', t => {
+  const f = fixture(t), source = f.source('Peer complete'), first = f.processing.beginTrashMutation(source.id, 'owner');
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, first, { faultAt: 'after_fs' }), { code: 'fault_injected' });
+  const a = f.processing.getStorageMutation(first.id), read = f.processing.getStorageMutation;
+  assert.equal(a.status, 'fs_applied');
+  let once = true;
+  // A read its applied row; then peer B completed the same journal and an ordinary restore moved the photos back.
+  f.processing.getStorageMutation = function (id) {
+    if (once && id === a.id) { once = false; f.processing.getStorageMutation = read; const snapshot = read.call(f.processing, id);
+      assert.equal(applyStorageMutation(f.processing, f.storage, snapshot).status, 'complete', 'B completes');
+      const restore = f.processing.beginRestoreMutation(snapshot.trashId, 'ops:staff'); assert.equal(applyStorageMutation(f.processing, f.storage, restore).status, 'complete');
+      return snapshot; }
+    return read.call(f.processing, id);
+  };
+  const outcome = applyStorageMutation(f.processing, f.storage, a);
+  assert.equal(outcome.status, 'complete', 'A reports the journal as complete, not failed');
+  const journal = f.processing.getStorageMutation(a.id);
+  assert.equal(journal.status, 'complete'); assert.equal(journal.errorCode ?? null, null, 'no failure recorded');
+  assert.equal(f.processing.getDataset(source.id).status, 'finalized', 'the later restore stands');
+  // Control: a genuine conflict on A's own current journal is still failed and thrown.
+  const other = f.source('Genuine conflict'), own = f.processing.beginTrashMutation(other.id, 'owner');
+  fs.mkdirSync(path.join(f.config.trashMount, own.destinationRelativePath), { recursive: true });
+  assert.throws(() => applyStorageMutation(f.processing, f.storage, own), { code: 'lifecycle_conflict' });
+  assert.equal(f.processing.getStorageMutation(own.id).status, 'failed');
+});
