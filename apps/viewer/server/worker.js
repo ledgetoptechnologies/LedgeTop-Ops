@@ -3,6 +3,7 @@ const crypto=require('node:crypto');const {spawnSync}=require('node:child_proces
 const {reconcileProviderlessRetries}=require('./providerlessRetryReconciliation');
 const {deliverOneViewerAcceptanceAck}=require('./viewerAcceptanceAckDelivery');
 const {retireSupersededOutputs,purgeSupersededOutputs}=require('./outputSupersession');
+const {trashAbandonedNewTaskDatasets}=require('./containerLifecycle');
 const {processOneMeasurementCalculation}=require('./measurementCalculationWorker');
 const {drainWorkerLanes}=require('./workerLaneDrain');
 const maintenanceAbort=new AbortController();
@@ -30,6 +31,7 @@ async function runMaintenance(){maintenanceActive=true;try{
   for(const id of processing.expiredUploads().slice(0,20))await maintenanceStep('expired-upload-cleanup',()=>{processing.expireUpload(id);storage.cleanupUpload(id);});
   const superseded=await maintenanceStep('superseded-output-retirement',()=>retireSupersededOutputs(processing,storage,{limit:1,signal:maintenanceAbort.signal}));if(superseded?.length)console.log(`Output supersession: inspected=${superseded.length} retired=${superseded.filter(item=>item.status==='retired').length} retained=${superseded.filter(item=>item.status!=='retired').length}`);
   await maintenanceStep('superseded-output-verified-purge',()=>purgeSupersededOutputs(processing,storage,{limit:1,signal:maintenanceAbort.signal}));
+  const abandoned=await maintenanceStep('abandoned-new-task-sources',()=>trashAbandonedNewTaskDatasets(processing,storage,{actor:owner}));if(abandoned?.length)console.log(`Abandoned New task sources moved to the Recycle Bin: ${abandoned.length}`);
   await maintenanceStep('trash-retention-purge',()=>purgeExpiredTrash(processing,storage,{actor:owner,limit:20,onPurged:(item)=>repository.audit({actorType:'system',actorId:owner,action:`${item.entityType}.retention_purged`,entityType:item.entityType,entityId:item.entityId})}));
   await maintenanceStep('processing-log-prune',()=>processing.pruneLogs(config.processingLogRetentionDays));
   await maintenanceStep('operation-receipt-prune',()=>processing.pruneSubjectOperationReceipts(7));

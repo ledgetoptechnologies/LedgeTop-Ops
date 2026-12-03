@@ -246,7 +246,7 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
         // Each photo's dataset file id is chosen here, so a retried finalize keeps the same ids.
-        const payload = { rawPhotoCopy: true, moveSources: true, request: { projectId: project.id }, files: selected.files.map((file) => ({ ...file, id: crypto.randomUUID() })), sources: selected.sources.map((file) => ({ ...file, id: crypto.randomUUID() })), byteSize: selected.byteSize };
+        const payload = { rawPhotoCopy: true, moveSources: true, newTaskSource: true, request: { projectId: project.id }, files: selected.files.map((file) => ({ ...file, id: crypto.randomUUID() })), sources: selected.sources.map((file) => ({ ...file, id: crypto.randomUUID() })), byteSize: selected.byteSize };
         processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt',?,?,?,?,'queued',?,?,?)").run(id, req.actorId, req.adminPrincipal?.id || null, datasetId, JSON.stringify(payload), timestamp, timestamp, timestamp);
         processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
         processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_enqueued', entityType: 'dataset_operation', entityId: id, details: { datasetId, fileCount: selected.files.length } });
@@ -488,4 +488,4 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
   return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal, operationLease(operation)) };
 }
-module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate, duplicatePhotos };
+module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate, duplicatePhotos, pooled };

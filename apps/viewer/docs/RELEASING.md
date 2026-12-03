@@ -160,6 +160,37 @@ schema; check that before rolling back. The
 attestation must still exist, so this works for 90 days after that candidate
 was built. For older images, pin the digest on the host instead (section 2).
 
+Rolling back to an image older than the New task auto-trash release (#882)
+needs the owner, in this order. Older images keep `purge_after` 9999-12-31 on
+the auto-trashed sources holding moved-in photos, but their project trash
+re-parents items and overwrites that deadline, so these sources must not stay
+in the Recycle Bin across a rollback.
+
+1. Stop the Viewer's processing worker, so no new sweep unit can open.
+2. Check that no sweep unit is open (query below). If one is, start the worker
+   for one maintenance pass, stop it again, and check again.
+3. Restore every auto-trashed source that holds moved-in photos from the
+   Recycle Bin (second query below lists their Recycle Bin items). They return
+   as ordinary datasets, which older images handle like any other.
+4. Roll back.
+
+Open sweep units:
+
+```sql
+SELECT s.entity_id FROM audit_events s
+WHERE s.action='dataset.abandoned_new_task_trash_started'
+  AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.entity_type='dataset' AND e.entity_id=s.entity_id
+    AND e.action IN ('dataset.abandoned_new_task_trashed','dataset.abandoned_new_task_trash_cancelled','dataset.abandoned_new_task_trash_aborted'));
+```
+
+Recycle Bin items to restore before rolling back:
+
+```sql
+SELECT t.id, t.entity_type, t.entity_id FROM storage_trash t
+WHERE t.permanently_deleted_at IS NULL AND t.purge_after='9999-12-31T23:59:59.999Z'
+  AND NOT EXISTS (SELECT 1 FROM container_trash_members m WHERE m.member_trash_id=t.id);
+```
+
 ## Updating the production host
 
 After `latest` moves, update with the guarded helper as before:

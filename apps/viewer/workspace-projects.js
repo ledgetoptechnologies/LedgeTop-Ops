@@ -638,16 +638,30 @@ function taskEditActive(region){
   return region.contains(document.activeElement)||work.unsavedGcpMark||work.pendingGcpSave;
 }
 
+// The one current-run rule: as soon as any refresh knows the task's current run (runId) is not the cached detail's run,
+// that run's check is dropped from state and from an already-painted status, whatever the new layout shows and before
+// the new run's details arrive. The focusable log tail is never touched.
+function forgetEarlierRunCheck(taskId,runId){
+  const detail=state.taskDetails[taskId];
+  if(runId==null||!detail?.verification||!detail.attempt||detail.attempt.id===runId)return;
+  detail.verification=null;
+  const status=content.querySelector(`[data-task-output="${CSS.escape(taskId)}"] .task-output-status`);
+  if(status)status.innerHTML=`<strong>${esc(taskOutputStage(detail.attempt,detail.logs||[],null))}</strong>`;
+}
+// Only the run summary and check status; the focusable log tail is left alone.
+function patchOutputStatus(panel,fresh){
+  for(const selector of ['.subsection-heading p','.task-output-status']){
+    const current=panel.querySelector(selector),next=fresh?.querySelector(selector);
+    if(current&&next&&current.innerHTML!==next.innerHTML)current.replaceChildren(...next.childNodes);
+  }
+}
+
 function patchTaskOutput(panel,task,attempt,logs){
   const template=document.createElement('template');
   template.innerHTML=logPanel(task,attempt,logs);
   const fresh=template.content.firstElementChild;
   if(!fresh)return;
-
-  for(const selector of ['.subsection-heading p','.task-output-status']){
-    const current=panel.querySelector(selector),next=fresh.querySelector(selector);
-    if(current.innerHTML!==next.innerHTML)current.replaceChildren(...next.childNodes);
-  }
+  patchOutputStatus(panel,fresh);
   const currentError=panel.querySelector('.form-note'),nextError=fresh.querySelector('.form-note');
   const tail=panel.querySelector('.log-tail'),nextTail=fresh.querySelector('.log-tail');
   if(nextError&&!currentError)tail.before(nextError);
@@ -661,13 +675,15 @@ function patchTaskOutput(panel,task,attempt,logs){
 function patchSelectedTaskDetail(){
   const task=state.tasks.find(item=>item.id===state.expandedTaskId&&item.projectId===state.selectedProjectId);
   if(!task||state.taskPage==='gcp')return false;
+  forgetEarlierRunCheck(task.id,task.latestAttempt?.id);
   const row=content.querySelector(`[data-project-task="${CSS.escape(task.id)}"]`);
   const region=state.taskPage?content.querySelector('.task-workspace-page'):row?.querySelector('.task-detail-motion');
   if(!region)return false;
   const dataset=state.datasets.find(item=>item.id===task.datasetId),template=document.createElement('template');
   template.innerHTML=state.taskPage?taskWorkspaceBody(task,dataset):taskDetail(task,dataset);
   if(region.innerHTML===template.innerHTML)return false;
-  if(taskEditActive(region))return true;
+  // A held region waits for a later paint, but a status the poll just made stale (an earlier run's check) is replaced now.
+  if(taskEditActive(region)){const output=region.querySelector('[data-task-output]');if(output)patchOutputStatus(output,template.content.querySelector(`[data-task-output="${CSS.escape(output.dataset.taskOutput)}"]`));return true;}
   const previousTail=region.querySelector('.log-tail'),tailTop=previousTail?.scrollTop||0;
   const atEnd=previousTail&&previousTail.scrollHeight-previousTail.clientHeight-tailTop<24;
   const scrollTop=content.scrollTop,pageTop=window.scrollY;
@@ -961,8 +977,8 @@ function activeTaskAction(task,attempt){if(!can('viewer.processing.write')||task
 const gcpNotStarted=task=>task.status==='draft'&&!task.latestAttempt&&!task.activeAttemptId;
 function outputPanel(task,attempt,outputs,allowMutations=true){return`<section class="task-subsection"><div class="subsection-heading"><div><h3>Model files</h3><p>Actions appear only when the API reports the corresponding integrity-checked artifact.</p></div></div><div class="data-list">${outputs.map(output=>`<div class="manage-row output-row"><div><strong>${esc(output.displayName||task.displayName)}</strong><small>${bytes(output.byteSize)} · ${output.assetCount??0} assets</small></div>${badge(output.status)}<div class="row-actions">${artifactActions(output,allowMutations)}${allowMutations&&canShareOutput(output)?button('share-output',output.id,'Share'):''}</div></div>`).join('')||empty('No output is available yet.')}</div></section>`}
 function artifactActions(output,allowMutations=true){const kinds=new Set(Array.isArray(output.assetKinds)?output.assetKinds:[]),items=[];if(output.status==='published'&&output.viewSessionUrl)items.push(button('view-output',output.id,kinds.has('tiles')||kinds.has('ept')||kinds.has('glb')?'Open 3D model':'Open map',true));else if(allowMutations&&output.status==='ready'&&output.attemptId&&can('viewer.processing.publish'))items.push(button('open-review',output.attemptId,'View'));if(allowMutations){const lod=lodAction(output);if(lod)items.push(lod)}if(output.downloadProducts?.length||output.downloadUrl&&kinds.size)items.push(button('download-output',output.id,'Download',false,`data-url="${esc(output.downloadUrl)}"`));if(output.reportUrl&&kinds.has('report'))items.push(button('download-report',output.id,'Model report',false,`data-url="${esc(output.reportUrl)}"`));if(allowMutations&&['ready','published','failed','archived'].includes(output.status)&&can('viewer.processing.publish'))items.push(dangerButton('trash-output',output.id,'Delete'));return items.join('')}
-function taskOutputStage(attempt,logs){const labels={odm_load_dataset:'Loading photos',dataset:'Loading photos',split:'Splitting dataset',merge:'Merging submodels',opensfm:'Camera reconstruction',openmvs:'Dense reconstruction',odm_filterpoints:'Filtering point cloud',odm_meshing:'Building mesh',odm_texturing:'Texturing model',odm_georeferencing:'Georeferencing',odm_dem:'Elevation models',odm_orthophoto:'Orthophoto',odm_report:'Quality report',odm_postprocess:'Finalizing outputs'},viewerStages={ingesting:'Viewer is ingesting completed results',derivatives:'Viewer is preparing derived outputs'};if(viewerStages[attempt.status])return viewerStages[attempt.status];if(!['running','queued_upstream'].includes(attempt.status))return String(attempt.status||'unknown').replaceAll('_',' ');for(const log of [...logs].reverse()){const match=String(log.message||'').replace(/\x1b\[[0-9;]*m/g,'').match(/\b(?:running|starting)\s+(?:(?:stage|step)\s*[:=]?\s*)?[\x22\x27]?(odm_[a-z]+|opensfm|openmvs|dataset|split|merge)\b/i);if(match&&labels[match[1].toLowerCase()])return labels[match[1].toLowerCase()]}return attempt.status==='queued_upstream'?'Waiting for processing node':'Processing — stage not reported in recent output'}
-function logPanel(task,attempt,logs=[]){if(!can('viewer.processing.read')||!attempt.id)return'';const queued=attempt.status==='queued_upstream',running=attempt.status==='running',live=LIVE_ATTEMPT_STATUSES.has(attempt.status),detail=state.taskDetails[task.id],text=logs.map(log=>`[${log.createdAt||''}] ${String(log.level||'info').toUpperCase()} ${log.message||''}`).join('\n'),progress=running&&typeof attempt.progress==='number'&&Number.isFinite(attempt.progress)?Math.max(0,Math.min(1,attempt.progress)):null,refreshMessage=queued?'Coordinator queued this task; waiting for a processing node.':attempt.status==='ingesting'?'Processing node finished; Viewer is ingesting completed results.':attempt.status==='derivatives'?'Viewer is preparing derived outputs after node processing.':running?'Processing node is running; live output refreshes every five seconds.':live?'Viewer is preparing this task; output refreshes every five seconds.':'Latest saved output.';return`<section class="task-subsection task-live-output" data-task-output="${esc(task.id)}"><div class="subsection-heading"><div><h3>Task output</h3><p>${refreshMessage} Latest 100 recorded lines.</p></div><div class="row-actions"><button class="secondary-button" data-action="download-logs" data-id="${esc(task.id)}">Download tail</button><button class="secondary-button" data-action="fullscreen-logs" data-id="${esc(task.id)}">Fullscreen</button></div></div><div class="task-output-status" role="status"><strong>${esc(taskOutputStage(attempt,logs))}</strong>${progress!==null?`<span>${Math.round(progress*100)}% reported by processing node</span><progress max="1" value="${progress}" aria-label="Processing node progress"></progress>`:''}</div>${detail?.logsError?'<p class="form-note" role="status">Output could not be refreshed. Showing the last available output; retrying while this task is active.</p>':''}<pre class="log-tail" tabindex="0" aria-label="Latest task output">${esc(text||'Waiting for recorded task output…')}</pre></section>`}
+function taskOutputStage(attempt,logs,verification=null){const labels={odm_load_dataset:'Loading photos',dataset:'Loading photos',split:'Splitting dataset',merge:'Merging submodels',opensfm:'Camera reconstruction',openmvs:'Dense reconstruction',odm_filterpoints:'Filtering point cloud',odm_meshing:'Building mesh',odm_texturing:'Texturing model',odm_georeferencing:'Georeferencing',odm_dem:'Elevation models',odm_orthophoto:'Orthophoto',odm_report:'Quality report',odm_postprocess:'Finalizing outputs'},viewerStages={ingesting:'Viewer is ingesting completed results',derivatives:'Viewer is preparing derived outputs'};if(viewerStages[attempt.status])return viewerStages[attempt.status];if(verification&&['pending','admitted','initializing','uploading','committed'].includes(attempt.status)){const count=value=>Number.isSafeInteger(value)&&value>=0,v=verification;if(v.state==='verifying'&&count(v.verified)&&count(v.photoCount)&&v.verified<=v.photoCount)return`Verifying photos ${v.verified} of ${v.photoCount}`;if(v.state==='verified'&&count(v.photoCount))return`All ${v.photoCount} photos verified`;if(v.state==='retry_wait')return'Waiting to retry';if(v.state==='stalled')return'Worker stopped; waiting for a new worker';}if(!['running','queued_upstream'].includes(attempt.status))return String(attempt.status||'unknown').replaceAll('_',' ');for(const log of [...logs].reverse()){const match=String(log.message||'').replace(/\x1b\[[0-9;]*m/g,'').match(/\b(?:running|starting)\s+(?:(?:stage|step)\s*[:=]?\s*)?[\x22\x27]?(odm_[a-z]+|opensfm|openmvs|dataset|split|merge)\b/i);if(match&&labels[match[1].toLowerCase()])return labels[match[1].toLowerCase()]}return attempt.status==='queued_upstream'?'Waiting for processing node':'Processing — stage not reported in recent output'}
+function logPanel(task,attempt,logs=[]){if(!can('viewer.processing.read')||!attempt.id)return'';const queued=attempt.status==='queued_upstream',running=attempt.status==='running',live=LIVE_ATTEMPT_STATUSES.has(attempt.status),detail=state.taskDetails[task.id],text=logs.map(log=>`[${log.createdAt||''}] ${String(log.level||'info').toUpperCase()} ${log.message||''}`).join('\n'),progress=running&&typeof attempt.progress==='number'&&Number.isFinite(attempt.progress)?Math.max(0,Math.min(1,attempt.progress)):null,refreshMessage=queued?'Coordinator queued this task; waiting for a processing node.':attempt.status==='ingesting'?'Processing node finished; Viewer is ingesting completed results.':attempt.status==='derivatives'?'Viewer is preparing derived outputs after node processing.':running?'Processing node is running; live output refreshes every five seconds.':live?'Viewer is preparing this task; output refreshes every five seconds.':'Latest saved output.';return`<section class="task-subsection task-live-output" data-task-output="${esc(task.id)}"><div class="subsection-heading"><div><h3>Task output</h3><p>${refreshMessage} Latest 100 recorded lines.</p></div><div class="row-actions"><button class="secondary-button" data-action="download-logs" data-id="${esc(task.id)}">Download tail</button><button class="secondary-button" data-action="fullscreen-logs" data-id="${esc(task.id)}">Fullscreen</button></div></div><div class="task-output-status" role="status"><strong>${esc(taskOutputStage(attempt,logs,detail&&!detail.logsError&&detail.attempt?.id===attempt.id&&(task.latestAttempt?.id??attempt.id)===attempt.id?detail.verification:null))}</strong>${progress!==null?`<span>${Math.round(progress*100)}% reported by processing node</span><progress max="1" value="${progress}" aria-label="Processing node progress"></progress>`:''}</div>${detail?.logsError?'<p class="form-note" role="status">Output could not be refreshed. Showing the last available output; retrying while this task is active.</p>':''}<pre class="log-tail" tabindex="0" aria-label="Latest task output">${esc(text||'Waiting for recorded task output…')}</pre></section>`}
 
 const providerName=type=>type==='clusterodm'?'ClusterODM':type==='nodeodm'?'NodeODM':'Unavailable';
 const optionValue=value=>value===undefined||value===null?'Unavailable':typeof value==='string'?value:JSON.stringify(value);
@@ -1176,6 +1192,7 @@ async function refreshTaskDetails(taskId,quiet=false){
     if(refreshedTask.projectId!==task.projectId||refreshedTask.datasetId!==task.datasetId)return;
     let attemptResult=attemptId&&freshAttemptId===attemptId?results[3]?.value:null,logsError=Boolean(attemptId&&results[3]?.status==='rejected');
     if(freshAttemptId&&freshAttemptId!==attemptId){
+      forgetEarlierRunCheck(taskId,freshAttemptId);
       try{attemptResult=await api(`/api/v1/attempts/${encodeURIComponent(freshAttemptId)}?logLimit=100`,options);logsError=false}catch{logsError=true}
       if(!current())return;
     }
@@ -1183,7 +1200,7 @@ async function refreshTaskDetails(taskId,quiet=false){
     if(JSON.stringify(task)!==JSON.stringify(refreshedTask))owner.generation=++projectDataGeneration;
     state.tasks=state.tasks.map(item=>item.id===taskId?refreshedTask:item);
     owner.task=refreshedTask;
-    state.taskDetails[taskId]={task:refreshedTask,storage:results[1].value||previous?.storage||null,attempts,nextAttemptCursor:quiet&&previous?.attempts?.length>freshAttempts.length?previous.nextAttemptCursor:(attemptPage.nextCursor||null),attemptDiagnostics:previous?.attemptDiagnostics||{},selectedAttemptId:previous?.selectedAttemptId||null,attempt:attemptResult?.attempt||refreshedTask.latestAttempt,logs:(attemptResult?.logs||(sameAttempt?previous?.logs:[])||[]).slice(-100),logsError};
+    state.taskDetails[taskId]={task:refreshedTask,storage:results[1].value||previous?.storage||null,attempts,nextAttemptCursor:quiet&&previous?.attempts?.length>freshAttempts.length?previous.nextAttemptCursor:(attemptPage.nextCursor||null),attemptDiagnostics:previous?.attemptDiagnostics||{},selectedAttemptId:previous?.selectedAttemptId||null,attempt:attemptResult?.attempt||refreshedTask.latestAttempt,logs:(attemptResult?.logs||(sameAttempt?previous?.logs:[])||[]).slice(-100),verification:attemptResult?.verification??null,logsError};
     if(refreshedTask.folderId!==task.folderId&&Array.isArray(folderCache.get(task.projectId)?.folders)&&
         state.selectedProjectId===task.projectId)syncSelectedTaskFolder(task.projectId);
     if(state.expandedTaskId===taskId){

@@ -99,8 +99,9 @@ test('trash restore and purge recover when a process dies before recording the f
 });
 
 test('overlapping lifecycle reconcilers converge to one metadata transition',(t)=>{
-  const context=fixture(t),{db,processing,storage}=context,{dataset}=storedDataset(context,'Concurrent reconciliation'),mutation=processing.beginTrashMutation(dataset.id,'ops:1'),move=storage.moveExact.bind(storage);let nested=false;
-  storage.moveExact=(...args)=>{const result=move(...args);if(!nested){nested=true;applyStorageMutation(processing,storage,mutation.id);}return result;};
+  // The rename holds the writer lock, so a second reconciler can only overlap after it: before fs_applied is recorded.
+  const context=fixture(t),{db,processing,storage}=context,{dataset}=storedDataset(context,'Concurrent reconciliation'),mutation=processing.beginTrashMutation(dataset.id,'ops:1'),mark=processing.markStorageMutationFsApplied.bind(processing);let nested=false;
+  processing.markStorageMutationFsApplied=(...args)=>{if(!nested){nested=true;applyStorageMutation(processing,storage,mutation.id);}return mark(...args);};
   const completed=applyStorageMutation(processing,storage,mutation.id);
   assert.equal(completed.status,'complete');
   assert.equal(processing.getDataset(dataset.id).status,'trashed');
