@@ -126,13 +126,20 @@ async function processReconcile(job,{processing,config,providerCredentials,signa
   }
   try {
     if(status.status==='failed'||status.status==='cancelled'){
-      const task=processing.getTask(attempt.taskId),project=processing.getProject(task.projectId),code=`provider_${status.status}`,message=`ODM processing ${status.status}`,terminal=processing.failJobTerminal(job.id,job.lease_owner,code,message,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:project.id,projectDisplayName:project.displayName,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},{reconcile:true,providerStatus:status});
+      const task=processing.getTask(attempt.taskId),project=processing.getProject(task.projectId),code=`provider_${status.status}`,message=status.status==='failed'?providerFailureMessage(status,processing.listLogs(attempt.id,2000)):`ODM processing ${status.status}`,terminal=processing.failJobTerminal(job.id,job.lease_owner,code,message,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:project.id,projectDisplayName:project.displayName,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},{reconcile:true,providerStatus:status});
       if(!terminal)throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
     }else if(!processing.advanceReconcileJob(job.id,job.lease_owner,status,status.status==='completed'?new Date().toISOString():new Date(Date.now()+15000).toISOString()))throw Object.assign(new Error('processing result identity or lease was lost'),{code:'lease_lost'});
   } catch(error) {
     if(signal?.aborted||error?.name==='AbortError'||['ABORT_ERR','lease_lost','provider_result_identity_mismatch','provider_observation_unavailable'].includes(error?.code))throw error;
     throw Object.assign(new Error('Provider observation could not be saved; reconciliation will continue'),{code:'provider_observation_persistence_unavailable'});
   }
+}
+
+// Names the real ODM failure: the provider's errorMessage plus the last error line saved from its output.
+function providerFailureMessage(status,logs){
+  const line=logs.filter(log=>log.level==='provider').map(log=>log.message).findLast(message=>/RuntimeError:|Traceback|\[ERROR\]/.test(message));
+  const detail=[status.errorMessage,line].filter(Boolean).map(text=>String(text).trim().slice(0,400)).join(' — ');
+  return detail?`ODM processing failed: ${detail}`:'ODM processing failed';
 }
 
 async function processIngest(job,{processing,repository,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){

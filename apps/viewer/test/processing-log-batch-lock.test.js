@@ -7,7 +7,7 @@ const {ProcessingRepository}=require('../server/processingRepository');
 // The Viewer API and the processing worker share one SQLite file with a 5 s busy timeout. A reconcile
 // that summed the attempt's whole log once per new output line held the write lock for seconds on large
 // runs, so API writes (opening a model, the Ops overview) failed with 500 until the next try.
-test('a reconcile output batch sums the attempt log once, not once per line, and keeps the byte cap',()=>{
+test('a reconcile output batch sums the attempt log once, not once per line, and keeps the end of the log under the byte cap',()=>{
   const db=openDatabase(':memory:');
   try{
     const processing=new ProcessingRepository(db,{logMaxBytes:1000});
@@ -30,9 +30,17 @@ test('a reconcile output batch sums the attempt log once, not once per line, and
     db.prepare=prepare;
     const stored=processing.listLogs(attempt.id,2000);
     const total=stored.reduce((sum,row)=>sum+Buffer.byteLength(row.message),0);
-    assert.equal(total,1000,'the cap is filled exactly, the last line clipped');
-    assert.equal(stored[0].message,lines[0]);
-    assert.equal(stored.length,Math.ceil(1000/Buffer.byteLength(lines[0])));
+    const fit=Math.floor(1000/Buffer.byteLength(lines[0]));
+    assert.ok(total<=1000,'the byte cap holds');
+    assert.deepEqual(stored.map(row=>row.message),lines.slice(-fit),'the newest whole lines are kept');
     assert.equal(processing.getAttempt(attempt.id).providerOutputCursor,200);
+    // A later batch past the cap drops the oldest provider rows, so the end of the log is always kept.
+    processing.appendLog(attempt.id,'error','worker note');
+    assert.equal(processing.appendLogs(attempt.id,'provider',['RuntimeError: Accessing invalid ShotID']),1);
+    const after=processing.listLogs(attempt.id,2000);
+    assert.equal(after.at(-1).message,'RuntimeError: Accessing invalid ShotID');
+    assert.ok(after.some(row=>row.message==='worker note'),'non-provider rows are not dropped');
+    assert.ok(!after.some(row=>row.message===lines.at(-fit)),'the oldest provider line was dropped');
+    assert.ok(after.reduce((sum,row)=>sum+Buffer.byteLength(row.message),0)<=1000);
   }finally{db.close();}
 });

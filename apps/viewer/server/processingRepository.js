@@ -1702,6 +1702,15 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   appendLogs(attemptId,level,messages) {
     let used=this.database.prepare('SELECT COALESCE(SUM(byte_size),0) AS n FROM processing_logs WHERE attempt_id=?').get(attemptId).n,written=0;
     const insert=this.database.prepare('INSERT INTO processing_logs(attempt_id,level,message,byte_size,created_at) VALUES (?,?,?,?,?)'),safeLevel=bounded(level,20)||'info',t=now();
+    if(safeLevel==='provider'){
+      // Keep the end of the provider log: the newest lines that fit, after dropping the oldest provider rows.
+      let start=messages.length,incoming=0;
+      while(start>0){const size=Buffer.byteLength(sanitizeLogMessage(messages[start-1]));if(incoming+size>this.logMaxBytes)break;incoming+=size;start--;}
+      messages=messages.slice(start);
+      let excess=used+incoming-this.logMaxBytes,lastId=null;
+      if(excess>0)for(const row of this.database.prepare("SELECT id,byte_size FROM processing_logs WHERE attempt_id=? AND level='provider' ORDER BY id").iterate(attemptId)){if(excess<=0)break;lastId=row.id;excess-=row.byte_size;used-=row.byte_size;}
+      if(lastId!==null)this.database.prepare("DELETE FROM processing_logs WHERE attempt_id=? AND level='provider' AND id<=?").run(attemptId,lastId);
+    }
     for(const message of messages){
       if(used>=this.logMaxBytes)break;
       const clipped=Buffer.from(sanitizeLogMessage(message)).subarray(0,Math.max(0,this.logMaxBytes-used)).toString('utf8');

@@ -26,6 +26,14 @@ test('transient poll failures must not mark a still-running provider task failed
  assert.equal(f.db.prepare("SELECT count(*) n FROM processing_jobs WHERE attempt_id=? AND job_type='ingest' AND status='pending'").get(f.attempt.id).n,1);
 });
 
+test('a failed provider task records the ODM error and the last error line from its output',async t=>{
+ const f=fixture(t),lines=['[INFO] running reconstruct','Traceback (most recent call last):','RuntimeError: Accessing invalid ShotID DJI_0001.JPG','[INFO] cleanup'];
+ await processOne({processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4,errorMessage:'Cannot process dataset'}),output:async()=>({lines,nextLine:lines.length})})},'failed-worker');
+ const attempt=f.processing.getAttempt(f.attempt.id);
+ assert.equal(attempt.status,'failed');assert.equal(attempt.errorCode,'provider_failed');
+ assert.equal(attempt.errorMessage,'ODM processing failed: Cannot process dataset — RuntimeError: Accessing invalid ShotID DJI_0001.JPG');
+});
+
 test('unknown upstream status must not become a storage constraint error',async t=>{
  const f=fixture(t),deps={processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'unknown',progress:0}),output:async()=>({lines:[],nextLine:0})})};
  await processOne(deps,'unknown-worker');
