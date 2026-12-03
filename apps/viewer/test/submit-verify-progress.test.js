@@ -102,7 +102,7 @@ test('an already-aborted claim starts no read and writes nothing',async(t)=>{
 });
 
 const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
-const progressEvents=(c,id)=>c.database.prepare("SELECT details_json FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_progress' ORDER BY created_at,rowid").all(id).map(row=>JSON.parse(row.details_json));
+const progressEvents=(c,id)=>c.database.prepare("SELECT details_json FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_progress' ORDER BY created_at,rowid").all(id).map(row=>{const {claimKey,...counts}=JSON.parse(row.details_json);return counts;}); // claimKey: the private claim binding
 
 test('a long file still shows steady counts: the count line and a structured count event repeat while it is read',async(t)=>{
   const c=fixture(t),hash=storageManager.hashFile;let release;const slow=new Promise(resolve=>{release=resolve;});
@@ -352,6 +352,14 @@ test('GET /api/v1/attempts/:id adds only verification, exposes no claim data, an
   assert.deepEqual(Object.keys(body),['attempt','logs','verification']);
   assert.deepEqual(body.verification,{state:'verifying',verified:2,photoCount:PHOTOS});
   for(const secret of [job.lease_owner,job.id])assert.ok(!text.includes(secret),'no claim owner or job id in the response');
+  const key=JSON.parse(c.database.prepare("SELECT details_json FROM processing_events WHERE attempt_id=? AND event_type='processing_attempt.verifying_files'").get(c.attempt.id).details_json).claimKey;
+  assert.match(key,/^[0-9a-f]{64}$/);
+  const diagnostics=await fetch(`${url}/diagnostics`,{headers:{authorization:session(['viewer.processing.read'])}}),diagnosticText=await diagnostics.text(),report=JSON.parse(diagnosticText).diagnostics;
+  assert.equal(diagnostics.status,200);
+  assert.ok(!diagnosticText.includes(key)&&!diagnosticText.includes('claimKey'),'the private claim binding is never serialized');
+  const verificationEvents=report.events.filter(event=>event.type.startsWith('processing_attempt.verif'));
+  assert.equal(verificationEvents.length,2);
+  for(const event of verificationEvents){for(const name of ['claimKey','photoCount','fileCount'])assert.ok(!(name in event.details),`${name} is not public (the base allowlist is unchanged)`);assert.doesNotMatch(event.id,new RegExp(key.slice(0,8)));}
 });
 
 test('a claim that reuses an earlier owner string is not certified by that earlier claim\'s events',t=>{
@@ -365,4 +373,39 @@ test('a claim that reuses an earlier owner string is not certified by that earli
   assert.equal(snapshot(c),null,'and no count until its own progress');
   c.processing.recordSubmitVerification(again.id,again.lease_owner,{eventType:'processing_attempt.verifying_progress',details:{verified:0,photoCount:PHOTOS}});
   assert.deepEqual(snapshot(c),{state:'verifying',verified:0,photoCount:PHOTOS});
+});
+
+test('the snapshot rejects malformed or conflicting evidence of the current claim instead of falling through',t=>{
+  const c=fixture(t),job=c.processing.claimJob('evidence'),record=(eventType,details)=>c.processing.recordSubmitVerification(job.id,job.lease_owner,{eventType,details});
+  record('processing_attempt.verifying_files',{fileCount:PHOTOS,photoCount:PHOTOS});record('processing_attempt.verifying_progress',{verified:4,photoCount:PHOTOS});
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:4,photoCount:PHOTOS},'well-formed control');
+  c.database.exec('DROP TRIGGER processing_events_no_update; DROP TRIGGER processing_events_no_delete');
+  const row=type=>c.database.prepare('SELECT id,details_json FROM processing_events WHERE attempt_id=? AND event_type=? ORDER BY rowid DESC LIMIT 1').get(c.attempt.id,type);
+  const set=(id,value)=>c.database.prepare('UPDATE processing_events SET details_json=? WHERE id=?').run(value,id);
+  const key=JSON.parse(row('processing_attempt.verifying_files').details_json).claimKey;
+  // A completion whose body is null, a falsy primitive, unreadable, or for another claim is not "no completion".
+  record('processing_attempt.files_verified',{fileCount:PHOTOS,photoCount:PHOTOS});const done=row('processing_attempt.files_verified');
+  assert.deepEqual(snapshot(c),{state:'verified',photoCount:PHOTOS});
+  for(const bad of ['null','0','false','""','[]','not json',JSON.stringify({photoCount:PHOTOS}),JSON.stringify({claimKey:'0'.repeat(64),photoCount:PHOTOS}),JSON.stringify({claimKey:key,photoCount:PHOTOS+1})]){
+    set(done.id,bad);assert.equal(snapshot(c),null,`completion ${bad}`);}
+  c.database.prepare('DELETE FROM processing_events WHERE id=?').run(done.id);
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:4,photoCount:PHOTOS},'with no completion, live progress stays visible');
+  // Progress or a start that disagree with the claim's start are conflicts.
+  const progress=row('processing_attempt.verifying_progress');
+  set(progress.id,JSON.stringify({claimKey:key,verified:4,photoCount:PHOTOS-1}));assert.equal(snapshot(c),null,'progress total differs from the start');
+  set(progress.id,JSON.stringify({claimKey:key,verified:4,photoCount:PHOTOS}));
+  const start=row('processing_attempt.verifying_files');set(start.id,JSON.stringify({claimKey:key,fileCount:PHOTOS,photoCount:'7'}));assert.equal(snapshot(c),null,'malformed start count');
+  set(start.id,start.details_json);assert.deepEqual(snapshot(c),{state:'verifying',verified:4,photoCount:PHOTOS});
+});
+
+test('the snapshot read is bounded: it walks the attempt index newest-first and a start beyond the bound reads as unknown',t=>{
+  const c=fixture(t),job=c.processing.claimJob('bounded'),record=(eventType,details)=>c.processing.recordSubmitVerification(job.id,job.lease_owner,{eventType,details});
+  const plan=c.database.prepare('EXPLAIN QUERY PLAN SELECT rowid AS seq,event_type,details_json FROM processing_events WHERE attempt_id=? ORDER BY created_at DESC,id DESC LIMIT ?').all('a',2048).map(row=>row.detail).join(' | ');
+  assert.match(plan,/processing_events_attempt_idx/);assert.doesNotMatch(plan,/TEMP B-TREE/,'no sort over the attempt\'s whole history');
+  record('processing_attempt.verifying_files',{fileCount:PHOTOS,photoCount:PHOTOS});
+  record('processing_attempt.verifying_progress',{verified:1,photoCount:PHOTOS});
+  assert.deepEqual(snapshot(c),{state:'verifying',verified:1,photoCount:PHOTOS},'inside the bound');
+  const later=Date.now()+1000;
+  for(let index=0;index<2048;index++)c.processing.recordProcessingEvent({attemptId:c.attempt.id,eventType:'processing_attempt.note',createdAt:new Date(later+index).toISOString()});
+  assert.equal(snapshot(c),null,'start pushed past the newest 2048 events');
 });
