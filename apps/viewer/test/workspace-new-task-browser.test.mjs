@@ -39,18 +39,18 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
   // recorded reply answers with its operation only, which names the dataset.
   if(prior&&prior.print!==print)throw window.fixture.refuse('Idempotency-Key was reused with a different request',409,'idempotency_conflict');
   if(prior?.refused)throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');
-  if(prior){datasetStatus='finalizing';return{operation:{id:'copy',status:'queued',datasetId:'dataset'}};}
+  if(prior){datasetStatus='finalizing';return{operation:{id:'copy',type:'raw_photo_copy',status:'queued',datasetId:'dataset'}};}
   if(window.fixture.copyNameTaken){window.fixture.copyNameTaken=false;receipts.set(key,{print,refused:true});throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');}
   receipts.set(key,{print});window.fixture.copyCommits=(window.fixture.copyCommits||0)+1;
   if(window.fixture.copyLoseReply){window.fixture.copyLoseReply=false;throw new Error('The connection closed before the reply.');}
-  datasetStatus='finalizing';return{dataset:{id:'dataset',...(window.fixture.copyDatasetMetadata?{metadata:window.fixture.copyDatasetMetadata}:{})},operation:{id:'copy',status:'queued',...(window.fixture.copyOperationSource?{source:window.fixture.copyOperationSource}:{})}};}
+  datasetStatus='finalizing';return{dataset:{id:'dataset',...(window.fixture.copyDatasetMetadata?{metadata:window.fixture.copyDatasetMetadata}:{})},operation:{id:'copy',type:'raw_photo_copy',datasetId:'dataset',status:'queued',...(window.fixture.copyOperationSource?{source:window.fixture.copyOperationSource}:{})}};}
  if(url==='/api/v1/datasets'){if(window.fixture.refuseDatasetCreate){window.fixture.refuseDatasetCreate=false;throw window.fixture.refuse('the project already has a dataset with this name',409,'dataset_name_conflict');}if(window.fixture.failDatasetCreate){window.fixture.failDatasetCreate=false;throw new Error('Dataset request interrupted');}return{dataset:{id:'dataset'}};}
  if(url.endsWith('/uploads'))return{uploadToken:'scoped',upload:{id:'upload',datasetId:'dataset',status:'open',chunkSize:2,files:opts.body.files.map(file=>({...file,chunkCount:Math.ceil(file.byteSize/2),missingChunks:Array.from({length:Math.ceil(file.byteSize/2)},(_,i)=>i)}))}};
- if(url.endsWith('/finalize')){datasetStatus='finalizing';return{operation:{id:'assemble',status:'queued'}};}
+ if(url.endsWith('/finalize')){datasetStatus='finalizing';return{operation:{id:'assemble',type:'upload_finalize',datasetId:'dataset',status:'queued'}};}
  if(url.startsWith('/api/v1/operations?'))return{operations:window.fixture.operationsList||[],nextCursor:null};
  if(url.startsWith('/api/v1/operations/')&&window.fixture.nextOperation){const operation=window.fixture.nextOperation;window.fixture.nextOperation=null;return{operation};}
- if(url.startsWith('/api/v1/operations/')&&window.fixture.operationState)return{operation:{id:url.split('/').pop(),status:window.fixture.operationState,progress:window.fixture.operationProgress??0.5,...(window.fixture.operationPhase?{phase:window.fixture.operationPhase}:{}),...(window.fixture.copyOperationSource?{source:window.fixture.copyOperationSource}:{})}};
- if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
+ if(url.startsWith('/api/v1/operations/')&&window.fixture.operationState){const operation={id:url.split('/').pop(),type:url.endsWith('/copy')?'raw_photo_copy':'upload_finalize',datasetId:'dataset',status:window.fixture.operationState,progress:window.fixture.operationProgress??0.5,...(window.fixture.operationPhase?{phase:window.fixture.operationPhase}:{}),...(window.fixture.copyOperationSource?{source:window.fixture.copyOperationSource}:{})};if(window.fixture.holdProgress){window.fixture.holdProgress=false;await new Promise(resolve=>window.fixture.releaseProgress=resolve);}return{operation};}
+ if(url.startsWith('/api/v1/operations/')){if(window.fixture.holdOperation){window.fixture.operationSignal=opts.signal;await new Promise(resolve=>window.fixture.releaseOperation=resolve);}if(opts.signal?.aborted)throw new DOMException('Cancelled','AbortError');datasetStatus=mode==='failed'?'draft':'finalized';return{operation:{id:'operation',type:'upload_finalize',datasetId:'dataset',status:mode==='failed'?'failed':'succeeded',errorMessage:'Copy validation failed'}};}
  if(url==='/api/v1/datasets/dataset/gcp-sets')return window.fixture.gcpSetsMissing?{}:{sets:window.fixture.gcpSets||[]};
  if(url==='/api/v1/datasets/dataset/gcp-sources?limit=50'){if(window.fixture.failDiscovery)throw new Error('Discovery failed');return window.fixture.gcpCursorMissing?{sources:window.fixture.gcpSources||[]}:{sources:window.fixture.gcpSources||[],nextCursor:window.fixture.gcpSourcesNext?'page-2':null};}
  if(url==='/api/v1/datasets/dataset/gcp-folder-sources')return{sources:window.fixture.folderSources||[]};
@@ -63,7 +63,7 @@ const api=async(url,opts={})=>{if(opts.signal?.aborted)throw new DOMException('C
  throw new Error('Unexpected '+url);
 };
 window.fetch=async(url,options)=>{calls.push({url,chunk:true,bytes:options.body.byteLength});if(window.fixture.holdChunk){window.fixture.holdChunk=false;await new Promise(resolve=>window.fixture.releaseChunk=resolve);}if(window.fixture.failChunk){window.fixture.failChunk=false;return new Response('{}',{status:413});}return new Response('{}',{status:201});};
-window.fixture={calls,mount(next='pc',settings={}){mode=next;currentPresets=structuredClone(basePresets);datasetStatus=settings.datasets?.length?'finalized':'draft';submitCount=0;complete=null;calls.length=0;handle?.dispose();document.querySelector('dialog')?.remove();const dialog=document.createElement('dialog');dialog.className='workspace-modal';dialog.innerHTML='<header class="modal-heading"><h2>New task</h2></header><div id="host"></div>';document.body.append(dialog);dialog.showModal();handle=mountNewTask({container:document.querySelector('#host'),dialog,project:{id:'project',displayName:'Farm'},providers:[],presets:currentPresets,api,token:()=> 'staff',onComplete:r=>complete=r,gcpImage:(datasetId,fileId)=>gcpPhoto(fileId),...settings});},select(gps=false,slow=false,contents='abcdef'){const dt=new DataTransfer(),file=new File([gps?jpeg():contents],'photo.jpg',{type:'image/jpeg'});if(slow)file.slice=()=>({arrayBuffer:()=>new Promise(resolve=>releaseRead=()=>resolve(jpeg().buffer))});dt.items.add(file);const input=document.querySelector('[data-files]');input.files=dt.files;input.dispatchEvent(new Event('change'));},release(){releaseRead?.();},reading:()=>!!releaseRead,submit(){document.querySelector('form').requestSubmit();},done:()=>complete,active:()=>handle.active,handleState:()=>handle.navigationState,leaveBlocked(){const event=new Event('beforeunload',{cancelable:true});window.dispatchEvent(event);return event.defaultPrevented;},close(){document.querySelector('dialog').close();}};
+window.fixture={calls,setDatasetStatus(next){datasetStatus=next;},mount(next='pc',settings={}){mode=next;currentPresets=structuredClone(basePresets);datasetStatus=settings.datasets?.length?'finalized':'draft';submitCount=0;complete=null;calls.length=0;handle?.dispose();document.querySelector('dialog')?.remove();const dialog=document.createElement('dialog');dialog.className='workspace-modal';dialog.innerHTML='<header class="modal-heading"><h2>New task</h2></header><div id="host"></div>';document.body.append(dialog);dialog.showModal();handle=mountNewTask({container:document.querySelector('#host'),dialog,project:{id:'project',displayName:'Farm'},providers:[],presets:currentPresets,api,token:()=> 'staff',onComplete:r=>complete=r,gcpImage:(datasetId,fileId)=>gcpPhoto(fileId),...settings});},select(gps=false,slow=false,contents='abcdef'){const dt=new DataTransfer(),file=new File([gps?jpeg():contents],'photo.jpg',{type:'image/jpeg'});if(slow)file.slice=()=>({arrayBuffer:()=>new Promise(resolve=>releaseRead=()=>resolve(jpeg().buffer))});dt.items.add(file);const input=document.querySelector('[data-files]');input.files=dt.files;input.dispatchEvent(new Event('change'));},release(){releaseRead?.();},reading:()=>!!releaseRead,submit(){document.querySelector('form').requestSubmit();},done:()=>complete,active:()=>handle.active,handleState:()=>handle.navigationState,leaveBlocked(){const event=new Event('beforeunload',{cancelable:true});window.dispatchEvent(event);return event.defaultPrevented;},close(){document.querySelector('dialog').close();}};
 fixture.startRecoveryUpload=()=>{
  const originalOpen=window.open;window.open=()=>({closed:false,focus(){},postMessage(){}});
  const previous={accessToken:'t'.repeat(40),controllerOrigin:'https://ops.example',session:{id:'retained-session',subject:'ops:one',expiresAt:new Date(Date.now()-1000).toISOString()}};
@@ -117,6 +117,7 @@ function gcpHandle(method,u,path,opts){
   if(path.startsWith('/api/v1/gcp-points/')){const p=gcpState.points.find(x=>x.id===path.split('/').pop());p.role=opts.body.role;return{point:Object.assign({},p)};}
   if(path.endsWith('/gcp-sources'))return{sources:gcpState.sources,nextCursor:null};
   if(path.endsWith('/gcp-folder-sources'))return{sources:u.searchParams.get('recorded')==='reuse'?gcpState.reusedSources||[]:gcpState.folderSources};
+  if(path.endsWith('/import-folder-source')&&gcpState.refuseFolder===opts.body.path)throw fixture.refuse('GCP coordinates or units are invalid or ambiguous.',400,'invalid_gcp_input');
   if(path.endsWith('/import-folder-source')){[...gcpState.folderSources,...(gcpState.reusedSources||[])].find(x=>x.path===opts.body.path).importedSetId='set';if(!gcpState.sets.length)gcpSite();return{set:gcpState.sets[0]};}
   if(path.endsWith('/gcp-sets/import-preview'))return{pointCount:1,controlCount:1,checkpointCount:0,confirmationToken:'manual-token'};
   if(path.endsWith('/gcp-sets/import')){const set={id:'manual-'+(gcpState.nextId++),displayName:opts.body.displayName,pointCount:0};gcpState.sets.push(set);return{set};}
@@ -726,6 +727,22 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("fixture.gcp.reusedSources=null");
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
+    await t.test('GCP editor: a refused folder import keeps the earlier row error, names the refused file and still imports later files; an uncertain one stops',async()=>{
+      const rows="[{path:'site/a/bad-row.csv',name:'site/a/bad-row.csv',importable:false,format:null,error:'The CSV header could not be read.',errorCode:'gcp_header_unreadable'},{path:'site/b/refused.csv',name:'site/b/refused.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.refuseFolder='site/b/refused.csv';fixture.editor()`);
+      await until(()=>client.eval("document.querySelectorAll('.gcp-ed-pt').length===5&&[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('refused.csv'))"));
+      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/refused.csv','site/c/good.csv'],'the later file is still imported');
+      const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      assert.ok(shown.some(text=>text.includes('bad-row.csv')&&text.includes('header could not be read')),'the earlier row error stays');
+      assert.ok(shown.some(text=>text.includes('refused.csv')&&text.includes('invalid or ambiguous')),'the refused file is named');
+      await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
+      // An uncertain result (the reply was lost) is not a refusal: nothing after it is sent, and its write stays open.
+      await client.eval(`fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.loseReply=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
+      await until(()=>client.eval("(fixture.gcp.calls||[]).some(call=>call.method==='POST'&&call.url.endsWith('/import-folder-source'))&&!document.querySelector('[data-ed-status]').textContent.startsWith('Loading')"));
+      await delay(200);
+      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/refused.csv'],'no later file after an uncertain write');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
     // Real input (CDP mouse events at screen points) so hit-testing, Leaflet's drag/wheel handlers and stacking are exercised.
     const mapAt=async(selector,index=0)=>client.eval(`(()=>{const r=document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
     const press=async(at,extra={})=>{for(const type of ['mousePressed','mouseReleased'])await client.command('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,...at,...extra});};
@@ -1157,6 +1174,24 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-recovery')"),false,'another kind of operation for the same dataset is not followed');
       assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/operations/op-saved')"),true,'the preparation operation is the one read');
       await client.eval("fixture.operationsList=null;fixture.hashStates=[]");
+    });
+    await t.test('a progress reply held across a change of source is not adopted; the new source follows its own preparation operation',async()=>{
+      await delay(80);await client.eval("fixture.mount('server',{canGcp:true,datasets:[{id:'dataset',projectId:'project',status:'finalized',displayName:'Saved'}]});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");
+      await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.endsWith('Importing photos: 40 of 101 (40%)')"));
+      // Source A's next progress read is held while the person switches to source B, a saved dataset.
+      await client.eval("fixture.releaseProgress=null;fixture.holdProgress=true");
+      await until(()=>client.eval("typeof fixture.releaseProgress==='function'"));
+      await client.eval("fixture.operationState=null;fixture.copyOperationSource=null;fixture.datasetMetadata={};fixture.setDatasetStatus('finalized');fixture.gcpSources=[{fileId:'csv',name:'flight/points.csv',format:'emlid-all-columns-v1',importable:true}];document.querySelector('[data-source=existing]').click();{const s=document.querySelector('[name=existingDataset]');s.value='dataset';s.dispatchEvent(new Event('change'));}");
+      await client.eval("fixture.releaseProgress()");
+      await until(()=>client.eval("!!document.querySelector('[data-gcp-skip]')"));await client.eval("document.querySelector('[data-gcp-skip]').click()");
+      const from=await client.eval('fixture.calls.length');
+      await client.eval("fixture.operationsList=[{id:'op-saved',datasetId:'dataset',type:'raw_photo_copy',status:'leased'}];fixture.nextOperation={id:'op-saved',datasetId:'dataset',type:'raw_photo_copy',status:'failed',errorMessage:'Photo checks failed for this saved source.'};fixture.hashStates=Array(60).fill('pending');fixture.submit()");
+      await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Photo checks failed for this saved source.')"));
+      const later=(await client.eval('fixture.calls')).slice(from).map(call=>call.url);
+      assert.equal(later.includes('/api/v1/operations/copy'),false,'the operation of source A is not followed for source B');
+      assert.ok(later.includes('/api/v1/operations/op-saved'),'source B follows its own preparation operation');
+      await client.eval("fixture.operationsList=null;fixture.hashStates=[];fixture.nextOperation=null");
     });
     await t.test('while the GCP decision waits on a server import, New task shows how many photos are in, then the photo checks, then the final count',async()=>{
       await delay(80);await client.eval("fixture.mount('server',{canGcp:true});fixture.copyReceipts=new Map();fixture.gcpReset();fixture.gcpSets=[];fixture.datasetMetadata={gcpSourceCount:1};fixture.copyOperationSource={kind:'server_photos',fileCount:101};fixture.operationState='leased';fixture.operationProgress=0.05+0.9*40/101;document.querySelector('[data-source=server]').click()");

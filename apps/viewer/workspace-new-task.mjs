@@ -185,7 +185,8 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
     while(!signal.aborted&&generation===sourceGeneration&&!busy&&moving()){
       say(`${base} ${serverImportText(sourceOperation)}`);
       await new Promise(resolve=>setTimeout(resolve,2000));if(signal.aborted||generation!==sourceGeneration||busy)return;
-      try{const item=(await api(`/api/v1/operations/${encodeURIComponent(sourceOperation.id)}`,{signal})).operation;if(item?.id)sourceOperation=item;}catch{return;}
+      // A reply is adopted only for the source and operation that asked: a source changed meanwhile keeps its own.
+      try{const asked=sourceOperation.id,item=(await api(`/api/v1/operations/${encodeURIComponent(asked)}`,{signal})).operation;if(signal.aborted||generation!==sourceGeneration||busy||sourceOperation?.id!==asked)return;if(item?.id===asked)sourceOperation=item;}catch{return;}
     }
     // A finished import keeps its final count in view.
     if(!signal.aborted&&generation===sourceGeneration&&!busy)say(sourceOperation?.status==='succeeded'&&sourceOperation.source?.kind==='server_photos'?`${base} ${serverImportText(sourceOperation)}`:base);
@@ -210,15 +211,15 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
   // state (queued, running, ended, or none to follow), the whole wait is bounded and then stops with a way forward. A saved
   // source follows this person's own operation for that dataset, when the operations list shows one.
   const STOPPED_CHECKS='Photo checks stopped before finishing. Open Background work for this source, retry it there, then start again.';
-  // A reuse of an earlier copy is only a finished receipt: it does no photo checks, so it is never the operation followed.
-  const reuseReceipt=item=>item?.result?.reused===true;
-  // Only a preparation operation of that dataset is followed: another kind (a recovery, a repair) does no photo checks.
+  // Only a preparation operation of that dataset is followed: a reuse receipt or another kind (a recovery, a repair) does
+  // no photo checks.
   async function ownOperationFor(id){
     try{const page=await api(`/api/v1/operations?projectId=${encodeURIComponent(project.id)}&limit=100`,{signal});return (Array.isArray(page?.operations)?page.operations:[]).find(item=>item?.datasetId===id&&typeof item.id==='string'&&preparationOperation(item))||null;}
     catch(error){if(signal.aborted)throw error;return null;}
   }
   async function waitVerified(){
-    let followed=sourceOperation?.id&&!reuseReceipt(sourceOperation)?sourceOperation:null,looked=false;
+    // The operation already held is followed only when it prepares this dataset; otherwise the list picks one.
+    let followed=sourceOperation?.id&&sourceOperation.datasetId===datasetId&&preparationOperation(sourceOperation)?sourceOperation:null,looked=false;
     for(let polls=0,idle=0;;){const dataset=(await api(`/api/v1/datasets/${encodeURIComponent(datasetId)}`,{signal})).dataset;if(signal.aborted)return;
       if(!dataset?.hashState||dataset.hashState==='verified')return;
       if(dataset.hashState==='failed')throw new Error('Some photos changed or went missing after import. Import the source again.');

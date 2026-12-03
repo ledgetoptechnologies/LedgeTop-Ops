@@ -100,12 +100,15 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   // Survey files that came with the photos and are not imported yet are imported here: their units come from the file.
   async function importFoundSources(current=()=>true,acked=[]){
     const problems=[];let unitsSource=null,survey=false;const seen=new Set();
+    // A definite refusal of one file's import (the endpoint settled it) is that row's error, and later files still import.
+    // Anything uncertain stops here with its write kept open for Retry.
+    const importRow=async(source,send)=>{try{acked.push(await send());}catch(error){if(!error?.settled)throw error;problems.push(`${imageName({relativePath:source.name})}: ${error.message||'The import was refused.'}`);}};
     for(let cursor=null;;){
       if(!current())return {stale:true};const page=await call(`${base}/gcp-sources?limit=50${cursor?`&cursor=${enc(cursor)}`:''}`);if(!current())return {stale:true};
       if(!Array.isArray(page?.sources))throw new Error('Survey files could not be read. Try again.');if(page.sources.some(attachedSurveyFile))survey=true;
       for(const source of page.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
+        if(source.importable===true){if(!current())return {stale:true};await importRow(source,()=>trackedImport(`import:${source.fileId}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{fileId:source.fileId}})}));continue;}
         if(source.errorCode==='gcp_units_required'){unitsSource??={fileId:source.fileId,name:source.name};continue;}
         if(source.format||source.errorCode==='invalid_gcp_input')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);
       }
@@ -120,7 +123,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if(!Array.isArray(folder?.sources))throw new Error('Survey files could not be read. Try again.');
       for(const source of folder.sources){
         if(source.importedSetId)continue;
-        if(source.importable===true){if(!current())return {stale:true};acked.push(await trackedImport(`folder:${source.path}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
+        if(source.importable===true){if(!current())return {stale:true};await importRow(source,()=>trackedImport(`folder:${source.path}`,`${imageName({relativePath:source.name})} import`,{endpoint:'importFolderSource',reload:false,dispatch:key=>call(`${base}/gcp-sets/import-folder-source`,{method:'POST',headers:{'Idempotency-Key':key},body:{path:source.path}})}));continue;}
         // Every failed row stays in view (a recorded CSV gone, replaced or unreadable is uncertain); only a readable CSV that
         // is not a survey file is left out.
         if(source.error&&source.errorCode!=='unsupported_gcp_format')problems.push(`${imageName({relativePath:source.name})}: ${source.error||'This survey file could not be read.'}`);

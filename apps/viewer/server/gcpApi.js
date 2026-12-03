@@ -58,6 +58,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       return encodeCursor(dataset, { id: value.afterId }) === token ? value : null;
     } catch { return null; }
   };
+  const MAX_FOLDER_PATH = 1000;
   const sourceMessages = {
     gcp_input_too_large: 'GCP input is too large.',
     gcp_source_changed: 'The file changed after upload.',
@@ -66,6 +67,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
     gcp_units_required: 'GCP units are not explicit; preview and confirm linearUnit.',
     unsupported_gcp_format: 'This CSV is not an Emlid export or a GCP CSV.',
     gcp_header_unreadable: 'The CSV header could not be read.',
+    gcp_source_path_too_long: "This file's path is longer than 1000 characters, so it cannot be imported from here.",
   };
   const sourceError = (caught) => {
     const code = Object.hasOwn(sourceMessages, caught?.code) ? caught.code : 'gcp_source_unavailable';
@@ -191,6 +193,8 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       const sources = (req.query.recorded === 'reuse' ? reusedSources(req.params.datasetId) : listFolderSources(req.params.datasetId)).map((file) => {
         const source = { path: file.sourcePath, name: file.sourcePath, format: null, pointCount: 0, checkpointCount: 0, importable: false, error: null, importedSetId: null };
         try {
+          // The import below admits paths of at most 1000 characters: a longer one is never offered as importable.
+          if (file.sourcePath.length > MAX_FOLDER_PATH) throw sourceError({ code: 'gcp_source_path_too_long' });
           const content = readFolderCsv(file.sourcePath);
           // A recognized survey format is kept even when parsing fails, so New task can still ask Edit or Skip.
           source.format = detectGcpFormat(content) || null;
@@ -211,7 +215,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
   });
 
   router.post('/api/v1/datasets/:datasetId/gcp-sets/import-folder-source', authorize('viewer.gcp.write'), mutate, (req, res, next) => {
-    if (!onlyKeys(req.body, ['path']) || typeof req.body.path !== 'string' || !req.body.path || req.body.path.length > 1000)
+    if (!onlyKeys(req.body, ['path']) || typeof req.body.path !== 'string' || !req.body.path || req.body.path.length > MAX_FOLDER_PATH)
       return error(res, 400, 'invalid_gcp_import');
     if (!gcp.dataset(req.params.datasetId)) return error(res, 404, 'dataset_not_found');
     try {
