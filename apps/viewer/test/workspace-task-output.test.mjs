@@ -23,6 +23,10 @@ test('the pre-upload check is shown only from the verification snapshot, never f
  const {context}=fixture();const stage=context.taskOutputStage,line={message:'Verifying photos 3 of 7'};
  for(const status of ['pending','admitted','initializing','uploading','committed'])assert.equal(stage({status},[],{state:'verifying',verified:3,photoCount:7}),'Verifying photos 3 of 7',status);
  assert.equal(stage({status:'admitted'},[],{state:'verified',photoCount:7}),'All 7 photos verified');
+ // After the check, the upload count comes from the attempt, capped at the photo total (auxiliary files follow the photos).
+ assert.equal(stage({status:'uploading',uploadedFileCount:40},[],{state:'verified',photoCount:70}),'Uploading photos 40 of 70');
+ assert.equal(stage({status:'uploading',uploadedFileCount:71},[],{state:'verified',photoCount:70}),'Uploading photos 70 of 70');
+ assert.equal(stage({status:'uploading'},[],{state:'verified',photoCount:70}),'All 70 photos verified','no count, no upload line');
  assert.equal(stage({status:'admitted'},[line],{state:'retry_wait',retryAt:'2026-12-03T00:00:00.000Z'}),'Waiting to retry');
  assert.equal(stage({status:'admitted'},[line],{state:'stalled'}),'Worker stopped; waiting for a new worker');
  assert.equal(stage({status:'admitted'},[line],null),'admitted','a historical count line is not active');

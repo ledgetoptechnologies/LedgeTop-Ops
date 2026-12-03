@@ -254,6 +254,16 @@ test('a reclaimed or cancelled old claim cannot renew, transition, record or han
   assert.equal(r.getAttempt(c.attempt.id).status,'cancelled');
 });
 
+test('the upload shows Uploading photos N of M, from 0 to all, after verification',async(t)=>{
+  const c=fixture(t),sent=[];
+  const adapter={status:async()=>{throw Object.assign(new Error('not found'),{code:'provider_task_not_found'});},initialize:async({uuid})=>({uuid}),upload:async(_id,batch)=>{sent.push(batch.length);},commit:async()=>{}};
+  await submitUntilProvider(c,adapter);
+  const lines=logs(c,c.attempt.id),first=lines.indexOf(`Uploading photos 0 of ${PHOTOS}`);
+  assert.ok(first>lines.indexOf(`Verifying photos ${PHOTOS} of ${PHOTOS}`),'upload progress follows verification');
+  assert.equal(lines.at(-1),`Uploading photos ${PHOTOS} of ${PHOTOS}`);
+  assert.deepEqual(sent,[PHOTOS]);
+});
+
 test('the final transition and the handoff commit together: an expiry at the handoff leaves neither',async(t)=>{
   const c=fixture(t),complete=c.processing.completeAndEnqueueJob.bind(c.processing);
   c.processing.completeAndEnqueueJob=(...args)=>{expire(c);return complete(...args);};
