@@ -219,6 +219,33 @@ test('scoped refresh ignores a move-racing response and reconciles only its own 
   assert.equal(await context.refreshProjectData('p'), false);
 });
 
+test('a task that finishes during a poll gets its outputs read, so View and Share appear', async () => {
+  const start = source.indexOf('async function refreshProjectData('), end = source.indexOf('\nconst TREE_ICONS=', start);
+  const running = { id: 'one', projectId: 'p', status: 'processing', latestAttempt: { id: 'a1', status: 'running' } };
+  const finished = { ...running, status: 'ready_for_review', latestAttempt: { id: 'a1', status: 'ready_for_review' } };
+  const output = { id: 'out', taskId: 'one', projectId: 'p', attemptId: 'a1', status: 'ready' };
+  const reads = [];
+  const context = {
+    projectDataGeneration: 0, projectArtifactsRefreshId: null, outputFences: new Map(), workspaceLoads: 0,
+    can: () => true, document: { hidden: false }, folderAuthorizationGuard: () => () => true, console,
+    state: { section: 'dashboard', selectedProjectId: 'p', expandedTaskId: null, tasks: [running], outputs: [], datasets: [], busy: false, taskDetails: {} },
+    folderCache: new Map([['p', { folders: [], loading: false }]]),
+    pagedApi: async path => { reads.push(path); return path.includes('/outputs') ? { outputs: [output] } : path.includes('/datasets') ? { datasets: [] } : { tasks: [finished] }; },
+    api: async () => ({ folders: [] }),
+    syncSelectedTaskFolder: () => false, patchProjectTree: () => false,
+  };
+  vm.createContext(context); vm.runInContext(source.slice(start, end), context);
+  await context.refreshProjectData('p');
+  assert.equal(context.state.tasks[0].status, 'ready_for_review');
+  assert.deepEqual([...(context.projectArtifactsRefreshId || [])], ['p'], 'the status change queues an outputs read');
+  await context.refreshProjectData('p');
+  assert.ok(reads.some(path => path.includes('/outputs')));
+  assert.deepEqual([...context.state.outputs].map(item => item.id), ['out']);
+  // An unchanged poll does not queue another outputs read.
+  reads.length = 0; await context.refreshProjectData('p');
+  assert.equal(reads.some(path => path.includes('/outputs')), false);
+});
+
 test('a late guarded 401 cannot clear renewed workspace authorization', async () => {
   const start = source.indexOf('async function api('), end = source.indexOf('\nasync function authenticatedDownload', start);
   let resolveBody, clearCount = 0, captured;
