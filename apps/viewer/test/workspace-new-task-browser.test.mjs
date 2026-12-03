@@ -771,6 +771,38 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
         await client.eval("fixture.gcp.refuseFolder=null;document.querySelector('[data-ed-cancel]')?.click()");
       }
     });
+    await t.test('GCP editor: a refusal settled on exact-key Retry stays named when the discovery after it fails, and nothing is resent',async()=>{
+      const rows="[{path:'site/b/unsure.csv',name:'site/b/unsure.csv',importable:true,format:'emlid-all-columns-v1'},{path:'site/c/good.csv',name:'site/c/good.csv',importable:true,format:'emlid-all-columns-v1'}]";
+      // Points are already imported, so the editor reads them while the folder import is uncertain.
+      await client.eval(`fixture.gcpReset();fixture.gcpSite();fixture.gcp.sources=[];fixture.gcp.folderSources=${rows};fixture.gcp.dropBefore=(path,method)=>method==='POST'&&path.endsWith('/import-folder-source');fixture.editor()`);
+      await until(()=>client.eval("!!document.querySelector('[data-ed-retry]')&&document.querySelectorAll('.gcp-ed-pt').length===5"));
+      // Retry is refused definitely; the folder read after it fails.
+      await client.eval("fixture.gcp.refuseFolder='site/b/unsure.csv';fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-folder-sources')&&fixture.gcp.calls.filter(call=>call.method==='POST').length>=2;document.querySelector('[data-ed-retry]').click()");
+      await until(()=>client.eval("[...document.querySelectorAll('.gcp-ed-problem')].some(p=>p.textContent.includes('Connection lost'))"));
+      const shown=await client.eval("[...document.querySelectorAll('.gcp-ed-problem')].map(p=>p.textContent)");
+      assert.ok(shown.some(text=>text.includes('unsure.csv')&&text.includes('invalid or ambiguous')),'the refused file and its reason stay through the failed read');
+      assert.equal(await client.eval("document.querySelectorAll('.gcp-ed-pt').length"),5,'the points read stays');
+      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/b/unsure.csv','site/b/unsure.csv'],'the refused file is not sent again');
+      await client.eval("fixture.gcp.refuseFolder=null;fixture.gcp.fail=null;document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: an acknowledged import whose points were not read does not hold back a later file: B is sent once, A is never resent, and Retry reads A before Save',async()=>{
+      const status=()=>client.eval("document.querySelector('[data-ed-status]').textContent");
+      // A is accepted; reading its points fails.
+      await client.eval("fixture.gcpReset();fixture.gcp.sources=[];fixture.gcp.folderSources=[{path:'site/a/A.csv',name:'site/a/A.csv',importable:true,format:'emlid-all-columns-v1'}];fixture.gcp.fail=(path,method)=>method==='GET'&&path.endsWith('/gcp-sets')&&fixture.gcp.calls.some(call=>call.method==='POST');fixture.editor()");
+      await until(()=>client.eval("!!document.querySelector('[data-ed-reload]')"));
+      assert.equal((await gcpCalls('POST','/import-folder-source')).length,1);
+      // A's bytes changed (still a valid survey file, no association for them) and B arrived; Try again reads the points.
+      await client.eval("{const a=fixture.gcp.folderSources[0];delete a.importedSetId;fixture.gcp.folderSources.push({path:'site/b/B.csv',name:'site/b/B.csv',importable:true,format:'emlid-all-columns-v1'});}document.querySelector('[data-ed-reload]').click()");
+      await until(async()=>(await gcpCalls('POST','/import-folder-source')).length===2&&!(await status()).startsWith('Loading')&&await client.eval("document.querySelectorAll('.gcp-ed-pt').length===5"));
+      assert.deepEqual((await gcpCalls('POST','/import-folder-source')).map(call=>call.body.path),['site/a/A.csv','site/b/B.csv'],'B is sent once; A is not resent');
+      // A's readback is still owed: Save waits for it, and Retry only reads.
+      assert.ok((await status()).includes('not saved'),'A still owes its readback');
+      await client.eval("document.querySelector('[data-ed-retry]').click()");
+      await until(async()=>!(await status()).includes('not saved')&&!(await status()).startsWith('Loading'));
+      assert.equal((await gcpCalls('POST','/import-folder-source')).length,2,'Retry of A reads; it sends nothing');
+      await client.eval("document.querySelector('[data-ed-save]').click()");await until(()=>client.eval('!!fixture.closed'));
+      assert.equal(await client.eval('fixture.closed.saved'),true);
+    });
     // Real input (CDP mouse events at screen points) so hit-testing, Leaflet's drag/wheel handlers and stacking are exercised.
     const mapAt=async(selector,index=0)=>client.eval(`(()=>{const r=document.querySelectorAll(${JSON.stringify(selector)})[${index}].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
     const press=async(at,extra={})=>{for(const type of ['mousePressed','mouseReleased'])await client.command('Input.dispatchMouseEvent',{type,button:'left',clickCount:1,...at,...extra});};
