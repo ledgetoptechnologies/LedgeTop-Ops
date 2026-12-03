@@ -293,6 +293,31 @@ test('a radius read lists every photo within the radius, past the 200 nearest, a
   assert.equal(nearest.images.length,200,'the other modes still rank the 200 nearest');assert.equal(nearest.nextCursor,null);
 });
 
+// Fictional open-water positions. far-a is nearer than near-b on a flat map scaled at the point, but farther on the sphere.
+const radiusPhotos=async(t,point,photos)=>{
+  const {base,dataset,database}=await fixture(t),headers={authorization:'Bearer admin','content-type':'application/json','idempotency-key':'radius-edge'};
+  const imported=await fetch(`${base}/api/v1/datasets/${dataset.id}/gcp-sets/import`,{method:'POST',headers,
+    body:JSON.stringify({displayName:'Control',format:'generic-csv-v1',fileName:'control.csv',content:`point_id,label,latitude,longitude,elevation_m\nA,A,${point[0]},${point[1]},10\n`})});
+  const pointId=(await imported.json()).points[0].id,timestamp=new Date().toISOString(),sha='a'.repeat(64);
+  const insert=database.prepare(`INSERT INTO dataset_files(id,dataset_id,relative_path,byte_size,sha256,content_type,metadata_json,created_at,mime_type,latitude,longitude)
+    VALUES (?,?,?,?,?,?,'{}',?,?,?,?)`);
+  for(const [id,latitude,longitude] of photos)insert.run(id,dataset.id,`${id}.jpg`,1,sha,'image/jpeg',timestamp,'image/jpeg',latitude,longitude);
+  return `${base}/api/v1/datasets/${dataset.id}/gcp-images?pointId=${pointId}`;
+};
+
+test('radius pages are in sphere-distance order across pages, not only within each page',async(t)=>{
+  const route=await radiusPhotos(t,[60,-30],[['far-a',59.6,-28.8],['near-b',60.7215,-30]]),auth={authorization:'Bearer admin'},ids=[],distances=[];
+  for(let cursor=null;;){const page=await (await fetch(`${route}&mode=radius&radiusM=90000&limit=1${cursor?`&cursor=${cursor}`:''}`,{headers:auth})).json();
+    ids.push(...page.images.map(image=>image.id));distances.push(...page.images.map(image=>image.distanceM));if(!(cursor=page.nextCursor))break;}
+  assert.deepEqual(ids,['near-b','far-a']);assert.ok(distances[0]<distances[1]);
+});
+
+test('a radius read finds a photo across the ±180° meridian',async(t)=>{
+  const route=await radiusPhotos(t,[10,179.9999],[['across',10,-179.9999]]);
+  const read=await (await fetch(`${route}&mode=radius&radiusM=50`,{headers:{authorization:'Bearer admin'}})).json();
+  assert.deepEqual(read.images.map(image=>image.id),['across']);assert.ok(read.images[0].distanceM<30);
+});
+
 test('attempt checkpoint report waits for output, then compares the DSM with surveyed NAVD88 elevations',async(t)=>{
   const {base,dataset,database,imagePath}=await fixture(t),processing=new ProcessingRepository(database),auth={authorization:'Bearer admin'};
   const content='point_id,label,latitude,longitude,elevation_m,role\nA,A,44.5,-89.5,250,control\nCHK,CHK,44.50001,-89.50001,249.9,checkpoint\n';
