@@ -235,13 +235,14 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       // The radius was widened while this read was out: read again for it.
       if(uncovered(s.radiusM,cover,atCover)){void loadImages();return;}
       s.images=[...byId.values()].filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=s.imagesOf=pointId;s.imagesCover=cover;s.imagesAtCover=atCover;
-    }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
+    }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';s.imagesOf=pointId;}
     paintPhotos();paintMap();
   }
   function setRadius(radiusM){s.radiusM=radiusM;if(s.selected&&s.imagesFor===s.selected&&uncovered(radiusM,s.imagesCover,s.imagesAtCover))void loadImages();else{paintPhotos();paintMap();}}
   function visible(){
-    // While a read failed, the point's marked photos stay listed (named from its last complete read, if any).
-    const ready=s.imagesFor===s.selected;if(!ready&&!s.imagesError)return [];
+    // Once a point's photos were read (or failed), its marked photos stay listed through an error and any later read of
+    // the same point, Retry included; imagesOf names them from its last complete read, if any.
+    const ready=s.imagesFor===s.selected;if(!ready&&!s.imagesError&&s.imagesOf!==s.selected)return [];
     const list=ready?s.images.filter(image=>image.distanceM<=s.radiusM):[],ids=new Set(list.map(image=>image.id));
     for(const mark of marksFor(s.selected))if(!ids.has(mark.imageFileId)){ids.add(mark.imageFileId);list.push(s.imagesOf===s.selected&&s.images.find(image=>image.id===mark.imageFileId)||{id:mark.imageFileId,relativePath:null,distanceM:null,unranked:true});}
     return list;
@@ -422,7 +423,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     const near=s.nearest.get(point.id);
     const list=visible(),photos=()=>list.map(image=>{const mark=markAt(point.id,image.id);return`<button type="button" class="gcp-ed-photo${mark?' marked':''}" data-ed-photo="${esc(image.id)}"><canvas width="240" height="180" data-ed-thumb="${esc(image.id)}"></canvas><span class="gcp-ed-photo-row"><span class="gcp-ed-photo-name">${esc(imageName(image))}</span><span class="gcp-ed-photo-d">${image.unranked?'no GPS or far':esc(formatGcpDistance(image.distanceM,units))}</span></span>${mark?'<span class="gcp-ed-badge">Marked</span>':''}</button>`;}).join('');
     if(s.imagesError){host.innerHTML=`<p class="gcp-ed-empty" role="alert">${esc(s.imagesError)} <button type="button" class="gcp-ed-link" data-ed-images-retry>Try again</button></p>${photos()}`;watchThumbs(host,list);paintThumbRetry();return;}
-    if(s.imagesFor!==point.id){host.innerHTML='<p class="gcp-ed-empty">Loading photos…</p>';return;}
+    if(s.imagesFor!==point.id){host.innerHTML=`<p class="gcp-ed-empty">Loading photos…</p>${photos()}`;if(list.length){watchThumbs(host,list);paintThumbRetry();}return;}
     if(!list.length&&!s.images.length){host.innerHTML='<p class="gcp-ed-empty">No photos with GPS positions.</p>';return;}
     if(near?.outside&&!list.length){host.innerHTML=`<p class="gcp-ed-empty">${esc(pointName(point))} is outside the photo area (nearest photo ${esc(formatGcpDistance(s.images[0].distanceM,units))}).${writable()&&point.included!==false?` <button type="button" class="gcp-ed-link" data-ed-exclude="${esc(point.id)}">Exclude</button>`:''}</p>`;return;}
     if(!list.length){const step=units==='metric'?1:5,next=Math.ceil(gcpRadiusValue(s.images[0].distanceM,units)/step)*step;
