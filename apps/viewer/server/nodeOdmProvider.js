@@ -186,6 +186,7 @@ class NodeOdmProvider {
     return { uuid:info.uuid, status, statusCode:Number(info.status?.code),
       progress:Math.max(0,Math.min(1,Number(info.progress||0)/100)), imagesCount:info.imagesCount,
       ...(nativeElapsed ? { processingTime: info.processingTime } : {}),
+      ...(typeof info.status.errorMessage === 'string' && info.status.errorMessage.trim() ? { errorMessage: sanitizeLogMessage(info.status.errorMessage).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 500) } : {}),
       ...Object.fromEntries(['engine','engineVersion'].filter(key=>typeof info[key]==='string'&&/^[A-Za-z0-9._+ -]{1,120}$/.test(info[key])).map(key=>[key,info[key]])) };
   }
   async output(uuid, fromLine = 0,{signal=null}={}) {

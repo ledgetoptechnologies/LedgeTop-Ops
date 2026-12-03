@@ -199,6 +199,25 @@ describe("Viewer processing event callback", () => {
     expect(await database.prepare("SELECT COUNT(*) FROM viewer_event_nonces").first<number>("COUNT(*)")).toBe(1);
   });
 
+  it("accepts and mails the Viewer's generic failed-attempt summary, which names only the ODM stage", async () => {
+    // The Viewer keeps provider text on the staff attempt; the event and requester email get only this summary.
+    const failed = body("event-failed-stage-01", { type: "processing.failed", status: "failed", reviewUrl: undefined,
+      error: { code: "provider_failed", message: "ODM processing failed in the opensfm stage" } });
+    expect((await request(failed, "event-nonce-failed-stage-1")).status).toBe(202);
+    expect(await processViewerProcessingNotifications(env)).toBe(1);
+    const mail = JSON.stringify(notificationEmailSend.mock.calls);
+    expect(mail).toContain("ODM processing failed in the opensfm stage");
+    expect(mail).not.toContain("RuntimeError");
+    expect(await database.prepare("SELECT status FROM viewer_processing_notification_outbox").first<string>("status")).toBe("sent");
+  });
+
+  it("rejects a failed-event summary over 500 characters, so the Viewer must bound it", async () => {
+    const failed = body("event-failed-long-02", { type: "processing.failed", status: "failed", reviewUrl: undefined,
+      error: { code: "provider_failed", message: "E".repeat(501) } });
+    expect((await request(failed, "event-nonce-failed-long-2")).status).toBe(400);
+    expect(await database.prepare("SELECT COUNT(*) FROM viewer_processing_notification_outbox").first<number>("COUNT(*)")).toBe(0);
+  });
+
   it("suppresses initiator mail instead of falling back to an unrelated alert recipient", async () => {
     env.ALERT_TO = "admin-alerts@example.test";
     await database.prepare("UPDATE staff_users SET status='inactive' WHERE id='staff-one'").run();

@@ -26,6 +26,29 @@ test('transient poll failures must not mark a still-running provider task failed
  assert.equal(f.db.prepare("SELECT count(*) n FROM processing_jobs WHERE attempt_id=? AND job_type='ingest' AND status='pending'").get(f.attempt.id).n,1);
 });
 
+test('a failed provider task records the ODM error and the last error line from its output',async t=>{
+ const f=fixture(t),lines=['[INFO]    Running dataset stage','[INFO]    Running opensfm stage','[INFO] running reconstruct','Traceback (most recent call last):','RuntimeError: Accessing invalid ShotID DJI_0001.JPG','[ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.','[INFO] cleanup'];
+ await processOne({processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4,errorMessage:'Cannot process dataset'}),output:async()=>({lines,nextLine:lines.length})})},'failed-worker');
+ const attempt=f.processing.getAttempt(f.attempt.id);
+ assert.equal(attempt.status,'failed');assert.equal(attempt.errorCode,'provider_failed');
+ assert.equal(attempt.errorMessage,'ODM processing failed in the opensfm stage: Cannot process dataset — RuntimeError: Accessing invalid ShotID DJI_0001.JPG','names the last stage started before the error; the exception line wins over the later [ERROR] line');
+ const g=fixture(t),only=['[INFO] reconstruct','[ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.'];
+ await processOne({processing:g.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4}),output:async()=>({lines:only,nextLine:only.length})})},'failed-worker');
+ assert.equal(g.processing.getAttempt(g.attempt.id).errorMessage,'ODM processing failed: [ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.','[ERROR] is the fallback');
+});
+
+test('the failed event carries only the generic stage summary; the provider detail stays on the staff attempt',async t=>{
+ const f=fixture(t),line=`RuntimeError: Accessing invalid ShotID ${'\u{1F4F7}'.repeat(200)}`;
+ await processOne({processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4,errorMessage:'E'.repeat(400)}),output:async()=>({lines:['[INFO]    Running openmvs stage',line],nextLine:2})})},'failed-worker');
+ const attempt=f.processing.getAttempt(f.attempt.id);
+ assert.ok(attempt.errorMessage.length>500,'the staff attempt keeps the detailed message');
+ assert.match(attempt.errorMessage,/RuntimeError: Accessing invalid ShotID/);
+ const event=JSON.parse(f.db.prepare("SELECT payload_json FROM event_outbox WHERE event_type='processing.failed'").get().payload_json);
+ // The event also feeds the requester email, so it carries no raw provider text.
+ assert.equal(event.error.message,'ODM processing failed in the openmvs stage');
+ assert.equal(event.error.code,'provider_failed');
+});
+
 test('unknown upstream status must not become a storage constraint error',async t=>{
  const f=fixture(t),deps={processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'unknown',progress:0}),output:async()=>({lines:[],nextLine:0})})};
  await processOne(deps,'unknown-worker');
