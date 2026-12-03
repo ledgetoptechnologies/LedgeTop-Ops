@@ -48,12 +48,13 @@ function browsePhotos(storage, { relativePath = '', offset = 0, limit = 100 } = 
 }
 function identity(stat) { return { byteSize: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }; }
 function sameIdentity(a, b) { return ['byteSize', 'dev', 'ino', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key]); }
-function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = {}) {
+// csvOnly: only the survey CSVs under the given folders (no photos needed or taken), for the recorded folders of a saved copy.
+function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true, csvOnly = false } = {}) {
   if (!Array.isArray(paths) || !paths.length || paths.length > maxFiles) fail('invalid_raw_selection');
   const files = new Map(), sources = new Map();
   let visited = 0, byteSize = 0;
   const deadline = Date.now() + 10000;
-  function walk(relative, explicit = false, depth = 0) {
+  function walk(relative, explicit = false, depth = 0, csvOnly = false) {
     if (++visited > maxFiles * 4 || depth > 64 || Date.now() >= deadline) fail('import_selection_too_large');
     const absolute = locate(storage, relative), stat = fs.lstatSync(absolute);
     if (stat.isDirectory()) {
@@ -61,10 +62,10 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       try { for (let entry; (entry = directory.readSync());) {
         if (Date.now() >= deadline) fail('import_selection_too_large');
         if (entry.name.startsWith('.')) continue;
-        walk(`${relative}/${entry.name}`, false, depth + 1);
+        walk(`${relative}/${entry.name}`, false, depth + 1, csvOnly);
       } } finally { directory.closeSync(); }
     } else if (stat.isFile() && IMAGE.test(relative)) {
-      if (files.has(relative)) return;
+      if (csvOnly || files.has(relative)) return;
       if (files.size + sources.size >= maxFiles) fail('import_selection_too_large');
       if (!Number.isSafeInteger(stat.size) || stat.size <= 0) fail('invalid_image_size');
       byteSize += stat.size;
@@ -77,8 +78,9 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       sources.set(relative, { sourcePath: relative, relativePath: relative, ...identity(stat) });
     } else if (explicit || !stat.isFile()) fail('invalid_raw_image');
   }
-  for (const relative of [...new Set(paths)].sort()) {
-    try { walk(relative, true); }
+  const explicitPaths = [...new Set(paths)].sort();
+  const walkSelected = (relative, ...rest) => {
+    try { walk(relative, ...rest); }
     catch (error) {
       // A selected file or folder that vanished while the import root is still there is a settled source change;
       // a missing root, mount or any other fault keeps its own code.
@@ -88,6 +90,22 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
       if (rootPresent) fail('import_source_changed');
       throw error;
     }
+  };
+  for (const relative of explicitPaths) walkSelected(relative, true, 0, csvOnly);
+  if (csvOnly) return { files: [], sources: [...sources.values()].sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0), byteSize };
+  // Photos picked one by one inside a folder still bring that folder's survey CSVs, at any depth, without its other photos.
+  const folders = [...new Set(explicitPaths.filter(relative => IMAGE.test(relative)).map(relative => path.posix.dirname(relative)).filter(folder => folder && folder !== '.'))]
+    .filter((folder, index, all) => !all.some(other => other !== folder && folder.startsWith(`${other}/`)) && !explicitPaths.some(selected => folder === selected || folder.startsWith(`${selected}/`)));
+  for (const folder of folders) walkSelected(folder, false, 0, true);
+  // A photo picked at the import root brings only the CSVs lying directly beside it, never a sweep of the whole mount.
+  if (explicitPaths.some(relative => IMAGE.test(relative) && !relative.includes('/'))) {
+    const root = fs.opendirSync(locate(storage, '', true));
+    // Every root entry counts against the same visit and time budget as a walk, not only the CSVs.
+    try { for (let entry; (entry = root.readSync());) {
+      if (++visited > maxFiles * 4 || Date.now() >= deadline) fail('import_selection_too_large');
+      if (entry.isFile() && !entry.name.startsWith('.') && CSV.test(entry.name)) walkSelected(entry.name, false, 0, true);
+    } }
+    finally { root.closeSync(); }
   }
   if (!files.size) fail('no_raw_images');
   if (checkSpace) storage.requireSpace('datasets', byteSize);
@@ -108,6 +126,8 @@ function selectPhotos(storage, paths, maxFiles = 20000, { checkSpace = true } = 
 
 async function previewPhotos(storage, paths, maxFiles = 20000) {
   const selected = selectPhotos(storage, paths, maxFiles, { checkSpace: false });
+  // One walk answers both: where the photos are, and whether the selection holds the same photos twice.
+  const duplicates = duplicatePhotos(paths, selected.files);
   const deadline = Date.now() + 10000, points = [];
   let scannedCount = 0, missingGpsCount = 0;
   // Read at most 2,048 bounded EXIF headers (512 MiB), never full image pixels.
@@ -129,7 +149,62 @@ async function previewPhotos(storage, paths, maxFiles = 20000) {
     else missingGpsCount++;
     if (scannedCount % 32 === 0) await new Promise(resolve => setImmediate(resolve));
   }
-  return { photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
+  return { duplicates, photoCount: selected.files.length, scannedCount, locatedCount: points.length, missingGpsCount, unscannedCount: selected.files.length - scannedCount, points, truncated: scannedCount < selected.files.length };
+}
+
+// The same photo twice in one selection (a folder that repeats others, as renamed copies): same byte size and modified
+// time, which a file copy keeps. When one folder under a selected path repeats other folders, the two choices keep one
+// side each, plus everything that is not repeated.
+function duplicatePhotos(paths, files) {
+  const groups = new Map();
+  for (const file of files) { const key = `${file.byteSize}:${file.mtimeMs}`; groups.set(key, [...(groups.get(key) || []), file]); }
+  const twins = new Map();
+  let count = 0;
+  for (const group of groups.values()) if (group.length > 1) { count += group.length - 1; for (const file of group) twins.set(file.sourcePath, group); }
+  if (!count) return { count: 0, choices: [] };
+  const roots = [...new Set(paths)].sort((a, b) => b.length - a.length);
+  const folderOf = (file) => {
+    const root = roots.find((candidate) => file.sourcePath === candidate || file.sourcePath.startsWith(`${candidate}/`));
+    const rest = file.sourcePath.slice(root.length + 1), child = rest.includes('/') ? rest.split('/')[0] : '';
+    return child ? `${root}/${child}` : root;
+  };
+  const folders = new Map();
+  for (const file of files) { const folder = folderOf(file); folders.set(folder, [...(folders.get(folder) || []), file]); }
+  const repeated = [...folders].filter(([folder, list]) => !roots.includes(folder) && list.every((file) => twins.has(file.sourcePath)))
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  if (!repeated.length) return { count, choices: [] };
+  const [one, list] = repeated[0], others = new Set();
+  for (const file of list) for (const twin of twins.get(file.sourcePath)) if (folderOf(twin) !== one) others.add(folderOf(twin));
+  if (!others.size || [...others].some((folder) => roots.includes(folder))) return { count, choices: [] };
+  const rest = [...folders.keys()].filter((folder) => folder !== one && !others.has(folder)).sort();
+  const name = (folder) => path.posix.basename(folder);
+  const choices = [
+    { label: name(one), paths: [one, ...rest] },
+    { label: others.size === 1 ? name([...others][0]) : `The other ${others.size} folders`, folders: [...others].sort().map(name), paths: [...[...others].sort(), ...rest] },
+  ];
+  // A side is offered only if it keeps a copy of every distinct photo; otherwise Use all photos is the only answer.
+  const keepsEveryPhoto = (choice) => [...groups.values()].every((group) => group.some((file) => choice.paths.includes(folderOf(file))));
+  return choices.every(keepsEveryPhoto) ? { count, repeated: name(one), choices } : { count, choices: [] };
+}
+
+// A finalized dataset in the project whose recorded copy holds exactly these photos (same paths, sizes and modified
+// times): New task uses it again instead of copying the same photos a second time. Survey CSVs of this selection that the
+// earlier copy lacks, or that changed since, are returned with it: the reuse records them so they are found and imported
+// from the import mount (never dropped, never a reason to recopy the photos).
+function earlierCopy(processing, projectId, files, sources = []) {
+  const wanted = new Map(files.map((file) => [file.sourcePath, file]));
+  const rows = processing.database.prepare(`SELECT operations.id,operations.dataset_id,operations.payload_json FROM dataset_operations operations
+    JOIN datasets ON datasets.id=operations.dataset_id WHERE datasets.project_id=? AND datasets.status='finalized' AND operations.status='succeeded'
+    AND json_extract(operations.payload_json,'$.rawPhotoCopy')=1 AND json_array_length(operations.payload_json,'$.files')=?
+    ORDER BY operations.created_at DESC`).all(projectId, files.length);
+  for (const row of rows) {
+    const payload = JSON.parse(row.payload_json), recorded = payload.files || [], recordedSources = new Map((payload.sources || []).map((file) => [file.sourcePath, file]));
+    const same = (a, b) => a && b && a.byteSize === b.byteSize && a.mtimeMs === b.mtimeMs;
+    // The photos decide reuse; survey CSVs that are new or changed since are returned so they are captured, not recopied.
+    if (recorded.every((file) => same(wanted.get(file.sourcePath), file)))
+      return { operationId: row.id, datasetId: row.dataset_id, sources: sources.filter((file) => !same(recordedSources.get(file.sourcePath), file)) };
+  }
+  return null;
 }
 
 function mountTaskPhotoImports(router, { processing, storage, authorize, mutate, subjectReceipt, config }) {
@@ -138,6 +213,12 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       if (Object.keys(req.body || {}).some(key => key !== 'paths')) fail('invalid_raw_selection');
       res.json(await previewPhotos(storage, req.body?.paths, config.uploadMaxFiles || 20000));
     } catch (error) { res.status(400).json({ code: error.code || 'photo_preview_failed', error: 'Photo locations could not be inspected.' }); }
+  });
+  router.post('/api/v1/dataset-imports/duplicates', authorize('viewer.datasets.import'), (req, res) => {
+    try {
+      if (Object.keys(req.body || {}).some(key => key !== 'paths')) fail('invalid_raw_selection');
+      res.json(duplicatePhotos(req.body.paths, selectPhotos(storage, req.body?.paths, config.uploadMaxFiles || 20000, { checkSpace: false }).files));
+    } catch (error) { res.status(error.code === 'import_mount_unavailable' ? 503 : 400).json({ code: error.code || 'duplicate_check_failed', error: 'The selection could not be checked.' }); }
   });
   router.get('/api/v1/dataset-imports/browse', authorize('viewer.datasets.import'), (req, res) => {
     try { res.json(browsePhotos(storage, { relativePath: req.query.path || '', offset: Number(req.query.offset || 0), limit: Number(req.query.limit || 100) })); }
@@ -150,9 +231,22 @@ function mountTaskPhotoImports(router, { processing, storage, authorize, mutate,
       if (Object.keys(body).some(key => !['projectId', 'displayName', 'paths'].includes(key)) || typeof body.displayName !== 'string' || !body.displayName.trim() || body.displayName.length > 240) fail('invalid_raw_import');
       const selected = selectPhotos(storage, body.paths, config.uploadMaxFiles || 20000, { checkSpace: false }); // a move needs no extra space
       const result = processing.transaction(() => {
+        const earlier = earlierCopy(processing, project.id, selected.files, selected.sources);
+        if (earlier) {
+          // The requester gets its own finished record of the reuse (no copy): the earlier copy's operation, history and
+          // results stay with its owner, and an exact replay, even after the receipt's stored reply is pruned, finds this one.
+          const id = crypto.randomUUID(), timestamp = new Date().toISOString();
+          processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,progress,result_json,available_at,created_at,updated_at,completed_at) VALUES (?,'import_adopt',?,?,?,?,'succeeded',1,?,?,?,?,?)")
+            .run(id, req.actorId, req.adminPrincipal?.id || null, earlier.datasetId, JSON.stringify({ reusedCopy: true, request: { projectId: project.id }, sources: earlier.sources }), JSON.stringify({ datasetId: earlier.datasetId, reused: true }), timestamp, timestamp, timestamp, timestamp);
+          processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
+          processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_reused', entityType: 'dataset', entityId: earlier.datasetId, details: { operationId: id, reusedOperationId: earlier.operationId, fileCount: selected.files.length } });
+          // The reply names the dataset by id only: it is stored for exact replay, which checks import but not dataset read.
+          return { dataset: { id: earlier.datasetId }, operation: processing.getDatasetOperation(id), reused: true };
+        }
         const id = crypto.randomUUID(), datasetId = crypto.randomUUID(), timestamp = new Date().toISOString();
         const dataset = processing.createDataset({ id: datasetId, projectId: project.id, displayName: body.displayName.trim(), uniqueName: true, sourceType: 'server_import', storageMode: 'managed', rootKey: 'datasets', relativePath: datasetId, status: 'finalizing', createdBy: req.actorId, metadata: { rawPhotoCopy: true, ...(selected.sources.length ? { gcpSourceCount: selected.sources.length } : {}) } });
-        const payload = { rawPhotoCopy: true, moveSources: true, newTaskSource: true, request: { projectId: project.id }, files: selected.files, sources: selected.sources, byteSize: selected.byteSize };
+        // Each photo's dataset file id is chosen here, so a retried finalize keeps the same ids.
+        const payload = { rawPhotoCopy: true, moveSources: true, newTaskSource: true, request: { projectId: project.id }, files: selected.files.map((file) => ({ ...file, id: crypto.randomUUID() })), sources: selected.sources.map((file) => ({ ...file, id: crypto.randomUUID() })), byteSize: selected.byteSize };
         processing.database.prepare("INSERT INTO dataset_operations(id,operation_type,subject,session_id,dataset_id,payload_json,status,available_at,created_at,updated_at) VALUES (?,'import_adopt',?,?,?,?,'queued',?,?,?)").run(id, req.actorId, req.adminPrincipal?.id || null, datasetId, JSON.stringify(payload), timestamp, timestamp, timestamp);
         processing.attachSubjectOperationReceipt(subjectReceipt(req), id);
         processing.insertAudit({ actorId: req.actorId, action: 'dataset_operation.raw_copy_enqueued', entityType: 'dataset_operation', entityId: id, details: { datasetId, fileCount: selected.files.length } });
@@ -321,6 +415,7 @@ async function hashMovedFile(storage, dataset, row, signal) {
 const manifestOf = (moves, hashes) => crypto.createHash('sha256').update(JSON.stringify(moves.map(({ relativePath, byteSize }) => ({ relativePath, byteSize, sha256: hashes.get(relativePath) })))).digest('hex');
 // Hash every pending row once, record results in batches, then store the manifest (same order and shape as
 // before: the payload's photos, then its sources). A failed row fails the operation; the dataset stays blocked.
+// Photo checks follow the move: above 95% of the operation (95% itself is the move's final count), phase checking_photos.
 async function finishHashes(processing, storage, dataset, moves, rows, updateProgress, signal, lease) {
   const total = rows.length, hashes = new Map(rows.filter(row => row.hashState === 'verified').map(row => [row.relativePath, row.sha256]));
   const pending = rows.filter(row => row.hashState === 'pending'), batch = [];
@@ -333,7 +428,7 @@ async function finishHashes(processing, storage, dataset, moves, rows, updatePro
       batch.push(result);
       if (result.hashState === 'verified') hashes.set(row.relativePath, result.sha256); else failed = true;
       if (batch.length >= HASH_BATCH_FILES || Date.now() - lastFlush >= HASH_BATCH_MS) flush();
-      if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(hashes.size / total); }
+      if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.95 + 0.05 * hashes.size / total); }
     });
   } finally { if (!signal?.aborted) flush(); }
   if (failed) fail('dataset_hash_failed');
@@ -372,8 +467,11 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
     }
     files.push({ id: file.id || crypto.randomUUID(), relativePath: file.relativePath, byteSize: file.byteSize, sha256, hashState: sha256 ? 'verified' : 'pending', processingRole: file.role || 'image', destination,
       metadata: { sourcePath: file.sourcePath, ...(sha256 ? {} : { identity }) } });
-    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(0.05 * (index + 1) / moves.length); }
+    // The move phase runs from 5% to 95% over every moved file (photos and survey CSVs), the same count New task shows.
+    if (Date.now() - lastProgress >= PROGRESS_MS) { lastProgress = Date.now(); await updateProgress(Math.min(0.95, 0.05 + 0.9 * (index + 1) / moves.length)); }
   }
+  // The last file's count is always reported, whatever the throttle skipped, before indexing and photo checks begin.
+  if (moves.length) await updateProgress(0.95);
   // GPS is needed as soon as the dataset is usable (the GCP editor ranks photos by it): the one deliberate extra read is this 256 KiB head.
   await pooled(files.filter(file => file.processingRole === 'image'), HEAD_READS, async (file) => { file.metadata = { ...jpegMetadata(await readHeadAsync(file.destination)), ...file.metadata }; });
   fsyncDirectoryTree(storage.resolve('datasets', dataset.relativePath), { code: 'import_durability_failed' });
@@ -390,4 +488,4 @@ async function copyTaskPhotos(operation, { processing, storage }, updateProgress
   fs.rmSync(evidenceFolder(storage, dataset), { recursive: true, force: true });
   return { dataset: await finishHashes(processing, storage, finalized, moves, files, updateProgress, signal, operationLease(operation)) };
 }
-module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos };
+module.exports = { browsePhotos, selectPhotos, previewPhotos, mountTaskPhotoImports, copyTaskPhotos, locate, duplicatePhotos, pooled };
