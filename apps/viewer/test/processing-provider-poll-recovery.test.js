@@ -37,6 +37,20 @@ test('a failed provider task records the ODM error and the last error line from 
  assert.equal(g.processing.getAttempt(g.attempt.id).errorMessage,'ODM processing failed: [ERROR] Uh oh! Processing stopped because of strange values in the reconstruction.','[ERROR] is the fallback');
 });
 
+test('a long failure keeps full detail for staff but sends Operations an event summary within its 500-character limit',async t=>{
+ const f=fixture(t),line=`RuntimeError: Accessing invalid ShotID ${'\u{1F4F7}'.repeat(200)}`;
+ await processOne({processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'failed',statusCode:30,progress:0.4,errorMessage:'E'.repeat(400)}),output:async()=>({lines:[line],nextLine:1})})},'failed-worker');
+ const attempt=f.processing.getAttempt(f.attempt.id);
+ assert.ok(attempt.errorMessage.length>500,'the staff attempt keeps the detailed message');
+ assert.match(attempt.errorMessage,/RuntimeError: Accessing invalid ShotID/);
+ const event=JSON.parse(f.db.prepare("SELECT payload_json FROM event_outbox WHERE event_type='processing.failed'").get().payload_json);
+ const message=event.error.message;
+ // Operations validates error.message as z.string().trim().min(1).max(500) and drops the notification otherwise.
+ assert.ok(message.trim().length>=1&&message.trim().length<=500,`event summary is ${message.length} characters`);
+ assert.ok(message.startsWith('ODM processing failed: EEE')&&message.endsWith('…'));
+ assert.ok(!/[\uD800-\uDBFF]…$/.test(message),'no lone surrogate before the ellipsis');
+});
+
 test('unknown upstream status must not become a storage constraint error',async t=>{
  const f=fixture(t),deps={processing:f.processing,config:{},adapterFactory:()=>({status:async()=>({status:'unknown',progress:0}),output:async()=>({lines:[],nextLine:0})})};
  await processOne(deps,'unknown-worker');

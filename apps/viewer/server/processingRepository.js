@@ -145,6 +145,10 @@ function validLodProvenance(value, glbSha256, tilesManifestSha256, obj=null) {
     && value.audit.artifactCount>=2;
 }
 function bounded(value, max = 240) { return String(value || '').trim().slice(0, max); }
+// Operations rejects event error messages over 500 characters (after trimming) and then sends no notification.
+function eventSummary(text) { const value = String(text).trim(); return value.length <= 500 ? value : `${value.slice(0, 499).replace(/[\uD800-\uDBFF]$/, '')}…`; }
+// Cuts text to at most max UTF-8 bytes without splitting a character.
+function clipUtf8(text, max) { const bytes = Buffer.from(text); if (bytes.length <= max) return text; let end = Math.max(0, max); while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--; return bytes.subarray(0, end).toString('utf8'); }
 const DIAGNOSTIC_DETAIL_KEYS=new Set(['recoveryRevision','sourceOutputId','sourceVersionId','targetVersionId','manifestSha256','derivativeType','manualRetryCount','operationType','status','verified','resourcePressure','exitCode','metric','observed','limit','grayZoneLimit','policyRevision','acceptance','numericalAgreement','equivalenceSha256','reason','replacementOutputId','proofFailureReason','unmappedFileCount','unmappedByteSize','artifactKind','errorCode','retryAfter','byteSize','trashId','preservedFileCount','preservationGroupCount','preservationMethod','providerTaskId','engineStartedAt']);
 const DIAGNOSTIC_RESOURCE_KEYS=new Set(['pid','cpuCount','rssBytes','heapUsedBytes','externalBytes','maxRssKilobytes','processorCount','processThreads','workingSetBytes','privateMemoryBytes','gcHeapBytes','gcTotalAvailableBytes','gcHighMemoryThresholdBytes','threadPoolAvailableWorkers','threadPoolMaxWorkers','threadPoolAvailableIo','threadPoolMaxIo','cgroupPidsCurrent','cgroupPidsMax','cgroupMemoryCurrent','cgroupMemoryMax']);
 function diagnosticResources(value){const clean={};if(!value||typeof value!=='object'||Array.isArray(value))return clean;for(const[key,item]of Object.entries(value)){if(!DIAGNOSTIC_RESOURCE_KEYS.has(key))continue;if(Number.isSafeInteger(item)&&item>=0)clean[key]=item;else if(typeof item==='string'&&/^(?:max|\d{1,32})$/.test(item))clean[key]=item;}return clean;}
@@ -1700,20 +1704,24 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
   // Reads the attempt's stored log size once per batch. Summing it once per line made a large
   // ODM output batch hold the shared write lock for seconds, failing Viewer API writes meanwhile.
   appendLogs(attemptId,level,messages) {
-    let used=this.database.prepare('SELECT COALESCE(SUM(byte_size),0) AS n FROM processing_logs WHERE attempt_id=?').get(attemptId).n,written=0;
+    const sums=this.database.prepare("SELECT COALESCE(SUM(byte_size),0) AS n,COALESCE(SUM(CASE WHEN level='provider' THEN byte_size ELSE 0 END),0) AS p FROM processing_logs WHERE attempt_id=?").get(attemptId);
     const insert=this.database.prepare('INSERT INTO processing_logs(attempt_id,level,message,byte_size,created_at) VALUES (?,?,?,?,?)'),safeLevel=bounded(level,20)||'info',t=now();
+    let used=sums.n,written=0,rows=messages.map(sanitizeLogMessage).filter(Boolean);
     if(safeLevel==='provider'){
-      // Keep the end of the provider log: the newest lines that fit, after dropping the oldest provider rows.
-      let start=messages.length,incoming=0;
-      while(start>0){const size=Buffer.byteLength(sanitizeLogMessage(messages[start-1]));if(incoming+size>this.logMaxBytes)break;incoming+=size;start--;}
-      messages=messages.slice(start);
-      let excess=used+incoming-this.logMaxBytes,lastId=null;
+      // Keep the end of the provider log: reserve the staff/system rows' bytes, keep the newest
+      // lines that fit in the rest (clipping the newest if it alone is too big), then drop the oldest provider rows.
+      const budget=Math.max(0,this.logMaxBytes-(sums.n-sums.p));
+      let start=rows.length,incoming=0;
+      while(start>0){const size=Buffer.byteLength(rows[start-1]);if(incoming+size>budget)break;incoming+=size;start--;}
+      if(start===rows.length&&rows.length){rows=[clipUtf8(rows.at(-1),budget)].filter(Boolean);incoming=rows.length?Buffer.byteLength(rows[0]):0;}
+      else rows=rows.slice(start);
+      let excess=sums.p+incoming-budget,lastId=null;
       if(excess>0)for(const row of this.database.prepare("SELECT id,byte_size FROM processing_logs WHERE attempt_id=? AND level='provider' ORDER BY id").iterate(attemptId)){if(excess<=0)break;lastId=row.id;excess-=row.byte_size;used-=row.byte_size;}
       if(lastId!==null)this.database.prepare("DELETE FROM processing_logs WHERE attempt_id=? AND level='provider' AND id<=?").run(attemptId,lastId);
     }
-    for(const message of messages){
+    for(const message of rows){
       if(used>=this.logMaxBytes)break;
-      const clipped=Buffer.from(sanitizeLogMessage(message)).subarray(0,Math.max(0,this.logMaxBytes-used)).toString('utf8');
+      const clipped=clipUtf8(message,this.logMaxBytes-used);
       if(!clipped)continue;
       const size=Buffer.byteLength(clipped);
       insert.run(attemptId,safeLevel,clipped,size,t);used+=size;written++;
@@ -2009,7 +2017,7 @@ trashDataset(id,{trashRelative,actor}){return this.transaction(()=>{const datase
     const retryKind=['failed','cancelled'].includes(attempt.status)?provider?.enabled?'provider':operationRow?.status==='failed'?'operation':'none':'none';
     return{attempt:{...attempt,errorMessage:attempt.errorMessage?diagnosticMessage(attempt.errorMessage):null},task:task?{id:task.id,displayName:task.displayName,projectId:task.projectId,status:task.status,activeAttemptId:task.activeAttemptId}:null,currentAttemptId:task?.activeAttemptId||null,project:project?{id:project.id,displayName:project.displayName}:null,operation:operationRow?this.datasetOperation(operationRow):null,retryKind,retryEndpoint:retryKind==='provider'?`/api/v1/attempts/${encodeURIComponent(id)}/retry`:retryKind==='operation'?`/api/v1/operations/${encodeURIComponent(operationRow.id)}/retry`:null,processingJobs,derivatives,events,logs,logsTruncated:logTotal>logs.length,logRetentionDays:Math.max(1,Math.min(Number(logRetentionDays)||30,365))};
   }
-  enqueueEvent(type,payload) { const id=payload.eventId||crypto.randomUUID(),t=now();const clean={...payload,eventId:id,error:payload.error?{code:bounded(payload.error.code,80),message:sanitizeLogMessage(payload.error.message).slice(0,1000)}:undefined};const serialized=JSON.stringify(clean);if(Buffer.byteLength(serialized)>64*1024)throw new Error('event payload exceeds 64 KiB');const existing=this.database.prepare('SELECT payload_json,event_type FROM event_outbox WHERE id=?').get(id);if(existing){if(existing.payload_json!==serialized||existing.event_type!==type)throw new Error('eventId already has a different payload');return id;}this.database.prepare("INSERT INTO event_outbox(id,event_type,payload_json,status,available_at,created_at,updated_at) VALUES (?,?,?,'pending',?,?,?)").run(id,type,serialized,t,t,t);return id; }
+  enqueueEvent(type,payload) { const id=payload.eventId||crypto.randomUUID(),t=now();const clean={...payload,eventId:id,error:payload.error?{code:bounded(payload.error.code,80),message:eventSummary(sanitizeLogMessage(payload.error.message))}:undefined};const serialized=JSON.stringify(clean);if(Buffer.byteLength(serialized)>64*1024)throw new Error('event payload exceeds 64 KiB');const existing=this.database.prepare('SELECT payload_json,event_type FROM event_outbox WHERE id=?').get(id);if(existing){if(existing.payload_json!==serialized||existing.event_type!==type)throw new Error('eventId already has a different payload');return id;}this.database.prepare("INSERT INTO event_outbox(id,event_type,payload_json,status,available_at,created_at,updated_at) VALUES (?,?,?,'pending',?,?,?)").run(id,type,serialized,t,t,t);return id; }
   enqueueViewerAcceptanceAck(candidate){
     const attempt=this.getAttempt(candidate?.id),task=attempt&&this.database.prepare('SELECT active_attempt_id,status FROM processing_tasks WHERE id=?').get(attempt.taskId),provenance=attempt&&this.getAttemptProvenance(attempt.id)?.submission,receipt=attempt&&this.getAttemptTransferProvenance(attempt.id)?.archive;
     const marker={version:1,transport:'https',pathTemplate:'/task/{taskId}/viewer-acceptance'};

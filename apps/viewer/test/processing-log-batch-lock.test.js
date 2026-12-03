@@ -44,3 +44,37 @@ test('a reconcile output batch sums the attempt log once, not once per line, and
     assert.ok(after.reduce((sum,row)=>sum+Buffer.byteLength(row.message),0)<=1000);
   }finally{db.close();}
 });
+
+test('the newest provider line is kept whole after reserving space for staff rows, and clipping keeps valid UTF-8',()=>{
+  const db=openDatabase(':memory:');
+  try{
+    const processing=new ProcessingRepository(db,{logMaxBytes:100});
+    const project=processing.createProject({displayName:'Mixed log'});
+    const data=processing.createDataset({projectId:project.id,displayName:'Photos',storageMode:'managed',rootKey:'datasets',relativePath:'mixed-log'});
+    processing.finalizeDataset(data.id,[{relativePath:'photo.jpg',byteSize:1,sha256:'a'.repeat(64)}],'b'.repeat(64));
+    const task=processing.createTask({projectId:project.id,datasetId:data.id,displayName:'Mixed run'});
+    const provider=processing.upsertProvider({type:'nodeodm',displayName:'Fixture',endpoint:'http://127.0.0.1:3000',enabled:true});
+    const attempt=processing.createAttempt({taskId:task.id,providerId:provider.id});
+    db.prepare("UPDATE processing_jobs SET status='complete' WHERE attempt_id=?").run(attempt.id);
+    db.prepare("UPDATE processing_attempts SET status='running' WHERE id=?").run(attempt.id);
+    processing.enqueueJob(attempt.id,'reconcile');
+    db.prepare("UPDATE processing_jobs SET available_at='2000' WHERE attempt_id=? AND job_type='reconcile'").run(attempt.id);
+    const job=processing.claimJob('mixed-log-owner');
+    const bytes=()=>processing.listLogs(attempt.id,2000).reduce((sum,row)=>sum+Buffer.byteLength(row.message),0);
+    processing.appendLog(attempt.id,'info','s'.repeat(61)); // staff/system rows are never dropped: 39 bytes remain for provider output
+    assert.equal(processing.persistReconcileObservation(job.id,job.lease_owner,attempt.id,{lines:['a'.repeat(30),'b'.repeat(30)],nextLine:2}),true);
+    let logs=processing.listLogs(attempt.id,2000);
+    assert.equal(logs.at(-1).message,'b'.repeat(30),'the newest provider line is whole');
+    assert.ok(!logs.some(row=>row.message.startsWith('a')),'the older line that does not fit is skipped');
+    assert.ok(bytes()<=100);
+    // A newest line larger than the space left is clipped at a character boundary, never split mid-character.
+    assert.equal(processing.persistReconcileObservation(job.id,job.lease_owner,attempt.id,{lines:['\u00e9'.repeat(30)],nextLine:3}),true);
+    logs=processing.listLogs(attempt.id,2000);
+    assert.equal(logs.at(-1).message,'\u00e9'.repeat(19),'39 bytes hold 19 two-byte characters');
+    assert.ok(!logs.some(row=>row.message.includes('\ufffd')));
+    assert.ok(logs.some(row=>row.message==='s'.repeat(61)));
+    assert.ok(!logs.some(row=>row.message.startsWith('b')),'the older provider row was dropped');
+    assert.ok(bytes()<=100);
+    assert.equal(processing.getAttempt(attempt.id).providerOutputCursor,3);
+  }finally{db.close();}
+});
