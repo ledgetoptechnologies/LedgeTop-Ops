@@ -274,8 +274,6 @@ class ProcessingRepository {
     this.seedPresets();
   }
 
-  // Joins a caller's open transaction (the writer lock is then already held) or opens one, so time read inside is post-lock.
-  locked(fn){return this.database.isTransaction?fn():this.transaction(fn);}
   transaction(fn) {
     this.database.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.database.exec('COMMIT'); return result; }
