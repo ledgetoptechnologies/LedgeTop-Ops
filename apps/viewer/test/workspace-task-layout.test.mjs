@@ -362,3 +362,18 @@ test('authoritative active latestAttempt, not newest history failure, selects ta
   assert.match(html,/data-action="cancel-attempt" data-id="active"/);assert.doesNotMatch(html,/restart-task|retry-attempt|trash-task/);
   f.state.taskPage='files';assert.doesNotMatch(f.context.taskWorkspacePage(),/publish-attempt/);
 });
+
+test('a failed or cancelled run offers Edit options, which opens the option editor to run again',()=>{
+  const {context,task}=fixture();
+  for(const status of ['failed','cancelled']){
+    const html=context.activeTaskAction(task,{id:'run',status,providerId:'provider'});
+    assert.match(html,/data-action="edit-options"[^>]*data-id="task"[^>]*>Edit options</);
+    assert.match(html,/data-action="retry-attempt"/);
+  }
+  assert.doesNotMatch(context.activeTaskAction(task,{id:'run',status:'running',providerId:'provider'}),/edit-options/);
+  const route=lines.find(line=>line.trimStart().startsWith("if(action==='edit-options')"));assert.ok(route,'Missing edit-options route');
+  const opened=[];const run=vm.runInContext(`(reprocessTask)=>(action,id)=>{${route}}`,vm.createContext({}))((...args)=>opened.push(args));
+  run('edit-options','task');assert.deepEqual(opened,[['task',null,undefined,undefined,true]]);
+  const dialog=sourceBetween('function reprocessTask(','\nfunction duplicateTask(');
+  assert.match(dialog,/edit\?'Edit options'/);assert.match(dialog,/submitLabel:edit\?'Run again':title/);
+});
