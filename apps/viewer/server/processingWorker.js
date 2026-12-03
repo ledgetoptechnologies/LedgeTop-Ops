@@ -100,7 +100,12 @@ async function processSubmit(job,{processing,storage,config,providerCredentials,
     if(initialization&&!initialization.historical){const recorded=initialized?.uuid===attempt.providerTaskId?processing.acknowledgeAttemptInitialization(job.id,job.lease_owner,initialization.generation,initialized.uuid):processing.markAttemptInitializationAmbiguous(job.id,job.lease_owner);if(!recorded)throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});}
     save('initialized',0);
   }
-  if(attempt.uploadedFileCount<photoFiles.length){transition(processing,job,'uploading');for(let index=attempt.uploadedFileCount;index<photoFiles.length;index+=20){save('uploading',index);const batch=photoFiles.slice(index,index+20);await adapter.upload(attempt.providerTaskId,batch,{signal});save('uploading',index+batch.length);}}
+  if(attempt.uploadedFileCount<photoFiles.length){transition(processing,job,'uploading');
+    // "Uploading photos N of M" at the start, then at most once per progress interval, and at the end, like the verify count.
+    const progressMs=config.processingVerifyProgressMs??VERIFY_PROGRESS_MS;let logged=0;
+    const progress=(sent,force)=>{if(!force&&Date.now()-logged<progressMs)return;logged=Date.now();if(processing.recordSubmitVerification&&!processing.recordSubmitVerification(job.id,job.lease_owner,{message:`Uploading photos ${sent} of ${photoFiles.length}`}))throw leaseLost();};
+    progress(attempt.uploadedFileCount,true);
+    for(let index=attempt.uploadedFileCount;index<photoFiles.length;index+=20){save('uploading',index);const batch=photoFiles.slice(index,index+20);await adapter.upload(attempt.providerTaskId,batch,{signal});save('uploading',index+batch.length);progress(index+batch.length,index+batch.length===photoFiles.length);}}
   if(auxiliaryFiles.length&&attempt.uploadedFileCount<files.length){transition(processing,job,'uploading');for(let index=Math.max(0,attempt.uploadedFileCount-photoFiles.length);index<auxiliaryFiles.length;index+=20){save('uploading_auxiliary',photoFiles.length+index);const batch=auxiliaryFiles.slice(index,index+20);await adapter.upload(attempt.providerTaskId,batch,{signal});save('uploading_auxiliary',photoFiles.length+index+batch.length);}}
   if(attempt.submissionPhase!=='committed'){save('uploaded',files.length);transition(processing,job,'committed');save('committing',files.length);await adapter.commit(attempt.providerTaskId,{signal});save('committed',files.length);}
   known=known&&['running','completed'].includes(known.status)?known:null;
