@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classify } from './ci-changed-suites.mjs';
+import { classify, comparisonProvesAncestor, main, selectSuites } from './ci-changed-suites.mjs';
 
 const none = { core: false, viewer: false, thumbnail: false, pickup: false };
 const all = { core: true, viewer: true, thumbnail: true, pickup: true };
@@ -36,4 +36,32 @@ test('notes skip CI only when nothing else names them', () => {
   assert.deepEqual(classify(['README.md']), { ...none, core: true }, 'default assumes referenced');
   assert.deepEqual(classify(['docs/notes/a.md', 'docs/x.json.example'], () => false), { ...none, core: true }, 'tests scan docs/');
   assert.deepEqual(classify(['apps/operations/docs/a.md'], () => false), { ...none, core: true }, 'app-local notes are app files');
+});
+
+test('every tracked npm or pnpm lockfile, nested ones included, runs everything', () => {
+  for (const file of ['apps/client/package-lock.json', 'apps/logs/package-lock.json', 'apps/operations-mcp/package-lock.json',
+    'apps/operations/package-lock.json', 'apps/ops-sync/package-lock.json', 'apps/viewer/package-lock.json',
+    'apps/viewer/npm-shrinkwrap.json', 'apps/client/pnpm-lock.yaml'])
+    assert.deepEqual(classify([file]), all, file);
+});
+
+test('the green base counts only when GitHub proves it is an ancestor of the pushed commit', async () => {
+  const base = 'b'.repeat(40), head = 'c'.repeat(40);
+  assert.equal(comparisonProvesAncestor({ status: 'ahead', behind_by: 0, merge_base_commit: { sha: base } }, base), true);
+  for (const body of [{ status: 'diverged', behind_by: 2, merge_base_commit: { sha: 'd'.repeat(40) } },
+    { status: 'behind', behind_by: 1, merge_base_commit: { sha: head } }, { status: 'identical', behind_by: 0, merge_base_commit: { sha: base } },
+    { status: 'ahead', behind_by: 0, merge_base_commit: { sha: 'd'.repeat(40) } }, { status: 'ahead' }, null, 'ahead'])
+    assert.equal(comparisonProvesAncestor(body, base), false, JSON.stringify(body));
+  const wiring = (isAncestor) => ({ resolveHead: () => head, greenBase: async () => base, isAncestor, changedFiles: () => ['apps/viewer/src/a.js'], referenced: () => true });
+  assert.deepEqual(await selectSuites(wiring(async () => true)), { ...none, viewer: true });
+  assert.deepEqual(await selectSuites(wiring(async () => false)), all, 'not an ancestor: every suite');
+  assert.deepEqual(await selectSuites(wiring(async () => { throw Error('compare failed'); })), all, 'unprovable: every suite');
+  assert.deepEqual(await selectSuites({ ...wiring(async () => true), greenBase: async () => { throw Error('no green base'); } }), all);
+});
+
+test('a failing HEAD read still prints every suite as true', async () => {
+  const lines = [];
+  await main({ resolveHead: () => { throw Error('rev-parse failed'); }, greenBase: async () => 'b'.repeat(40),
+    isAncestor: async () => true, changedFiles: () => [], referenced: () => true, log: () => {} }, line => lines.push(line));
+  assert.deepEqual(lines, ['core=true', 'viewer=true', 'thumbnail=true', 'pickup=true']);
 });

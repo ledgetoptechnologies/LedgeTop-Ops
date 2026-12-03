@@ -235,8 +235,9 @@ for (const staffTiming of ['fresh', 'elapsed', 'expired-after-journal', 'staff-d
   const ciRun = { id: triggerRun.runId, run_number: 99, run_attempt: triggerRun.runAttempt, name: 'CI', path: '.github/workflows/ci.yml@main',
     head_sha: source, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success',
     repository: { full_name: 'ledgetoptechnologies/LedgeTop-Ops' }, head_repository: { full_name: 'ledgetoptechnologies/LedgeTop-Ops' } };
-  const jobs = (await import('./production-auto-ci.mjs')).REQUIRED_MAIN_JOBS.map(name => ({ name, status: 'completed',
-    conclusion: 'success', run_id: ciRun.id, head_sha: source }));
+  const { REQUIRED_MAIN_JOBS, REQUIRED_OPS_TEST_STEPS } = await import('./production-auto-ci.mjs');
+  const jobs = REQUIRED_MAIN_JOBS.map(name => ({ name, status: 'completed', conclusion: 'success', run_id: ciRun.id, run_attempt: ciRun.run_attempt, head_sha: source,
+    steps: REQUIRED_OPS_TEST_STEPS[name] ? [{ name: REQUIRED_OPS_TEST_STEPS[name], status: 'completed', conclusion: 'success' }] : [] }));
   const releaseId = hash(`ledgetop-clients\n${source}`), clientLedger = client.ledger;
   const clientModule = client.modern.modules.find(row => row.name === 'index.js');
   const runtime = await import('./production-auto-runtime.mjs');
@@ -723,7 +724,9 @@ for (const scenario of ['success', 'real-journal-held-history', 'real-journal-ca
   const ciRun = { id: 678, run_number: 99, run_attempt: 3, name: 'CI', path: '.github/workflows/ci.yml@main', head_sha: sourceCommit,
     head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', repository: { full_name: 'ledgetoptechnologies/LedgeTop-Ops' },
     head_repository: { full_name: 'ledgetoptechnologies/LedgeTop-Ops' } };
-  const jobs = (await import('./production-auto-ci.mjs')).REQUIRED_MAIN_JOBS.map(name => ({ name, status: 'completed', conclusion: 'success', run_id: ciRun.id, head_sha: sourceCommit }));
+  const { REQUIRED_MAIN_JOBS, REQUIRED_OPS_TEST_STEPS } = await import('./production-auto-ci.mjs');
+  const jobs = REQUIRED_MAIN_JOBS.map(name => ({ name, status: 'completed', conclusion: 'success', run_id: ciRun.id, run_attempt: ciRun.run_attempt, head_sha: sourceCommit,
+    steps: REQUIRED_OPS_TEST_STEPS[name] ? [{ name: REQUIRED_OPS_TEST_STEPS[name], status: 'completed', conclusion: 'success' }] : [] }));
   const ok = (result, status = 200) => Response.json({ success: true, errors: [], result }, { status });
 
   const apiBase = `https://api.cloudflare.com/client/v4/accounts/${NATIVE_STAFF_PRODUCTION_TARGET.accountId}`;
