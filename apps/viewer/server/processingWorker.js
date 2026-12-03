@@ -126,7 +126,7 @@ async function processReconcile(job,{processing,config,providerCredentials,signa
   }
   try {
     if(status.status==='failed'||status.status==='cancelled'){
-      const task=processing.getTask(attempt.taskId),project=processing.getProject(task.projectId),code=`provider_${status.status}`,message=status.status==='failed'?providerFailureMessage(status,processing.listLogs(attempt.id,2000)):`ODM processing ${status.status}`,terminal=processing.failJobTerminal(job.id,job.lease_owner,code,message,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:project.id,projectDisplayName:project.displayName,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},{reconcile:true,providerStatus:status});
+      const task=processing.getTask(attempt.taskId),project=processing.getProject(task.projectId),code=`provider_${status.status}`,failure=status.status==='failed'?providerFailureMessage(status,processing.listLogs(attempt.id,2000)):{message:`ODM processing ${status.status}`,summary:`ODM processing ${status.status}`},message=failure.message,terminal=processing.failJobTerminal(job.id,job.lease_owner,code,message,{eventId:`processing-failed-${attempt.id}`,schemaVersion:1,type:'processing.failed',projectId:project.id,projectDisplayName:project.displayName,taskId:task.id,taskDisplayName:task.displayName,attemptId:attempt.id,requestedBySubject:attempt.createdBy,status:'failed'},{reconcile:true,providerStatus:status,eventMessage:failure.summary});
       if(!terminal)throw Object.assign(new Error('processing lease was lost'),{code:'lease_lost'});
     }else if(!processing.advanceReconcileJob(job.id,job.lease_owner,status,status.status==='completed'?new Date().toISOString():new Date(Date.now()+15000).toISOString()))throw Object.assign(new Error('processing result identity or lease was lost'),{code:'lease_lost'});
   } catch(error) {
@@ -135,7 +135,7 @@ async function processReconcile(job,{processing,config,providerCredentials,signa
   }
 }
 
-// Names the real ODM failure: the stage, the provider's errorMessage, and the last error line saved from its output.
+// Names the real ODM failure for staff: the stage, the provider's errorMessage, and the last error line saved from its output.
 function providerFailureMessage(status,logs){
   const output=logs.filter(log=>log.level==='provider').map(log=>log.message);
   // The exception line names the cause; ODM's closing [ERROR] line is only a fallback.
@@ -146,7 +146,8 @@ function providerFailureMessage(status,logs){
   const stage=output.slice(0,at<0?output.length:at).map(message=>/\bRunning ([A-Za-z0-9_]{1,40}) stage\b/.exec(message)?.[1]).findLast(Boolean);
   const detail=[status.errorMessage,line].filter(Boolean).map(text=>String(text).trim().slice(0,400).replace(/[\uD800-\uDBFF]$/,'')).join(' — ');
   const head=stage?`ODM processing failed in the ${stage} stage`:'ODM processing failed';
-  return detail?`${head}: ${detail}`:head;
+  // The event (and so the requester email) gets only the generic head; provider text stays in the staff attempt.
+  return {message:detail?`${head}: ${detail}`:head,summary:head};
 }
 
 async function processIngest(job,{processing,repository,storage,config,providerCredentials,signal,adapterFactory=adapterFor}){

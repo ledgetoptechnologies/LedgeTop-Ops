@@ -86,5 +86,16 @@ test('the newest provider line is kept whole after reserving space for staff row
     assert.ok(logs.some(row=>row.level==='error'&&row.message==='w')&&logs.some(row=>row.message==='s'.repeat(61)),'worker rows are kept');
     assert.ok(bytes()<=100);
     assert.equal(processing.getAttempt(attempt.id).providerOutputCursor,23);
+    // No room for even the first character: 1 byte left cannot hold a 2-byte character, 0 bytes hold nothing.
+    db.prepare("DELETE FROM processing_logs WHERE attempt_id=? AND level='provider'").run(attempt.id);
+    processing.appendLog(attempt.id,'info','f'.repeat(37)); // staff/system rows now 99 bytes
+    assert.equal(processing.appendLogs(attempt.id,'provider',['éé']),0,'provider line with 1 byte of room');
+    assert.equal(processing.appendLog(attempt.id,'warn','é'),false,'staff row with 1 byte of room');
+    processing.appendLog(attempt.id,'info','g');
+    assert.equal(bytes(),100);
+    assert.equal(processing.appendLogs(attempt.id,'provider',['h','é']),0,'provider lines with 0 bytes of room');
+    logs=processing.listLogs(attempt.id,2000);
+    assert.ok(!logs.some(row=>row.level==='provider'||row.message.includes('�')));
+    assert.equal(bytes(),100);
   }finally{db.close();}
 });

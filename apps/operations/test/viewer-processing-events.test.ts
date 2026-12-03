@@ -199,15 +199,15 @@ describe("Viewer processing event callback", () => {
     expect(await database.prepare("SELECT COUNT(*) FROM viewer_event_nonces").first<number>("COUNT(*)")).toBe(1);
   });
 
-  it("accepts and mails the Viewer's longest failed-attempt summary (500 characters ending in an ellipsis)", async () => {
-    // Mirrors the Viewer's eventSummary(): long ODM failures are cut to 499 characters plus "…".
-    const summary = `ODM processing failed: ${"E".repeat(400)} — RuntimeError: Accessing invalid ShotID ${"\u{1F4F7}".repeat(100)}`.slice(0, 499).replace(/[\uD800-\uDBFF]$/, "") + "…";
-    expect(summary.length).toBeLessThanOrEqual(500);
-    const failed = body("event-failed-long-01", { type: "processing.failed", status: "failed", reviewUrl: undefined,
-      error: { code: "provider_failed", message: summary } });
-    expect((await request(failed, "event-nonce-failed-long-1")).status).toBe(202);
+  it("accepts and mails the Viewer's generic failed-attempt summary, which names only the ODM stage", async () => {
+    // The Viewer keeps provider text on the staff attempt; the event and requester email get only this summary.
+    const failed = body("event-failed-stage-01", { type: "processing.failed", status: "failed", reviewUrl: undefined,
+      error: { code: "provider_failed", message: "ODM processing failed in the opensfm stage" } });
+    expect((await request(failed, "event-nonce-failed-stage-1")).status).toBe(202);
     expect(await processViewerProcessingNotifications(env)).toBe(1);
-    expect(JSON.stringify(notificationEmailSend.mock.calls)).toContain("RuntimeError: Accessing invalid ShotID");
+    const mail = JSON.stringify(notificationEmailSend.mock.calls);
+    expect(mail).toContain("ODM processing failed in the opensfm stage");
+    expect(mail).not.toContain("RuntimeError");
     expect(await database.prepare("SELECT status FROM viewer_processing_notification_outbox").first<string>("status")).toBe("sent");
   });
 
