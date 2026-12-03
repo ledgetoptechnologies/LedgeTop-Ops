@@ -868,6 +868,9 @@ async function refreshProjectData(projectId){
     if(!changed)return false;
     projectDataGeneration++;
     state.tasks=[...state.tasks.filter(task=>task.projectId!==projectId),...tasks];
+    // A task that changed state (a run finished) has new outputs: read them on the next poll so View, Model report and Share appear.
+    if(!artifacts&&tasks.some(task=>{const before=previousTasks.find(item=>item.id===task.id);return before?.status!==task.status||before?.latestAttempt?.status!==task.latestAttempt?.status;}))
+      projectArtifactsRefreshId=new Set([...(projectArtifactsRefreshId||[]),projectId]);
     if(datasetResult)state.datasets=[...state.datasets.filter(item=>item.projectId!==projectId),...datasetResult.datasets];
     const outputsCurrent=fence===outputFences.get(projectId);
     if(outputResult&&outputsCurrent){
