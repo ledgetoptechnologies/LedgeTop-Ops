@@ -172,6 +172,8 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
         }
         cover=radiusM;
       }
+      // The radius was widened while this read was out: read again for it.
+      if(s.radiusM>cover){void loadImages();return;}
       s.images=[...byId.values()].filter(image=>Number.isFinite(image.distanceM)).sort((a,b)=>a.distanceM-b.distanceM||String(a.id).localeCompare(String(b.id)));s.imagesFor=pointId;s.imagesCover=cover;
     }catch(error){if(!live()||generation!==imageGeneration)return;s.imagesError=error.message||'Photos could not be read.';}
     paintPhotos();paintMap();
