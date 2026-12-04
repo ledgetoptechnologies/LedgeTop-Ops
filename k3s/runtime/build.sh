@@ -19,9 +19,11 @@ if [ -n "$DEV" ]; then rm -rf "$CTX/k3s/runtime"; mkdir -p "$CTX/k3s"; cp -r "$R
 [ -f "$CTX/k3s/runtime/Dockerfile" ] || { echo "k3s/runtime is not in $SHA; commit it or use --dev" >&2; exit 1; }
 RT=$(mktemp -d); trap 'rm -rf "$CTX" "$RT"' EXIT
 mv "$CTX/k3s/runtime"/* "$RT"/ && rm -rf "$CTX/k3s"
+# --provenance/--sbom off: attestations record build time, so the image index digest would vary.
 for target in workers standin; do
   docker buildx build "$CTX" -f "$RT/Dockerfile" --build-context runtime="$RT" --target "$target" \
     --build-arg SOURCE_DATE_EPOCH="$EPOCH" ${NO_CACHE:+--no-cache} \
+    --provenance=false --sbom=false \
     --label org.opencontainers.image.revision="$SHA" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
     --output "type=docker,name=ltds-ops-$target:$TAG,rewrite-timestamp=true"
   echo "built ltds-ops-$target:$TAG"
