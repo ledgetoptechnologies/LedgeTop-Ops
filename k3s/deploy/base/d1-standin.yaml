@@ -21,12 +21,14 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: standin
           image: ltds-ops-standin
           ports: [{ name: http, containerPort: 8787 }]
+          env: [{ name: STANDIN_APPLY_MIGRATIONS, value: "true" }] # components/d1-rqlite sets false
           volumeMounts: [{ name: data, mountPath: /data }]
           resources:
             requests: { cpu: 50m, memory: 128Mi }

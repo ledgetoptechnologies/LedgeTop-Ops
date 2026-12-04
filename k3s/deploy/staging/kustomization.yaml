@@ -14,6 +14,7 @@ configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge
     literals:
+      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
       - ENVIRONMENT=staging
       - EXPECTED_HOST=ops-k3s-staging.ledgetop.app
       - PUBLIC_BASE_URL=https://ops-k3s-staging.ledgetop.app
@@ -46,6 +47,8 @@ configMapGenerator:
   - name: ledgetop-clients-vars
     behavior: merge
     literals:
+      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
+      - CLIENT_ACCESS_TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
       - ENVIRONMENT=staging
       - EXPECTED_HOST=delivery-k3s-staging.ledgetop.app
       - PUBLIC_BASE_URL=https://delivery-k3s-staging.ledgetop.app
@@ -67,6 +70,7 @@ configMapGenerator:
   - name: ledgetop-ops-sync-vars
     behavior: merge
     literals:
+      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
       - EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
       - CF_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
       - CF_ACCOUNT_ID=

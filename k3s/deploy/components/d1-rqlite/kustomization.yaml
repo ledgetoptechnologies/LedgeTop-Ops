@@ -10,3 +10,9 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/env/0
         value: { name: LTDS_D1_BACKEND, value: rqlite }
+  # The stand-in then only counts rate limits: skip the D1 migration chains (its limiter table is still created).
+  - target: { kind: Deployment, name: ltds-d1-standin }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0
+        value: { name: STANDIN_APPLY_MIGRATIONS, value: "false" }
