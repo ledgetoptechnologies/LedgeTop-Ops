@@ -275,18 +275,24 @@ try {
     return "14/14 reached";
   });
 
-  if (D1 === "rqlite") await check("rqlite: losing each database's leader keeps sign-in, writes and Sync working", async () => {
+  // Harness evidence only: this shows the cluster and both Worker replicas recover. It does NOT show that app code
+  // retries ambiguous writes safely (no app path is exercised with "write outcome unknown").
+  if (D1 === "rqlite") await check("rqlite: after losing each database's leader, an idempotent harness write, sign-in and Sync recover", async () => {
     const lost = [await rqLeader("ops"), await rqLeader("delivery")];
     compose("kill", ...lost.map((l) => l.service)); // SIGKILL: no graceful leadership handover
     const started = Date.now();
     const email = "smoke.failover@example.test", sub = crypto.randomUUID(), id = `smoke-${crypto.randomUUID()}`;
-    for (;;) { // the seed write waits for the surviving members to elect a leader
-      try { await d1("ops", "INSERT INTO staff_users(id,email,display_name,status) VALUES (?,?,?,'active')", [id, email, "Failover"]); break; }
-      catch (error) { // stream A's contract: after "write outcome unknown", read back before retrying
-        if (/outcome unknown/.test(error.message) && (await d1("ops", "SELECT 1 FROM staff_users WHERE id=?", [id]).catch(() => [])).length) break;
-        if (Date.now() - started > 30000) throw error; await sleep(500);
-      }
+    // The seed write is retried until the survivors elect a leader. A send that ends "write outcome unknown" may have
+    // committed, so the statement is idempotent by construction: a resend can only hit ON CONFLICT(id) DO NOTHING,
+    // never insert a second row or change the first. The row is asserted below, exactly once, with these values.
+    let sends = 0;
+    for (;;) {
+      try { sends++; await d1("ops", "INSERT INTO staff_users(id,email,display_name,status) VALUES (?,?,?,'active') ON CONFLICT(id) DO NOTHING", [id, email, "Failover"]); break; }
+      catch (error) { if (Date.now() - started > 30000) throw error; await sleep(500); }
     }
+    const rows = await d1("ops", "SELECT id, display_name, status FROM staff_users WHERE email=?", [email]);
+    expect(rows.length === 1 && rows[0].id === id && rows[0].display_name === "Failover" && rows[0].status === "active",
+      `expected exactly one seeded row after ${sends} send(s), got ${JSON.stringify(rows)}`);
     const recovered = ((Date.now() - started) / 1000).toFixed(1);
     // Requests in flight on a connection to the killed member stall until the adapter's 30 s timeout and fail as
     // "Network connection lost" (retryable). Recovery is measured per replica, not assumed to be instant.
@@ -307,7 +313,7 @@ try {
       const r = await call(replica, 82, HOST.sync, "/health", { headers: { "Cf-Access-Jwt-Assertion": jwt({ type: "app", aud: [AUD.sync], sub: "smoke-service", common_name: "smoke" }) } });
       expect(r.status === 200, `sync on ${replica.name}: ${r.status} ${r.text.slice(0, 200)}`);
     }
-    return `killed ${lost.map((l) => l.service).join(" + ")}; rqlite writes after ${recovered}s; Worker sign-in recovered: ${recovery.join(", ")}; subject write + Sync OK`;
+    return `killed ${lost.map((l) => l.service).join(" + ")}; idempotent harness write accepted after ${recovered}s (${sends} send(s), 1 row); Worker sign-in recovered: ${recovery.join(", ")}; subject write + Sync OK`;
   });
 
   await check("renderer: THUMBNAIL_RENDERER is stream C's adapter, reaching the renderer Service", async () => {

@@ -20,6 +20,12 @@ SHA=$(git -C "$ROOT" rev-parse --verify "$COMMIT^{commit}")
 EPOCH=$(git -C "$ROOT" log -1 --format=%ct "$SHA")
 BSHA=$(git -C "$ROOT" rev-parse --verify "$BINDINGS^{commit}")
 TAG=${SHA:0:12}-c${BSHA:0:9}${DEV:+-dev}
+# git archive also applies attributes from outside the commit (info/attributes, the user's and the system's
+# attributes files). Refuse any that can change archive membership or bytes; diff-only attributes are harmless.
+for f in "$(git -C "$ROOT" rev-parse --git-path info/attributes)" "$(git -C "$ROOT" var GIT_ATTR_GLOBAL 2>/dev/null || git -C "$ROOT" config --path core.attributesFile || true)" "$(git -C "$ROOT" var GIT_ATTR_SYSTEM 2>/dev/null || true)"; do
+  [ -n "$f" ] && [ -f "$f" ] && grep -Eq '(^|[[:space:]])[-!]?(export-ignore|export-subst|text|eol|crlf|filter|ident|working-tree-encoding)([=[:space:]]|$)' "$f" \
+    && { echo "refusing to build: $f sets attributes that change git archive output; build from a clean clone without it" >&2; exit 1; }
+done
 CTX=$(mktemp -d); trap 'rm -rf "$CTX"' EXIT
 git -C "$ROOT" -c core.autocrlf=false -c core.eol=lf archive "$SHA" | tar -x -C "$CTX" # whole tree: apps import each other (e.g. operations -> logs)
 if [ -n "$DEV" ]; then rm -rf "$CTX/k3s/runtime"; mkdir -p "$CTX/k3s"; cp -r "$ROOT/k3s/runtime" "$CTX/k3s/runtime"; fi
