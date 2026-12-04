@@ -115,7 +115,9 @@ function assertProductionAutoReleasePolicy(source) {
       `${id} must receive only release job token permissions`);
     assert.match(content, /^      completion: \$\{\{ steps\.completion\.outputs\.completion \}\}$/m);
     assert.match(content, /^      source_sha: \$\{\{ steps\.completion\.outputs\.source_sha \}\}$/m);
-    assert.match(content, /^      release_id: \$\{\{ steps\.release\.outputs\.release_id \}\}$/m);
+    assert.match(content, id === 'release-client'
+      ? /^      release_id: \$\{\{ steps\.release\.outputs\.release_id \|\| steps\.release\.outputs\.deferred_release_id \}\}$/m
+      : /^      release_id: \$\{\{ steps\.release\.outputs\.release_id \}\}$/m);
     assert.match(content, /ref: \$\{\{ github\.event\.workflow_run\.head_sha \}\}/);
     assert.match(content, /persist-credentials: false/);
     assert.match(content, /Install locked application build dependencies/);
@@ -128,9 +130,15 @@ function assertProductionAutoReleasePolicy(source) {
     assert.match(content, /Publish source-bound .* job completion/);
     assert.ok(content.indexOf('Require durable release artifact association') < content.indexOf('Publish source-bound '),
       `${id} may publish completion only after artifact association`);
-    assert.match(content, /echo "completion=success" >> "\$GITHUB_OUTPUT"/);
+    assert.match(content, id === 'release-client'
+      ? /echo "completion=\$\{\{ steps\.release\.outputs\.deferred_to == 'ledgetop-ops' && 'client-deferred' \|\| 'success' \}\}" >> "\$GITHUB_OUTPUT"/
+      : /echo "completion=success" >> "\$GITHUB_OUTPUT"/);
     assert.match(content, /echo "source_sha=\$\{\{ github\.event\.workflow_run\.head_sha \}\}" >> "\$GITHUB_OUTPUT"/);
   }
+  // Only a Client deferral to Operations' own held candidate may stand in for a Client release, and only for Operations.
+  assert.match(client, /Require durable release artifact association\n        if: \$\{\{ always\(\) && steps\.release\.outcome == 'success' && steps\.release\.outputs\.deferred_to == '' \}\}/);
+  assert.match(operations, /\(needs\.release-client\.outputs\.completion == 'success' \|\| needs\.release-client\.outputs\.completion == 'client-deferred'\)/);
+  assert.doesNotMatch(sync, /deferred/);
   assert.match(operations, /needs\.release-client\.result == 'success'/);
   assert.match(operations, /needs\.release-client\.outputs\.completion == 'success'/);
   assert.match(operations, /needs\.release-client\.outputs\.source_sha == github\.event\.workflow_run\.head_sha/);

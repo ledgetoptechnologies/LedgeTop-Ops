@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { parseProductionAutoPredecessorHandoff, validateProductionAutoPredecessorProof } from './production-auto-predecessor.mjs';
+import { parseProductionAutoPredecessorHandoff, validateProductionAutoPredecessorProof,
+  validateDeferredProductionAutoPredecessor } from './production-auto-predecessor.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const sourceCommit = 'a'.repeat(40);
@@ -63,4 +64,52 @@ test('Sync predecessor proof rechecks journal, artifact and CI binding fields af
     const invalid = structuredClone(proof); mutate(invalid);
     assert.throws(() => validateProductionAutoPredecessorProof(invalid, expected));
   }
+});
+
+test('a Client deferral stands in only for Operations, and only for the exact custody and Client state it recorded', () => {
+  const deferredEnv = { ...env, PRODUCTION_AUTO_PREDECESSOR_COMPLETION: 'client-deferred' };
+  const expected = parseProductionAutoPredecessorHandoff(deferredEnv, { workerName: 'ledgetop-ops', sourceCommit, triggerRun });
+  assert.equal(expected.deferred, true);
+  // Sync never accepts a deferral, and a deferral still names this source's Client release id.
+  assert.throws(() => parseProductionAutoPredecessorHandoff({ ...deferredEnv,
+    PRODUCTION_AUTO_PREDECESSOR_RELEASE_ID: hash(`ledgetop-ops\n${sourceCommit}`) }, { workerName: 'ledgetop-ops-sync', sourceCommit, triggerRun }));
+  assert.throws(() => parseProductionAutoPredecessorHandoff({ ...deferredEnv, PRODUCTION_AUTO_PREDECESSOR_RELEASE_ID: 'f'.repeat(64) },
+    { workerName: 'ledgetop-ops', sourceCommit, triggerRun }));
+  const OLD = 'e'.repeat(40), PARENT = '11111111-1111-4111-8111-111111111111', CANDIDATE = '22222222-2222-4222-8222-222222222222';
+  const STAGE = '44444444-4444-4444-8444-444444444444', CLIENT = '55555555-5555-4555-8555-555555555555';
+  const CLIENT_DEPLOYMENT = '66666666-6666-4666-8666-666666666666';
+  const custody = { workerName: 'ledgetop-ops', newSourceCommit: sourceCommit, oldReleaseId: hash(`ledgetop-ops\n${OLD}`),
+    oldSourceCommit: OLD, oldWorkflowRunId: 77, journalHead: 'f'.repeat(40), operationSHA256: '6'.repeat(64),
+    parentVersionId: PARENT, candidateVersionId: CANDIDATE, stagedDeploymentId: STAGE, controlsSHA256: '5'.repeat(64) };
+  const record = () => ({ releaseId: expected.releaseId, sourceCommit, ci: { runId: 101, runAttempt: 2 }, workflow: { runId: 789, runAttempt: 1 },
+    deferral: { heldWorkerName: 'ledgetop-ops', heldReleaseId: custody.oldReleaseId, heldSourceCommit: OLD, heldWorkflowRunId: 77,
+      heldJournalHead: custody.journalHead, heldOperationSHA256: custody.operationSHA256, parentVersionId: PARENT,
+      candidateVersionId: CANDIDATE, stagedDeploymentId: STAGE, controlsSHA256: custody.controlsSHA256,
+      clientVersionId: CLIENT, clientDeploymentId: CLIENT_DEPLOYMENT } });
+  const snapshot = () => ({ client: { version: { id: CLIENT }, modern: { id: CLIENT }, latest: CLIENT,
+    deployment: { id: CLIENT_DEPLOYMENT, versions: [{ version_id: CLIENT, percentage: 100 }] } } });
+  const check = (changes = {}) => validateDeferredProductionAutoPredecessor({ record: record(), expected, custody: { ...custody },
+    snapshot: snapshot(), ...changes });
+  assert.equal(check(), true);
+  const proof = { message: 'runtime_predecessor_proof_invalid' }, drift = { message: 'runtime_predecessor_live_state_drift' };
+  for (const key of Object.keys(record().deferral).filter(key => !key.startsWith('client') && key !== 'heldWorkerName')) {
+    const changed = record(); changed.deferral[key] = typeof changed.deferral[key] === 'number' ? 78 : `${changed.deferral[key]}0`;
+    assert.throws(() => check({ record: changed }), proof, key);
+  }
+  for (const [why, changes] of Object.entries({
+    'an ordinary handoff': { expected: { ...expected, deferred: undefined } },
+    'another workflow attempt': { record: { ...record(), workflow: { runId: 789, runAttempt: 2 } } },
+    'another CI run': { record: { ...record(), ci: { runId: 102, runAttempt: 2 } } },
+    'no custody of its own': { custody: null },
+    'a parent-only custody': { custody: { ...custody, stagedDeploymentId: null } },
+    'a custody for another source': { custody: { ...custody, newSourceCommit: 'b'.repeat(40) } },
+    'a Client custody': { custody: { ...custody, workerName: 'ledgetop-clients' } },
+  })) assert.throws(() => check(changes), proof, why);
+  for (const [why, mutate] of Object.entries({
+    'Client released since': s => { s.client.version.id = s.client.modern.id = s.client.latest = PARENT;
+      s.client.deployment.versions[0].version_id = PARENT; },
+    'Client uploaded since': s => { s.client.latest = PARENT; },
+    'Client redeployed': s => { s.client.deployment.id = STAGE; },
+    'Client split': s => { s.client.deployment.versions = [{ version_id: CLIENT, percentage: 90 }, { version_id: PARENT, percentage: 10 }]; },
+  })) { const changed = snapshot(); mutate(changed); assert.throws(() => check({ snapshot: changed }), drift, why); }
 });

@@ -21,14 +21,16 @@ export function parseProductionAutoPredecessorHandoff(env, { workerName, sourceC
   'runtime_predecessor_handoff_invalid');
   const predecessorWorker = workerName === 'ledgetop-ops' ? 'ledgetop-clients' : 'ledgetop-ops';
   const expectedReleaseId = hash(`${predecessorWorker}\n${sourceCommit}`);
-  need(completion === 'success' && predecessorSource === sourceCommit && releaseId === expectedReleaseId
+  // Only Operations may follow a Client job that deferred to Operations' own held candidate (no Client release).
+  const deferred = completion === 'client-deferred' && workerName === 'ledgetop-ops';
+  need((completion === 'success' || deferred) && predecessorSource === sourceCommit && releaseId === expectedReleaseId
     && SHA.test(releaseId), 'runtime_predecessor_handoff_invalid');
   const workflowRunId = env.GITHUB_RUN_ID, workflowRunAttempt = env.GITHUB_RUN_ATTEMPT;
   need(/^[1-9][0-9]*$/u.test(workflowRunId ?? '') && /^[1-9][0-9]*$/u.test(workflowRunAttempt ?? ''),
     'runtime_predecessor_workflow_identity_invalid');
   const parsedRunId = Number(workflowRunId), parsedRunAttempt = Number(workflowRunAttempt);
   need(Number.isSafeInteger(parsedRunId) && Number.isSafeInteger(parsedRunAttempt), 'runtime_predecessor_workflow_identity_invalid');
-  return Object.freeze({ workerName: predecessorWorker, releaseKind: 'retained-assets', sourceCommit,
+  return Object.freeze({ workerName: predecessorWorker, releaseKind: 'retained-assets', sourceCommit, ...(deferred ? { deferred } : {}),
     releaseId, ciRunId: triggerRun.runId, ciRunAttempt: triggerRun.runAttempt,
     workflowRunId: parsedRunId, workflowRunAttempt: parsedRunAttempt });
 }
@@ -59,6 +61,29 @@ export function validateProductionAutoPredecessorProof(proof, expected) {
     && UUID.test(proof.finalReceipt?.candidateVersionId ?? '') && UUID.test(proof.finalReceipt?.deploymentId ?? ''),
   'runtime_predecessor_proof_invalid');
   return proof;
+}
+
+/**
+ * A deferred Client predecessor: the Client journal's exact deferral for this source and run, naming exactly the
+ * held Operations operation this job holds custody of, while Client's live state is still the one the deferral saw.
+ */
+export function validateDeferredProductionAutoPredecessor({ record, expected, custody, snapshot }) {
+  const deferral = record?.deferral, client = snapshot?.client, rows = client?.deployment?.versions;
+  need(expected?.deferred === true && record?.releaseId === expected.releaseId && record.sourceCommit === expected.sourceCommit
+    && record.ci?.runId === expected.ciRunId && record.ci?.runAttempt === expected.ciRunAttempt
+    && record.workflow?.runId === expected.workflowRunId && record.workflow?.runAttempt === expected.workflowRunAttempt
+    && deferral?.heldWorkerName === 'ledgetop-ops' && custody?.workerName === 'ledgetop-ops'
+    && custody.newSourceCommit === expected.sourceCommit && custody.stagedDeploymentId !== null
+    && deferral.heldReleaseId === custody.oldReleaseId && deferral.heldSourceCommit === custody.oldSourceCommit
+    && deferral.heldWorkflowRunId === custody.oldWorkflowRunId && deferral.heldJournalHead === custody.journalHead
+    && deferral.heldOperationSHA256 === custody.operationSHA256 && deferral.parentVersionId === custody.parentVersionId
+    && deferral.candidateVersionId === custody.candidateVersionId && deferral.stagedDeploymentId === custody.stagedDeploymentId
+    && deferral.controlsSHA256 === custody.controlsSHA256, 'runtime_predecessor_proof_invalid');
+  need(client?.version?.id === deferral.clientVersionId && client.modern?.id === deferral.clientVersionId
+    && client.latest === deferral.clientVersionId && client.deployment?.id === deferral.clientDeploymentId
+    && Array.isArray(rows) && rows.length === 1 && rows[0]?.version_id === deferral.clientVersionId && rows[0]?.percentage === 100,
+  'runtime_predecessor_live_state_drift');
+  return true;
 }
 
 export function validateLiveProductionAutoPredecessor({ proof, snapshot, app, controlsSHA256, expectedControlsSHA256 }) {

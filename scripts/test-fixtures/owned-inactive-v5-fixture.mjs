@@ -10,7 +10,8 @@ const JOBS = { 'ledgetop-clients': ['release-client', 'Run exact-main CI-fenced 
   'ledgetop-ops': ['release-operations', 'Run exact-main CI-fenced Operations release', 'operations'] };
 
 export const STAGED_DEPLOYMENT_ID = '00000000-0000-4000-8000-000000000600';
-export function mintOwnedInactiveV5Allowance({ workerName, parentVersionId, supersededVersionId, newSourceCommit,
+/** The held run's custody and its live allowance, both minted only through the real verifiers. */
+export function mintOwnedInactiveV5({ workerName, parentVersionId, supersededVersionId, newSourceCommit,
   oldSourceCommit = 'a'.repeat(40), staged = false }) {
   const [jobName, stepName, app] = JOBS[workerName];
   const module = Buffer.from('export default {}'), ledger = Buffer.from('{"ledger":true}');
@@ -45,7 +46,9 @@ export function mintOwnedInactiveV5Allowance({ workerName, parentVersionId, supe
     journalHead: 'c'.repeat(40), journalBytes: Buffer.from(canonical(document) + '\n', 'utf8'),
     run: { id: runId, run_attempt: 1, path: OWNED_INACTIVE_V5_WORKFLOW_PATH, event: 'workflow_run', head_branch: 'main',
       head_sha: oldSourceCommit, status: 'completed', conclusion: 'failure' },
-    jobs: { total_count: 1, jobs: [{ name: jobName, conclusion: 'failure', steps: [{ name: stepName, conclusion: 'failure' },
+    // Operations runs only after its Client job succeeded in the same run.
+    jobs: { total_count: app === 'operations' ? 2 : 1, jobs: [
+      ...(app === 'operations' ? [{ name: 'release-client', conclusion: 'success', steps: [] }] : []), { name: jobName, conclusion: 'failure', steps: [{ name: stepName, conclusion: 'failure' },
       { name: 'Upload only sealed provider responses', conclusion: 'success' },
       { name: 'Bind encrypted artifact id and digest to the durable journal', conclusion: 'success' }] }] },
     artifact: { id: artifactId, name: op.artifact.name, expired: false, digest: `sha256:${digest}`,
@@ -67,5 +70,6 @@ export function mintOwnedInactiveV5Allowance({ workerName, parentVersionId, supe
       { name: 'index.js', content_base64: module.toString('base64') },
       { name: '__ops_release_ledger.json', content_base64: ledger.toString('base64') }] },
     settings: { annotations: structuredClone(annotations) } } };
-  return verifyOwnedInactiveLiveState(custody, { snapshot, projectedControlsSHA256: '5'.repeat(64) });
+  return { custody, allowance: verifyOwnedInactiveLiveState(custody, { snapshot, projectedControlsSHA256: '5'.repeat(64) }) };
 }
+export const mintOwnedInactiveV5Allowance = options => mintOwnedInactiveV5(options).allowance;

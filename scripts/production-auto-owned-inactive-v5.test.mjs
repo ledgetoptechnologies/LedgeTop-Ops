@@ -381,3 +381,27 @@ test('a staged held run refuses anything beyond its own stage and asset verifier
   })) assert.throws(() => verifyOwnedInactiveLiveState(custody, { snapshot: stagedLive(mutate), projectedControlsSHA256: '5'.repeat(64) }),
     REFUSED, why);
 });
+
+test('an Operations held run is custody only beside its own successful Client job, as the workflow requires', () => {
+  const ops = v => {
+    const op = heldOperation({ worker: 'ledgetop-ops' });
+    v.workerName = 'ledgetop-ops';
+    v.document = { operations: [olderVerified('ledgetop-ops'), op], schemaVersion: 1, sequence: 150, workerName: 'ledgetop-ops' };
+    v.artifact.name = op.artifact.name;
+    const step = (name, conclusion) => ({ name, conclusion, number: 1 });
+    v.jobs = { total_count: 3, jobs: [
+      { name: 'release-client', conclusion: 'success', steps: [step('Run exact-main CI-fenced Client release', 'success')] },
+      { name: 'release-operations', conclusion: 'failure', steps: [step('Run exact-main CI-fenced Operations release', 'failure'),
+        step('Upload only sealed provider responses', 'success'),
+        step('Bind encrypted artifact id and digest to the durable journal', 'success')] },
+      { name: 'release-sync', conclusion: 'skipped', steps: [] }] };
+  };
+  assert.equal(verifyJournalOwnedInactiveCustody(input(ops)).workerName, 'ledgetop-ops');
+  for (const [why, conclusion] of [['a skipped Client job', 'skipped'], ['a failed Client job', 'failure']])
+    assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs[0].conclusion = conclusion; })), REFUSED, why);
+  assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs[2].conclusion = 'success'; })), REFUSED, 'Sync ran');
+  assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { ops(v); v.jobs.jobs.shift(); v.jobs.total_count = 2; })), REFUSED,
+    'no Client job in the run at all');
+  // A Client held run still requires every later job skipped.
+  assert.throws(() => verifyJournalOwnedInactiveCustody(input(v => { v.jobs.jobs[1].conclusion = 'success'; })), REFUSED);
+});

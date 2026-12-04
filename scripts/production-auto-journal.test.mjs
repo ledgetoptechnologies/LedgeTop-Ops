@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ProductionAutoJournal, readVerifiedProductionAutoPredecessor, sealProductionProviderResponse,
+import { ProductionAutoJournal, readVerifiedProductionAutoPredecessor, readDeferredProductionAutoPredecessor, sealProductionProviderResponse,
   projectVerifiedProductionAutoPredecessorTagSettings } from './production-auto-journal.mjs';
 import { expectedOwnedUploadAnnotations } from './production-auto-upload-tag.mjs';
 import { validateProductionAutoPredecessorProof } from './production-auto-predecessor.mjs';
@@ -928,5 +928,93 @@ test('receipts list pruned paths on prepare and report the carried flag consiste
     await run.receipt({ ...prepared, prunedPaths: ['/assets/a.js', '/assets/b.js'] });
     const stored = run.snapshot().operations[0].receipts.at(-1);
     assert.deepEqual(stored.prunedPaths, ['/assets/a.js', '/assets/b.js']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const HELD_OPS_SOURCE = 'e'.repeat(40), DEFERRED_SOURCE = 'c'.repeat(40);
+const deferral = (changes = {}) => ({ heldWorkerName: 'ledgetop-ops', heldReleaseId: sha(`ledgetop-ops\n${HELD_OPS_SOURCE}`),
+  heldSourceCommit: HELD_OPS_SOURCE, heldWorkflowRunId: 77, heldJournalHead: 'f'.repeat(40), heldOperationSHA256: '6'.repeat(64),
+  parentVersionId: '11111111-1111-4111-8111-111111111111', candidateVersionId: '22222222-2222-4222-8222-222222222222',
+  stagedDeploymentId: '44444444-4444-4444-8444-444444444444', controlsSHA256: '5'.repeat(64),
+  clientVersionId: '55555555-5555-4555-8555-555555555555', clientDeploymentId: '66666666-6666-4666-8666-666666666666', ...changes });
+const deferralJournal = (api, dir, changes = {}) => new ProductionAutoJournal({ token: GITHUB_TOKEN, workerName: changes.workerName ?? 'ledgetop-clients',
+  sourceCommit: DEFERRED_SOURCE, ciRunId: 101, ciRunAttempt: 1, workflowRunId: 124, workflowRunAttempt: changes.workflowRunAttempt ?? 1,
+  ...(changes.runtime ? { runtime: changes.runtime } : {}), recipient: recipient(), responseDirectory: dir, fetchImpl: api.fetchImpl,
+  now: () => '2026-12-01T22:00:00.000Z' });
+const deferredRead = (api, changes = {}) => readDeferredProductionAutoPredecessor({ token: GITHUB_TOKEN, sourceCommit: DEFERRED_SOURCE,
+  releaseId: sha(`ledgetop-clients\n${DEFERRED_SOURCE}`), ciRunId: 101, ciRunAttempt: 1, workflowRunId: 124, workflowRunAttempt: 1,
+  fetchImpl: api.fetchImpl, ...changes });
+
+test('a Client deferral is one immutable, typed, write-free journal record, readable only for its exact run', async () => {
+  const api = github(), dir = mkdtempSync(path.join(os.tmpdir(), 'auto-journal-'));
+  try {
+    await journal(api, dir).recordIntent(intent('22222222-2222-4222-8222-222222222222'));
+    const before = api.requests.length;
+    const record = await deferralJournal(api, dir).recordClientDeferral(deferral());
+    assert.equal(record.releaseId, sha(`ledgetop-clients\n${DEFERRED_SOURCE}`));
+    const writes = api.requests.slice(before).filter(row => row.method !== 'GET').map(row => `${row.method} ${row.path}`);
+    assert.deepEqual(writes, ['POST /git/blobs', 'POST /git/trees', 'POST /git/commits',
+      'PATCH /git/refs/heads/ltds-production-auto-journal-ledgetop-clients'], 'one CAS commit, nothing else');
+    const read = await deferredRead(api);
+    assert.deepEqual({ ...read.deferral }, deferral());
+    assert.equal(read.workflow.runAttempt, 1);
+    const stored = (await deferralJournal(api, dir).readDeferredPredecessor({ sourceCommit: DEFERRED_SOURCE, releaseId: record.releaseId,
+      ciRunId: 101, ciRunAttempt: 1, workflowRunId: 124, workflowRunAttempt: 1 }));
+    assert.equal(stored.releaseId, record.releaseId);
+    // Exact run binding: another attempt, CI run or source never reads it, and it is never a verified release.
+    for (const changes of [{ workflowRunAttempt: 2 }, { ciRunId: 102 }, { workflowRunId: 125 }, { releaseId: 'f'.repeat(64) }])
+      await assert.rejects(deferredRead(api, changes), JSON.stringify(changes));
+    await assert.rejects(readVerifiedProductionAutoPredecessor({ token: GITHUB_TOKEN, workerName: 'ledgetop-clients',
+      releaseKind: 'retained-assets', sourceCommit: DEFERRED_SOURCE, releaseId: record.releaseId, ciRunId: 101, ciRunAttempt: 1,
+      workflowRunId: 124, workflowRunAttempt: 1, fetchImpl: api.fetchImpl }));
+    // One-shot: a rerun can neither defer again nor release this commit; no write request is sent.
+    const settled = api.requests.length;
+    await assert.rejects(deferralJournal(api, dir, { workflowRunAttempt: 2 }).recordClientDeferral(deferral()));
+    await assert.rejects(new ProductionAutoJournal({ token: GITHUB_TOKEN, workerName: 'ledgetop-clients', sourceCommit: DEFERRED_SOURCE,
+      ciRunId: 101, ciRunAttempt: 1, workflowRunId: 124, workflowRunAttempt: 2, runtime: RUNTIME, recipient: recipient(),
+      responseDirectory: dir, fetchImpl: api.fetchImpl }).recordIntent(intent('33333333-3333-4333-8333-333333333333')));
+    assert.ok(api.requests.slice(settled).every(row => row.method === 'GET'));
+    // A later commit still appends its own ordinary release to the same journal.
+    const later = journal(api, dir, { sourceCommit: 'd'.repeat(40), ciRunId: 103, workflowRunId: 126 });
+    api.commits.set('d'.repeat(40), { sha: 'd'.repeat(40), tree: { sha: 'b'.repeat(40) }, parents: [COMMIT] });
+    await later.recordIntent(intent('44444444-4444-4444-8444-444444444444'));
+    assert.deepEqual(later.snapshot().operations.map(op => op.state), ['in_progress', 'deferred', 'in_progress']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a deferral refuses anything but an exact Operations custody record, before any write', async () => {
+  const api = github(), dir = mkdtempSync(path.join(os.tmpdir(), 'auto-journal-'));
+  try {
+    await journal(api, dir).recordIntent(intent('22222222-2222-4222-8222-222222222222'));
+    const before = api.requests.length;
+    const cases = {
+      'a Sync lane': deferral({ heldWorkerName: 'ledgetop-ops-sync' }),
+      'a release id of another source': deferral({ heldReleaseId: sha(`ledgetop-ops\n${'9'.repeat(40)}`) }),
+      'the deferring commit itself': deferral({ heldSourceCommit: DEFERRED_SOURCE, heldReleaseId: sha(`ledgetop-ops\n${DEFERRED_SOURCE}`) }),
+      'an extra field': { ...deferral(), note: 'x' },
+      'a missing field': (({ controlsSHA256, ...rest }) => rest)(deferral()),
+      'the candidate as parent': deferral({ candidateVersionId: '11111111-1111-4111-8111-111111111111' }),
+      'a malformed deployment': deferral({ stagedDeploymentId: 'not-a-uuid' }),
+      'a zero run id': deferral({ heldWorkflowRunId: 0 }),
+    };
+    for (const [why, value] of Object.entries(cases))
+      await assert.rejects(deferralJournal(api, dir).recordClientDeferral(value), why);
+    await assert.rejects(deferralJournal(api, dir, { workerName: 'ledgetop-ops' }).recordClientDeferral(deferral()), 'only the Client journal');
+    await assert.rejects(deferralJournal(api, dir, { runtime: RUNTIME }).recordClientDeferral(deferral()), 'never beside a release runtime');
+    assert.ok(api.requests.slice(before).every(row => row.method === 'GET'), 'no write request');
+    // A stored deferral that claims any write, response or artifact no longer loads.
+    await deferralJournal(api, dir).recordClientDeferral(deferral());
+    for (const mutate of [op => { op.intents.push({ ...intent('77777777-7777-4777-8777-777777777777') }); },
+      op => { op.receipts[0].writesAttempted = true; }, op => { op.runtime = RUNTIME; },
+      op => { op.receipts.push({ ...op.receipts[0] }); }, op => { op.receipts[0].deferral.heldWorkerName = 'ledgetop-ops-sync'; }]) {
+      const head = api.refs.get('ltds-production-auto-journal-ledgetop-clients');
+      const tree = api.trees.get(api.commits.get(head).tree.sha), entry = tree.tree.find(row => row.path === 'production-auto-journal.json');
+      const original = api.blobs.get(entry.sha), document = JSON.parse(original.toString('utf8'));
+      mutate(document.operations.find(op => op.state === 'deferred'));
+      api.blobs.set(entry.sha, Buffer.from(`${canonical(document)}\n`));
+      await assert.rejects(deferredRead(api));
+      api.blobs.set(entry.sha, original);
+    }
+    assert.ok(await deferredRead(api));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

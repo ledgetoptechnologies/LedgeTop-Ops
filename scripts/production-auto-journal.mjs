@@ -46,6 +46,16 @@ const MAX_OPERATIONS = 2048, MAX_INTENTS_PER_RELEASE = PRODUCTION_AUTO_MAX_INTEN
 const hash = value => createHash('sha256').update(value).digest('hex');
 const verifiedPredecessorTagProofs = new WeakMap();
 const need = condition => { if (!condition) throw new Error('production_auto_journal_refused_no_retry'); };
+// One Client run's audited deferral to the Operations lane's own held zero-percent candidate (see
+// docs/production-auto-held-candidate-recovery.md). Typed and exact; the record never authorizes a write by itself.
+const DEFERRAL_KEYS = ['heldWorkerName','heldReleaseId','heldSourceCommit','heldWorkflowRunId','heldJournalHead','heldOperationSHA256',
+  'parentVersionId','candidateVersionId','stagedDeploymentId','controlsSHA256','clientVersionId','clientDeploymentId'];
+const validDeferral = value => exact(value, DEFERRAL_KEYS) && value.heldWorkerName === 'ledgetop-ops'
+  && COMMIT.test(value.heldSourceCommit ?? '') && value.heldReleaseId === hash(`ledgetop-ops\n${value.heldSourceCommit}`)
+  && Number.isSafeInteger(value.heldWorkflowRunId) && value.heldWorkflowRunId > 0 && COMMIT.test(value.heldJournalHead ?? '')
+  && SHA.test(value.heldOperationSHA256 ?? '') && SHA.test(value.controlsSHA256 ?? '')
+  && ['parentVersionId','candidateVersionId','stagedDeploymentId','clientVersionId','clientDeploymentId'].every(key => UUID.test(value[key] ?? ''))
+  && value.parentVersionId !== value.candidateVersionId;
 const exact = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype
   && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)
     && Object.getOwnPropertyDescriptor(value, key)?.get === undefined && Object.getOwnPropertyDescriptor(value, key)?.set === undefined);
@@ -339,16 +349,26 @@ function storedOperation(op) {
     && SHA.test(op.releaseId) && WORKERS.has(op.workerName) && COMMIT.test(op.sourceCommit)
     && RELEASE_KINDS.has(op.releaseKind) && (op.workerName === 'ledgetop-ops-sync'
       ? op.releaseKind === 'backend-sync' : op.releaseKind === 'retained-assets')
-    && ['in_progress','held','verified-pending-artifact','verified'].includes(op.state)
+    && ['in_progress','held','verified-pending-artifact','verified','deferred'].includes(op.state)
     && Number.isFinite(Date.parse(op.createdAt)) && new Date(op.createdAt).toISOString() === op.createdAt
     && Number.isFinite(Date.parse(op.updatedAt)) && new Date(op.updatedAt).toISOString() === op.updatedAt);
-  safeRuntime(op.runtime);
+  if (op.state === 'deferred') need(op.workerName === 'ledgetop-clients' && op.runtime === null);
+  else safeRuntime(op.runtime);
   need(exact(op.ci, ['runId','runAttempt']) && Number.isSafeInteger(op.ci.runId) && op.ci.runId > 0
     && Number.isSafeInteger(op.ci.runAttempt) && op.ci.runAttempt > 0
     && exact(op.workflow, ['runId','runAttempt']) && Number.isSafeInteger(op.workflow.runId) && op.workflow.runId > 0
     && Number.isSafeInteger(op.workflow.runAttempt) && op.workflow.runAttempt > 0
     && Array.isArray(op.intents) && op.intents.length <= MAX_INTENTS_PER_RELEASE
     && Array.isArray(op.receipts) && op.receipts.length <= 64 && Array.isArray(op.responses) && op.responses.length <= MAX_INTENTS_PER_RELEASE);
+  if (op.state === 'deferred') {
+    // A deferral wrote nothing: one exact receipt, no intents, responses or artifact.
+    const [row] = op.receipts;
+    need(op.intents.length === 0 && op.responses.length === 0 && op.artifact === null && op.receipts.length === 1
+      && exact(row, ['status','phase','writesAttempted','deferral','recordedAt']) && row.status === 'deferred'
+      && row.phase === 'initial' && row.writesAttempted === false && validDeferral(row.deferral)
+      && row.deferral.heldSourceCommit !== op.sourceCommit && row.recordedAt === op.createdAt && op.updatedAt === op.createdAt);
+    return;
+  }
   const ids = new Set();
   for (let i = 0; i < op.intents.length; i++) {
     const row = op.intents[i], allowed = ['sequence','requestId','method','phase','pathSha256','hashes','automaticRetry','workerName','parentVersionId',
@@ -860,6 +880,49 @@ export class ProductionAutoJournal {
     }
     return proof;
   }
+  /** Client only: record, once, that this exact run deferred to the Operations lane's own held candidate. It claims
+   * this commit's release identity (one-shot across reruns), so Client releases again only on a later commit. */
+  async recordClientDeferral(deferral) {
+    need(!this.#ownedCompletionOnly);
+    const release = this.#beginWrite();
+    try {
+      need(this.#identity.workerName === 'ledgetop-clients' && this.#runtime === null && !this.#claimed
+        && this.#ownedExpectedHead === null && validDeferral(deferral)
+        && deferral.heldSourceCommit !== this.#identity.sourceCommit);
+      const old = await this.#load();
+      need(old !== null && old.operations.length < MAX_OPERATIONS && !old.operations.some(row => row.releaseId === this.releaseId));
+      const now = this.now();
+      old.sequence += 1;
+      old.operations.push({ releaseId: this.releaseId, workerName: this.#identity.workerName, releaseKind: this.#identity.releaseKind,
+        sourceCommit: this.#identity.sourceCommit, runtime: null,
+        ci: { runId: this.#identity.ciRunId, runAttempt: this.#identity.ciRunAttempt },
+        workflow: { runId: this.#identity.workflowRunId, runAttempt: this.#identity.workflowRunAttempt }, state: 'deferred',
+        createdAt: now, updatedAt: now, intents: [], responses: [], artifact: null,
+        receipts: [{ status: 'deferred', phase: 'initial', writesAttempted: false, deferral: { ...deferral }, recordedAt: now }] });
+      await this.#commitDocument(old, this.#head);
+      this.#claimed = true;
+      return Object.freeze({ releaseId: this.releaseId, journalHead: this.#head });
+    } finally { release(); }
+  }
+  /** Read one Client deferral for exactly this source, CI run and workflow run attempt. GET only. */
+  async readDeferredPredecessor(value) {
+    const release = this.#beginRead();
+    return this.#readDeferredPredecessor(value).finally(release);
+  }
+  async #readDeferredPredecessor({ sourceCommit, releaseId, ciRunId, ciRunAttempt, workflowRunId, workflowRunAttempt } = {}) {
+    need(this.#runtime === null && this.#identity.workerName === 'ledgetop-clients' && COMMIT.test(sourceCommit ?? '')
+      && releaseId === hash(`ledgetop-clients\n${sourceCommit}`)
+      && [ciRunId, ciRunAttempt, workflowRunId, workflowRunAttempt].every(item => Number.isSafeInteger(item) && item > 0));
+    const document = await this.#load();
+    need(document !== null);
+    const matches = document.operations.filter(row => row.releaseId === releaseId);
+    need(matches.length === 1);
+    const op = matches[0];
+    need(op.state === 'deferred' && op.sourceCommit === sourceCommit && op.ci.runId === ciRunId && op.ci.runAttempt === ciRunAttempt
+      && op.workflow.runId === workflowRunId && op.workflow.runAttempt === workflowRunAttempt);
+    return Object.freeze({ releaseId, sourceCommit, ci: Object.freeze({ ...op.ci }), workflow: Object.freeze({ ...op.workflow }),
+      deferral: Object.freeze({ ...op.receipts[0].deferral }) });
+  }
   async #persist(next) {
     need(this.#document && this.#claimed && this.#head && COMMIT.test(this.#tree ?? '')
       && Buffer.isBuffer(this.#committedBytes)
@@ -1065,6 +1128,12 @@ export function projectVerifiedProductionAutoPredecessorTagSettings({ proof, sna
 }
 
 /** Read-only convenience entry point for the workflow handoff. */
+export async function readDeferredProductionAutoPredecessor({ token, sourceCommit, releaseId, ciRunId, ciRunAttempt,
+  workflowRunId, workflowRunAttempt, fetchImpl = fetch } = {}) {
+  const journal = new ProductionAutoJournal({ token, workerName: 'ledgetop-clients', sourceCommit, ciRunId, ciRunAttempt,
+    workflowRunId, workflowRunAttempt, recipient: PRODUCTION_AUTO_JOURNAL_RECIPIENT, responseDirectory: process.cwd(), fetchImpl });
+  return journal.readDeferredPredecessor({ sourceCommit, releaseId, ciRunId, ciRunAttempt, workflowRunId, workflowRunAttempt });
+}
 export async function readVerifiedProductionAutoPredecessor({ token, workerName, releaseKind, sourceCommit, releaseId,
   ciRunId, ciRunAttempt, workflowRunId, workflowRunAttempt, fetchImpl = fetch } = {}) {
   const journal = new ProductionAutoJournal({ token, workerName, releaseKind, sourceCommit, ciRunId, ciRunAttempt,
