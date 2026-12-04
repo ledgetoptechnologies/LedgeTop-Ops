@@ -56,7 +56,7 @@ spec:
             - { name: LTDS_RQLITE_DELIVERY_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: delivery, optional: true } } }
           resources:
             requests: { cpu: 100m, memory: 256Mi } # ~120 MiB measured idle in the smoke test; re-measure under load
-            limits: { memory: 768Mi }
+            limits: { cpu: "1", memory: 768Mi } # ltops-staging quota: every pod needs CPU and memory limits
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
