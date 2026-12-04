@@ -34,10 +34,9 @@ function verticalFactor(keys) {
 
 const round = (value, digits = 4) => value == null ? null : Math.round(value * 10 ** digits) / 10 ** digits;
 
-async function sample(image, { x, y, width, height, noData }) {
+async function sample(image, { fx, fy, width, height, noData }) {
   // Bilinear between the four nearest pixel centres; any nodata among them makes
   // the sample unavailable rather than leaning on the remaining neighbours.
-  const fx = x - 0.5, fy = y - 0.5;
   const x0 = Math.max(0, Math.min(width - 2, Math.floor(fx))), y0 = Math.max(0, Math.min(height - 2, Math.floor(fy)));
   const [band] = await image.readRasters({ window: [x0, y0, x0 + 2, y0 + 2] });
   const values = Array.from(band);
@@ -45,6 +44,16 @@ async function sample(image, { x, y, width, height, noData }) {
   const tx = Math.max(0, Math.min(1, fx - x0)), ty = Math.max(0, Math.min(1, fy - y0));
   const top = values[0] * (1 - tx) + values[1] * tx, bottom = values[2] * (1 - tx) + values[3] * tx;
   return top * (1 - ty) + bottom * ty;
+}
+
+function pointSampleIndex(coordinate, origin, resolution, lastIndex) {
+  // Use the representable world endpoint before subtracting the origin. The inverse
+  // can round past the last index even when the projected coordinate equals it.
+  const lastCoordinate = origin + lastIndex * resolution;
+  if (!Number.isFinite(lastCoordinate) || coordinate < Math.min(origin, lastCoordinate)
+      || coordinate > Math.max(origin, lastCoordinate)) return NaN;
+  if (coordinate !== origin && coordinate === lastCoordinate) return lastIndex;
+  return (coordinate - origin) / resolution;
 }
 
 export async function checkpointReport({ checkpoints, dsmPath }) {
@@ -62,7 +71,10 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
       const width = image.getWidth(), height = image.getHeight();
       if (width < 2 || height < 2) fail('checkpoint_report_raster_too_small');
       const noDataRaw = image.getGDALNoData?.(), noData = noDataRaw == null ? null : Number(noDataRaw);
-      raster = { originX, originY, dx, dy, width, height, noData, factor: verticalFactor(keys),
+      // GeoTIFF tiepoints locate an area pixel's corner or a point pixel's sample.
+      // Point grids end at their last sample. Omitted raster type keeps area behavior.
+      const pointGrid = keys.GTRasterTypeGeoKey === 2;
+      raster = { originX, originY, dx, dy, width, height, noData, pointGrid, factor: verticalFactor(keys),
         projection: createUtmProjection({ zoneLon0Deg: utm.zone * 6 - 183, hemisphere: utm.hemisphere }) };
     }
     const points = [];
@@ -73,13 +85,16 @@ export async function checkpointReport({ checkpoints, dsmPath }) {
       if (!canSample(checkpoint) || !raster) {
         points.push({ ...base, status: 'unsupported_frame', dsmZM: null, dzM: null }); continue;
       }
-      const { originX, originY, dx, dy, width, height, noData, projection, factor } = raster;
+      const { originX, originY, dx, dy, width, height, noData, pointGrid, projection, factor } = raster;
       const [easting, northing] = projection.latLonToUtm(checkpoint.latitude, checkpoint.longitude);
-      const x = (easting - originX) / dx, y = (northing - originY) / dy;
-      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > width || y > height) {
+      const maxX = pointGrid ? width - 1 : width, maxY = pointGrid ? height - 1 : height;
+      const x = pointGrid ? pointSampleIndex(easting, originX, dx, maxX) : (easting - originX) / dx;
+      const y = pointGrid ? pointSampleIndex(northing, originY, dy, maxY) : (northing - originY) / dy;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > maxX || y > maxY) {
         points.push({ ...base, status: 'outside_dsm', dsmZM: null, dzM: null }); continue;
       }
-      const raw = await sample(image, { x, y, width, height, noData });
+      const sampleOffset = pointGrid ? 0 : 0.5;
+      const raw = await sample(image, { fx: x - sampleOffset, fy: y - sampleOffset, width, height, noData });
       if (raw == null) { points.push({ ...base, status: 'no_dsm_value', dsmZM: null, dzM: null }); continue; }
       const dsmZM = raw * factor;
       points.push({ ...base, status: 'measured', dsmZM: round(dsmZM), dzM: round(dsmZM - checkpoint.elevationM) });
