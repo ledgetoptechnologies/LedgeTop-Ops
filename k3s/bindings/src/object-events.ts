@@ -123,9 +123,18 @@ export class BucketScanner {
         continue;
       }
       // Full pass done: anything not seen in it is gone.
-      const gone = await this.db.prepare("SELECT key FROM k3s_object_index WHERE bucket = ? AND generation < ?")
-        .bind(this.bucket, state.generation).all<{ key: string }>();
-      if (!state.baseline) for (const { key } of gone.results) { await this.events.delete(this.bucket, key, "DeleteObject", fence()); produced++; }
+      const gone = await this.db.prepare("SELECT key, version FROM k3s_object_index WHERE bucket = ? AND generation < ?")
+        .bind(this.bucket, state.generation).all<{ key: string; version: string }>();
+      // Each delete is conditional on the index row still being the version this pass found missing, so an
+      // upload the S3 adapter indexed in between is neither announced as deleted nor dropped from the index.
+      if (!state.baseline) for (const { key, version } of gone.results) {
+        const lease = fence();
+        await this.events.delete(this.bucket, key, "DeleteObject", {
+          sql: `${lease.sql} AND EXISTS (SELECT 1 FROM k3s_object_index WHERE bucket = ? AND key = ? AND version = ? AND generation < ?)`,
+          values: [...lease.values, this.bucket, key, version, state.generation],
+        });
+        produced++;
+      }
       else await this.db.prepare(`DELETE FROM k3s_object_index WHERE bucket = ? AND generation < ? AND ${guard.sql}`).bind(this.bucket, state.generation, ...guard.values).run();
       await this.db.prepare(`UPDATE k3s_bucket_scan SET generation = generation + 1, cursor = NULL, baseline = 0 WHERE bucket = ? AND generation = ? AND ${guard.sql}`)
         .bind(this.bucket, state.generation, ...guard.values).run();

@@ -1,21 +1,36 @@
-#!/usr/bin/env bash
-# Build the thumbnail renderer image from one pinned commit, reproducibly (same method as k3s/runtime/build.sh).
-#   k3s/bindings/thumbnail-renderer/build.sh [<commit>]
-# Source comes from `git archive <commit>`, so local edits never leak in. Timestamps are pinned to the
-# commit time (SOURCE_DATE_EPOCH + rewrite-timestamp) and attestations are off, so two builds of one
-# commit give the same image. Check: NO_CACHE=1 build.sh <commit> twice, then compare
-# `docker image inspect --format '{{.Id}} {{.RootFS.Layers}}'`.
-set -euo pipefail
-COMMIT=${1:-HEAD}
-ROOT=$(git rev-parse --show-toplevel)
-SHA=$(git -C "$ROOT" rev-parse --verify "$COMMIT^{commit}")
-EPOCH=$(git -C "$ROOT" log -1 --format=%ct "$SHA")
-TAG=${SHA:0:12}
-CTX=$(mktemp -d); trap 'rm -rf "$CTX"' EXIT
-git -C "$ROOT" archive "$SHA" apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs k3s/bindings/thumbnail-renderer | tar -x -C "$CTX"
-docker buildx build "$CTX" -f "$CTX/k3s/bindings/thumbnail-renderer/Dockerfile" \
-  --platform linux/amd64 --build-arg SOURCE_DATE_EPOCH="$EPOCH" ${NO_CACHE:+--no-cache} \
-  --provenance=false --sbom=false \
-  --label org.opencontainers.image.revision="$SHA" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
-  --output "type=docker,name=ltds-thumbnail-renderer:$TAG,rewrite-timestamp=true"
-echo "built ltds-thumbnail-renderer:$TAG"
+#!/bin/sh
+# Builds the thumbnail renderer image as an OCI tarball for `k3s ctr images import` (no registry, no docker load).
+# Usage:  sh k3s/bindings/thumbnail-renderer/build.sh <out-dir> [<commit>]
+# Same export as stream A's k3s/d1-rqlite/staging/build-image.sh: type=oci needs no image unpack, so
+# rewrite-timestamp works on the default docker driver too. Source comes from `git archive <commit>`, so local
+# edits never leak in; every timestamp comes from the commit; attestations are off. Same commit => same
+# manifest and config digests and the same tarball bytes. Prints the docker and buildx versions used.
+set -eu
+root=$(git rev-parse --show-toplevel)
+out=$(mkdir -p "${1:?out-dir}" && cd "$1" && { pwd -W 2>/dev/null || pwd; })  # pwd -W: Git Bash, so docker gets a Windows path
+rev=$(git -C "$root" rev-parse --verify "${2:-HEAD}^{commit}")
+short=${rev%"${rev#????????????}"}
+name="docker.io/ltops-staging/thumbnail-renderer:$short"
+tar="$out/thumbnail-renderer-$short.oci.tar"
+SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct "$rev")
+export SOURCE_DATE_EPOCH
+ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
+git -C "$root" archive "$rev" apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs k3s/bindings/thumbnail-renderer | tar -x -C "$ctx"
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false --progress=plain --no-cache \
+  --build-arg SOURCE_DATE_EPOCH \
+  --label "org.opencontainers.image.revision=$rev" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
+  --output "type=oci,dest=$tar,name=$name,rewrite-timestamp=true" \
+  -f "$ctx/k3s/bindings/thumbnail-renderer/Dockerfile" "$ctx" > "$out/build.log" 2>&1 || { tail -20 "$out/build.log" >&2; exit 1; }
+blob() { tar -xOf - "blobs/sha256/${1#sha256:}" < "$tar" | tr -d ' \n'; }  # blobs may be pretty-printed
+manifest=$(tar -xOf - index.json < "$tar" | grep -o 'sha256:[0-9a-f]\{64\}' | head -1)
+config=$(blob "$manifest" | grep -o '"config":{[^}]*}' | grep -o 'sha256:[0-9a-f]\{64\}')
+echo "commit    $rev"
+echo "name      $name"
+echo "epoch     $SOURCE_DATE_EPOCH"
+echo "docker    $(docker version --format '{{.Server.Version}}')"
+echo "buildx    $(docker buildx version)"
+echo "builder   $(docker buildx inspect | grep -m1 -i '^driver')"
+echo "arch      $(blob "$config" | grep -o '"architecture":"[^"]*"' | cut -d'"' -f4)"
+echo "manifest  $manifest"
+echo "config    $config"
+echo "tarball   $(sha256sum "$tar" | cut -d' ' -f1)  $(wc -c < "$tar") bytes  $tar"

@@ -150,3 +150,105 @@ test("host: queue waitUntil work finishes before the batch settles", async () =>
   assert.equal(settledWhileWaiting, 1, "message still leased while waitUntil ran");
   assert.equal(await count(db, "k3s_queue_messages"), 0);
 });
+
+// Hermes recheck (agent-bus reviews/k3s-system/bc-recheck-detail-20261204.md).
+test("workflow: a callback that succeeds after its timeout is kept, not run again (Hermes probe)", async () => {
+  const db = await memoryState(); const clock = manualClock();
+  const binding = new WorkflowBinding(db, "synthetic-late-success", clock);
+  await binding.create({ id: "fixture", params: null });
+  let effects = 0;
+  class Flow { async run(_: any, step: any) {
+    return step.do("local-effect", { timeout: 5, retries: { limit: 1, delay: 1, backoff: "constant" } }, async () => {
+      effects++;
+      if (effects === 1) await new Promise((r) => setTimeout(r, 30));
+      return "ok";
+    });
+  } }
+  const runner = new WorkflowRunner(binding, Flow, {}, { leaseMs: 1000 });
+  await runner.runOnce();
+  clock.advance(2);
+  await runner.runOnce();
+  assert.deepEqual(await (await binding.get("fixture")).status(), { status: "complete", output: "ok" });
+  assert.equal(effects, 1);
+});
+
+test("host: waitUntil work registered by waitUntil work is drained too", async () => {
+  const db = await memoryState();
+  const consumer = { queue: "jobs", maxBatchSize: 1, maxRetries: 3 };
+  const queue = new SqlQueue(db, "jobs", () => Date.now(), consumer);
+  let nestedSawLeased = -1;
+  const host = startBindingsHost({
+    env: {}, idleMs: 5, consumers: [{ config: consumer, source: queue }],
+    async queue(_batch: any, _env: any, ctx: any) {
+      ctx.waitUntil((async () => {
+        ctx.waitUntil((async () => { await new Promise((r) => setTimeout(r, 30)); nestedSawLeased = await count(db, "k3s_queue_messages"); })());
+      })());
+    },
+  });
+  await queue.send("x");
+  for (let i = 0; i < 100 && nestedSawLeased < 0; i++) await new Promise((r) => setTimeout(r, 10));
+  await host.stop();
+  assert.equal(nestedSawLeased, 1, "message still leased while nested work ran");
+  assert.equal(await count(db, "k3s_queue_messages"), 0);
+});
+
+test("queue: a message the handler marked retry() keeps its lease while the handler still runs", async () => {
+  const db = await memoryState(); const clock = manualClock();
+  const config = { queue: "jobs", maxBatchSize: 1, maxRetries: 3, visibilityMs: 3000 };
+  const queue = new SqlQueue(db, "jobs", clock, config);
+  await queue.send("slow");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const run = deliverBatch(queue, config, async (batch: any) => { batch.messages[0].retry(); await gate; });
+  clock.advance(2000);
+  await new Promise((r) => setTimeout(r, 1100));
+  clock.advance(2000);
+  assert.equal(await deliverBatch(queue, config, async () => { throw new Error("second delivery"); }), 0);
+  release(); await run;
+});
+
+test("cron: an expired holder records no outcome; slots past reclaim are closed as abandoned", async () => {
+  const db = await memoryState(); const clock = manualClock(Date.UTC(2026, 11, 4, 12, 0, 0));
+  const start = clock();
+  let finish!: () => void;
+  const a = new CronScheduler({ db, worker: "ledgetop-ops", crons: ["0 12 * * *"], env: {}, holder: "a", clock, leaseMs: 30_000, notBefore: start,
+    handler: () => new Promise<void>((r) => { finish = r; }) });
+  await a.tick();
+  clock.advance(31_000); // a's lease expires mid-run
+  finish(); await a.drain();
+  assert.equal((await db.prepare("SELECT state FROM k3s_cron_runs").first<{ state: string }>())?.state, "running", "late outcome fenced");
+  const hang = () => new Promise<void>(() => {});
+  const b = new CronScheduler({ db, worker: "ledgetop-ops", crons: ["0 12 * * *"], env: {}, holder: "b", clock, leaseMs: 30_000, notBefore: start, handler: hang });
+  await b.tick(); // reclaims (attempt 2), then dies
+  clock.advance(31_000);
+  const c = new CronScheduler({ db, worker: "ledgetop-ops", crons: ["0 12 * * *"], env: {}, holder: "c", clock, leaseMs: 30_000, notBefore: start, handler: hang });
+  assert.deepEqual(await c.tick(), [], "no third run");
+  assert.deepEqual({ ...await db.prepare("SELECT state, attempts FROM k3s_cron_runs").first() }, { state: "abandoned", attempts: 2 });
+});
+
+test("scanner: an upload indexed between the pass and its delete sweep is not announced as deleted", async () => {
+  const db = await memoryState(); const clock = manualClock();
+  const queue = new SqlQueue(db, "ltds-file-events", clock, { queue: "ltds-file-events", maxBatchSize: 25, maxRetries: 5 });
+  const log = new ObjectEventLog(db, queue, clock);
+  const objects: any[] = [{ key: "a.jpg", etag: "e1", size: 1, uploaded: new Date(clock()) }];
+  const source = { async list() { return { objects: [...objects], truncated: false }; } };
+  const scanner = new BucketScanner({ db, bucket: "b", source, events: log, holder: "s", clock });
+  await scanner.init();
+  await scanner.tick(); // baseline
+  objects.length = 0; // a.jpg deleted in S3...
+  const realAll = db.prepare.bind(db);
+  (db as any).prepare = (sql: string) => {
+    const stmt = realAll(sql);
+    if (!sql.startsWith("SELECT key, version FROM k3s_object_index")) return stmt;
+    return { bind: (...v: unknown[]) => ({ all: async () => {
+      const found = await stmt.bind(...v).all();
+      await log.put("b", "a.jpg", "e2", 2, new Date(clock() + 5000)); // ...and re-uploaded through the adapter before the sweep
+      return found;
+    } }) };
+  };
+  await scanner.tick();
+  (db as any).prepare = realAll;
+  const bodies = (await queue.pull(10, 60_000)).map((m: any) => `${m.body.action} ${m.body.object.key}`);
+  assert.deepEqual(bodies, ["PutObject a.jpg"]);
+  assert.equal(await count(db, "k3s_object_index"), 1, "the new version stays indexed");
+});

@@ -143,7 +143,8 @@ test pins it to the repo:
   - A step that times out cannot be cancelled. The runner keeps the lease
     until the callback settles, so its retry never overlaps it. If it has not
     settled within `leaseMs`, the step fails (NonRetryableError) rather than
-    run twice.
+    run twice. A callback that succeeds late is kept as the step result; one
+    that fails late is retried as usual.
   - A step whose function finished but was never journaled runs again. That
     is Cloudflare's contract too, so side-effect steps (R2, mail, Dropbox,
     PA) rely on their existing idempotency keys and reconciliation jobs.
@@ -171,6 +172,55 @@ test pins it to the repo:
   can hide a send that was accepted. Any failure throws, which `mailer.ts`
   turns into `NotificationMailDeliveryUncertain`, and its existing outbox
   claims stay authoritative.
+
+## Step idempotency obligations (Workflows are at-least-once)
+
+The runner records each attempt before its callback runs, and keeps a step
+that succeeds after its timeout instead of retrying it. Some cases still run
+a step's effect more than once:
+- a pod lost while the callback runs;
+- a lease lost to a pause or partition while the callback keeps going;
+- a callback that fails after its effect landed;
+- code outside `step.do()`, which every replay re-runs.
+
+Cloudflare Workflows make the same promise. Each step with an external
+effect therefore has to be safe to repeat. These are the obligations and the
+current callers that rely on them. Checking that each caller meets its
+obligation is an open gate (staging); nothing here proves it.
+
+| Step effect | Obligation | Current callers |
+|---|---|---|
+| D1 status writes | Write by job id or key to a target state (`UPDATE … WHERE id = ?`), never increment blindly | All seven classes (`finalize-job`, `mark-*`, `persist-*`, `record-exhausted-retries`) |
+| R2 put to a fixed key | Same key and same bytes on repeat, so the overwrite is harmless | Bulk download `snapshot-selection` (manifest), R2 CRUD `r2-operation-*` (`processJob` and its own job lease) |
+| R2 multipart | Re-uploading a part replaces it. A repeated `complete` must accept "already completed" (NoSuchUpload) as done. A repeated `create` must not orphan the first upload | Bulk download `create-one-pass-multipart-upload`, `write-one-pass-part-*`, `complete-one-pass-multipart-upload` |
+| R2 delete or expiry | Deleting a missing key is a no-op | Incoming `expire-incomplete-upload`, `expire-quarantined-upload`; bulk download `expire-cached-download` |
+| Child workflow create | A duplicate instance id ("already exists") counts as success | Bulk download `spawn-part-*` |
+| Provider copy (Dropbox, cloud transfer) | Per-item destination key from the job and ordinal; the item row records completion before the next attempt starts | Dropbox import `import-<ordinal>-<attempt>`; cloud transfer `transfer-<ordinal>-<attempt>` |
+| Outbox drain | Claims in the app's outbox decide; a repeated drain re-claims nothing that is done | Incoming rclone `drain-next-segment` (`drainIncomingRcloneOutbox`) |
+| External API (Project Alpha) | The provider call must be keyed or checked before acting | Project Alpha `<action>-project-alpha-catalog` |
+| Mail | Never retried ambiguously: the app outbox records the attempt first (onboarding) | Not in a workflow today; queue and cron callers use `mailer.ts` |
+
+**Residual limits:**
+- **Queue:** an early `ack()` can commit before the batch's `waitUntil`
+  work finishes, as on Cloudflare. A pod lost before the ack commits
+  redelivers the message. A rejected `waitUntil` is logged, not retried.
+- **Cron:**
+  - Only the newest missed slot per cron fires late.
+  - A slot is reclaimed at most once. After that, or past catch-up, it is
+    closed as `abandoned`.
+  - A deposed handler cannot be stopped.
+  - `k3s_cron_runs.attempts` has no upgrade path for older state. None
+    exists anywhere: this was never deployed.
+- **Scanner:**
+  - Lease expiry is judged against the caller's clock, so lease TTLs must be
+    far larger than clock skew.
+  - An S3 write and its event are not atomic.
+  - ETag plus upload second is not the provider's own version id (gate 1).
+
+**Staging scope:** in ltops-staging only `THUMBNAIL_RENDERER` is composed
+(stream B). The host, queue consumers, workflow runners, cron scheduler,
+bucket scanner, `SharedRateLimiter`, and the R2, email and Stream adapters
+all stay off until each is composed and accepted.
 
 ## Email
 

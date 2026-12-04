@@ -1,4 +1,4 @@
-# Build with k3s/bindings/thumbnail-renderer/build.sh <commit> (reproducible: same commit, same image).
+# Build with: sh k3s/bindings/thumbnail-renderer/build.sh <out-dir> [<commit>] (OCI tarball; same commit, same digests).
 # Same base and packages as apps/operations/containers/thumbnail-renderer, plus an HTTP server in
 # place of the Cloudflare Container exec() calls. The base is pinned by digest and apt reads a dated
 # snapshot.debian.org, so a rebuild installs the same package versions.

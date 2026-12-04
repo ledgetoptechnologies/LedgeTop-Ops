@@ -37,7 +37,8 @@ export function startBindingsHost(options: {
     const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(Promise.resolve(p).catch((error) =>
       console.error(JSON.stringify({ event: "k3s.bindings.wait_until_failed", loop: name, error: error instanceof Error ? error.name : "unknown" })))); },
       passThroughOnException() {} };
-    try { await run(ctx); } finally { await Promise.all(pending); }
+    // Drain until quiet: waitUntil work may itself register more waitUntil work.
+    try { await run(ctx); } finally { while (pending.length) await Promise.all(pending.splice(0)); }
   };
   const loops: Promise<void>[] = [];
   for (const { config, source } of options.consumers ?? []) {

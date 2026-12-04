@@ -183,9 +183,10 @@ export async function deliverBatch(
     // A failed early ack is repeated (idempotently) in the final settle.
     if (outcome.kind === "ack") early.push(source.settle(leased.filter((m) => m.id === id), []).catch(() => {}));
   };
-  // Keep the lease while the handler runs longer than a third of the visibility timeout.
+  // Keep the lease while the handler (and its waitUntil work) runs, for every message not yet acked:
+  // an explicit retry() only takes effect at the final settle, so its message is still in progress.
   const renew = source.extend && setInterval(() => {
-    source.extend!(leased.filter((m) => !outcomes.has(m.id)), visibilityMs).catch(() => { /* the fenced settle decides */ });
+    source.extend!(leased.filter((m) => outcomes.get(m.id)?.kind !== "ack"), visibilityMs).catch(() => { /* the fenced settle decides */ });
   }, Math.max(1000, visibilityMs / 3));
   const batch = {
     queue: config.queue,

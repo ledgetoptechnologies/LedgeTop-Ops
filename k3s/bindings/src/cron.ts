@@ -105,6 +105,14 @@ export class CronScheduler {
     if (!this.hold) return [];
     const now = this.clock();
     const started: Array<{ cron: string; slot: number }> = [];
+    // Slots left running under an older epoch that will never be reclaimed (already retried once, or past
+    // catch-up) are closed as abandoned, so nothing stays "running" forever.
+    const sweep = Lease.guard(this.hold, now);
+    const abandoned = await this.db.prepare(
+      `UPDATE k3s_cron_runs SET state = 'abandoned', finished_at = ? WHERE worker = ? AND state = 'running' AND epoch < ?
+       AND (attempts >= 2 OR slot < ?) AND ${sweep.sql}`,
+    ).bind(now, this.worker, this.hold.epoch, now - this.catchUpMs, ...sweep.values).run();
+    if (abandoned.meta.changes) console.error(JSON.stringify({ event: "k3s.cron.abandoned", worker: this.worker, slots: abandoned.meta.changes }));
     for (const schedule of this.schedules) {
       const slot = this.latestSlot(schedule, now);
       if (slot === null) continue;
@@ -152,9 +160,12 @@ export class CronScheduler {
     // Like Workers, waitUntil work runs to completion even when the handler throws.
     for (const result of await Promise.allSettled(pending)) if (result.status === "rejected") state = "failed";
     try {
-      // Fenced to the claiming holder and epoch, so only the run that claimed the slot records its outcome.
-      await this.db.prepare("UPDATE k3s_cron_runs SET state = ?, finished_at = ? WHERE worker = ? AND cron = ? AND slot = ? AND holder = ? AND epoch = ?")
-        .bind(state, this.clock(), this.worker, cron, slot, hold.holder, hold.epoch).run();
+      // Fenced to the claiming holder and epoch and to a lease that is still live: a holder whose lease
+      // expired records nothing, and the slot stays reclaimable by the next holder.
+      const guard = Lease.guard(hold, this.clock());
+      const recorded = await this.db.prepare(`UPDATE k3s_cron_runs SET state = ?, finished_at = ? WHERE worker = ? AND cron = ? AND slot = ? AND holder = ? AND epoch = ? AND ${guard.sql}`)
+        .bind(state, this.clock(), this.worker, cron, slot, hold.holder, hold.epoch, ...guard.values).run();
+      if (!recorded.meta.changes) console.error(JSON.stringify({ event: "k3s.cron.outcome_fenced", worker: this.worker, cron, slot }));
     } catch {
       console.error(JSON.stringify({ event: "k3s.cron.record_failed", worker: this.worker, cron, slot }));
     }

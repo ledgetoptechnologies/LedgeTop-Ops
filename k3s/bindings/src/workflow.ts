@@ -95,10 +95,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
-function settlesWithin(promise: Promise<unknown>, ms: number): Promise<"settled" | "hung"> {
+type Settled = { ok: true; value: unknown } | { ok: false; error: unknown } | "hung";
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<Settled> {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
-    promise.then(() => "settled" as const, () => "settled" as const),
+    promise.then((value): Settled => ({ ok: true, value }), (error): Settled => ({ ok: false, error })),
     new Promise<"hung">((resolve) => { timer = setTimeout(() => resolve("hung"), ms); }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -205,11 +206,14 @@ export class WorkflowRunner {
           try {
             value = await withTimeout(call, durationMs(config.timeout ?? DEFAULT_TIMEOUT_MS));
           } catch (error) {
-            // A timed-out callback cannot be cancelled. Hold the lease until it settles so its retry never
-            // overlaps it; one that does not settle within the lease time fails the step rather than run twice.
-            if ((error as any)?.stepTimeout && await settlesWithin(call, this.leaseMs) === "hung")
-              throw Object.assign(new Error(`step "${name}" timed out and did not stop`), { name: "NonRetryableError" });
-            throw error;
+            if (!(error as any)?.stepTimeout) throw error;
+            // A timed-out callback cannot be cancelled. Hold the lease until it settles: a late success is
+            // kept (its effect already happened, so retrying would repeat it), a late failure is retried as
+            // usual, and one that does not settle within the lease time fails the step rather than run twice.
+            const late = await settlesWithin(call, this.leaseMs);
+            if (late === "hung") throw Object.assign(new Error(`step "${name}" timed out and did not stop`), { name: "NonRetryableError" });
+            if (!late.ok) throw late.error;
+            value = late.value;
           }
         } catch (error) {
           const err = error instanceof Error ? error : new Error(String(error));
