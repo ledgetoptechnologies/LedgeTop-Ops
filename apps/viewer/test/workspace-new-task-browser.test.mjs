@@ -78,7 +78,7 @@ fixture.startRecoveryUpload=()=>{
 };
 // GCP mocks: a synthetic site near 10N 20E with 48 photos on a 12 m grid. Never a real survey.
 const gcpState={sets:[],points:[],marks:[],sources:[],images:[],calls:[],fail:null,nextId:1,receipts:new Map(),attempt:null};
-function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],folderSources:[],reusedSources:[],calls:[],fail:null,loseReply:null,hold:null,images:[],receipts:new Map(),attempt:null});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
+function gcpReset(){Object.assign(gcpState,{sets:[],points:[],marks:[],sources:[],folderSources:[],reusedSources:[],calls:[],fail:null,loseReply:null,hold:null,images:[],receipts:new Map(),attempt:null,report:null,reportReads:0,reportInFlight:0,reportMaxInFlight:0});const m=1/111320,c=Math.cos(10*Math.PI/180);for(let j=0;j<6;j++)for(let i=0;i<8;i++)gcpState.images.push({id:'img-'+j+'-'+i,relativePath:'flight/IMG_'+String(j*8+i+1).padStart(4,'0')+'.JPG',latitude:10+(j-2.5)*12*m,longitude:20+(i-3.5)*12*m/c,width:400,height:300});}
 function gcpSite(){const m=1/111320,c=Math.cos(10*Math.PI/180),pt=(id,label,dx,dy,role,included)=>({id,setId:'set',label,externalId:label,latitude:10+dy*m,longitude:20+dx*m/c,elevationM:250,easting:1000+dx,northing:2000+dy,role,included});
   gcpState.sets=[{id:'set',displayName:'Site points.csv',sourceFilename:'Site points.csv',pointCount:5}];
   gcpState.points=[pt('p1a','1a',1,2,'control',true),pt('p2a','2a',-30,-20,'control',true),pt('p8a','8a',25,18,'checkpoint',true),pt('p1','1',1.1,2.05,'control',false),pt('pbase','BASE',2000,-1500,'control',false)];}
@@ -93,6 +93,9 @@ async function gcpApi(url,opts={}){
   // holdImages: the selected point's photo list (not the nearest-photo checks) arrives only when the test calls fixture.releaseImages().
   if(path.endsWith('/gcp-images')&&u.searchParams.get('limit')==='200'&&fixture.holdImages){fixture.holdImages=false;await new Promise(resolve=>fixture.releaseImages=resolve);}
   // hold: one-shot gates [{match(path,method)}]; a matching request waits until the test calls that gate's release().
+  // Counts checkpoint report reads, and how many are in flight at once (through any hold gate).
+  if(path.endsWith('/gcp-checkpoints')){gcpState.reportReads++;gcpState.reportMaxInFlight=Math.max(gcpState.reportMaxInFlight,++gcpState.reportInFlight);}
+  try{
   {const gate=(gcpState.hold||[]).find(h=>!h.waiting&&h.match(path,method));if(gate)await new Promise(resolve=>{gate.waiting=true;gate.release=resolve;});}
   if(gcpState.fail){const refused=gcpState.fail(path,method);if(refused){gcpState.fail=null;throw refused===true?new Error('Connection lost'):refused;}}
   if(gcpState.preReceipt){const refused=gcpState.preReceipt(path,method);if(refused)throw refused;}
@@ -109,7 +112,7 @@ async function gcpApi(url,opts={}){
   const result=gcpHandle(method,u,path,opts);if(key)gcpState.receipts.set(key,{signature,result:structuredClone(result)});
   if(gcpState.loseReply&&gcpState.loseReply(path,method)){gcpState.loseReply=null;throw new Error('Reply lost');}
   if(gcpState.emptyReply&&gcpState.emptyReply(path,method)){gcpState.emptyReply=null;return null;}
-  return result;}
+  return result;}finally{if(path.endsWith('/gcp-checkpoints'))gcpState.reportInFlight--;}}
 function gcpHandle(method,u,path,opts){
   if(gcpState.failGet&&method==='GET'&&path.includes(gcpState.failGet===true?'/api/v1/gcp-sets/':gcpState.failGet)){gcpState.failGet=false;throw fixture.refuse('Not found',404,'gcp_set_not_found');}
   if(path.endsWith('/gcp-sets'))return{sets:gcpState.sets};
@@ -138,7 +141,7 @@ function gcpHandle(method,u,path,opts){
     const limit=Math.min(Number(u.searchParams.get('limit')||100),radius<Infinity&&gcpState.imagePage||Infinity),start=Number(u.searchParams.get('cursor')||0);
     const ranked=gcpState.images.map(i=>Object.assign({distanceM:haversine(p,i)},i)).filter(i=>i.distanceM<=radius).sort((a,b)=>a.distanceM-b.distanceM);
     return{images:ranked.slice(start,start+limit),nextCursor:radius<Infinity&&ranked.length>start+limit?String(start+limit):null};}
-  if(path.endsWith('/gcp-checkpoints'))return{reportStatus:'no_checkpoints',checkpoints:[]};
+  if(path.endsWith('/gcp-checkpoints'))return gcpState.report?structuredClone(gcpState.report):{reportStatus:'no_checkpoints',checkpoints:[]};
   if(path==='/api/v1/tasks/draft-task/attempts'){if(gcpState.attempt?.active)throw fixture.refuse('This task already has a run.',409,'attempt_in_progress');gcpState.attempt={id:'attempt-'+(gcpState.nextId++),status:'pending'};return{attempt:Object.assign({},gcpState.attempt)};}
   if(path==='/api/v1/tasks/draft-task'&&method==='GET')return{task:{id:'draft-task',status:gcpState.attempt?'pending':'draft',latestAttempt:gcpState.attempt||null}};
   if(path==='/api/v1/tasks/draft-task')return{task:{id:'draft-task',displayName:opts.body.displayName}};
@@ -150,7 +153,7 @@ Object.assign(fixture,{gcp:gcpState,gcpReset,gcpSite,haversine,closed:null,refus
 fixture.mount();document.body.dataset.ready='true';
 </script>`;
 
-test('New task uses real form controls with isolated upload/copy APIs, retry and cancellation',{timeout:120000},async t=>{
+test('New task uses real form controls with isolated upload/copy APIs, retry and cancellation',{timeout:180000},async t=>{
   const executable=[process.env.CHROME_PATH,process.env.EDGE_PATH,'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Google/Chrome/Application/chrome.exe','/usr/bin/google-chrome','/usr/bin/chromium'].filter(Boolean).find(existsSync);if(!executable)return t.skip('Chromium-family browser required');
   const unlock=await acquireBrowserHarnessLock({root});let server,browser,client,temp,vite,failure;const sockets=new Set();let browserStderr='';
   try{
@@ -1079,6 +1082,26 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       const centre=()=>client.eval(`(()=>{const c=document.querySelector('[data-ed-thumb="${id}"]');const d=c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data;return d[0];})()`);
       await until(async()=>(await centre())>200);
       assert.equal(await client.eval("document.querySelector('[data-ed-thumbs-retry]').hidden"),true,'Retry goes away once loaded');
+      await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
+    });
+    await t.test('GCP editor: a pending checkpoint report refreshes in place once the run finishes, one read at a time, keeping the selected point focused',async()=>{
+      const checkpoints=[{id:'p8a',label:'8a',externalId:'8a',elevationM:250}];
+      await client.eval(`fixture.gcpReset();fixture.gcpSite();fixture.gcp.report={attemptId:'att',checkpoints:${JSON.stringify(checkpoints)},reportStatus:'awaiting_output',report:null};fixture.editor({task:{id:'ed-task',datasetId:'ed',displayName:'Flight',latestAttempt:{id:'att'}}})`);
+      await until(()=>client.eval("(document.querySelector('.gcp-checkpoint-report')?.textContent||'').includes('Waiting for this run to finish.')"));
+      await client.eval("document.querySelector('[data-ed-select=p2a]').click()");
+      await until(()=>client.eval("document.querySelector('[data-ed-select=p2a]').getAttribute('aria-pressed')==='true'"));
+      await client.eval("window.selectedPoint=document.querySelector('[data-ed-select=p2a]');selectedPoint.focus();fixture.gcp.hold=[{match:path=>path.endsWith('/gcp-checkpoints')}]");
+      const reads=()=>client.eval('fixture.gcp.reportReads');
+      // The follow-up read is held; while it is in flight no other read starts.
+      let end=Date.now()+8000;while(Date.now()<end&&(await reads())<2)await delay(100);
+      assert.equal(await reads(),2,'a pending report is read again without reopening');
+      await delay(6500);assert.equal(await reads(),2,'never a second read while one is in flight');
+      await client.eval(`fixture.gcp.report={attemptId:'att',checkpoints:${JSON.stringify(checkpoints)},reportStatus:'ready',report:{summary:{rmseZM:0.1,meanZM:0.1,measuredCount:1,checkpointCount:1},points:[{label:'8a',externalId:'8a',elevationM:250,dsmZM:250.1,dzM:0.1,status:'measured'}]}};fixture.gcp.hold[0].release()`);
+      await until(()=>client.eval("document.querySelector('.gcp-checkpoint-table tbody').textContent.includes('+0.33 ft')"));
+      assert.match(await client.eval("document.querySelector('.gcp-checkpoint-report').textContent"),/RMSE 0.33 ft/);
+      assert.equal(await client.eval("document.activeElement===selectedPoint&&selectedPoint.isConnected"),true,'the selected point keeps its element and focus');
+      assert.equal(await client.eval('fixture.gcp.reportMaxInFlight'),1);
+      await delay(6500);assert.equal(await reads(),2,'no reads after a terminal report');
       await client.eval("document.querySelector('[data-ed-cancel]')?.click()");
     });
     await t.test('New task: a survey CSV shows Ground control points found; Edit GCPs and Skip GCPs decide before Start, with no draft wording',async()=>{

@@ -401,6 +401,14 @@ test('attempt checkpoint report waits for output, then compares the DSM with sur
   const waiting=await (await fetch(route,{headers:auth})).json();
   assert.equal(waiting.reportStatus,'awaiting_output');assert.equal(waiting.report,null);
   assert.deepEqual(waiting.checkpoints.map(point=>point.externalId),['CHK']);
+  // A run that failed or was cancelled without output is final, so an open editor stops re-reading it.
+  const statusBefore=database.prepare('SELECT status FROM processing_attempts WHERE id=?').get(attempt.id).status;
+  for(const ended of ['failed','cancelled']){
+    database.prepare('UPDATE processing_attempts SET status=? WHERE id=?').run(ended,attempt.id);
+    const final=await (await fetch(route,{headers:auth})).json();
+    assert.equal(final.reportStatus,'no_output',ended);assert.equal(final.report,null);assert.deepEqual(final.checkpoints.map(point=>point.externalId),['CHK']);
+  }
+  database.prepare('UPDATE processing_attempts SET status=? WHERE id=?').run(statusBefore,attempt.id);
   const at=new Date().toISOString(),dsmRelative=`${crypto.randomUUID()}/dsm.tif`;
   database.prepare("INSERT INTO models(id,provider,provider_model_id,display_name,status,created_at,updated_at) VALUES ('m1','local','m1','Model','ready',?,?)").run(at,at);
   database.prepare("INSERT INTO model_versions(id,model_id,provider_version_id,source_locator_json,status,created_at,updated_at) VALUES ('v1','m1','v1','{}','ready',?,?)").run(at,at);

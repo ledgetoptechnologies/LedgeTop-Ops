@@ -18,7 +18,7 @@ const imageName=image=>image?.relativePath?String(image.relativePath).split('/')
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
 
 export function gcpHeight(valueM,units,signed=false){if(!Number.isFinite(valueM))return'—';const value=units==='metric'?valueM:valueM/0.3048,text=value.toFixed(units==='metric'?3:2);return`${signed&&value>0?'+':''}${text} ${units==='metric'?'m':'ft'}`}
-const CHECKPOINT_STATUS={awaiting_output:'Waiting for this run to finish.',no_dsm:'This run has no DSM to check against.',dsm_unavailable:'The DSM file is unavailable.',checkpoint_report_crs_unsupported:'The DSM is not in a supported WGS84 UTM projection.',checkpoint_report_vertical_units_unsupported:'The DSM height units are not recognised.'};
+const CHECKPOINT_STATUS={awaiting_output:'Waiting for this run to finish.',no_output:'This run ended without output to check against.',no_dsm:'This run has no DSM to check against.',dsm_unavailable:'The DSM file is unavailable.',checkpoint_report_crs_unsupported:'The DSM is not in a supported WGS84 UTM projection.',checkpoint_report_vertical_units_unsupported:'The DSM height units are not recognised.'};
 const CHECKPOINT_POINT_STATUS={outside_dsm:'Outside DSM',no_dsm_value:'No DSM value',unsupported_frame:'Unmeasured: no validated transform to the DSM frame'};
 export function gcpCheckpointSection(result,units){
   if(!result||result.reportStatus==='no_checkpoints')return'';
@@ -40,11 +40,11 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   const controller=new AbortController(),{signal}=controller,unit=units==='metric'?'m':'ft',base=`/api/v1/datasets/${enc(task.datasetId)}`;
   const s={sets:[],points:[],marks:[],nearest:new Map(),selected:null,radiusM:DEFAULT_GCP_RADIUS_M,images:[],imagesFor:null,imagesOf:null,imagesCover:0,imagesAtCover:false,imagesError:'',
     loading:true,error:'',problems:[],unitsSource:null,importDraft:null,checkpoints:null,writes:new Map(),notice:'',closing:false,leaveAsk:false};
-  let readGeneration=0,imageGeneration=0,lastWritable=writable();
+  let readGeneration=0,imageGeneration=0,lastWritable=writable(),reportReading=false,reportReadAt=0;
   const dialog=doc.createElement('dialog');dialog.className='gcp-editor';dialog.setAttribute('aria-label','Edit GCPs');
   dialog.innerHTML=`<div class="gcp-ed-bar"><button type="button" class="gcp-ed-ghost" data-ed-cancel>Cancel</button><h2>Edit GCPs</h2><span class="gcp-ed-sources" data-ed-sources></span><span class="gcp-ed-spacer"></span><span class="gcp-ed-status" data-ed-status role="status"></span><button type="button" class="gcp-ed-primary" data-ed-save>Save</button></div>
     <div class="gcp-ed-leave" data-ed-leave hidden role="alert"><span data-ed-leave-text></span><button type="button" class="gcp-ed-ghost" data-ed-stay>Stay</button><button type="button" class="gcp-ed-danger" data-ed-leave-go>Leave without saving</button></div>
-    <div class="gcp-ed-grid"><aside class="gcp-ed-points" aria-label="Points"><div class="gcp-ed-colhead"><h3>Points</h3><span class="gcp-ed-count" data-ed-point-count></span></div><div data-ed-points></div></aside>
+    <div class="gcp-ed-grid"><aside class="gcp-ed-points" aria-label="Points"><div class="gcp-ed-colhead"><h3>Points</h3><span class="gcp-ed-count" data-ed-point-count></span></div><div data-ed-points></div><div data-ed-report></div></aside>
     <section class="gcp-ed-photos" aria-label="Photos"><div class="gcp-ed-colhead"><h3 data-ed-photo-title>Photos</h3><button type="button" class="gcp-ed-link" data-ed-thumbs-retry hidden>Retry thumbnails</button><button type="button" class="gcp-ed-ghost" data-ed-next>Next point</button>
       <div class="gcp-ed-radius" role="group" aria-label="Radius"><span>Radius</span>${RADIUS_PRESETS[units].map(value=>`<button type="button" data-ed-radius="${value}">${value}</button>`).join('')}<input id="gcp-ed-radius-custom" type="number" min="0.1" step="any" aria-label="Custom radius in ${units==='metric'?'metres':'feet'}" data-ed-radius-custom><span>${unit}</span></div></div>
       <div class="gcp-ed-photo-grid" data-ed-photos></div></section>
@@ -196,7 +196,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       const nearest=await Promise.all(s.points.map(point=>nearestFor(point).catch(()=>({distanceM:null,outside:false,unknown:true}))));
       if(!live()||generation!==readGeneration)return;
       s.nearest=new Map(s.points.map((point,index)=>[point.id,nearest[index]]));read=true;
-      if(task.latestAttempt?.id)call(`/api/v1/attempts/${enc(task.latestAttempt.id)}/gcp-checkpoints`).then(result=>{if(live()){s.checkpoints=result;paintPoints();}},()=>{});
+      readReport();
       s.loading=false;
       if(!pointById(s.selected)){const open=s.points.find(point=>point.included!==false&&!marksFor(point.id).length&&!s.nearest.get(point.id)?.outside);s.selected=(open||s.points.find(point=>point.included!==false)||s.points[0])?.id||null;}
       paint();if(s.selected)void loadImages();return true;
@@ -208,6 +208,12 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
       if((acked.length||read&&owed.length)&&live())paint();
     }
   }
+  // The run's checkpoint report. One read at a time; a failed read keeps the report shown. While the run has no output yet
+  // ('awaiting_output', the only non-final status) the watchdog reads it again every 5 s.
+  function readReport(){const id=task.latestAttempt?.id;if(!id||reportReading)return;reportReading=true;reportReadAt=Date.now();
+    call(`/api/v1/attempts/${enc(id)}/gcp-checkpoints`).then(result=>{if(live()&&task.latestAttempt?.id===id){s.checkpoints=result;paintReport();}},()=>{}).finally(()=>{reportReading=false;});}
+  // Painted apart from the points list, so a refreshed report leaves the point buttons (and focus) alone.
+  function paintReport(){$('[data-ed-report]').innerHTML=gcpCheckpointSection(s.checkpoints,units);}
   // The selected point's photos: its nearest 200, and when those all lie within the radius there may be more, so every
   // photo within it is read a page at a time. imagesCover is the distance within which the read is complete; a wider
   // radius reads again, a narrower one filters what is loaded. A full nearest page proves only the photos nearer than its
@@ -395,7 +401,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
     else if(!s.points.length)body=`<p class="gcp-ed-empty">${s.unitsSource?'':'No survey points yet.'}</p>`;
     else body=fileSwitches()+`<ul class="gcp-ed-ptlist">${[['Included',included],['Excluded',excluded]].map(([label,list])=>list.length?`<li class="gcp-ed-grp">${label} · ${list.length}</li>${list.map(pointRow).join('')}`:'').join('')}</ul>`;
     const focus=doc.activeElement&&dialog.contains(doc.activeElement)?doc.activeElement.getAttribute('data-ed-select')||doc.activeElement.getAttribute('data-ed-role')||doc.activeElement.id:null;
-    host.innerHTML=problems+unitsPrompt+body+importer+gcpCheckpointSection(s.checkpoints,units);
+    host.innerHTML=problems+unitsPrompt+body+importer;
     if(focus)(host.querySelector(`[data-ed-select="${CSS.escape(focus)}"]`)||host.querySelector(`[data-ed-role="${CSS.escape(focus)}"]`)||doc.getElementById(focus))?.focus();
   }
   const thumbs=new Map(),thumbQueue=[];let thumbActive=0;
@@ -524,7 +530,7 @@ export function mountGcpEditor({task,api,fetchImage,units='imperial',canWrite=fa
   function zoom(factor,at){const W=stage.clientWidth,H=stage.clientHeight;at??={x:W/2,y:H/2};const ix=(at.x-viewer.tx)/viewer.k,iy=(at.y-viewer.ty)/viewer.k;
     const fitK=Math.min(W/Math.max(1,viewer.width),H/Math.max(1,viewer.height));viewer.k=Math.min(Math.max(viewer.k*factor,fitK*.5),fitK*60);viewer.tx=at.x-ix*viewer.k;viewer.ty=at.y-iy*viewer.k;paintViewer();}
   // The session can be replaced or narrowed while the editor is open: close on loss, go read-only on a downgrade.
-  const watch=setInterval(()=>{if(closed)return;if(!isCurrent())return finish(false);const now=writable();if(now!==lastWritable){lastWritable=now;paint();}},1000);
+  const watch=setInterval(()=>{if(closed)return;if(!isCurrent())return finish(false);const now=writable();if(now!==lastWritable){lastWritable=now;paint();}if(s.checkpoints?.reportStatus==='awaiting_output'&&Date.now()-reportReadAt>=5000)readReport();},1000);
   function paintViewer(){
     if($('[data-ed-viewer]').hidden)return;dialog.querySelectorAll('[data-ed-write]').forEach(element=>element.hidden=!writable());
     $('[data-ed-vhint]').textContent=writable()?'Click the target to place the mark · drag to pan · scroll to zoom · ← → photos':'Drag to pan · scroll to zoom · ← → photos';const image=viewer.list[viewer.index],point=pointById(s.selected),mark=image&&point?markAt(point.id,image.id):null;
