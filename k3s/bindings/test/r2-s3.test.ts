@@ -88,7 +88,7 @@ function fakeS3() {
       const end = range[1] === "" || range[2] === "" ? o.body.length - 1 : Number(range[2]);
       return new Response(o.body.slice(start, end + 1), { status: 206, headers: { ...objHeaders(o), "content-length": String(end - start + 1), "content-range": `bytes ${start}-${end}/${o.body.length}` } });
     }
-    return new Response(o.body, { headers: objHeaders(o) });
+    return new Response(o.body as BodyInit, { headers: objHeaders(o) });
   }) as unknown as typeof fetch;
   return { fetcher, objects, uploads, requests };
 }

@@ -251,8 +251,9 @@ export class WorkflowRunner {
         return instance.run({ payload: JSON.parse(row.params), timestamp: new Date(row.created_at), instanceId: id }, step);
       })().then((output) => ({ kind: "done" as const, output }), (error) => ({ kind: "error" as const, error }));
       const outcome = await Promise.race([run, halt]);
-      if (halted) {
-        const h: Halt = halted;
+      // `halted` is set inside step callbacks, which TypeScript's narrowing cannot see.
+      const h = halted as Halt | null;
+      if (h) {
         if (h.kind === "suspend") await finish("status = 'waiting', next_run_at = ?", [h.until]);
         return;
       }

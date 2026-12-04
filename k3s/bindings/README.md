@@ -19,8 +19,15 @@ or qualified yet. Hub task `ed8335f0-2026-4c0a-a580-a390111942f6`.
   those.
 
 ```
-node --test test/*.test.ts test/*.test.mjs     # Node >= 24 (type stripping)
+node --test --test-concurrency=1 test/*.test.ts test/*.test.mjs     # Node >= 24 (type stripping); = npm test
+tsc --noEmit --strict --target es2023 --module nodenext --moduleResolution nodenext \
+  --allowImportingTsExtensions --erasableSyntaxOnly --skipLibCheck --lib es2023,dom,dom.iterable \
+  --types node src/*.ts test/*.ts                                    # TypeScript 5.9 + @types/node; must print nothing
 ```
+
+The package installs no TypeScript, so the type check is a manual step: run it
+with any `tsc` 5.9 that can see `@types/node` (for example the one in
+`apps/ops-sync/node_modules`, adding `--typeRoots <that>/@types`).
 
 ## Binding map
 

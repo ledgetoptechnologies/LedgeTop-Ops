@@ -16,7 +16,7 @@ const enc = new TextEncoder();
 const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const b64 = (buf: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const sha256 = async (data: string | Uint8Array | ArrayBuffer) =>
-  crypto.subtle.digest("SHA-256", typeof data === "string" ? enc.encode(data) : data);
+  crypto.subtle.digest("SHA-256", typeof data === "string" ? enc.encode(data) : (data as BufferSource));
 async function hmac(key: string | ArrayBuffer, data: string): Promise<ArrayBuffer> {
   const k = await crypto.subtle.importKey("raw", typeof key === "string" ? enc.encode(key) : key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return crypto.subtle.sign("HMAC", k, enc.encode(data));
@@ -209,7 +209,7 @@ export class S3Bucket {
     const payloadHash = init.body ? hex(await sha256(init.body)) : hex(await sha256(""));
     headers.set("x-amz-content-sha256", payloadHash);
     await signV4(method, url, headers, payloadHash, this.creds, new Date());
-    return this.fetcher(url, { method, headers, body: init.body && method !== "GET" && method !== "HEAD" ? init.body : undefined });
+    return this.fetcher(url, { method, headers, body: init.body && method !== "GET" && method !== "HEAD" ? (init.body as BodyInit) : undefined });
   }
 
   /** The storage write already succeeded; a lost event is recovered by the bucket scanner, so never fail the caller. */
