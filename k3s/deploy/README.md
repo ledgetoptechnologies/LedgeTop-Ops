@@ -9,6 +9,7 @@ Hermes and Beau set.
 | `base/workers.yaml` | `ltds-ops-workers` Deployment, PDB and Services. Details below the table. |
 | `base/d1-standin.yaml` | **Staging stand-in** for D1 and rate limits: 1 replica, `Recreate`, Longhorn RWO 2 GiB. Not HA; replaced by streams A and C. |
 | `base/network-policy.yaml` | Only the Workers pods reach the stand-in. The Workers accept traffic only from pods labelled `app.kubernetes.io/name: cloudflared` (so `CF-Connecting-IP` cannot be forged in-cluster). The cloudflared pods must carry that label. |
+| `components/d1-rqlite` | Kustomize component that sets `LTDS_D1_BACKEND=rqlite`. Needs ClusterIP Services `rqlite-ops` and `rqlite-delivery` on :4001 (stream A/E), and an optional Secret `ltds-rqlite-auth` (keys `ops`, `delivery`). The stand-in stays for rate limits. Proof only. |
 | `check-staging.sh` | Renders the staging overlay and fails on production hostnames, the production account id, SMTP notifications on, or `REPLACE_` placeholders (`--allow-placeholders` to skip the last). |
 | `staging/` | Namespace (`restricted` pod security), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
 | `extract-env.sh` | Copies the production `vars` out of the built image into `base/generated/` (git-ignored), so the ConfigMaps match the image. |

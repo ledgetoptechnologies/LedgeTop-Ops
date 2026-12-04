@@ -15,6 +15,7 @@
 //   bindings.json            the binding map, for review
 import fs from "node:fs";
 import path from "node:path";
+import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -50,7 +51,8 @@ export function bindingsFor(w, cfg, bundleText) {
   for (const db of cfg.d1_databases ?? []) {
     const target = D1_NAMES[db.database_name];
     if (!target) throw new Error(`${w.name}: no D1 mapping for ${db.database_name}`);
-    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "cloudflare-internal:d1-api", innerBindings = [(name = "fetcher", service = "d1-${target}")]))`);
+    // Backend chosen at start-up by LTDS_D1_BACKEND (shims/d1.js); the rqlite Authorization header is optional.
+    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "ltds-internal:d1", innerBindings = [(name = "standin", service = "d1-${target}"), (name = "rqlite", service = "rqlite-${target}"), (name = "backend", fromEnvironment = "LTDS_D1_BACKEND"), (name = "authorization", fromEnvironment = ${str(`LTDS_RQLITE_${target.toUpperCase()}_AUTH`)})]))`);
   }
   for (const s of cfg.services ?? [])
     add(s.binding, "service", `(name = ${str(s.binding)}, service = (name = ${str(s.service)}${s.entrypoint ? `, entrypoint = ${str(s.entrypoint)}` : ""}))`);
@@ -111,6 +113,10 @@ export function generate({ src, out }) {
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(path.join(out, "env"), { recursive: true });
   copyDir(path.join(HERE, "shims"), path.join(out, "shims"));
+  // Stream A's adapter is erasable TypeScript; workerd loads JavaScript.
+  // workerd rejects the non-ASCII spaces the stripper leaves where types held "…"; escape anything else non-ASCII.
+  fs.writeFileSync(path.join(out, "shims", "d1-rqlite.js"), stripTypeScriptTypes(fs.readFileSync(path.join(HERE, "vendor", "d1-rqlite.ts"), "utf8"))
+    .replace(/[^\x00-\x7f]/gu, (c) => (/\p{Zs}/u.test(c) ? " " : `\\u{${c.codePointAt(0).toString(16)}}`)));
   const services = [], sockets = [], workers = {}, review = {}, probes = [];
 
   for (const w of WORKERS) {
@@ -166,11 +172,16 @@ export function generate({ src, out }) {
     `(name = "d1-ops", external = (address = ${str(STANDIN)}, http = (injectRequestHeaders = [(name = "x-ltds-d1-database", value = "ops")])))`,
     `(name = "d1-delivery", external = (address = ${str(STANDIN)}, http = (injectRequestHeaders = [(name = "x-ltds-d1-database", value = "delivery")])))`,
     `(name = "ltds-ratelimit", external = (address = ${str(STANDIN)}, http = ()))`,
+    // rqlite: a Service over each database's 3 members (rqlite forwards writes to the leader itself).
+    `(name = "rqlite-ops", external = (address = "rqlite-ops:4001", http = ()))`,
+    `(name = "rqlite-delivery", external = (address = "rqlite-delivery:4001", http = ()))`,
     // Same reach as Cloudflare Workers: public internet only, never cluster or LAN addresses.
     `(name = "internet", network = (allow = ["public"], tlsOptions = (trustBrowserCas = true)))`,
   ];
   const extensions = `[(modules = [
     (name = "ltds-internal:ratelimit", esModule = embed "shims/ratelimit.js", internal = true),
+    (name = "ltds-internal:d1", esModule = embed "shims/d1.js", internal = true),
+    (name = "ltds-internal:d1-rqlite", esModule = embed "shims/d1-rqlite.js", internal = true),
     (name = "ltds-internal:platform-stub", esModule = embed "shims/platform-stub.js", internal = true)])]`;
   const config = (outbound, extra, extraSockets = []) => `(
   services = [

@@ -3,7 +3,9 @@
 // RPC bindings and the shared rate limit, across two replicas. Uses a synthetic Access issuer
 // whose key exists only in this process; every other outbound request is blocked and reported.
 //
-//   node k3s/runtime/smoke/smoke.mjs <image-tag> [--keep]
+//   node k3s/runtime/smoke/smoke.mjs <image-tag> [--d1 standin|rqlite] [--keep]
+// --d1 rqlite runs D1 on two local 3-node rqlite clusters (stream A's adapter) instead of the stand-in,
+// and adds a check that sign-in and Sync survive the loss of each cluster's leader.
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -14,8 +16,11 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TAG = process.argv[2];
-if (!TAG) { console.error("usage: smoke.mjs <image-tag> [--keep]"); process.exit(2); }
+const D1 = process.argv.includes("--d1") ? process.argv[process.argv.indexOf("--d1") + 1] : "standin";
+if (!TAG || !["standin", "rqlite"].includes(D1)) { console.error("usage: smoke.mjs <image-tag> [--d1 standin|rqlite] [--keep]"); process.exit(2); }
 const KEEP = process.argv.includes("--keep");
+// Host ports of each cluster's members (compose.yaml), in service order rq1..rq3.
+const RQ = { ops: [48001, 48002, 48003], delivery: [48011, 48012, 48013] };
 const ISSUER_HOST = "ltds-smoke.cloudflareaccess.com";
 const ISSUER = `https://${ISSUER_HOST}`;
 const HOST = { ops: "ops.smoke.test", delivery: "delivery.smoke.test", portal: "portal.smoke.test", sync: "ops-sync.smoke.test" };
@@ -25,7 +30,7 @@ const PROD = { name: "prod-config", base: 38000 }; // image default command, as 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "ltds-smoke-"));
 const envFile = path.join(work, "smoke.env");
 const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile };
-const compose = (...args) => execFileSync("docker", ["compose", "-f", path.join(HERE, "compose.yaml"), ...args], { env: composeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const compose = (...args) => execFileSync("docker", ["compose", "-f", path.join(HERE, "compose.yaml"), ...(D1 === "rqlite" ? ["--profile", "rqlite"] : []), ...args], { env: composeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
 // --- synthetic Access issuer ----------------------------------------------------------------
 const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -62,7 +67,7 @@ const overrides = {
 };
 function writeEnv() {
   const base = imageEnv();
-  const lines = [`SMOKE_ISSUER_HOST='${ISSUER_HOST}'`, `SMOKE_JWKS='${jwks}'`];
+  const lines = [`SMOKE_ISSUER_HOST='${ISSUER_HOST}'`, `SMOKE_JWKS='${jwks}'`, `LTDS_D1_BACKEND='${D1}'`];
   for (const prefix of ["OPS", "CLIENTS", "SYNC"])
     for (const [k, v] of Object.entries({ ...base[prefix], ...overrides[prefix] })) {
       if (v.includes("'")) throw new Error(`${prefix}__${k} contains a single quote`);
@@ -82,7 +87,7 @@ const expect = (cond, msg) => { if (!cond) throw new Error(msg); };
 function call(replica, port, host, pathname, init = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: "127.0.0.1", port: replica.base + port, path: pathname, method: init.method ?? "GET",
-      headers: { Host: host, ...init.headers }, timeout: 15000 }, (res) => {
+      headers: { Host: host, ...init.headers }, timeout: init.timeout ?? 15000 }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
@@ -96,7 +101,17 @@ function call(replica, port, host, pathname, init = {}) {
     req.end(init.body);
   });
 }
+const { createRqliteD1 } = await import("../vendor/d1-rqlite.ts");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function d1(database, sql, params = []) {
+  if (D1 === "rqlite") {
+    let last;
+    for (const port of RQ[database]) { // first member that answers; rqlite forwards to the leader
+      try { return (await createRqliteD1({ url: `http://127.0.0.1:${port}`, timeoutMs: 5000 }).prepare(sql).bind(...params).all()).results; }
+      catch (error) { last = error; if (!/Network connection lost|rqlite unavailable/.test(error.message)) throw error; }
+    }
+    throw last;
+  }
   const res = await fetch("http://127.0.0.1:18787/query", { method: "POST", headers: { "x-ltds-d1-database": database }, body: JSON.stringify({ sql, params }) });
   const body = await res.json();
   if (!body.success) throw new Error(`seed failed: ${body.error}`);
@@ -112,10 +127,43 @@ async function waitReady() {
   throw new Error("workers did not become ready:\n" + compose("logs", "--tail", "40"));
 }
 
+// --- rqlite: schema and leaders -----------------------------------------------------------------
+async function rqStatus(port) {
+  try { return await (await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(2000) })).json(); } catch { return null; }
+}
+async function rqLeader(database) {
+  for (let i = 0; i < 60; i++) {
+    for (const [n, port] of RQ[database].entries())
+      if ((await rqStatus(port))?.store?.raft?.state === "Leader") return { service: `${database}-rq${n + 1}`, port };
+    await sleep(1000);
+  }
+  throw new Error(`${database}: no rqlite leader`);
+}
+// The stand-in image applies both migration chains to plain SQLite; that file is loaded into rqlite whole, so
+// the historic per-connection PRAGMAs in migrations 0005/0171 never have to replicate (stream A's README).
+function migratedSqlite(database) {
+  const script = `const { DatabaseSync } = await import("node:sqlite"); const { migrate } = await import("file://" + process.cwd() + "/server.mjs");
+    const db = new DatabaseSync("/tmp/m.sqlite"); migrate(db, "/migrations/${database}"); db.exec("VACUUM INTO '/tmp/out.sqlite'");
+    process.stdout.write((await import("node:fs")).readFileSync("/tmp/out.sqlite").toString("base64"));`;
+  const b64 = execFileSync("docker", ["run", "--rm", "--entrypoint", "node", `ltds-ops-standin:${TAG}`, "--input-type=module", "-e", script],
+    { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  return Buffer.from(b64, "base64");
+}
+async function loadSchemas() {
+  for (const database of ["ops", "delivery"]) {
+    const file = migratedSqlite(database), { port } = await rqLeader(database);
+    const res = await fetch(`http://127.0.0.1:${port}/db/load`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: file });
+    if (!res.ok) throw new Error(`${database}: /db/load HTTP ${res.status} ${await res.text()}`);
+    const [{ n }] = await d1(database, "SELECT count(*) AS n FROM d1_migrations");
+    console.log(`rqlite ${database}: loaded ${n} migrations (${(file.length / 1048576).toFixed(1)} MiB)`);
+  }
+}
+
 // --- run ---------------------------------------------------------------------------------------
 writeEnv();
 compose("up", "-d", "--force-recreate");
 try {
+  if (D1 === "rqlite") await loadSchemas();
   await waitReady();
   const [A, B] = REPLICAS;
   await check("production config boots from the image's default command (K8s path)", async () => {
@@ -214,6 +262,38 @@ try {
     expect(r.json?.results?.length === 13, `expected 13 bindings, got ${r.json?.results?.length}: ${r.text.slice(0, 200)}`);
     expect(!broken.length, broken.map((b) => `${b.binding}: ${b.detail}`).join("; "));
     return "13/13 reached";
+  });
+
+  if (D1 === "rqlite") await check("rqlite: losing each database's leader keeps sign-in, writes and Sync working", async () => {
+    const lost = [await rqLeader("ops"), await rqLeader("delivery")];
+    compose("kill", ...lost.map((l) => l.service)); // SIGKILL: no graceful leadership handover
+    const started = Date.now();
+    const email = "smoke.failover@example.test", sub = crypto.randomUUID(), id = `smoke-${crypto.randomUUID()}`;
+    for (;;) { // the seed write waits for the surviving members to elect a leader
+      try { await d1("ops", "INSERT INTO staff_users(id,email,display_name,status) VALUES (?,?,?,'active')", [id, email, "Failover"]); break; }
+      catch (error) { if (Date.now() - started > 30000) throw error; await sleep(500); }
+    }
+    const recovered = ((Date.now() - started) / 1000).toFixed(1);
+    // Requests in flight on a connection to the killed member stall until the adapter's 30 s timeout and fail as
+    // "Network connection lost" (retryable). Recovery is measured per replica, not assumed to be instant.
+    const recovery = [];
+    for (const replica of [A, B]) {
+      const t = Date.now(); let failures = 0, r;
+      for (;;) {
+        r = await call(replica, 80, HOST.ops, "/api/session", { timeout: 45000, headers: { "Cf-Access-Jwt-Assertion": staffToken(email, sub) } }).catch((e) => ({ status: e.message, text: "" }));
+        if (r.status === 200 || Date.now() - t > 120000) break;
+        failures++;
+      }
+      expect(r.status === 200, `sign-in on ${replica.name} still failing after 120 s: ${r.status} ${r.text.slice(0, 200)}`);
+      recovery.push(`${replica.name} ${((Date.now() - t) / 1000).toFixed(1)}s/${failures} failed`);
+    }
+    const [row] = await d1("ops", "SELECT access_subject FROM staff_users WHERE id=?", [id]);
+    expect(row?.access_subject === sub, "subject not bound after failover");
+    for (const replica of [A, B]) {
+      const r = await call(replica, 82, HOST.sync, "/health", { headers: { "Cf-Access-Jwt-Assertion": jwt({ type: "app", aud: [AUD.sync], sub: "smoke-service", common_name: "smoke" }) } });
+      expect(r.status === 200, `sync on ${replica.name}: ${r.status} ${r.text.slice(0, 200)}`);
+    }
+    return `killed ${lost.map((l) => l.service).join(" + ")}; rqlite writes after ${recovered}s; Worker sign-in recovered: ${recovery.join(", ")}; subject write + Sync OK`;
   });
 
   const blocked = compose("logs", "workers-a", "workers-b").split("\n").filter((l) => l.includes("smoke-egress: blocked"));

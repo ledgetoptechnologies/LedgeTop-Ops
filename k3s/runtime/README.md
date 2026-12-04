@@ -37,7 +37,7 @@ Beau. Manifests are in [`../deploy`](../deploy).
 
 | Worker | Binding | On workerd |
 |---|---|---|
-| all | `OPS_DB`, `DELIVERY_DB` (D1) | workerd's own `cloudflare-internal:d1-api` binding. Its fetcher is the external service `d1-ops` / `d1-delivery`, which points to the stand-in for now (below). |
+| all | `OPS_DB`, `DELIVERY_DB` (D1) | [`shims/d1.js`](shims/d1.js), backend chosen at start-up by `LTDS_D1_BACKEND`: `standin` (default; workerd's own D1 client to the stand-in, below) or `rqlite` (stream A's adapter, below). |
 | ops → clients | 4 service bindings: `SHARED_PROFILE_PORTAL_AUTHORITY`, `OPERATIONS_PORTAL_NATIVE_DELIVERY_AUTHORITY`, `OPERATIONS_PORTAL_WORKSPACE_PUBLICATION`, `OPERATIONS_PORTAL_NATIVE_RECIPIENT_AUTHORITY` | in-process RPC to the named entrypoint |
 | clients → ops | 7 service bindings: `SHARED_PROFILE_PORTAL`, `CLIENT_PORTAL_SERVICE_METADATA_READER`, `CLIENT_DELEGATED_SHARE_SIGNER`, `VIEWER_SESSION_ISSUER`, `CLIENT_PORTAL_NATIVE_FINANCIAL_READER`, `OPERATIONS_PORTAL_NATIVE_DELIVERY_AUTHORIZATION_READER`, `OPERATIONS_PORTAL_NATIVE_RECIPIENT_ENROLLMENT` | in-process RPC |
 | sync → both | `CLIENT_PORTAL_PROJECTION_INGRESS` (clients), `OPERATIONS_DELIVERY_INTENT_INGRESS` (ops) | in-process RPC |
@@ -72,10 +72,23 @@ does not change.
 - **Rate limits:** `POST /ratelimit {namespace,key,limit,period}` returns `{success}`. Counts
   are fixed per window and shared by every replica.
 
-**Not HA** (one pod, one RWO volume). It is a stand-in until stream A's rqlite adapter (D1) and
-stream C (rate limits) land. Either can take over without an image change:
-- implement the same HTTP protocol behind the `ltds-d1-standin` Service; or
-- start workerd with `-ed1-ops=<host:port> -ed1-delivery=<host:port> -eltds-ratelimit=<host:port>`.
+**Not HA** (one pod, one RWO volume). Stream C replaces its rate limits by implementing the same
+protocol, or by starting workerd with `-eltds-ratelimit=<host:port>`.
+
+## D1 on rqlite (stream A)
+
+`LTDS_D1_BACKEND=rqlite` switches both databases to stream A's adapter, vendored unchanged as
+[`vendor/d1-rqlite.ts`](vendor/d1-rqlite.ts) (branch `claude/k3s-rqlite-proof-e3ac27` @ `5b942e762`).
+- `gen-config.mjs` strips its types into `shims/d1-rqlite.js`; no Worker code changes.
+- It reaches the external services `rqlite-ops:4001` and `rqlite-delivery:4001` (override with
+  `-erqlite-ops=<host:port>`). Optional `LTDS_RQLITE_OPS_AUTH` / `LTDS_RQLITE_DELIVERY_AUTH` hold an
+  `Authorization` value.
+- Reads are linearizable; writes are committed by a Raft quorum.
+- **Proof only.** Stream A's determinism gap (time and random DEFAULTs, triggers, views evaluate per node) is
+  open, so this is not for production.
+- **Failover finding.** After a member is killed, a Worker request already using a connection to it stalls
+  until the adapter's 30 s timeout and fails as `D1_ERROR: Network connection lost`. rqlite itself takes writes
+  again within about 5 s. Use a ClusterIP Service (one stable address) in front of each cluster, not a headless one.
 
 ## Process memory: no durable state
 
@@ -102,6 +115,7 @@ k3s/runtime/build.sh <commit>            # images ltds-ops-workers:<tag> and ltd
 k3s/runtime/build.sh --dev               # HEAD's app source + this folder from the working tree
 node --test k3s/runtime/shims.test.mjs k3s/runtime/standin/server.test.mjs
 node k3s/runtime/smoke/smoke.mjs <tag>   # Docker: 2 smoke replicas + 1 production-config container + stand-in
+node k3s/runtime/smoke/smoke.mjs <tag> --d1 rqlite   # the same, with D1 on two local 3-node rqlite clusters
 ```
 
 **What the smoke test covers.** It uses the image's `workerd-smoke.capnp`. That config differs
@@ -119,13 +133,17 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
 - **Production config:** a third container runs the image's default command
   (`workerd.capnp`, as K8s does) and its Ops and Clients `/health` must answer 200.
 - **Egress:** the run fails if any outbound request was attempted.
+- **rqlite (`--d1 rqlite`):** the migrated SQLite files are loaded into each cluster. Every check runs against
+  rqlite, and then the leader of each cluster is killed (SIGKILL). A new staff member is written, signs in on
+  both replicas (a Worker write), and Sync reads D1. Recovery time is reported.
 
 ## Known limits
 
 - **Stubbed platform bindings.** R2, Queues, Workflows, email, Stream, the thumbnail DO and
   Container are stubs (stream C). Any feature that uses them fails with the stub error.
 - **No crons or queue consumers** run (stream C).
-- **The D1 stand-in is not HA**, and its semantics are SQLite's rather than proven equal to D1.
+- **The D1 stand-in is not HA**, and its semantics are SQLite's rather than proven equal to D1. The rqlite
+  backend is HA but is still a proof (above).
   The tests cover batch atomicity and the result shape. Stream A owns the D1-parity proof.
 - **`request.cf` is empty.** The Workers read the client IP from `CF-Connecting-IP`, which the
   tunnel forwards. The NetworkPolicy admits only pods labelled
