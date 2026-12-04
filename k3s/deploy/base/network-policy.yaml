@@ -21,3 +21,23 @@ spec:
   ingress:
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } } }]
       ports: [{ port: 8080 }, { port: 8081 }, { port: 8082 }]
+---
+# Egress for a default-deny namespace. Workers need: DNS; the stand-in (rate limits, and D1 when
+# LTDS_D1_BACKEND=standin); rqlite (any in-namespace pod on 4001); and public HTTPS, because staff and
+# portal sign-in fetch the Access team's JWKS from <team>.cloudflareaccess.com. Private ranges stay
+# closed, as on Cloudflare (workerd itself also refuses non-public addresses for globalOutbound).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ltds-ops-workers-egress }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } } }]
+      ports: [{ port: 8787 }]
+    - to: [{ podSelector: {} }]
+      ports: [{ port: 4001 }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8] } }]
+      ports: [{ port: 443 }]

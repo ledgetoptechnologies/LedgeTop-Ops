@@ -3,8 +3,9 @@
 # sender, account and bucket in the base vars is overridden here; check-staging.sh enforces it.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: ltds-ops-staging
-resources: [namespace.yaml, ../base]
+namespace: ltops-staging # created by Hermes: restricted pod security, default-deny, quota
+resources: [../base]
+components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh from one commit; tag = first 12 hex of that commit.
   - { name: ltds-ops-workers, newTag: REPLACE_WITH_COMMIT_TAG }

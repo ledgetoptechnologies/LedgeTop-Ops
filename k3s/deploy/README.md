@@ -11,7 +11,7 @@ Hermes and Beau set.
 | `base/network-policy.yaml` | Only the Workers pods reach the stand-in. The Workers accept traffic only from pods labelled `app.kubernetes.io/name: cloudflared` (so `CF-Connecting-IP` cannot be forged in-cluster). The cloudflared pods must carry that label. |
 | `components/d1-rqlite` | Kustomize component that sets `LTDS_D1_BACKEND=rqlite`. Needs ClusterIP Services `rqlite-ops` and `rqlite-delivery` on :4001 (stream A/E), and an optional Secret `ltds-rqlite-auth` (keys `ops`, `delivery`). The stand-in stays for rate limits. Proof only. |
 | `check-staging.sh` | Renders the staging overlay and fails on production hostnames, the production account id, SMTP notifications on, or `REPLACE_` placeholders (`--allow-placeholders` to skip the last). |
-| `staging/` | Namespace (`restricted` pod security), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
+| `staging/` | Namespace `ltops-staging` (Hermes creates it: restricted, default-deny, quota), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
 | `extract-env.sh` | Copies the production `vars` out of the built image into `base/generated/` (git-ignored), so the ConfigMaps match the image. |
 
 `base/workers.yaml` in detail:
@@ -33,7 +33,7 @@ Hermes and Beau set.
    - Set the tags, hostnames and Access audiences in `staging/kustomization.yaml`.
 3. **Secrets.** These are never in git. Create one Secret per Worker from an env file that
    holds only the names listed in the image's `env/<worker>.secrets`:
-   `kubectl -n ltds-ops-staging create secret generic ledgetop-ops-secrets --from-env-file=<file>`.
+   `kubectl -n ltops-staging create secret generic ledgetop-ops-secrets --from-env-file=<file>`.
    Do the same for `ledgetop-clients-secrets` and `ledgetop-ops-sync-secrets`. The Secrets are
    required: pods do not start without them.
 4. **Review.** Run `k3s/deploy/check-staging.sh`, then read `kubectl kustomize k3s/deploy/staging`.
