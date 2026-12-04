@@ -23,6 +23,7 @@ TAG=${SHA:0:12}-c${BSHA:0:9}${DEV:+-dev}
 # git archive also applies attributes from outside the commit (info/attributes, the user's and the system's
 # attributes files). Refuse any that can change archive membership or bytes; diff-only attributes are harmless.
 for f in "$(git -C "$ROOT" rev-parse --git-path info/attributes)" "$(git -C "$ROOT" var GIT_ATTR_GLOBAL 2>/dev/null || git -C "$ROOT" config --path core.attributesFile || true)" "$(git -C "$ROOT" var GIT_ATTR_SYSTEM 2>/dev/null || true)"; do
+  case "$f" in ''|/*|[A-Za-z]:[/\\]*) ;; *) f="$ROOT/$f" ;; esac # git -C answers relative to ROOT, not our cwd
   [ -n "$f" ] && [ -f "$f" ] && grep -Eq '(^|[[:space:]])[-!]?(export-ignore|export-subst|text|eol|crlf|filter|ident|working-tree-encoding)([=[:space:]]|$)' "$f" \
     && { echo "refusing to build: $f sets attributes that change git archive output; build from a clean clone without it" >&2; exit 1; }
 done
