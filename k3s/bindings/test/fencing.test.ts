@@ -246,7 +246,7 @@ test("scanner: an upload indexed between the pass and its delete sweep is not an
       return found;
     } }) };
   };
-  await scanner.tick();
+  assert.equal(await scanner.tick(), 0, "the fenced-out delete is not counted");
   (db as any).prepare = realAll;
   const bodies = (await queue.pull(10, 60_000)).map((m: any) => `${m.body.action} ${m.body.object.key}`);
   assert.deepEqual(bodies, ["PutObject a.jpg"]);

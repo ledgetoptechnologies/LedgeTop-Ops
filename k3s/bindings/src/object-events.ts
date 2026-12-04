@@ -37,21 +37,25 @@ export class ObjectEventLog {
   }
 
   /** `guard` (the scanner's lease) fences every write; the S3 adapter's own writes need none. */
-  async put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action = "PutObject", guard?: Guard): Promise<void> {
+  /** Returns true when the event was queued (false: already announced, or fenced out by `guard`). */
+  async put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action = "PutObject", guard?: Guard): Promise<boolean> {
     const version = objectVersion(etag, uploaded);
     const event: FileEvent = { action, bucket, object: { key, size, eTag: etag }, eventTime: uploaded.toISOString() };
-    await this.db.batch([...this.queue.insertOnce(event, `put:${bucket}:${key}:${version}`, 0, guard), this.indexPut(bucket, key, version, size, guard)]);
+    const [queued] = await this.db.batch([...this.queue.insertOnce(event, `put:${bucket}:${key}:${version}`, 0, guard), this.indexPut(bucket, key, version, size, guard)]);
+    return queued.meta.changes > 0;
   }
 
-  async delete(bucket: string, key: string, action = "DeleteObject", guard?: Guard): Promise<void> {
+  /** Returns true when the event was queued (false: already announced, or fenced out by `guard`). */
+  async delete(bucket: string, key: string, action = "DeleteObject", guard?: Guard): Promise<boolean> {
     const known = await this.db.prepare("SELECT version FROM k3s_object_index WHERE bucket = ? AND key = ?").bind(bucket, key).first<{ version: string }>();
     const eTag = known?.version.slice(0, known.version.lastIndexOf(":"));
     const event: FileEvent = { action, bucket, object: { key, ...(eTag ? { eTag } : {}) }, eventTime: new Date(this.clock()).toISOString() };
-    await this.db.batch([
+    const [queued] = await this.db.batch([
       // An unknown prior version gets a time-based key, so the delete is never mistaken for an earlier one.
       ...this.queue.insertOnce(event, `delete:${bucket}:${key}:${known?.version ?? `unknown@${this.clock()}`}`, 0, guard),
       this.db.prepare(`DELETE FROM k3s_object_index WHERE bucket = ? AND key = ? AND ${guard?.sql ?? "1"}`).bind(bucket, key, ...(guard?.values ?? [])),
     ]);
+    return queued.meta.changes > 0;
   }
 }
 
@@ -110,8 +114,7 @@ export class BucketScanner {
         } else if (state.baseline && (state.since === null || Math.floor(object.uploaded.getTime() / 1000) < state.since)) {
           await this.events.indexPut(this.bucket, object.key, version, object.size, fence()).run();
         } else {
-          await this.events.put(this.bucket, object.key, object.etag, object.size, object.uploaded, "PutObject", fence());
-          produced++;
+          if (await this.events.put(this.bucket, object.key, object.etag, object.size, object.uploaded, "PutObject", fence())) produced++;
         }
       }
       const guard = fence();
@@ -129,11 +132,11 @@ export class BucketScanner {
       // upload the S3 adapter indexed in between is neither announced as deleted nor dropped from the index.
       if (!state.baseline) for (const { key, version } of gone.results) {
         const lease = fence();
-        await this.events.delete(this.bucket, key, "DeleteObject", {
+        const queued = await this.events.delete(this.bucket, key, "DeleteObject", {
           sql: `${lease.sql} AND EXISTS (SELECT 1 FROM k3s_object_index WHERE bucket = ? AND key = ? AND version = ? AND generation < ?)`,
           values: [...lease.values, this.bucket, key, version, state.generation],
         });
-        produced++;
+        if (queued) produced++; // count only events that landed, not ones fenced out by a racing upload
       }
       else await this.db.prepare(`DELETE FROM k3s_object_index WHERE bucket = ? AND generation < ? AND ${guard.sql}`).bind(this.bucket, state.generation, ...guard.values).run();
       await this.db.prepare(`UPDATE k3s_bucket_scan SET generation = generation + 1, cursor = NULL, baseline = 0 WHERE bucket = ? AND generation = ? AND ${guard.sql}`)

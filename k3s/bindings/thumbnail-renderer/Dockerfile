@@ -23,9 +23,9 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
     /var/cache/ldconfig/aux-cache /var/lib/dpkg/*-old /var/cache/debconf/*-old
 
 WORKDIR /app
-COPY --chown=root:root apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs /app/render-thumbnail.mjs
-COPY --chown=root:root k3s/bindings/thumbnail-renderer/server.mjs /app/server.mjs
-RUN chmod 0555 /app/render-thumbnail.mjs /app/server.mjs
+# --chmod fixes the layer's file modes, whatever umask the build context was extracted with.
+COPY --chown=root:root --chmod=0555 apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs /app/render-thumbnail.mjs
+COPY --chown=root:root --chmod=0555 k3s/bindings/thumbnail-renderer/server.mjs /app/server.mjs
 
 USER 10001:10001
 ENV HOME=/home/renderer \
