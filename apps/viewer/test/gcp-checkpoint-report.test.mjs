@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { writeArrayBuffer } from 'geotiff';
+import { fromFile, writeArrayBuffer } from 'geotiff';
 import { createUtmProjection } from '../utm-conversion.mjs';
 import { checkpointReport } from '../server/gcpCheckpointReport.mjs';
 import { openDatabase } from '../server/database.js';
@@ -54,6 +54,81 @@ test('bilinear sampling follows a sloped DSM between pixel centres', async (t) =
   const report = await checkpointReport({ checkpoints: [point('CHK1', 44.5, -89.5, 250.3)], dsmPath: file });
   // The point is exactly 3 m east of the west edge: between centres 2.5 (250.2) and 3.5 (250.3), halfway.
   assert.ok(Math.abs(report.points[0].dsmZM - 250.25) < 1e-3, JSON.stringify(report.points[0]));
+});
+
+const gridLatitude = 44.5, gridLongitude = -89.5;
+const [gridEast, gridNorth] = zone16.latLonToUtm(gridLatitude, gridLongitude);
+const gridValues = Array.from({ length: 36 }, (_, index) => 100 + 10 * (index % 6) + 20 * Math.floor(index / 6));
+
+function testGrid(t, rasterType, x, y) {
+  return dsmAround(t, gridLatitude, gridLongitude, gridValues, {
+    GTRasterTypeGeoKey: rasterType,
+    ModelTiepoint: [0, 0, 0, gridEast - x, gridNorth + y, 0],
+  });
+}
+
+async function sampleGrid(file) {
+  const { points: [row] } = await checkpointReport({
+    checkpoints: [point('GRID', gridLatitude, gridLongitude, 100)], dsmPath: file,
+  });
+  return [row.status, row.dsmZM, row.dzM];
+}
+
+test('the same world point interpolates the same samples on area, point and untyped grids', async (t) => {
+  // The three rasters place the same sample centres at identical world coordinates.
+  // Their tiepoints differ by half a cell because the area formats reference a corner.
+  for (const [rasterType, offset] of [[1, 0.5], [2, 0], [undefined, 0.5]]) {
+    const file = testGrid(t, rasterType, 1.25 + offset, 2.5 + offset);
+    const tiff = await fromFile(file);
+    try {
+      assert.equal((await tiff.getImage()).getGeoKeys().GTRasterTypeGeoKey, rasterType);
+    } finally {
+      await tiff.close();
+    }
+    assert.deepEqual(await sampleGrid(file), ['measured', 162.5, 62.5]);
+  }
+});
+
+test('point grids end at the last sample while area grids retain their outer cell edges', async (t) => {
+  for (const [x, y, expected] of [[0, 0, 100], [5, 5, 250]]) {
+    assert.deepEqual(await sampleGrid(testGrid(t, 2, x, y)), ['measured', expected, expected - 100]);
+  }
+  for (const [x, y] of [[-0.25, 2], [2, -0.25], [5.25, 2], [2, 5.25]]) {
+    assert.deepEqual(await sampleGrid(testGrid(t, 2, x, y)), ['outside_dsm', null, null]);
+  }
+  for (const [x, y, expected] of [[0, 0, 100], [6, 6, 250]]) {
+    assert.deepEqual(await sampleGrid(testGrid(t, 1, x, y)), ['measured', expected, expected - 100]);
+  }
+  assert.deepEqual(await sampleGrid(testGrid(t, 1, 6.25, 2)), ['outside_dsm', null, null]);
+});
+
+test('fractional point grids measure their final projected samples without admitting exterior points', async (t) => {
+  const latitude = 0, longitude = -87, spacing = 0.1;
+  const [east, north] = zone16.latLonToUtm(latitude, longitude);
+  const lastColumn = east - 2 * spacing, lastRow = north + 3 * spacing;
+  const heights = Array.from({ length: 12 }, (_, i) => 100 + i);
+  const checkpoint = point('FRACTIONAL-EDGE', latitude, longitude, 100);
+
+  const cases = [
+    { origin: [lastColumn, north + spacing], values: heights, expected: ['measured', 105, 5] },
+    { origin: [east, lastRow], values: heights, expected: ['measured', 109, 9] },
+    { origin: [lastColumn, lastRow], values: heights, expected: ['measured', 111, 11] },
+    { origin: [lastColumn - 0.01, lastRow], values: heights, expected: ['outside_dsm', null, null] },
+    { origin: [lastColumn, lastRow + 0.01], values: heights, expected: ['outside_dsm', null, null] },
+    {
+      // The existing no-data policy refuses an invalid neighbor even when its weight is zero.
+      origin: [lastColumn, lastRow], values: heights.map((height, i) => i === 7 ? -9999 : height),
+      expected: ['no_dsm_value', null, null],
+    },
+  ];
+  for (const { origin: [x, y], values, expected } of cases) {
+    const dsmPath = dsmAround(t, latitude, longitude, values, {
+      width: 3, height: 4, ModelPixelScale: [spacing, spacing, 0], ModelTiepoint: [0, 0, 0, x, y, 0],
+      GTRasterTypeGeoKey: 2, GDAL_NODATA: '-9999',
+    });
+    const { points: [row] } = await checkpointReport({ checkpoints: [checkpoint], dsmPath });
+    assert.deepEqual([row.status, row.dsmZM, row.dzM], expected, 'fractional grid sample');
+  }
 });
 
 test('nodata around a checkpoint is reported, not guessed', async (t) => {
