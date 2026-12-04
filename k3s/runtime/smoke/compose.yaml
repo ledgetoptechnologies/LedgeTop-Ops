@@ -25,3 +25,13 @@ services:
   workers-b:
     <<: *workers
     ports: ["127.0.0.1:28080:8080", "127.0.0.1:28081:8081", "127.0.0.1:28082:8082", "127.0.0.1:28089:8089"]
+  # The image's default command (production workerd.capnp), exactly as the K8s Deployment runs it.
+  # Only /health is called on it, so it makes no outbound request.
+  workers-prod:
+    image: ltds-ops-workers:${TAG:?}
+    env_file: ["${SMOKE_ENV_FILE:?}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { ltds-d1-standin: { condition: service_healthy } }
+    ports: ["127.0.0.1:38080:8080", "127.0.0.1:38081:8081"]

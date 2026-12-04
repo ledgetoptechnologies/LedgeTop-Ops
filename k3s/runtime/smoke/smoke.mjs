@@ -21,6 +21,7 @@ const ISSUER = `https://${ISSUER_HOST}`;
 const HOST = { ops: "ops.smoke.test", delivery: "delivery.smoke.test", portal: "portal.smoke.test", sync: "ops-sync.smoke.test" };
 const AUD = { ops: "smoke-ops-aud", portal: "smoke-portal-aud", sync: "smoke-sync-aud" };
 const REPLICAS = [{ name: "a", base: 18000 }, { name: "b", base: 28000 }];
+const PROD = { name: "prod-config", base: 38000 }; // image default command, as K8s runs it
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "ltds-smoke-"));
 const envFile = path.join(work, "smoke.env");
 const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile };
@@ -103,7 +104,8 @@ async function d1(database, sql, params = []) {
 }
 async function waitReady() {
   for (let i = 0; i < 90; i++) {
-    const ready = await Promise.all(REPLICAS.map((r) => call(r, 80, HOST.ops, "/health").then((x) => x.status === 200, () => false)));
+    const probes = [...REPLICAS, PROD].flatMap((r) => [[r, 80, HOST.ops], [r, 81, HOST.delivery]]);
+    const ready = await Promise.all(probes.map(([r, port, host]) => call(r, port, host, "/health").then((x) => x.status === 200, () => false)));
     if (ready.every(Boolean)) return;
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -116,6 +118,10 @@ compose("up", "-d", "--force-recreate");
 try {
   await waitReady();
   const [A, B] = REPLICAS;
+  await check("production config boots from the image's default command (K8s path)", async () => {
+    const ops = await call(PROD, 80, HOST.ops, "/health"), clients = await call(PROD, 81, HOST.delivery, "/health");
+    expect(ops.status === 200 && clients.status === 200, `ops ${ops.status}, clients ${clients.status}`); return "ops + clients /health 200";
+  });
 
   // Staff login: a seeded active staff member signs in through Access on either replica.
   const staffEmail = "smoke.staff@example.test", staffSub = crypto.randomUUID();
@@ -212,7 +218,9 @@ try {
 
   const blocked = compose("logs", "workers-a", "workers-b").split("\n").filter((l) => l.includes("smoke-egress: blocked"));
   const hosts = [...new Set(blocked.map((l) => l.split("blocked ")[1]))];
-  console.log(`egress attempts blocked: ${hosts.length ? hosts.join(", ") : "none"}`);
+  await check("no outbound request was attempted (all egress blocked in the smoke config)", async () => {
+    expect(!hosts.length, `blocked: ${hosts.join(", ")}`); return "none";
+  });
   const mem = execFileSync("docker", ["stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"], { encoding: "utf8" })
     .split("\n").filter((l) => l.startsWith("ltds-smoke")).join("; ");
   console.log(`memory: ${mem}`);

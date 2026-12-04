@@ -1,5 +1,7 @@
-# Only the Workers pods may reach the stand-in; Workers accept traffic only inside the namespace
-# (the cloudflared connector pods, added with the tunnel, run here too).
+# Only the Workers pods may reach the stand-in. Only the cloudflared connector pods (added with the
+# tunnel, labelled app.kubernetes.io/name=cloudflared) may reach the Workers: the Workers trust the
+# CF-Connecting-IP header for rate limits and audit, so no other pod may be able to set it.
+# Kubelet probes come from the node; confirm k3s's policy controller admits them when applying.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: ltds-d1-standin }
@@ -17,5 +19,5 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
   policyTypes: [Ingress]
   ingress:
-    - from: [{ podSelector: {} }]
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } } }]
       ports: [{ port: 8080 }, { port: 8081 }, { port: 8082 }]

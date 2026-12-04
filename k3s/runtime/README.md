@@ -101,7 +101,7 @@ The smoke test checks these across two replicas. Module-level state found in the
 k3s/runtime/build.sh <commit>            # images ltds-ops-workers:<tag> and ltds-ops-standin:<tag>
 k3s/runtime/build.sh --dev               # HEAD's app source + this folder from the working tree
 node --test k3s/runtime/shims.test.mjs k3s/runtime/standin/server.test.mjs
-node k3s/runtime/smoke/smoke.mjs <tag>   # Docker: 2 replicas + stand-in, 19 checks
+node k3s/runtime/smoke/smoke.mjs <tag>   # Docker: 2 smoke replicas + 1 production-config container + stand-in
 ```
 
 **What the smoke test covers.** It uses the image's `workerd-smoke.capnp`. That config differs
@@ -116,6 +116,9 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
 - **Sync:** its Access-verified `/health` reads D1 on both replicas.
 - **RPC:** all 13 entrypoints are called through the same designators the Workers use, and each
   answers with its own structured rejection.
+- **Production config:** a third container runs the image's default command
+  (`workerd.capnp`, as K8s does) and its Ops and Clients `/health` must answer 200.
+- **Egress:** the run fails if any outbound request was attempted.
 
 ## Known limits
 
@@ -125,7 +128,11 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
 - **The D1 stand-in is not HA**, and its semantics are SQLite's rather than proven equal to D1.
   The tests cover batch atomicity and the result shape. Stream A owns the D1-parity proof.
 - **`request.cf` is empty.** The Workers read the client IP from `CF-Connecting-IP`, which the
-  tunnel forwards. Only cloudflared should be able to reach the pods; the NetworkPolicy limits
-  ingress to the namespace.
+  tunnel forwards. The NetworkPolicy admits only pods labelled
+  `app.kubernetes.io/name: cloudflared`, so nothing else in the cluster can forge it.
+- **Stand-in parity fixes:** whole numbers bind as INTEGER, errors end `: SQLITE_<CODE>` like
+  D1, and a second statement in one prepare is rejected.
+- **Not done (review nits):** no ETag/304 or `html_handling` redirects in the assets shim;
+  images are referenced by tag, not digest; amd64 only.
 - **No load test yet.** The 256 MiB request is sized from about 120 MiB idle per replica.
 - **The 6-51/15 native-directory cron drift** noted in the migration plan is untouched.

@@ -8,7 +8,8 @@ Hermes and Beau set.
 |---|---|
 | `base/workers.yaml` | `ltds-ops-workers` Deployment, PDB and Services. Details below the table. |
 | `base/d1-standin.yaml` | **Staging stand-in** for D1 and rate limits: 1 replica, `Recreate`, Longhorn RWO 2 GiB. Not HA; replaced by streams A and C. |
-| `base/network-policy.yaml` | Only the Workers pods reach the stand-in. The Workers accept traffic only from inside the namespace. |
+| `base/network-policy.yaml` | Only the Workers pods reach the stand-in. The Workers accept traffic only from pods labelled `app.kubernetes.io/name: cloudflared` (so `CF-Connecting-IP` cannot be forged in-cluster). The cloudflared pods must carry that label. |
+| `check-staging.sh` | Renders the staging overlay and fails on production hostnames, the production account id, SMTP notifications on, or `REPLACE_` placeholders (`--allow-placeholders` to skip the last). |
 | `staging/` | Namespace (`restricted` pod security), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
 | `extract-env.sh` | Copies the production `vars` out of the built image into `base/generated/` (git-ignored), so the ConfigMaps match the image. |
 
@@ -32,8 +33,10 @@ Hermes and Beau set.
 3. **Secrets.** These are never in git. Create one Secret per Worker from an env file that
    holds only the names listed in the image's `env/<worker>.secrets`:
    `kubectl -n ltds-ops-staging create secret generic ledgetop-ops-secrets --from-env-file=<file>`.
-   Do the same for `ledgetop-clients-secrets` and `ledgetop-ops-sync-secrets`.
-4. **Review.** Render with `kubectl kustomize k3s/deploy/staging` and check the output.
+   Do the same for `ledgetop-clients-secrets` and `ledgetop-ops-sync-secrets`. The Secrets are
+   required: pods do not start without them.
+4. **Review.** Run `k3s/deploy/check-staging.sh`, then read `kubectl kustomize k3s/deploy/staging`.
+   The image tag must come from a commit that contains `k3s/runtime` (or a `--dev` build).
 5. **Apply** with `kubectl apply -k k3s/deploy/staging`.
 
 Not included: cloudflared connectors and their tunnel (Hermes), crons and queue consumers

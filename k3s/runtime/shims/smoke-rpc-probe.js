@@ -16,7 +16,8 @@ const METHODS = {
   OpsSyncPortalProjectionIngress: "ingestProjectAlphaPortalProjection",
   ProjectAlphaDeliveryIntentIngress: "ingestProjectAlphaDeliveryIntent",
 };
-const WIRING = /does not implement|no such entrypoint|entrypoint .* (not found|does not exist)|is not a function|not a valid service|Cannot call/i;
+// Wiring failures, and an unhandled crash inside the target ("internal error"), both count as broken.
+const WIRING = /does not implement|no such entrypoint|entrypoint .* (not found|does not exist)|is not a function|not a valid service|Cannot call|internal error/i;
 
 export default {
   async fetch(_request, env) {

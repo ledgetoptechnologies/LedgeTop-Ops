@@ -1,5 +1,6 @@
 # Staging on the K3s cluster. HOSTNAMES AND AUDIENCES BELOW ARE PLACEHOLDERS until Hermes and
-# Beau set the staging target and its Cloudflare Access applications.
+# Beau set the staging target and its Cloudflare Access applications. Every production host,
+# sender, account and bucket in the base vars is overridden here; check-staging.sh enforces it.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: ltds-ops-staging
@@ -20,6 +21,27 @@ configMapGenerator:
       - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
       - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
       - OPERATIONS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - INCOMING_BASE_URL=https://incoming-k3s-staging.ledgetop.app
+      - INCOMING_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
+      - THUMBNAIL_INGEST_EXPECTED_HOST=ops-k3s-staging.ledgetop.app
+      - THUMBNAIL_RENDERER_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
+      - PROJECT_ALPHA_BASE_URL=REPLACE_WITH_STAGING_PROJECT_ALPHA_URL
+      - VIEWER_BASE_URL=REPLACE_WITH_STAGING_VIEWER_URL
+      # Nothing leaves staging by mail, and nothing names a production account, bucket or queue.
+      - SMTP_NOTIFICATIONS_ENABLED=false
+      - SMTP_FROM=
+      - SMTP_USERNAME=
+      - NOTIFICATION_FROM=
+      - ALERT_TO=
+      - CLIENT_REQUEST_TRIAGE_TO=
+      - DROPBOX_IMPORT_ENABLED=false
+      - DROPBOX_CLIENT_ID=
+      - R2_ACCOUNT_ID=
+      - R2_BUCKET_NAME=
+      - R2_INCOMING_BUCKET_NAME=
+      - FILE_EVENTS_QUEUE_NAME=
+      - THUMBNAIL_QUEUE_NAME=
+      - THUMBNAIL_DLQ_NAME=
   - name: ledgetop-clients-vars
     behavior: merge
     literals:
@@ -36,11 +58,19 @@ configMapGenerator:
       - CLIENT_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
       - CLIENT_ACCESS_AUDS=REPLACE_WITH_STAGING_ACCESS_AUD
       - POLICY_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - R2_S3_ENDPOINT=
+      - R2_BUCKET_NAME=
+      - CLOUD_TRANSFER_DROPBOX_ENABLED=false
+      - DROPBOX_CLIENT_ID=
+      - CLIENT_PORTAL_OPERATIONS_NATIVE_DELIVERY_DEPLOYMENT_PROFILE=
   - name: ledgetop-ops-sync-vars
     behavior: merge
     literals:
       - EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
       - CF_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - CF_ACCOUNT_ID=
+      - CF_ACCESS_GROUP_ID=
+      - PROJECT_ALPHA_ALLOW_LEGACY_HMAC=false
 patches:
   - target: { kind: Deployment, name: ltds-ops-workers }
     patch: |-

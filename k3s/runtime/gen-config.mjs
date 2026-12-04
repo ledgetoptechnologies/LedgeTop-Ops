@@ -71,7 +71,7 @@ export function bindingsFor(w, cfg, bundleText) {
     if (taken.has(v)) throw new Error(`${w.name}: var ${v} collides with a binding`);
   }
   // Secrets: every other upper-case env property the bundle reads. Unset ones are simply absent at runtime.
-  const secrets = [...new Set([...bundleText.matchAll(/\benv\??\.([A-Z][A-Z0-9_]{2,})\b/g)].map((m) => m[1]))]
+  const secrets = [...new Set([...bundleText.matchAll(/(?<!process\.)\benv\??\.([A-Z][A-Z0-9_]{2,})\b/g)].map((m) => m[1]))]
     .filter((n) => !taken.has(n) && !vars.includes(n)).sort();
   for (const n of [...vars, ...secrets]) add(n, vars.includes(n) ? "var" : "secret", `(name = ${str(n)}, fromEnvironment = ${str(`${w.prefix}__${n}`)})`);
   return { bindings: out, vars, secrets };

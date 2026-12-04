@@ -29,7 +29,9 @@ test("rate limit fails closed when the shared limiter errors", async () => {
 test("platform stub throws a clear error on use but stays awaitable-safe", async () => {
   const r2 = makePlatformStub({ binding: "DATA_BUCKET", kind: "r2" });
   assert.equal(r2.then, undefined);
-  assert.throws(() => r2.get("k"), /r2 binding DATA_BUCKET is not available on the K3s runtime yet \(stream C\); called get\(\)/);
+  await assert.rejects(r2.get("k"), /r2 binding DATA_BUCKET is not available on the K3s runtime yet \(stream C\); called get\(\)/);
+  const stream = makePlatformStub({ binding: "STREAM", kind: "stream" });
+  assert.throws(() => stream.video("id"), /stream binding STREAM is not available/);
 });
 
 test("null env bindings are removed for handlers and entrypoint classes", async () => {

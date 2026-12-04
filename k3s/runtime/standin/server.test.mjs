@@ -54,3 +54,24 @@ test("migrations apply in filename order once, and a failure rolls that file bac
   assert.throws(() => migrate(d, dir), /0003_bad.sql/);
   assert.equal(d.prepare("SELECT count(*) n FROM sqlite_master WHERE name='c'").get().n, 0);
 });
+
+test("D1 parity details: integer binding, SQLITE_ code suffix, one statement per query", async () => {
+  const { d1ErrorMessage } = await import("./server.mjs");
+  const d = db();
+  const r = execute(d, { sql: "SELECT typeof(?) t, json_object('n', ?) j, typeof(?) f", params: [5, 5, 5.5] }, "ARRAY_OF_OBJECTS");
+  assert.deepEqual(r.results, [{ t: "integer", j: '{"n":5}', f: "real" }]);
+  execute(d, { sql: "INSERT INTO t(v) VALUES ('dup')" }, "NONE");
+  try { execute(d, { sql: "INSERT INTO t(v) VALUES ('dup')" }, "NONE"); assert.fail("expected a constraint error"); }
+  catch (error) { assert.match(d1ErrorMessage(error), /^UNIQUE constraint failed: t\.v: SQLITE_CONSTRAINT$/); }
+  assert.throws(() => execute(d, { sql: "SELECT 1; SELECT 2" }, "NONE"), /only one statement/);
+  assert.equal(execute(d, { sql: "  SELECT 1 AS x; -- trailing comment" }, "ARRAY_OF_OBJECTS").results[0].x, 1);
+});
+
+test("rate limit cleanup removes old windows of every period", () => {
+  const d = new DatabaseSync(":memory:");
+  d.exec("CREATE TABLE rate_limit(namespace TEXT, key TEXT, period INTEGER, window INTEGER, count INTEGER, PRIMARY KEY(namespace,key,period,window))");
+  const t = 1_000_000_020_000;
+  rateLimit(d, { namespace: "n", key: "k", limit: 5, period: 10 }, t);
+  rateLimit(d, { namespace: "n", key: "k", limit: 5, period: 10 }, t + 60_000);
+  assert.equal(d.prepare("SELECT count(*) c FROM rate_limit").get().c, 1);
+});

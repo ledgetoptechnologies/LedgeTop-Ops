@@ -48,7 +48,8 @@ export function migrate(db, dir) {
   return applied;
 }
 
-const toParam = (p) => (Array.isArray(p) ? Uint8Array.from(p) : typeof p === "boolean" ? Number(p) : p);
+// Whole numbers bind as INTEGER (node:sqlite would bind every JS number as REAL, changing json_object() output).
+const toParam = (p) => (Array.isArray(p) ? Uint8Array.from(p) : typeof p === "boolean" ? BigInt(p) : Number.isSafeInteger(p) ? BigInt(p) : p);
 const toValue = (v) => (v instanceof Uint8Array ? Array.from(v) : typeof v === "bigint" ? Number(v) : v);
 
 function runOne(db, format, query) {
@@ -56,6 +57,10 @@ function runOne(db, format, query) {
   const before = counters.get();
   const started = performance.now();
   const stmt = db.prepare(query.sql);
+  // prepare() keeps only the first statement; D1 rejects a second one, so do not silently drop it.
+  const rest = query.sql.slice(query.sql.indexOf(stmt.sourceSQL) + stmt.sourceSQL.length)
+    .replace(/--[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
+  if (rest && rest !== ";") throw new Error("A prepared SQL statement must contain only one statement.");
   const columns = stmt.columns().map((c) => c.name);
   let rows = [];
   const params = (query.params ?? []).map(toParam);
@@ -89,10 +94,18 @@ export function rateLimit(db, { namespace, key, limit, period }, now = Date.now(
   if (typeof namespace !== "string" || typeof key !== "string" || !Number.isInteger(limit) || ![10, 60].includes(period))
     throw new Error("invalid rate limit request");
   const window = Math.floor(now / (period * 1000));
-  db.prepare("DELETE FROM rate_limit WHERE window < ?").run(Math.floor(now / 60_000) - 2);
+  db.prepare("DELETE FROM rate_limit WHERE period = ? AND window < ?").run(period, window - 2);
   const row = db.prepare(`INSERT INTO rate_limit(namespace,key,period,window,count) VALUES (?,?,?,?,1)
     ON CONFLICT(namespace,key,period,window) DO UPDATE SET count=count+1 RETURNING count`).get(namespace, key, period, window);
   return { success: row.count <= limit };
+}
+
+// D1 ends SQLite errors with the primary result code ("...: SQLITE_CONSTRAINT"); Worker code matches on it.
+const SQLITE_CODES = { 1: "ERROR", 5: "BUSY", 6: "LOCKED", 8: "READONLY", 13: "FULL", 18: "TOOBIG", 19: "CONSTRAINT", 20: "MISMATCH", 25: "RANGE" };
+export function d1ErrorMessage(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const name = Number.isInteger(error?.errcode) ? SQLITE_CODES[error.errcode & 0xff] : undefined;
+  return name ? `${message}: SQLITE_${name}` : message;
 }
 
 function readBody(req) {
@@ -114,6 +127,7 @@ export function createServer({ dataDir = DATA_DIR, databases = DATABASES } = {})
   const limits = open(path.join(dataDir, "ratelimit.sqlite"));
   limits.exec(`CREATE TABLE IF NOT EXISTS rate_limit(namespace TEXT, key TEXT, period INTEGER, window INTEGER, count INTEGER,
     PRIMARY KEY(namespace,key,period,window))`);
+  limits.exec("CREATE INDEX IF NOT EXISTS rate_limit_window ON rate_limit(period, window)");
 
   return http.createServer(async (req, res) => {
     const send = (status, body, headers = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }); res.end(JSON.stringify(body)); };
@@ -130,7 +144,7 @@ export function createServer({ dataDir = DATA_DIR, databases = DATABASES } = {})
       // No read replicas here: every read is primary, so one constant commit token is honest.
       return send(200, execute(db, body, format), { "x-cf-d1-session-commit-token": "standin-primary" });
     } catch (error) {
-      return send(500, { success: false, error: error instanceof Error ? error.message : String(error) });
+      return send(500, { success: false, error: d1ErrorMessage(error) });
     }
   });
 }

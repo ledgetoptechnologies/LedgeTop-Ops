@@ -22,7 +22,7 @@ export default {
     const candidates = pathname.endsWith("/") ? [`${pathname}index.html`] : [pathname, `${pathname}.html`, `${pathname}/index.html`];
     for (const c of candidates) { const hit = await file(env, c); if (hit) return hit; }
     const probe = request.headers.get("x-ltds-assets-probe") === "1";
-    const navigation = request.headers.get("sec-fetch-mode") === "navigate" || (request.headers.get("accept") ?? "").includes("text/html");
+    const navigation = request.headers.get("sec-fetch-mode") === "navigate"; // Cloudflare's own test
     // Called by the router: a miss on a non-navigation falls through to the Worker. Called by the Worker: SPA shell.
     if (env.NOT_FOUND_HANDLING === "single-page-application" && (navigation || !probe)) {
       const shell = await file(env, "/index.html");

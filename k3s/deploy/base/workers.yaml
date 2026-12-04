@@ -36,7 +36,6 @@ spec:
       containers:
         - name: workerd
           image: ltds-ops-workers # pinned to a commit tag/digest by the overlay
-          args: ["config"]
           ports:
             - { name: ops, containerPort: 8080 }
             - { name: clients, containerPort: 8081 }
@@ -46,9 +45,9 @@ spec:
             - { prefix: OPS__, configMapRef: { name: ledgetop-ops-vars } }
             - { prefix: CLIENTS__, configMapRef: { name: ledgetop-clients-vars } }
             - { prefix: SYNC__, configMapRef: { name: ledgetop-ops-sync-vars } }
-            - { prefix: OPS__, secretRef: { name: ledgetop-ops-secrets, optional: true } }
-            - { prefix: CLIENTS__, secretRef: { name: ledgetop-clients-secrets, optional: true } }
-            - { prefix: SYNC__, secretRef: { name: ledgetop-ops-sync-secrets, optional: true } }
+            - { prefix: OPS__, secretRef: { name: ledgetop-ops-secrets } }
+            - { prefix: CLIENTS__, secretRef: { name: ledgetop-clients-secrets } }
+            - { prefix: SYNC__, secretRef: { name: ledgetop-ops-sync-secrets } }
           resources:
             requests: { cpu: 100m, memory: 256Mi } # ~120 MiB measured idle in the smoke test; re-measure under load
             limits: { memory: 768Mi }
