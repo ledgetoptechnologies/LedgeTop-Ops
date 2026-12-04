@@ -1,0 +1,62 @@
+# Staging draft. Not applied anywhere. Namespace, image digest and the
+# renderer-token Secret are filled in by the cutover tooling (stream E).
+# Replaces the Cloudflare Container (max_instances 4, enableInternet=false).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: thumbnail-renderer
+  namespace: ltds-ops
+  labels: { app: thumbnail-renderer }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: thumbnail-renderer } }
+  template:
+    metadata:
+      labels: { app: thumbnail-renderer }
+    spec:
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app: thumbnail-renderer } } }
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: renderer
+          image: REPLACE_WITH_PINNED_IMAGE_DIGEST
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            - name: RENDERER_TOKEN
+              valueFrom: { secretKeyRef: { name: thumbnail-renderer, key: token } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 30, failureThreshold: 3 }
+          volumeMounts:
+            - { name: scratch, mountPath: /tmp/ltds-renderer }
+      volumes:
+        - name: scratch
+          emptyDir: { sizeLimit: 2Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: thumbnail-renderer
+  namespace: ltds-ops
+spec:
+  selector: { app: thumbnail-renderer }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+# Only Ops pods may call the renderer, and the renderer may call nothing
+# (Cloudflare ran it with enableInternet=false). K3s enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: thumbnail-renderer
+  namespace: ltds-ops
+spec:
+  podSelector: { matchLabels: { app: thumbnail-renderer } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app: ledgetop-ops } } }]
+      ports: [{ port: 8080 }]
+  egress: []

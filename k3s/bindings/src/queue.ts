@@ -1,0 +1,155 @@
+import type { Clock, StateDb } from "./state.ts";
+
+/** Workers `Queue` producer shape, as Ops calls it (`env.THUMBNAIL_QUEUE.send(body)`). */
+export interface QueueProducer<T = unknown> {
+  send(body: T, options?: { delaySeconds?: number; contentType?: string }): Promise<void>;
+  sendBatch(messages: Iterable<{ body: T; delaySeconds?: number }>, options?: { delaySeconds?: number }): Promise<void>;
+}
+
+/** A message leased from some source; settle() must be fenced by the lease. */
+export interface LeasedMessage { id: string; body: unknown; attempts: number; timestamp: Date; lease: string }
+
+export interface QueueSource {
+  /** Lease up to `max` visible messages for `visibilityMs`. */
+  pull(max: number, visibilityMs: number): Promise<LeasedMessage[]>;
+  /** Apply the outcome of one delivery. Must be a no-op when the lease was lost. */
+  settle(acks: LeasedMessage[], retries: Array<{ message: LeasedMessage; delaySeconds: number }>): Promise<void>;
+}
+
+export interface ConsumerConfig {
+  queue: string;
+  maxBatchSize: number;
+  maxRetries: number;
+  deadLetterQueue?: string;
+  maxConcurrency?: number;
+  retryDelaySeconds?: number;
+  /** Must exceed the handler's longest run; a killed pod's messages reappear after it. */
+  visibilityMs?: number;
+}
+
+/** From the wrangler `queues.consumers` entries, keeping Cloudflare's defaults. */
+export function consumerConfigFromWrangler(entry: Record<string, any>): ConsumerConfig {
+  return {
+    queue: entry.queue,
+    maxBatchSize: entry.max_batch_size ?? 10,
+    maxRetries: entry.max_retries ?? 3,
+    deadLetterQueue: entry.dead_letter_queue,
+    maxConcurrency: entry.max_concurrency ?? 1,
+    retryDelaySeconds: entry.retry_delay ?? 0,
+  };
+}
+
+function serialize(body: unknown): string {
+  // shortcut: JSON bodies only (Ops sends plain objects); upgrade if a producer sends Date/Map/bytes.
+  const text = JSON.stringify(body);
+  if (text === undefined) throw new TypeError("Queue message body must be JSON-serializable");
+  return text;
+}
+
+/** Durable queue in the bindings state DB. send() resolves only after the row commits. */
+export class SqlQueue implements QueueProducer, QueueSource {
+  db: StateDb; name: string; clock: Clock; deadLetterQueue?: string; maxRetries: number;
+  constructor(db: StateDb, name: string, clock: Clock, options: { deadLetterQueue?: string; maxRetries?: number } = {}) {
+    this.db = db; this.name = name; this.clock = clock;
+    this.deadLetterQueue = options.deadLetterQueue; this.maxRetries = options.maxRetries ?? 3;
+  }
+
+  insert(body: unknown, delaySeconds = 0) {
+    const now = this.clock();
+    return this.db.prepare(
+      "INSERT INTO k3s_queue_messages (id, queue, body, attempts, created_at, visible_at, lease_token) VALUES (?, ?, ?, 0, ?, ?, NULL)",
+    ).bind(crypto.randomUUID(), this.name, serialize(body), now, now + Math.max(0, delaySeconds) * 1000);
+  }
+
+  async send(body: unknown, options: { delaySeconds?: number } = {}): Promise<void> {
+    await this.insert(body, options.delaySeconds).run();
+  }
+
+  async sendBatch(messages: Iterable<{ body: unknown; delaySeconds?: number }>, options: { delaySeconds?: number } = {}): Promise<void> {
+    const statements = [...messages].map((m) => this.insert(m.body, m.delaySeconds ?? options.delaySeconds));
+    if (statements.length) await this.db.batch(statements);
+  }
+
+  async pull(max: number, visibilityMs: number): Promise<LeasedMessage[]> {
+    const now = this.clock();
+    const candidates = await this.db.prepare(
+      "SELECT id FROM k3s_queue_messages WHERE queue = ? AND visible_at <= ? ORDER BY visible_at, created_at LIMIT ?",
+    ).bind(this.name, now, max).all<{ id: string }>();
+    const leased: LeasedMessage[] = [];
+    for (const { id } of candidates.results) {
+      const token = crypto.randomUUID();
+      // Conditional claim: two replicas racing for one row cannot both win it.
+      const claimed = await this.db.prepare(
+        `UPDATE k3s_queue_messages SET lease_token = ?, visible_at = ?, attempts = attempts + 1
+         WHERE id = ? AND queue = ? AND visible_at <= ? RETURNING body, attempts, created_at`,
+      ).bind(token, now + visibilityMs, id, this.name, now).first<{ body: string; attempts: number; created_at: number }>();
+      if (claimed) leased.push({ id, body: JSON.parse(claimed.body), attempts: claimed.attempts, timestamp: new Date(claimed.created_at), lease: token });
+    }
+    return leased;
+  }
+
+  async settle(acks: LeasedMessage[], retries: Array<{ message: LeasedMessage; delaySeconds: number }>): Promise<void> {
+    const now = this.clock();
+    const statements = acks.map((m) =>
+      this.db.prepare("DELETE FROM k3s_queue_messages WHERE id = ? AND lease_token = ?").bind(m.id, m.lease));
+    for (const { message, delaySeconds } of retries) {
+      if (message.attempts > this.maxRetries) {
+        // Out of retries: move to the dead-letter queue (or drop, as Cloudflare does without one).
+        if (this.deadLetterQueue) statements.push(this.db.prepare(
+          `INSERT INTO k3s_queue_messages (id, queue, body, attempts, created_at, visible_at, lease_token)
+           SELECT ?, ?, body, 0, ?, ?, NULL FROM k3s_queue_messages WHERE id = ? AND lease_token = ?`,
+        ).bind(crypto.randomUUID(), this.deadLetterQueue, now, now, message.id, message.lease));
+        statements.push(this.db.prepare("DELETE FROM k3s_queue_messages WHERE id = ? AND lease_token = ?").bind(message.id, message.lease));
+      } else {
+        statements.push(this.db.prepare(
+          "UPDATE k3s_queue_messages SET lease_token = NULL, visible_at = ? WHERE id = ? AND lease_token = ?",
+        ).bind(now + delaySeconds * 1000, message.id, message.lease));
+      }
+    }
+    if (statements.length) await this.db.batch(statements);
+  }
+}
+
+type Outcome = { kind: "ack" } | { kind: "retry"; delaySeconds?: number };
+
+/**
+ * Deliver one batch to the Worker's `queue(batch, env, ctx)` handler with
+ * Cloudflare's settle rules: on success, messages not explicitly retried are
+ * acked; on throw, messages not explicitly acked are retried. The first
+ * explicit ack()/retry() on a message wins.
+ */
+export async function deliverBatch(
+  source: QueueSource,
+  config: ConsumerConfig,
+  handler: (batch: any) => Promise<void>,
+): Promise<number> {
+  const visibilityMs = config.visibilityMs ?? 15 * 60_000;
+  const leased = await source.pull(config.maxBatchSize, visibilityMs);
+  if (!leased.length) return 0;
+  const outcomes = new Map<string, Outcome>();
+  const decide = (id: string, outcome: Outcome) => { if (!outcomes.has(id)) outcomes.set(id, outcome); };
+  const batch = {
+    queue: config.queue,
+    messages: leased.map((m) => ({
+      id: m.id, timestamp: m.timestamp, body: m.body, attempts: m.attempts,
+      ack: () => decide(m.id, { kind: "ack" }),
+      retry: (options?: { delaySeconds?: number }) => decide(m.id, { kind: "retry", delaySeconds: options?.delaySeconds }),
+    })),
+    ackAll: () => leased.forEach((m) => decide(m.id, { kind: "ack" })),
+    retryAll: (options?: { delaySeconds?: number }) => leased.forEach((m) => decide(m.id, { kind: "retry", delaySeconds: options?.delaySeconds })),
+  };
+  let failed = false;
+  try { await handler(batch); } catch (error) {
+    failed = true;
+    console.error(JSON.stringify({ event: "k3s.queue.handler_failed", queue: config.queue, error: error instanceof Error ? error.name : "unknown" }));
+  }
+  const acks: LeasedMessage[] = [];
+  const retries: Array<{ message: LeasedMessage; delaySeconds: number }> = [];
+  for (const m of leased) {
+    const outcome = outcomes.get(m.id) ?? (failed ? { kind: "retry" as const } : { kind: "ack" as const });
+    if (outcome.kind === "ack") acks.push(m);
+    else retries.push({ message: m, delaySeconds: outcome.delaySeconds ?? config.retryDelaySeconds ?? 0 });
+  }
+  await source.settle(acks, retries);
+  return leased.length;
+}

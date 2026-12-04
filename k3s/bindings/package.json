@@ -1,0 +1,10 @@
+{
+  "name": "@ledgetop/k3s-bindings",
+  "private": true,
+  "type": "module",
+  "description": "K3s replacements for the Cloudflare-only platform bindings the Ops Workers use.",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test test/*.test.ts test/*.test.mjs"
+  }
+}
