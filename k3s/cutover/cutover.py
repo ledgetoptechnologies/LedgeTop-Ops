@@ -30,6 +30,7 @@ D1_MAX_STATEMENT_BYTES = 100_000  # D1 "Statement too long" limit
 CHUNK_CHARS = 20_000  # <= 80 kB per chunk even at 4 UTF-8 bytes per char
 STAGE_TABLE = "_cutover_stage"  # created and dropped inside the import parts
 QUERY_PART_MAX_CHARS = 24_000  # one `wrangler d1 execute --command`; Windows caps argv at 32K
+MAX_CLOCK_SKEW_S = 120  # fence records and receipts dated further ahead are refused
 # Never filter with LIKE '_cf_%': '_' is a wildcard there.
 INTERNAL = "substr(name,1,7)<>'sqlite_' AND substr(name,1,4)<>'_cf_'"
 
@@ -58,12 +59,37 @@ def ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def fold(name: str) -> str:
+    """SQLite's case folding for names and type words: ASCII only (PÄ and pä differ)."""
+    return name.translate(_ASCII_FOLD)
+
+
+def affinity(decl: str | None, strict: bool) -> str:
+    """SQLite's column affinity for a declared type (datatype3 3.1) as a fixed keyword,
+    so no declared type is ever interpolated into SQL. STRICT ANY stores values as given."""
+    t = fold(decl or "")
+    if strict and t == "any":
+        return "BLOB"
+    if "int" in t:
+        return "INTEGER"
+    if "char" in t or "clob" in t or "text" in t:
+        return "TEXT"
+    if "blob" in t or not t:
+        return "BLOB"
+    if "real" in t or "floa" in t or "doub" in t:
+        return "REAL"
+    return "NUMERIC"
+
+
 def tables(conn: sqlite3.Connection) -> dict[str, dict]:
     """Copyable tables -> {rowid: has a real rowid not aliased by INTEGER PRIMARY KEY,
     wr: WITHOUT ROWID, pk: primary-key columns, rid: an unshadowed name for the physical
     rowid}. Fails on virtual tables."""
     res = {}
-    for name, typ, wr in conn.execute("SELECT name, type, wr FROM pragma_table_list "
+    for name, typ, wr, strict in conn.execute("SELECT name, type, wr, strict FROM pragma_table_list "
                                       f"WHERE schema='main' AND {INTERNAL}"):
         if typ == "virtual":
             fail(f"virtual table {name}: not supported (D1 cannot export it); see RUNBOOK")
@@ -75,13 +101,13 @@ def tables(conn: sqlite3.Connection) -> dict[str, dict]:
         # autoindex like any other primary key, so trust the index list, not the type.
         pk_index = any(r[3] == "pk" for r in conn.execute(f"SELECT * FROM pragma_index_list({sql_literal(name)})"))
         alias = (len(pk) == 1 and not wr and not pk_index
-                 and next(t for n, t, p in info if n == pk[0]).upper() == "INTEGER")
+                 and fold(next(t for n, t, p in info if n == pk[0])) == "integer")
         # A column named rowid (or _rowid_, oid) hides the physical rowid under that name.
-        names = {r[1].lower() for r in conn.execute(f"SELECT * FROM pragma_table_xinfo({sql_literal(name)})")}
+        names = {fold(r[1]) for r in conn.execute(f"SELECT * FROM pragma_table_xinfo({sql_literal(name)})")}
         rid = None if wr else next((r for r in ("rowid", "_rowid_", "oid") if r not in names), None)
         if not wr and rid is None:
             fail(f"{name}: columns shadow rowid, _rowid_ and oid, so its rowid cannot be read")
-        res[name] = {"wr": bool(wr), "pk": pk, "rowid": not wr and not alias, "rid": rid}
+        res[name] = {"wr": bool(wr), "pk": pk, "rowid": not wr and not alias, "rid": rid, "strict": bool(strict)}
     return dict(sorted(res.items()))
 
 
@@ -436,16 +462,32 @@ def load_fence(path: str, run_id: str) -> tuple[dict, str]:
     with open(path, "rb") as f:
         raw = f.read()
     fence = json.loads(raw)
-    missing = [k for k in FENCE_KEYS if k not in fence or fence[k] in ("", [], None)]
+    missing = [k for k in FENCE_KEYS if not isinstance(fence, dict) or k not in fence or fence[k] in ("", [], None)]
     if missing:
         fail(f"fence record {path} lacks {missing}")
+    lists = all(isinstance(fence[k], list) and all(isinstance(v, str) and v for v in fence[k])
+                for k in ("dbs", "hosts_503", "cron_deploys"))
+    if not lists or not all(isinstance(fence[k], str) for k in ("run_id", "fenced_at", "queues_drained_at", "hub_ref")):
+        fail("fence record: dbs, hosts_503 and cron_deploys must be lists of strings; run_id, times, hub_ref strings")
     if fence["run_id"] != run_id:
         fail(f"fence record is for run {fence['run_id']!r}, not --run-id {run_id!r}")
-    if fence["workflows_running"] != 0 or fence["release_workflow_disabled"] is not True:
+    running = fence["workflows_running"]
+    if type(running) is not int or running != 0 or fence["release_workflow_disabled"] is not True:
         fail("fence record shows running Workflows or an enabled release workflow")
-    if utc_seconds(fence["fenced_at"]) > time.time() + 60:
+    utc_seconds(fence["queues_drained_at"])
+    if utc_seconds(fence["fenced_at"]) > time.time() + MAX_CLOCK_SKEW_S:
         fail("fence record is dated in the future")
     return fence, hashlib.sha256(raw).hexdigest()
+
+
+def receipt_fresh(live: dict, max_age_min: int) -> None:
+    """Called at preflight AND right before /db/load: the receipt must still be inside
+    its window at dispatch, and not dated beyond the clock-skew limit."""
+    age = time.time() - utc_seconds(live["verified_at"])
+    if age < -MAX_CLOCK_SKEW_S:
+        fail(f"live receipt is dated {int(-age)} s in the future (skew limit {MAX_CLOCK_SKEW_S} s)")
+    if age > max_age_min * 60:
+        fail(f"live receipt is {int(age // 60)} min old (max {max_age_min}); read D1 back again")
 
 
 def cmd_d1_counts(a) -> None:
@@ -485,11 +527,14 @@ def cmd_d1_counts(a) -> None:
         sys.exit(1)
 
 
-def load_parts(parts_json: str) -> list[tuple[str, str]]:
-    """Read and check EVERY part before anything is imported: listed hash, UTF-8, D1's
-    100 kB statement cap, --command size, no transaction control."""
+def load_parts(parts_json: str, source_sha: str) -> list[tuple[str, str]]:
+    """Read and check EVERY part before anything is imported: written from this source
+    file, listed hash, UTF-8, D1's 100 kB statement cap, --command size, no transaction
+    control. A shortened list passes here; the post-import check catches it."""
     with open(parts_json, encoding="utf-8") as f:
         listing = json.load(f)
+    if listing.get("source_file_sha256") != source_sha:
+        fail("part list was not written from --source")
     names = listing.get("parts") or []
     if not names or listing.get("count") != len(names):
         fail("part list is empty or its count does not match")
@@ -521,7 +566,16 @@ def cmd_d1_import(a) -> None:
     target is non-empty and this refuses it. Delete it, create a new one, reconcile."""
     t0 = time.monotonic()
     guard_db(a)
-    parts = load_parts(a.parts)
+    src = sqlite3.connect(f"file:{a.source}?mode=ro", uri=True)
+    parts = load_parts(a.parts, checksum(a.source)["file_sha256"])
+    # The source is authoritative (d1-sql refuses one holding _cutover_stage), so a target
+    # still holding the helper table, or missing any object or row, is incomplete.
+    objects_sql = f"SELECT type, name FROM sqlite_master WHERE sql IS NOT NULL AND {INTERNAL} ORDER BY type, name"
+    want_objects = [list(r) for r in src.execute(objects_sql)]
+    names = list(tables(src))
+    count_sql = [f"SELECT {sql_literal(n)} AS t, count(*) AS n FROM {ident(n)}" for n in names]
+    want_counts = {n: src.execute(f"SELECT count(*) FROM {ident(n)}").fetchone()[0] for n in names}
+    src.close()
     if d1_query(a, f"SELECT name FROM sqlite_master WHERE type='table' AND {INTERNAL}"):
         fail(f"{a.db} is not empty; rollback imports go into a fresh D1 database only")
     done = []
@@ -538,7 +592,16 @@ def cmd_d1_import(a) -> None:
                 fail(f"import stopped at {name} after {done}: {a.db} may be partial. Do not retry "
                      f"into it: delete it, create a new database, reconcile, import again. {msg}")
             done.append(name)
-    out({"db": a.db, "imported": done}, t0)
+    got_objects = [[r["type"], r["name"]] for r in d1_query(a, objects_sql)]
+    got_counts = {r["t"]: r["n"] for r in d1_batched(a, count_sql)}
+    if got_objects != want_objects or got_counts != want_counts:
+        missing = [o for o in want_objects if o not in got_objects]
+        extra = [o for o in got_objects if o not in want_objects]
+        rows = [n for n in names if got_counts.get(n) != want_counts[n]]
+        fail(f"import of {done} is incomplete against --source: missing {missing}, extra {extra}, "
+             f"row counts differ in {rows}. Discard {a.db}; do not use it as a rollback target")
+    out({"db": a.db, "imported": done, "complete": True, "objects": len(got_objects),
+         "rows": sum(want_counts.values())}, t0)
 
 
 # ---------- reverse: SQLite -> D1 import SQL ----------
@@ -556,9 +619,9 @@ def fk_groups(conn: sqlite3.Connection, names: list[str]) -> list[tuple[list[str
     """Tables in FK order: ([tables], cyclic). Acyclic tables come one by one with parents
     first, so every statement satisfies its FKs on its own. A cycle or self-reference
     comes as one group that must load inside a single transaction."""
-    lower = {n.lower(): n for n in names}  # FK clauses may spell the parent in another case
-    graph = {n: {lower[r[0].lower()] for r in conn.execute(
-        f"SELECT \"table\" FROM pragma_foreign_key_list({sql_literal(n)})") if r[0].lower() in lower}
+    folded = {fold(n): n for n in names}  # FK clauses may spell the parent in another case
+    graph = {n: {folded[fold(r[0])] for r in conn.execute(
+        f"SELECT \"table\" FROM pragma_foreign_key_list({sql_literal(n)})") if fold(r[0]) in folded}
         for n in names}
     index, low, stack, on, comps = {}, {}, [], set(), []
 
@@ -602,20 +665,21 @@ def order_cyclic_rows(conn, group: list[str], meta: dict):
     for name in group:
         rows += [(name, r) for r in table_rows(conn, name, meta[name])]
     fks = {}  # child -> [(parent, from-cols, to-cols)]
-    in_group = {g.lower(): g for g in group}
+    in_group = {fold(g): g for g in group}
     for name in group:
         by_id = {}
         for fid, _, parent, frm, to in conn.execute(
                 f'SELECT id, seq, "table", "from", "to" FROM pragma_foreign_key_list({sql_literal(name)}) ORDER BY id, seq'):
-            parent = in_group.get(parent.lower())
+            parent = in_group.get(fold(parent))
             if parent:
                 by_id.setdefault(fid, (parent, [], []))
                 by_id[fid][1].append(frm)
                 by_id[fid][2].append(to if to is not None else meta[parent]["pk"][len(by_id[fid][2])])
         fks[name] = list(by_id.values())
     # Let SQLite match child to parent rows as D1's FK check does: the child value takes
-    # the parent key's affinity (a temp column declared with the parent's type), then is
-    # compared under the parent key's collation (parent column on the left).
+    # the parent key's affinity (a temp column declared with that affinity's fixed
+    # keyword; STRICT ANY -> BLOB, no coercion), then is compared under the parent key's
+    # collation (parent column on the left).
     def id_cols(alias, name):  # what identifies a row: rowid, or the WITHOUT ROWID key
         return [f"{alias}.{ident(c)}" for c in meta[name]["pk"]] if meta[name]["wr"] else [f"{alias}.{meta[name]['rid']}"]
     index, start = {}, 0  # (table, row id) -> position in rows, in table_rows order
@@ -628,10 +692,11 @@ def order_cyclic_rows(conn, group: list[str], meta: dict):
     for child in group:
         for parent, frm, to in fks[child]:
             cid, pid = id_cols("c", child), id_cols("p", parent)
-            ptype = {r[1].lower(): r[2] for r in conn.execute(f"SELECT * FROM pragma_table_info({sql_literal(parent)})")}
+            ptype = {fold(r[1]): affinity(r[2], meta[parent]["strict"]) for r in conn.execute(
+                f"SELECT * FROM pragma_table_xinfo({sql_literal(parent)})")}
             conn.execute("DROP TABLE IF EXISTS temp._cutover_fk")
             conn.execute("CREATE TEMP TABLE _cutover_fk(" + ", ".join(
-                [f"i{i}" for i in range(len(cid))] + [f"k{i} {ptype.get(t.lower(), '')}" for i, t in enumerate(to)]) + ")")
+                [f"i{i}" for i in range(len(cid))] + [f"k{i} {ptype[fold(t)]}" for i, t in enumerate(to)]) + ")")
             notnull = " AND ".join(f"c.{ident(f)} IS NOT NULL" for f in frm)
             conn.execute(f"INSERT INTO temp._cutover_fk SELECT {','.join(cid + [f'c.{ident(f)}' for f in frm])} "
                          f"FROM {ident(child)} c WHERE {notnull}")
@@ -815,9 +880,7 @@ def cmd_rqlite_load(a) -> None:
         fail("live receipt belongs to another run or fence record")
     if live["db"] not in fence["dbs"] or utc_seconds(live["verified_at"]) < utc_seconds(fence["fenced_at"]):
         fail("live receipt predates the fence or names a database the fence does not cover")
-    age = time.time() - utc_seconds(live["verified_at"])
-    if age > a.max_age_min * 60:
-        fail(f"live receipt is {int(age // 60)} min old (max {a.max_age_min}); read D1 back again")
+    receipt_fresh(live, a.max_age_min)
     if os.path.exists(a.db + "-wal") or os.path.exists(a.db + "-journal"):
         fail(f"{a.db} has a WAL or journal beside it; not a closed database file")
     conn = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
@@ -836,6 +899,7 @@ def cmd_rqlite_load(a) -> None:
     check_voters(url, a.voters)
     if rqlite_tables(url):
         fail("rqlite already holds tables: load only into a fresh cluster")
+    receipt_fresh(live, a.max_age_min)  # the voter and emptiness checks took time
     raw = http(f"{url}/db/load", body, "application/octet-stream")
     try:
         res = json.loads(raw or b"{}")
@@ -921,6 +985,7 @@ def main() -> None:
     s.add_argument("--fence", required=True, help="the operator's fence record (JSON, see RUNBOOK)")
     s = d1("d1-import", cmd_d1_import, "import d1-sql parts, in order, into an EMPTY D1")
     s.add_argument("--parts", required=True, help="<prefix>.parts.json written by d1-sql")
+    s.add_argument("--source", required=True, help="the SQLite file d1-sql read; the import must match it")
 
     s = sub.add_parser("build", help="D1 export SQL -> SQLite file + manifest")
     s.add_argument("dump"); s.add_argument("out")

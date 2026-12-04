@@ -52,20 +52,24 @@ Built-in guards. Each one fails closed:
     `(physical rowid, typed values)` with the copy.
     - Values are compared as exact typed bytes: storage class plus hex of TEXT/BLOB,
       decimal INTEGER, and REAL as the number.
-    - It deletes any earlier receipt first. Only a passing check writes
+    - It deletes any earlier receipt once its own preflight passes (a refused run id or
+      fence record leaves another run's receipt alone). Only a passing check writes
       `<copy>.live.json`, bound to `--run-id` and to the SHA-256 of the operator's fence
       record (`--fence`).
   - `rqlite-load` independently re-checks the file against its manifest: integrity, FK
     violations, SHA-256, rollback journal with no WAL. It refuses the load unless:
     - the live receipt belongs to this run and this exact fence record
     - the receipt was written after the fence
-    - the receipt is younger than `--max-age-min` (default 30)
+    - the receipt is younger than `--max-age-min` (default 30; a longer window is the
+      operator's call), checked again immediately before `/db/load` is sent
+    - the receipt is not dated more than 120 s in the future (clock-skew limit)
     - `--voters` names at least 3 voters
   - The receipt is still **not** a writer fence. It proves the copy equalled live D1 at
     one moment after a recorded fence; the fence evidence itself is the operator's.
 - **No blind replace.**
   - `rqlite-load` only loads an empty cluster. There is no `--replace`.
-  - `d1-import` only imports into an empty D1.
+  - `d1-import` only imports into an empty D1, and is only complete when the target
+    matches `--source` (below).
   - A partial, failed or doubtful load or import means: discard that target, create a
     fresh one, reconcile, then copy again.
 - **Every part checked before any is imported.**
@@ -75,6 +79,12 @@ Built-in guards. Each one fails closed:
     size, and that there is no transaction control.
   - Only then does it import the first part, from private copies of the checked bytes,
     not the original paths.
+  - The list must have been written from `--source`, the SQLite file `d1-sql` read
+    (`source_file_sha256`). A list cut short but still numbered 001..N passes these
+    checks, so after the import the target is compared with `--source`: the same tables,
+    indexes, views and triggers, no `_cutover_stage` left, and the same row count per
+    table. Otherwise it fails as incomplete, and the target is discarded. The re-export
+    compare after it (Rollback B step 4) is still the full equivalence check.
 - It never overwrites a file.
 
 ## What rehearsal found about D1 (why the tool looks like this)
@@ -128,12 +138,15 @@ Built-in guards. Each one fails closed:
 
    So `d1-sql` never relies on deferral in a file:
    - tables load in FK order
-   - FK parent names match case-insensitively, as in SQLite (`REFERENCES PARENT` →
-     `Parent`)
+   - FK parent names, column names and type words fold **ASCII** case only, as SQLite
+     does (`REFERENCES PARENT` → `Parent`, but `PÄ` and `pä` are different tables)
    - inside a cycle, **rows** load in reference order, so a self-referencing tree loads
      parent first. SQLite itself matches child rows to parent rows. Each child value
-     is first stored in a temp column declared with the parent key's type, so it takes the
-     parent's affinity. It is then compared under the parent key's collation, as D1's FK
+     is first stored in a temp column declared with the parent key's **affinity**, worked
+     out by SQLite's rules from the declared type. Only the fixed words INTEGER, TEXT,
+     BLOB, REAL or NUMERIC go into that SQL, never the declared type itself (a legal
+     `"TEXT WIDE!"` would break it). `ANY` in a STRICT table keeps values as given, so it
+     is BLOB there. The value is then compared under the parent key's collation, as D1's FK
      check does. An INTEGER `2` matches TEXT `'2'`, not `'02'`. A `NOCASE` key such as
      `'A'` → `'a'` is ordered correctly.
    - only rows that truly reference each other go into a `.query.sql` part, which
@@ -184,8 +197,10 @@ and its undo, or a write after export B, leave them equal. The copy may start on
      "queues_drained_at": "<T_events>", "workflows_running": 0,
      "release_workflow_disabled": true, "hub_ref": "<Hub record>" }
    ```
-   The tool refuses a record with a missing field, running Workflows, an enabled release
-   workflow, another run id or a future time. It binds each database's live receipt to
+   The tool refuses a record with a missing or mistyped field (`dbs`, `hosts_503`,
+   `cron_deploys` lists of strings; `workflows_running` the integer 0; both times UTC),
+   running Workflows, an enabled release workflow, another run id or a time more than
+   120 s in the future. It binds each database's live receipt to
    the record's exact bytes. Editing the record afterwards voids both receipts.
    - It **cannot** see Cloudflare. The record is the operator's attestation, checked by
      the second operator.
@@ -236,6 +251,8 @@ back instead; that was timed only against local D1. L9/L10, the exact typed read
 chain (ops 487 rows, delivery 185 rows):
 - `d1-rowids`: 182–197 s (ops), 88–99 s (delivery)
 - `d1-counts`: 183–203 s (ops), 94–96 s (delivery)
+- L11/L12 (edb464 fixes): `d1-counts` 172–178 s / 96–99 s; `d1-import` with its check
+  against `--source` 18–20 s / 13.5–14 s; whole script 916 / 954 s
 
 The whole script took 959 s and 982 s. The typed per-column SQL is about 3× longer
 than the earlier text form, so it needs more `--command` batches. The remote
@@ -456,7 +473,7 @@ There is nothing to reconcile.
    wrangler d1 create ltds-ops-rollback-<date>
    R=(--db ltds-ops-rollback-<date> --database-id <new-id> --remote --config <cfg-with-new-id>
       "${W[@]}" --production-go "...")
-   $P d1-import "${R[@]}" --parts ops-rollback.parts.json
+   $P d1-import "${R[@]}" --parts ops-rollback.parts.json --source ops-rollback.sqlite
    $P d1-export "${R[@]}" --out check.sql && $P build check.sql check.sqlite
    $P d1-rowids "${R[@]}" --copy check.sqlite --out check-rowids.json
    $P build check.sql check-final.sqlite --rowids check-rowids.json
@@ -532,6 +549,10 @@ These stay open. The tool does not claim them.
     not this tool's.
 - **rqlite CDC must stay off** on both clusters. Stream A found that CDC hooks and the
   clock-pin extension conflict. This tool neither checks nor needs CDC.
+- **Source and target pairing is the operator's.** `rqlite-load` checks that the
+  receipt's database is in the fence record and that the cluster has the named voters.
+  It does not know that `ltds-ops` belongs on the `ops-*` cluster: the step 2 script
+  pairs them.
 - **A self-referencing row** whose key needs affinity conversion (`'1'` → `1`) is
   rejected by SQLite's own FK enforcement, and so by D1, even though
   `foreign_key_check` passes. Such data cannot be imported as is.

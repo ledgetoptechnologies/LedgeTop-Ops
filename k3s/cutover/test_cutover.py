@@ -255,6 +255,13 @@ with tempfile.TemporaryDirectory() as d:
     open(j("fence.json"), "w").write(json.dumps(fence))
     assert "fence record" in run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"),
                                  "--run-id", "t1", "--fence", j("fence-old.json"), ok=False)["error"]
+    assert os.path.exists(j("sw2.sqlite.live.json"))  # a refused preflight leaves valid evidence
+    for key, bad in (("dbs", "x-staging"), ("workflows_running", False), ("queues_drained_at", "soon"),
+                     ("hosts_503", [1])):
+        open(j("fence-bad.json"), "w").write(json.dumps(dict(fence, **{key: bad})))
+        e = run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"),
+                "--run-id", "t1", "--fence", j("fence-bad.json"), ok=False)["error"]
+        assert "fence record" in e or "not a UTC time" in e, (key, e)
     # A later failed readback invalidates the earlier receipt.
     live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite"))
     live.execute("UPDATE sw SET v='xy' WHERE k='a'"); live.commit()
@@ -318,8 +325,71 @@ with tempfile.TemporaryDirectory() as d:
     assert d1_like_replay(res["parts"]).execute("SELECT count(*) FROM Kid").fetchone()[0] == 1
     assert run("compare", j("aff.sqlite"), affback)["differences"] == []
 
+    # Hermes edb464: STRICT ANY keeps values as given (no false cycle, so a 25,000-char
+    # row needs no --command), PÄ and pä are different tables (ASCII-only folding), and a
+    # quoted declared type is never interpolated into SQL.
+    for name, script in (
+            ("sany", "CREATE TABLE t(id ANY PRIMARY KEY,p ANY REFERENCES t(id)) STRICT;"
+                     "INSERT INTO t(rowid,id,p) VALUES(3,'02',NULL),(1,'1','02'),(2,2,'1');"),
+            ("sanycap", "CREATE TABLE t(id ANY PRIMARY KEY,p ANY REFERENCES t(id),v TEXT) STRICT;"
+                        "INSERT INTO t(rowid,id,p,v) VALUES(3,'02',NULL,''),(1,'1','02',printf('%025000d',0)),(2,2,'1','');"),
+            ("ucase", 'CREATE TABLE Kid(id INTEGER PRIMARY KEY, p REFERENCES "P\u00c4"(id));'
+                      'CREATE TABLE "P\u00c4"(id INTEGER PRIMARY KEY); CREATE TABLE "p\u00e4"(id INTEGER PRIMARY KEY);'
+                      'INSERT INTO "P\u00c4" VALUES(1); INSERT INTO "p\u00e4" VALUES(2); INSERT INTO Kid VALUES(1,1);'),
+            ("qtype", 'CREATE TABLE t(id "TEXT WIDE!" PRIMARY KEY, p TEXT REFERENCES t(id));'
+                      "INSERT INTO t(rowid,id,p) VALUES(2,'a',NULL),(1,'b','a');")):
+        c = sqlite3.connect(j(name + ".sqlite")); c.executescript("PRAGMA foreign_keys=ON;" + script); c.close()
+        back, res = roundtrip(j(name + ".sqlite"), name, j)
+        assert res["query_parts"] == [], (name, res)
+        z = d1_like_replay(res["parts"]); assert z.execute("PRAGMA foreign_key_check").fetchall() == []; z.close()
+        assert run("compare", j(name + ".sqlite"), back)["differences"] == [], name
+    assert [cut.affinity(t, s) for t, s in (("ANY", True), ("ANY", False), ("TEXT WIDE!", False),
+                                            ("\u0131nt", False), ("VARCHAR(9)", False), ("", False))] == \
+        ["BLOB", "NUMERIC", "TEXT", "NUMERIC", "TEXT", "BLOB"]  # dotless i is not ASCII "int"
+
+    # rqlite-load: a receipt dated beyond the skew limit is refused; one that expires
+    # during the voter check is refused before /db/load; --max-age-min may extend the window.
+    import contextlib, hashlib, io, time as T
+    c = sqlite3.connect(j("gate.sqlite")); c.execute("CREATE TABLE g(v)"); c.commit(); c.close()
+    run("checksum", j("gate.sqlite"), "--out", j("gate.sqlite.manifest.json"))
+    stamp = lambda t: T.strftime("%Y-%m-%dT%H:%M:%SZ", T.gmtime(t))
+    now = int(T.time())
+    open(j("gfence.json"), "w").write(json.dumps(dict(fence, fenced_at=stamp(now - 4000))))
+    def receipt(verified):
+        open(j("gate.sqlite.live.json"), "w").write(json.dumps({
+            "run_id": "t1", "fence_sha256": hashlib.sha256(open(j("gfence.json"), "rb").read()).hexdigest(),
+            "fenced_at": stamp(now - 4000), "db": "x-staging", "database_id": X[3],
+            "file_sha256": json.load(open(j("gate.sqlite.manifest.json")))["file_sha256"], "verified_at": stamp(verified)}))
+    clock, posted = [float(now)], []
+    def fake_http(url, data=None, ctype=None, timeout=600):
+        if url.endswith("/nodes"):
+            clock[0] += 5  # the voter check takes time
+            return json.dumps({str(i): {"id": f"ops-{i}", "voter": True, "reachable": True} for i in (1, 2, 3)}).encode()
+        if "/db/query" in url:
+            return b'{"results":[{}]}'
+        posted.append(url); return b"{}"
+    def load(*extra):
+        posted.clear(); old = (cut.http, T.time, sys.argv); cut.http, T.time = fake_http, lambda: clock[0]
+        sys.argv = [CUT, "rqlite-load", j("gate.sqlite"), "--url", "http://ops", "--voters", "ops-1,ops-2,ops-3",
+                    "--run-id", "t1", "--fence", j("gfence.json"), *extra]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cut.main()
+            rc = 0
+        except SystemExit as e:
+            rc = e.code
+        finally:
+            cut.http, T.time, sys.argv = old
+        return rc, json.loads(buf.getvalue().splitlines()[-1])
+    clock[0] = now; receipt(now - 60); assert load()[0] == 0 and posted
+    clock[0] = now; receipt(now + 3600); rc, r = load(); assert rc == 1 and "future" in r["error"] and not posted
+    clock[0] = now; receipt(now + 60); assert load()[0] == 0 and posted  # within the skew limit
+    clock[0] = now; receipt(now - 1799); rc, r = load(); assert rc == 1 and "min old" in r["error"] and not posted
+    clock[0] = now; receipt(now - 1860); assert load("--max-age-min", "40")[0] == 0 and posted
+
     # d1-import checks every part before importing any, into an empty target only.
-    RB = ("--db", "rb-staging", "--database-id", "33333333-3333-4333-8333-333333333333")
+    RB = ("--db", "rb-staging", "--database-id", "33333333-3333-4333-8333-333333333333", "--source", j("fk.sqlite"))
     _, res = roundtrip(j("fk.sqlite"), "imp", j)
     with open(res["parts"][-1], "a", encoding="utf-8") as f:
         f.write("-- edited\n")
@@ -336,7 +406,16 @@ with tempfile.TemporaryDirectory() as d:
         open(j("gap" + prt[4:]), "w", encoding="utf-8").write(open(j(prt), encoding="utf-8").read())
     gap["parts"] = ["gap" + x[4:] for x in gap["parts"]]; open(j("gap.parts.json"), "w").write(json.dumps(gap))
     assert "numbered" in run("d1-import", *RB, *W, "--parts", j("gap.parts.json"), ok=False)["error"]
-    assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["imported"]
+    # A shortened list that is still self-consistent (001..N-1 of N) imports its parts,
+    # then fails the check against --source; the target is left for discarding.
+    short = dict(lst, parts=lst["parts"][:-1], sha256=lst["sha256"][:-1], count=lst["count"] - 1)
+    open(j("imp2.parts.json"), "w").write(json.dumps(short))
+    assert "incomplete" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
+    os.remove(os.path.join(fake, "rb-staging.sqlite"))
+    open(j("imp2.parts.json"), "w").write(json.dumps(lst))
+    assert "--source" in run("d1-import", *RB[:4], "--source", j("aff.sqlite"), *W, "--parts",
+                             j("imp2.parts.json"), ok=False)["error"]
+    assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["complete"]
     assert "not empty" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
 
 print("ok")

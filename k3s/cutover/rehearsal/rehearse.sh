@@ -90,7 +90,7 @@ for pair in "ops:a1:a2:$BASE" "delivery:b1:b2:$((BASE+100))"; do
   step "$name d1-sql"        d1-sql "$name-rollback.sqlite" "$name-rollback"
   RB=(--db "rollback-$name-staging-$RID" --database-id "00000000-0000-4000-8000-0000000000$rb"
       --config d1.wrangler.jsonc --wrangler "$WRANGLER" --local)
-  step "$name d1 import"     d1-import "${RB[@]}" --parts "$name-rollback.parts.json"
+  step "$name d1 import"     d1-import "${RB[@]}" --parts "$name-rollback.parts.json" --source "$name-rollback.sqlite"
   step "$name d1 re-export"  d1-export "${RB[@]}" --out "$name-rollback-check.sql"
   step "$name build check"   build "$name-rollback-check.sql" "$name-rollback-check.sqlite"
   step "$name check rowids"  d1-rowids "${RB[@]}" --copy "$name-rollback-check.sqlite" --out "$name-rollback-rowids.json"
