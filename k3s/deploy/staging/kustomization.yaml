@@ -9,8 +9,8 @@ resources: [../base] # no LimitRange here: the namespace has Hermes's; test Jobs
 components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh: tag = <B commit 12 hex>-c<C commit 9 hex>. Rebuild recipe: staging-images.md.
-  - { name: ltds-ops-workers, newTag: 7c11aab3b220-c52cd9d00f } # reproducible build of PR #901 @7c11aab3b (A @91802f235) + #900 @52cd9d00f (staging-images.md)
-  - { name: ltds-ops-standin, newTag: 7c11aab3b220-c52cd9d00f } # reproducible build of PR #901 @7c11aab3b (A @91802f235) + #900 @52cd9d00f (staging-images.md)
+  - { name: ltds-ops-workers, newTag: 58488178c75f-ceff22bff6 } # reproducible build of PR #901 @58488178c (A adapter @5f49cafce) + #900 @eff22bff6 (staging-images.md)
+  - { name: ltds-ops-standin, newTag: 58488178c75f-ceff22bff6 } # reproducible build of PR #901 @58488178c (A adapter @5f49cafce) + #900 @eff22bff6 (staging-images.md)
 configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge
