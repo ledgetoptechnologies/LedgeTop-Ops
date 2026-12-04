@@ -1511,7 +1511,7 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await client.eval("fixture.mount('pc',{presets:[{id:'preset',displayName:'Good preset',enabled:true,providerType:'nodeodm',capabilityFingerprint:'fp',options:{crop:2}},{id:'wrong',displayName:'Wrong preset',enabled:true,providerType:'nodeodm',capabilityFingerprint:'other',isDefault:true}]})");
       await until(()=>client.eval("document.querySelector('[name=providerId]').value==='node'"));
       assert.equal(await client.eval("document.querySelector('[name=presetId]').value"),'');
-      await client.eval("fixture.mount('pc',{canManagePresets:true,presets:[{id:'preset',displayName:'Good preset',enabled:true,providerType:'nodeodm',capabilityFingerprint:'fp',options:{crop:2},isDefault:true}]})");
+      await client.eval("fixture.mount('pc',{canManagePresets:true,onPresetsChange:list=>{fixture.workspacePresets=list;},presets:[{id:'preset',displayName:'Good preset',enabled:true,providerType:'nodeodm',capabilityFingerprint:'fp',options:{crop:2},isDefault:true}]})");
       await until(()=>client.eval("document.querySelector('[name=presetId]').value==='preset'"));
       assert.deepEqual(await client.eval("[document.querySelector('[data-preset-default]').textContent,document.querySelector('[data-preset-default]').disabled]"),['Default',true]);
       // Node defaults, then Set as default: the server default is cleared with one keyed PUT.
@@ -1521,6 +1521,8 @@ test('New task uses real form controls with isolated upload/copy APIs, retry and
       await until(()=>client.eval("document.querySelector('[data-preset-default]').textContent==='Default'"));
       const puts=await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/processing/presets/default')");
       assert.equal(puts.length,1);assert.equal(puts[0].method,'PUT');assert.deepEqual(puts[0].body,{presetId:null});assert.ok(puts[0].headers['Idempotency-Key']);
+      // The workspace gets the saved list, so the next New task opens on the new default, not the old one.
+      assert.deepEqual(await client.eval("fixture.workspacePresets.map(item=>[item.id,!!item.isDefault])"),[['preset',false]]);
     });
     await t.test('failed source operation stays failed without task submission or automatic duplicate copy',async()=>{
       await client.eval("fixture.mount('failed');document.querySelector('[data-source=server]').click()");await until(()=>client.eval("!!document.querySelector('[data-pick]')"));await client.eval("document.querySelector('[data-pick]').click();fixture.submit()");await until(()=>client.eval("document.querySelector('[data-status]').textContent.includes('Copy validation failed')"));await client.eval('fixture.submit()');await delay(100);assert.equal(await client.eval("fixture.calls.filter(x=>x.url==='/api/v1/dataset-imports/copy').length"),1);assert.equal(await client.eval("fixture.calls.some(x=>x.url==='/api/v1/task-submissions')"),false);

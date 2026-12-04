@@ -19,7 +19,7 @@ export function defaultTaskName(project,date=new Date()){
 // duplicate ({sourceTaskId,displayName,datasetId,folderId,providerId,presetId,options}) pre-fills the form from another
 // task: the same source photos (fixed, not copied), node, preset and one-time options. Nothing is created until the user
 // starts it; the submission names the original so the server can check and audit the copy.
-export function mountNewTask({photoCheckPolls=900,container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'session',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
+export function mountNewTask({photoCheckPolls=900,container,dialog,project,providers=[],presets=[],datasets=[],api,token,fetcher=fetch,onComplete=()=>{},onDispose=()=>{},onPresetsChange=()=>{},canUpload=true,canImport=true,canManagePresets=false,canGcp=false,gcpImage=null,gcpSession=()=>'session',gcpCanWrite=()=>true,units='imperial',allowBackground=false,duplicate=null}){
   const controller=new AbortController(),{signal}=controller;
   dialog.classList.add('new-task-modal');
   let source=duplicate?'existing':'pc',files=[],selectedPaths=new Set(),busy=false,datasetId='',currentProviders=providers,submissionId=crypto.randomUUID(),pendingSource=null,sourceGeneration=0;
@@ -341,9 +341,9 @@ export function mountNewTask({photoCheckPolls=900,container,dialog,project,provi
   // The default is saved on the server, so every New task on any device starts with it. Node defaults clears it.
   const defaultButton=form.querySelector('[data-preset-default]');let defaultKey=crypto.randomUUID(),defaultBody='';
   defaultButton?.addEventListener('click',async()=>{if(busy||signal.aborted)return;const presetId=form.elements.presetId.value||null,body=JSON.stringify({presetId});if(defaultBody!==body){defaultKey=crypto.randomUUID();defaultBody=body;}
-    defaultButton.disabled=true;try{const result=await api('/api/v1/processing/presets/default',{method:'PUT',headers:{'Idempotency-Key':defaultKey},body:{presetId},signal});if(signal.aborted)return;presets=result.presets||presets;defaultBody='';}
+    defaultButton.disabled=true;try{const result=await api('/api/v1/processing/presets/default',{method:'PUT',headers:{'Idempotency-Key':defaultKey},body:{presetId},signal});if(signal.aborted)return;presets=result.presets||presets;defaultBody='';onPresetsChange(presets);}
     catch(error){if(!signal.aborted)say(error.message);}finally{if(!signal.aborted)paintDefault();}});
-  form.elements.presetId.addEventListener('change',paintDefault);
+  form.elements.presetId.addEventListener('change',()=>{defaultPreset='';paintDefault();});
   form.querySelector('[data-preset-open]')?.addEventListener('click',()=>{form.querySelector('[data-preset-save]').hidden=false;form.elements.newPresetName.focus();refreshOptionsOnOpen();});
   form.querySelector('[data-preset-cancel]')?.addEventListener('click',()=>{form.querySelector('[data-preset-save]').hidden=true;});
   async function saveTaskPreset(update=false){
