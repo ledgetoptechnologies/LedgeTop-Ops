@@ -110,8 +110,15 @@ test pins it to the repo:
   - A message is leased for `visibilityMs` when it is pulled, and its
     `attempts` count rises then. If the pod is killed, the message reappears
     after the lease and counts as an attempt.
-  - Ack, retry and DLQ moves only apply while the lease is current, so a
-    stale consumer changes nothing.
+  - Ack, retry and DLQ moves only apply while the lease is current and
+    unexpired, so a stale consumer changes nothing, even before another pod
+    re-pulls the message.
+  - The consumer renews the lease every third of `visibilityMs` while the
+    handler runs, so a long batch is not delivered twice.
+  - An explicit `ack()` is written at once, not at the end of the batch, so
+    a pod lost later in the batch does not redeliver it.
+  - `ctx.waitUntil()` work finishes before the batch settles; until then
+    the messages stay leased and come back if the pod dies.
   - A message whose every allowed delivery ended in a pod crash goes to the
     DLQ on its next claim, as Cloudflare would; it is not redelivered forever.
   - The retry limit and DLQ come from one `ConsumerConfig` (wrangler values).
@@ -120,21 +127,46 @@ test pins it to the repo:
 - **Workflows.**
   - Each run replays from the start. Journaled steps return their stored
     result.
-  - Every journal write is fenced by the instance lease token. A killed or
-    paused runner cannot overwrite a newer runner's work.
+  - Every journal write, heartbeat and finish is fenced by the instance
+    lease token and its expiry. A killed, paused or expired runner cannot
+    overwrite a newer runner's work.
+  - Each step attempt is journaled under that fence before the callback
+    runs. A runner whose lease has expired starts no callback, and attempts
+    lost with their pod count toward `retries.limit`, so a step never runs
+    more than `limit + 1` times.
   - A sleep, a retry backoff or a lost lease never throws into `run()`. Bulk
     download, Dropbox import and cloud transfer wrap whole runs in try/catch
     that marks the job failed, so the pending step call simply never settles
     and the runner stops waiting on it.
   - Each replica advances up to `concurrency` (default 4) instances of each
     Workflow class at once.
-  - A step that times out is not cancelled; its retry can overlap it, as on
-    Cloudflare.
+  - A step that times out cannot be cancelled. The runner keeps the lease
+    until the callback settles, so its retry never overlaps it. If it has not
+    settled within `leaseMs`, the step fails (NonRetryableError) rather than
+    run twice.
   - A step whose function finished but was never journaled runs again. That
     is Cloudflare's contract too, so side-effect steps (R2, mail, Dropbox,
     PA) rely on their existing idempotency keys and reconciliation jobs.
-- **Rate limits.** The counter is shared by every replica and every node. A
-  store error propagates, and the routes then fail the request (fail closed).
+- **Rate limits.** The counter is shared by every replica and every node.
+  Same contract as stream B's `shims/ratelimit.js`: namespace
+  `<worker>:<namespace_id>`, period 10 or 60 s, and a store failure denies
+  with `{ success: false }` (Client 429), never throws. Install either this
+  limiter or B's `/ratelimit` service, never both: two counters would each
+  allow the full budget.
+- **Crons.** A slot left `running` by a leader that lost its lease is
+  reclaimed once by the next leader while it is within `catchUpMs`. A
+  deposed leader's handler cannot be stopped: its outcome write is fenced,
+  and `k3s.cron.lease_lost_in_flight` is logged, but its own app writes
+  must be idempotent.
+- **File-event scanner.** Every index, event and delete write carries the
+  scan lease guard, checked as it lands, and the lease is renewed per page.
+  A scanner that stalls and loses its lease writes nothing.
+- **Outbox reconciliation.** The bindings add no second outbox. Provider
+  calls stay behind the apps' own outboxes: onboarding records an attempt
+  before sending and never retries an ambiguous send, and the incoming
+  rclone and Client job boundaries keep their own keys. Reconciliation with
+  R2 is the bucket scanner. Email has no provider-side lookup, so an
+  ambiguous send stays `NotificationMailDeliveryUncertain`.
 - **Email.** Cloudflare's REST send has no idempotency key. A timeout or 5xx
   can hide a send that was accepted. Any failure throws, which `mailer.ts`
   turns into `NotificationMailDeliveryUncertain`, and its existing outbox
@@ -234,7 +266,11 @@ must be added to that list.
    work. The renderer namespace takes `validateContainerThumbnailRequest`
    and `validWebp` from `thumbnail-renderer-contract.ts` at that point.
 8. **Renderer NetworkPolicy on K3s:** confirm kube-router lets kubelet probes
-   reach the pods, and that Ops pods carry the `app: ledgetop-ops` label.
+   reach the pods. The manifest follows stream B: namespace `ltops-staging`,
+   callers `app.kubernetes.io/name: ltds-ops-workers`, plus an egress policy
+   for Workers to the renderer on 8080. B's workerd config must give
+   `THUMBNAIL_RENDERER` an internal service binding as its `fetch`; the
+   global outbound is public-only.
 9. **Phase 2:** R2 to the NAS S3 endpoint, and the local Stream backend above.
 
 ## Known shortcuts (each also marked in code)

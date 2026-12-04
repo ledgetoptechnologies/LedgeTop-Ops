@@ -75,6 +75,11 @@ type ScheduledHandler = (controller: any, env: unknown, ctx: any) => Promise<voi
  * slots are skipped and logged, as Cloudflare never replays them.
  * Slots before `notBefore` never fire: at cutover set it to the time the
  * Cloudflare triggers were removed, so no slot runs on both platforms.
+ * A slot claimed by a holder that lost the lease before recording an outcome
+ * (pod killed mid-run) is reclaimed once by the next holder while still in
+ * catch-up range. A deposed holder's in-flight handler cannot be stopped;
+ * its outcome write is fenced, and its own app writes must be idempotent.
+ * Only the newest missed slot per cron fires late, never a backlog.
  */
 export class CronScheduler {
   db: StateDb; worker: string; schedules: CronSchedule[]; handler: ScheduledHandler; env: unknown; clock: Clock;
@@ -93,7 +98,10 @@ export class CronScheduler {
 
   /** Call every few seconds (well under the lease TTL). Returns the slots this replica started. */
   async tick(): Promise<Array<{ cron: string; slot: number }>> {
+    const before = this.hold;
     this.hold = await this.lease.acquire();
+    if (before && this.running.size && this.hold?.epoch !== before.epoch)
+      console.error(JSON.stringify({ event: "k3s.cron.lease_lost_in_flight", worker: this.worker, running: this.running.size }));
     if (!this.hold) return [];
     const now = this.clock();
     const started: Array<{ cron: string; slot: number }> = [];
@@ -101,11 +109,17 @@ export class CronScheduler {
       const slot = this.latestSlot(schedule, now);
       if (slot === null) continue;
       const guard = Lease.guard(this.hold, now);
+      // New slot: insert. Abandoned slot (still running under an older lease epoch): take it over, once.
       const claimed = await this.db.prepare(
-        `INSERT INTO k3s_cron_runs (worker, cron, slot, holder, epoch, state, started_at)
-         SELECT ?, ?, ?, ?, ?, 'running', ? WHERE ${guard.sql} ON CONFLICT DO NOTHING`,
-      ).bind(this.worker, schedule.expression, slot, this.hold.holder, this.hold.epoch, now, ...guard.values).run();
-      if (!claimed.meta.changes) continue;
+        `INSERT INTO k3s_cron_runs (worker, cron, slot, holder, epoch, state, started_at, attempts)
+         SELECT ?, ?, ?, ?, ?, 'running', ?, 1 WHERE ${guard.sql}
+         ON CONFLICT (worker, cron, slot) DO UPDATE SET holder = excluded.holder, epoch = excluded.epoch,
+           started_at = excluded.started_at, attempts = k3s_cron_runs.attempts + 1
+         WHERE k3s_cron_runs.state = 'running' AND k3s_cron_runs.epoch < excluded.epoch AND k3s_cron_runs.attempts < 2
+         RETURNING attempts`,
+      ).bind(this.worker, schedule.expression, slot, this.hold.holder, this.hold.epoch, now, ...guard.values).first<{ attempts: number }>();
+      if (!claimed) continue;
+      if (claimed.attempts > 1) console.error(JSON.stringify({ event: "k3s.cron.reclaimed", worker: this.worker, cron: schedule.expression, slot }));
       started.push({ cron: schedule.expression, slot });
       const run = this.fire(schedule.expression, slot, this.hold).catch(() => {
         // fire() already logs; never let a rejection take the replica down.

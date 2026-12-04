@@ -1,23 +1,25 @@
-# Staging draft. Not applied anywhere. Namespace and image digest are filled
-# in by the cutover tooling (stream E). No credential: the NetworkPolicy below
-# is the only access control, so it must stay applied with the Deployment.
+# Staging draft. Not applied anywhere. Namespace and labels follow stream B
+# (PR #901): namespace ltops-staging, Workers pods app.kubernetes.io/name:
+# ltds-ops-workers. The image digest is filled in by the cutover tooling.
+# No credential: the NetworkPolicies below are the only access control, so
+# they must stay applied with the Deployment.
 # Replaces the Cloudflare Container (max_instances 4, enableInternet=false).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: thumbnail-renderer
-  namespace: ltds-ops
-  labels: { app: thumbnail-renderer }
+  namespace: ltops-staging
+  labels: { app.kubernetes.io/name: ltds-thumbnail-renderer, app.kubernetes.io/part-of: ltds-ops }
 spec:
   replicas: 2
-  selector: { matchLabels: { app: thumbnail-renderer } }
+  selector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } }
   template:
     metadata:
-      labels: { app: thumbnail-renderer }
+      labels: { app.kubernetes.io/name: ltds-thumbnail-renderer, app.kubernetes.io/part-of: ltds-ops }
     spec:
       automountServiceAccountToken: false
       topologySpreadConstraints:
-        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app: thumbnail-renderer } } }
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }
       securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: renderer
@@ -39,22 +41,37 @@ apiVersion: v1
 kind: Service
 metadata:
   name: thumbnail-renderer
-  namespace: ltds-ops
+  namespace: ltops-staging
 spec:
-  selector: { app: thumbnail-renderer }
+  selector: { app.kubernetes.io/name: ltds-thumbnail-renderer }
   ports: [{ name: http, port: 80, targetPort: http }]
 ---
-# Only Ops pods may call the renderer, and the renderer may call nothing
-# (Cloudflare ran it with enableInternet=false). K3s enforces NetworkPolicy.
+# Only the Workers pods may call the renderer, and the renderer may call
+# nothing (Cloudflare ran it with enableInternet=false). K3s enforces NetworkPolicy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: thumbnail-renderer
-  namespace: ltds-ops
+  namespace: ltops-staging
 spec:
-  podSelector: { matchLabels: { app: thumbnail-renderer } }
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } }
   policyTypes: [Ingress, Egress]
   ingress:
-    - from: [{ podSelector: { matchLabels: { app: ledgetop-ops } } }]
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
       ports: [{ port: 8080 }]
   egress: []
+---
+# B's Workers egress allows DNS, the stand-in, rqlite and public 443 only. This adds the one
+# private flow the renderer needs (policies are additive). The Workers must reach it through an
+# explicit internal binding (see src/thumbnail-renderer.ts), not workerd's public-only globalOutbound.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ltds-ops-workers-to-renderer
+  namespace: ltops-staging
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }]
+      ports: [{ port: 8080 }]

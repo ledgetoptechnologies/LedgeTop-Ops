@@ -30,12 +30,20 @@ export function startBindingsHost(options: {
       if (!busy) await pause(waitMs);
     }
   };
-  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  // Per invocation, as on Workers: waitUntil work finishes before the batch settles, so the messages stay
+  // leased (and come back if the pod dies) until it is done. A rejected waitUntil is logged, not retried.
+  const invoke = async (name: string, run: (ctx: unknown) => Promise<void>) => {
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(Promise.resolve(p).catch((error) =>
+      console.error(JSON.stringify({ event: "k3s.bindings.wait_until_failed", loop: name, error: error instanceof Error ? error.name : "unknown" })))); },
+      passThroughOnException() {} };
+    try { await run(ctx); } finally { await Promise.all(pending); }
+  };
   const loops: Promise<void>[] = [];
   for (const { config, source } of options.consumers ?? []) {
     if (!options.queue) throw new Error("queue consumers need the Worker's queue() handler");
     for (let i = 0; i < (config.maxConcurrency ?? 1); i++)
-      loops.push(loop(`queue:${config.queue}`, async () => (await deliverBatch(source, config, (batch) => options.queue!(batch, options.env, ctx))) > 0));
+      loops.push(loop(`queue:${config.queue}`, async () => (await deliverBatch(source, config, (batch) => invoke(`queue:${config.queue}`, (ctx) => options.queue!(batch, options.env, ctx)))) > 0));
   }
   for (const runner of options.workflows ?? [])
     for (let i = 0; i < runner.concurrency; i++) loops.push(loop(`workflow:${runner.binding.workflow}`, () => runner.runOnce()));

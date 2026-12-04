@@ -1,5 +1,7 @@
 import type { Clock, StateDb } from "./state.ts";
 
+export type Guard = { sql: string; values: unknown[] };
+
 /** Workers `Queue` producer shape, as Ops calls it (`env.THUMBNAIL_QUEUE.send(body)`). */
 export interface QueueProducer<T = unknown> {
   send(body: T, options?: { delaySeconds?: number; contentType?: string }): Promise<void>;
@@ -12,8 +14,10 @@ export interface LeasedMessage { id: string; body: unknown; attempts: number; ti
 export interface QueueSource {
   /** Lease up to `max` visible messages for `visibilityMs`. */
   pull(max: number, visibilityMs: number): Promise<LeasedMessage[]>;
-  /** Apply the outcome of one delivery. Must be a no-op when the lease was lost. */
+  /** Apply the outcome of one delivery. Must be a no-op when the lease was lost or has expired. */
   settle(acks: LeasedMessage[], retries: Array<{ message: LeasedMessage; delaySeconds: number }>): Promise<void>;
+  /** Push the lease of still-held messages out by `visibilityMs` while the handler runs. */
+  extend?(messages: LeasedMessage[], visibilityMs: number): Promise<void>;
 }
 
 export interface ConsumerConfig {
@@ -72,14 +76,17 @@ export class SqlQueue implements QueueProducer, QueueSource {
    * prune them with pruneQueueKeys). Returns the two statements so callers can
    * put them in the same atomic batch as their own writes.
    */
-  insertOnce(body: unknown, idempotencyKey: string, delaySeconds = 0) {
+  insertOnce(body: unknown, idempotencyKey: string, delaySeconds = 0, guard?: Guard) {
     const now = this.clock();
+    // An optional lease guard (Lease.guard) makes both writes no-ops for a writer that lost its lease.
+    const g = guard ? { sql: ` AND ${guard.sql}`, values: guard.values } : { sql: "", values: [] };
     return [
       this.db.prepare(
         `INSERT INTO k3s_queue_messages (id, queue, body, attempts, created_at, visible_at, lease_token)
-         SELECT ?, ?, ?, 0, ?, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM k3s_queue_keys WHERE queue = ? AND key = ?)`,
-      ).bind(crypto.randomUUID(), this.name, serialize(body), now, now + Math.max(0, delaySeconds) * 1000, this.name, idempotencyKey),
-      this.db.prepare("INSERT INTO k3s_queue_keys (queue, key, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(this.name, idempotencyKey, now),
+         SELECT ?, ?, ?, 0, ?, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM k3s_queue_keys WHERE queue = ? AND key = ?)${g.sql}`,
+      ).bind(crypto.randomUUID(), this.name, serialize(body), now, now + Math.max(0, delaySeconds) * 1000, this.name, idempotencyKey, ...g.values),
+      this.db.prepare(`INSERT INTO k3s_queue_keys (queue, key, created_at) SELECT ?, ?, ? WHERE 1${g.sql} ON CONFLICT DO NOTHING`)
+        .bind(this.name, idempotencyKey, now, ...g.values),
     ];
   }
 
@@ -119,25 +126,35 @@ export class SqlQueue implements QueueProducer, QueueSource {
     return leased;
   }
 
+  // While a message is leased, visible_at is the lease expiry: a settle after it (even before anyone
+  // re-pulled the message) changes nothing, so the message is delivered again.
   async settle(acks: LeasedMessage[], retries: Array<{ message: LeasedMessage; delaySeconds: number }>): Promise<void> {
     const now = this.clock();
+    const held = "id = ? AND lease_token = ? AND visible_at > ?";
     const statements = acks.map((m) =>
-      this.db.prepare("DELETE FROM k3s_queue_messages WHERE id = ? AND lease_token = ?").bind(m.id, m.lease));
+      this.db.prepare(`DELETE FROM k3s_queue_messages WHERE ${held}`).bind(m.id, m.lease, now));
     for (const { message, delaySeconds } of retries) {
       if (message.attempts > this.maxRetries) {
         // Out of retries: move to the dead-letter queue (or drop, as Cloudflare does without one).
         if (this.deadLetterQueue) statements.push(this.db.prepare(
           `INSERT INTO k3s_queue_messages (id, queue, body, attempts, created_at, visible_at, lease_token)
-           SELECT ?, ?, body, 0, ?, ?, NULL FROM k3s_queue_messages WHERE id = ? AND lease_token = ?`,
-        ).bind(crypto.randomUUID(), this.deadLetterQueue, now, now, message.id, message.lease));
-        statements.push(this.db.prepare("DELETE FROM k3s_queue_messages WHERE id = ? AND lease_token = ?").bind(message.id, message.lease));
+           SELECT ?, ?, body, 0, ?, ?, NULL FROM k3s_queue_messages WHERE ${held}`,
+        ).bind(crypto.randomUUID(), this.deadLetterQueue, now, now, message.id, message.lease, now));
+        statements.push(this.db.prepare(`DELETE FROM k3s_queue_messages WHERE ${held}`).bind(message.id, message.lease, now));
       } else {
         statements.push(this.db.prepare(
-          "UPDATE k3s_queue_messages SET lease_token = NULL, visible_at = ? WHERE id = ? AND lease_token = ?",
-        ).bind(now + delaySeconds * 1000, message.id, message.lease));
+          `UPDATE k3s_queue_messages SET lease_token = NULL, visible_at = ? WHERE ${held}`,
+        ).bind(now + delaySeconds * 1000, message.id, message.lease, now));
       }
     }
     if (statements.length) await this.db.batch(statements);
+  }
+
+  async extend(messages: LeasedMessage[], visibilityMs: number): Promise<void> {
+    const now = this.clock();
+    if (messages.length) await this.db.batch(messages.map((m) => this.db.prepare(
+      "UPDATE k3s_queue_messages SET visible_at = ? WHERE id = ? AND lease_token = ? AND visible_at > ?",
+    ).bind(now + visibilityMs, m.id, m.lease, now)));
   }
 }
 
@@ -158,7 +175,18 @@ export async function deliverBatch(
   const leased = await source.pull(config.maxBatchSize, visibilityMs);
   if (!leased.length) return 0;
   const outcomes = new Map<string, Outcome>();
-  const decide = (id: string, outcome: Outcome) => { if (!outcomes.has(id)) outcomes.set(id, outcome); };
+  const early: Promise<unknown>[] = [];
+  const decide = (id: string, outcome: Outcome) => {
+    if (outcomes.has(id)) return;
+    outcomes.set(id, outcome);
+    // An explicit ack() is durable at once, so a pod lost later in the batch does not redeliver it.
+    // A failed early ack is repeated (idempotently) in the final settle.
+    if (outcome.kind === "ack") early.push(source.settle(leased.filter((m) => m.id === id), []).catch(() => {}));
+  };
+  // Keep the lease while the handler runs longer than a third of the visibility timeout.
+  const renew = source.extend && setInterval(() => {
+    source.extend!(leased.filter((m) => !outcomes.has(m.id)), visibilityMs).catch(() => { /* the fenced settle decides */ });
+  }, Math.max(1000, visibilityMs / 3));
   const batch = {
     queue: config.queue,
     messages: leased.map((m) => ({
@@ -173,7 +201,10 @@ export async function deliverBatch(
   try { await handler(batch); } catch (error) {
     failed = true;
     console.error(JSON.stringify({ event: "k3s.queue.handler_failed", queue: config.queue, error: error instanceof Error ? error.name : "unknown" }));
+  } finally {
+    if (renew) clearInterval(renew);
   }
+  await Promise.all(early);
   const acks: LeasedMessage[] = [];
   const retries: Array<{ message: LeasedMessage; delaySeconds: number }> = [];
   for (const m of leased) {

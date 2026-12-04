@@ -38,7 +38,11 @@ test("namespaces are independent; pruning drops only expired windows", async () 
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM k3s_rate_limits").first<{ n: number }>())?.n, 1);
 });
 
-test("a store failure surfaces as an error (the route fails closed)", async () => {
+test("a store failure denies, as stream B's shim does (Client 429, not 500)", async () => {
   const broken = { prepare: () => { throw new Error("rqlite unavailable"); }, batch: async () => [] } as any;
-  await assert.rejects(new SharedRateLimiter(broken, configs[0], () => 0).limit({ key: "k" }), /unavailable/);
+  assert.deepEqual(await new SharedRateLimiter(broken, configs[0], () => 0).limit({ key: "k" }), { success: false });
+});
+
+test("namespaces match stream B's <worker>:<namespace_id>", () => {
+  assert.ok(configs.every((c) => /^ledgetop-clients:\d+$/.test(c.namespaceId)), configs.map((c) => c.namespaceId).join());
 });

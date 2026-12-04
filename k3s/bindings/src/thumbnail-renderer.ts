@@ -20,9 +20,15 @@ const CODE_BY_EXIT: Record<number, string> = {
 };
 const fail = (errorCode: string, message: string): Result => ({ ok: false, errorCode, message });
 
-/** `url` is the in-cluster Service, e.g. http://thumbnail-renderer.ltds-ops.svc. No credential: NetworkPolicy scopes callers. */
-export function thumbnailRendererNamespace(options: { url: string; checks: RendererChecks; fetch?: typeof fetch }) {
-  const fetcher = options.fetch ?? fetch;
+/**
+ * `url` is the in-cluster Service, e.g. http://thumbnail-renderer.ltops-staging.svc. No credential:
+ * NetworkPolicy scopes callers. `fetch` is required and must be an internal binding to that Service
+ * (in stream B's workerd config, an external service like ltds-ratelimit): the Workers' global fetch is
+ * public-only, so it can never reach the renderer.
+ */
+export function thumbnailRendererNamespace(options: { url: string; checks: RendererChecks; fetch: typeof fetch }) {
+  if (typeof options.fetch !== "function") throw new Error("thumbnail renderer needs an internal fetch binding");
+  const fetcher = options.fetch;
   const stub = {
     async renderThumbnail(input: ReadableStream<Uint8Array>, request: { kind: string; expectedSize: number }): Promise<Result> {
       options.checks.validateRequest(request); // throws ThumbnailRendererError, as the Container did

@@ -91,7 +91,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     promise,
-    new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(`Workflow step timed out after ${ms} ms`)), ms); }),
+    new Promise<T>((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`Workflow step timed out after ${ms} ms`), { stepTimeout: true })), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<"settled" | "hung"> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    promise.then(() => "settled" as const, () => "settled" as const),
+    new Promise<"hung">((resolve) => { timer = setTimeout(() => resolve("hung"), ms); }),
   ]).finally(() => clearTimeout(timer));
 }
 
@@ -142,27 +150,28 @@ export class WorkflowRunner {
     const stop = (h: Halt): Promise<never> => { if (!halted) { halted = h; signal(h); } return new Promise<never>(() => {}); };
     const heartbeat = setInterval(async () => {
       try {
-        const renewed = await db.prepare("UPDATE k3s_workflow_instances SET lease_expires_at = ? WHERE workflow = ? AND id = ? AND lease_token = ?")
-          .bind(clock() + this.leaseMs, workflow, id, token).run();
+        const renewed = await db.prepare("UPDATE k3s_workflow_instances SET lease_expires_at = ? WHERE workflow = ? AND id = ? AND lease_token = ? AND lease_expires_at > ?")
+          .bind(clock() + this.leaseMs, workflow, id, token, clock()).run();
         if (!renewed.meta.changes) stop({ kind: "lost" });
       } catch { /* the next fenced write decides */ }
     }, Math.max(1000, this.leaseMs / 3));
 
-    // Every journal write carries this guard, so a runner that lost its lease changes nothing.
-    const fence = "EXISTS (SELECT 1 FROM k3s_workflow_instances WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running')";
+    // Every journal write carries this guard, so a runner whose lease was taken over, or has simply
+    // expired, changes nothing.
+    const fence = "EXISTS (SELECT 1 FROM k3s_workflow_instances WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running' AND lease_expires_at > ?)";
     const journal = async (key: string, state: string, result: string | null, attempts: number, wakeAt: number | null): Promise<boolean> => {
       if (halted) return false;
       const written = await db.prepare(
         `INSERT INTO k3s_workflow_steps (workflow, instance_id, step_key, state, result, attempts, wake_at)
          SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${fence}
          ON CONFLICT (workflow, instance_id, step_key) DO UPDATE SET state = excluded.state, result = excluded.result, attempts = excluded.attempts, wake_at = excluded.wake_at`,
-      ).bind(workflow, id, key, state, result, attempts, wakeAt, workflow, id, token).run();
+      ).bind(workflow, id, key, state, result, attempts, wakeAt, workflow, id, token, clock()).run();
       if (!written.meta.changes) { stop({ kind: "lost" }); return false; }
       return true;
     };
     const finish = async (sets: string, values: unknown[]) => {
-      await db.prepare(`UPDATE k3s_workflow_instances SET ${sets}, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running'`)
-        .bind(...values, clock(), workflow, id, token).run();
+      await db.prepare(`UPDATE k3s_workflow_instances SET ${sets}, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running' AND lease_expires_at > ?`)
+        .bind(...values, clock(), workflow, id, token, clock()).run();
     };
 
     const seen = new Map<string, number>();
@@ -180,14 +189,30 @@ export class WorkflowRunner {
         if (prior?.state === "done") return JSON.parse(prior.result!).v;
         if (prior?.state === "failed") { const e = JSON.parse(prior.result!); throw Object.assign(new Error(e.message), { name: e.name }); }
         if (prior?.wake_at && prior.wake_at > clock()) return stop({ kind: "suspend", until: prior.wake_at });
+        // A prior attempt in state "running" was lost with its pod; it still counts against the retry limit.
         const attempt = (prior?.attempts ?? 0) + 1;
+        const limit = config.retries?.limit ?? DEFAULT_RETRIES.limit;
+        if (attempt > limit + 1) {
+          const lost = { name: "Error", message: `step "${name}" exhausted its attempts (the last ones were lost with their pod)` };
+          if (!await journal(key, "failed", JSON.stringify(lost), attempt - 1, null)) return stop({ kind: "lost" });
+          throw Object.assign(new Error(lost.message), { name: lost.name });
+        }
+        // The attempt is durable, under a fresh lease check, before the callback can cause any effect.
+        if (!await journal(key, "running", null, attempt, null)) return stop({ kind: "lost" });
         let value: unknown;
         try {
-          // A timed-out fn is not cancelled; its retry may overlap it, so step bodies must tolerate that (as on Cloudflare).
-          value = await withTimeout(Promise.resolve().then(fn), durationMs(config.timeout ?? DEFAULT_TIMEOUT_MS));
+          const call = Promise.resolve().then(fn);
+          try {
+            value = await withTimeout(call, durationMs(config.timeout ?? DEFAULT_TIMEOUT_MS));
+          } catch (error) {
+            // A timed-out callback cannot be cancelled. Hold the lease until it settles so its retry never
+            // overlaps it; one that does not settle within the lease time fails the step rather than run twice.
+            if ((error as any)?.stepTimeout && await settlesWithin(call, this.leaseMs) === "hung")
+              throw Object.assign(new Error(`step "${name}" timed out and did not stop`), { name: "NonRetryableError" });
+            throw error;
+          }
         } catch (error) {
           const err = error instanceof Error ? error : new Error(String(error));
-          const limit = config.retries?.limit ?? DEFAULT_RETRIES.limit;
           if (err.name !== "NonRetryableError" && attempt <= limit) {
             const wakeAt = clock() + backoffMs(config, attempt);
             if (await journal(key, "retrying", null, attempt, wakeAt)) return stop({ kind: "suspend", until: wakeAt });

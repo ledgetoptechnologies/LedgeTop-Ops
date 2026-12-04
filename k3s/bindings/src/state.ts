@@ -48,7 +48,7 @@ export const SCHEMA: readonly string[] = [
     PRIMARY KEY (workflow, instance_id, step_key))`,
   `CREATE TABLE IF NOT EXISTS k3s_cron_runs (
     worker TEXT NOT NULL, cron TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL,
-    epoch INTEGER NOT NULL, state TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER,
+    epoch INTEGER NOT NULL, state TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, attempts INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (worker, cron, slot))`,
   `CREATE TABLE IF NOT EXISTS k3s_rate_limits (
     namespace TEXT NOT NULL, key TEXT NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
