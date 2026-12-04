@@ -21,11 +21,11 @@ EPOCH=$(git -C "$ROOT" log -1 --format=%ct "$SHA")
 BSHA=$(git -C "$ROOT" rev-parse --verify "$BINDINGS^{commit}")
 TAG=${SHA:0:12}-c${BSHA:0:9}${DEV:+-dev}
 CTX=$(mktemp -d); trap 'rm -rf "$CTX"' EXIT
-git -C "$ROOT" archive "$SHA" | tar -x -C "$CTX" # whole tree: apps import each other (e.g. operations -> logs)
+git -C "$ROOT" -c core.autocrlf=false -c core.eol=lf archive "$SHA" | tar -x -C "$CTX" # whole tree: apps import each other (e.g. operations -> logs)
 if [ -n "$DEV" ]; then rm -rf "$CTX/k3s/runtime"; mkdir -p "$CTX/k3s"; cp -r "$ROOT/k3s/runtime" "$CTX/k3s/runtime"; fi
 [ -f "$CTX/k3s/runtime/Dockerfile" ] || { echo "k3s/runtime is not in $SHA; commit it or use --dev" >&2; exit 1; }
 RT=$(mktemp -d) BT=$(mktemp -d); trap 'rm -rf "$CTX" "$RT" "$BT"' EXIT
-git -C "$ROOT" archive "$BSHA" k3s/bindings | tar -x -C "$BT"
+git -C "$ROOT" -c core.autocrlf=false -c core.eol=lf archive "$BSHA" k3s/bindings | tar -x -C "$BT"
 [ -f "$BT/k3s/bindings/src/thumbnail-renderer.ts" ] || { echo "k3s/bindings is not in $BSHA" >&2; exit 1; }
 mv "$CTX/k3s/runtime"/* "$RT"/ && rm -rf "$CTX/k3s"
 # Every context path gets mtime = SOURCE_DATE_EPOCH: rewrite-timestamp only clamps NEWER mtimes, and the
