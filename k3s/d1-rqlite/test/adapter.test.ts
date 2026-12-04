@@ -50,6 +50,15 @@ test("after dispatch, a cut-off body, a 5xx or invalid JSON leaves a write's out
   }
 });
 
+test("exec skips blank lines like D1 (rqlite returns no result for an empty statement)", async () => {
+  let sent: unknown[] = [];
+  const fetch = async (_u: string | URL | Request, i?: RequestInit) => { sent = JSON.parse(String(i?.body)); return new Response(JSON.stringify({ results: sent.map(() => ({})) })); };
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
+  assert.equal((await db.exec("\n  CREATE TABLE a(x);\n\n  CREATE TABLE b(x);\n    ")).count, 2);
+  assert.equal(sent.length, 2);
+  await assert.rejects(db.exec("\n  \n"), /^Error: D1_EXEC_ERROR: Error in line 1: : No SQL statements detected\./);
+});
+
 test("pinClock is on by default and only requests that write are pinned", async () => {
   const bodies: string[] = [];
   const fetch = async (u: string | URL | Request, i?: RequestInit) => {
