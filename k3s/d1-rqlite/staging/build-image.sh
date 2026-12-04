@@ -3,7 +3,7 @@
 # Usage (repo root, clean tree):  sh k3s/d1-rqlite/staging/build-image.sh <out-dir>
 # Works on the default docker driver and on a docker-container builder: the OCI exporter needs no image unpack,
 # so rewrite-timestamp applies. Prints the commit, manifest and config digests, the added layers, rqpin.so and
-# tarball sha256. Same commit => same digests and same tarball bytes (checked with BuildKit v0.30.0 and v0.34.2).
+# tarball sha256. Same commit => same digests and same tarball bytes, whatever the checkout's file mtimes (BuildKit v0.30.0, v0.34.2).
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mkdir -p "${1:?out-dir}" && cd "$1" && { pwd -W 2>/dev/null || pwd; })  # pwd -W: Git Bash, so docker gets a Windows path
@@ -15,7 +15,12 @@ tar="$out/rqlite-10.6.6-rqpin3-$short.oci.tar"
 # Every timestamp (config, history, layer file mtimes) comes from the commit, never from the build clock.
 SOURCE_DATE_EPOCH=$(git -C "$here" log -1 --format=%ct)
 export SOURCE_DATE_EPOCH
-cd "$here"
+# Context = git archive of the commit: every mtime is the commit time. rewrite-timestamp only clamps mtimes newer than
+# the epoch, so an older checkout mtime would leak into the COPY layer. Modes in the image are set by the Dockerfile.
+ctx=$(mktemp -d)
+trap 'rm -rf "$ctx"' EXIT
+git -C "$here" archive "$rev" . | tar -x -C "$ctx"
+cd "$ctx"
 docker buildx build --platform linux/amd64 --provenance=false --sbom=false --progress=plain --no-cache \
   --build-arg SOURCE_DATE_EPOCH \
   --label "org.opencontainers.image.revision=$rev" --label org.opencontainers.image.source=k3s/d1-rqlite/staging \
