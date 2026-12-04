@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { compatibleAssetMime } from "./production-auto-assets.mjs";
 import { isProductionAutoHoldCode } from "./production-auto-hold-codes.mjs";
-import { carryProductionAutoFailureMarks } from "./production-auto-startup-diagnostics.mjs";
+import { carryProductionAutoFailureMarks, markProductionAutoProviderFailure } from "./production-auto-startup-diagnostics.mjs";
 
 /** A registered hold code carried as the error's own string message (no getters read), else null. */
 export function registeredHoldCode(error) {
@@ -115,13 +115,25 @@ try{
 }catch{return deny(502,'upstream-exception');}}};\n`;
 }
 
-function responseMetadata(response, entry) {
+// A refused verifier read keeps only its fixed method, the verifier's own allowlisted stage and a status
+// (e.g. HEAD:verifier_upstream_status:503), never path, body or other header text. Unknown stages stay generic.
+const VERIFIER_STAGES = new Set(["upstream-status", "upstream-transfer", "upstream-mime", "upstream-length", "upstream-exception"]);
+const ASSET_ENDPOINT = "verifier_asset";
+const refuse = (method, status, endpoint) => { throw markProductionAutoProviderFailure(
+  Error("static_asset_verification_refused"), { method, endpoint: endpoint ?? ASSET_ENDPOINT, status }); };
+function refuseStatus(response, method) {
+  const stage = response.headers.get("X-Ops-Static-Check"), upstream = response.headers.get("X-Ops-Upstream-Status") ?? "";
+  if (!VERIFIER_STAGES.has(stage)) refuse(method, response.status);
+  refuse(method, /^[1-5][0-9]{2}$/u.test(upstream) ? Number(upstream) : response.status, `verifier_${stage.replace("-", "_")}`);
+}
+function responseMetadata(response, entry, method) {
   need(response instanceof Response);
+  if (response.status !== 200) refuseStatus(response, method);
   const actualMime = mime(response.headers.get("Content-Type"));
-  need(response.status === 200 && !response.redirected
+  if (!(!response.redirected
     && !response.headers.has("Location") && !response.headers.has("Content-Range") && !response.headers.get("Content-Encoding")
     && compatibleAssetMime(entry.path, entry.size, entry.sha256, entry.contentType, actualMime)
-    && (response.headers.get("Content-Length") === null || response.headers.get("Content-Length") === String(entry.size)));
+    && (response.headers.get("Content-Length") === null || response.headers.get("Content-Length") === String(entry.size)))) refuse(method, 200);
 }
 function notCancelled(signal) { if (signal?.aborted) fail(); }
 /** fetchAsset(entry,{method,signal}) is injected and must address the temporary
@@ -151,9 +163,9 @@ export async function collectVerifiedAssets({ entries, fetchAsset, signal, timeo
       notCancelled(combined);
       const entry = rows[next++];
       const head = await fetchAsset({ ...entry }, { method: "HEAD", signal: combined }); notCancelled(combined);
-      responseMetadata(head, entry); need(head.body === null);
+      responseMetadata(head, entry, "HEAD"); need(head.body === null);
       const response = await fetchAsset({ ...entry }, { method: "GET", signal: combined }); notCancelled(combined);
-      responseMetadata(response, entry);
+      responseMetadata(response, entry, "GET");
       const reader = response.body?.getReader(); need(reader || entry.size === 0);
       const chunks = []; let size = 0;
       if (reader) readers.add(reader);
@@ -168,7 +180,7 @@ export async function collectVerifiedAssets({ entries, fetchAsset, signal, timeo
       } catch { cancelReader(reader); fail(); }
       finally { try { reader.releaseLock(); } catch {} readers.delete(reader); }
       const bytes = Buffer.concat(chunks, size);
-      need(size === entry.size && digest(bytes) === entry.sha256); result.set(entry.path, bytes);
+      if (size !== entry.size || digest(bytes) !== entry.sha256) refuse("GET", 200); result.set(entry.path, bytes);
     }
   }
   const operation = Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, () =>
@@ -177,7 +189,7 @@ export async function collectVerifiedAssets({ entries, fetchAsset, signal, timeo
     await Promise.race([operation, deadline]);
     return new Map(rows.map(({ path }) => [path, result.get(path)]));
   }
-  catch { abort(); fail(); }
+  catch (error) { abort(); throw carryProductionAutoFailureMarks(error, Error("static_asset_verification_refused")); }
   finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); }
 }
 

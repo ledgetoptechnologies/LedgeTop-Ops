@@ -65,9 +65,10 @@ const failures = new WeakMap();
  * method, one of these names, the HTTP status number and whether it timed out: never a path, id, body or text. */
 export const PRODUCTION_AUTO_PROVIDER_ENDPOINTS = Object.freeze(['deployments','versions_list','version_upload','version',
   'version_modules','settings','schedules','script_subdomain','account_subdomain','asset_session','asset_upload','script',
-  'other']);
+  'verifier_asset','verifier_upstream_status','verifier_upstream_transfer','verifier_upstream_mime',
+  'verifier_upstream_length','verifier_upstream_exception','other']);
 const PROVIDER_ENDPOINTS = new Set(PRODUCTION_AUTO_PROVIDER_ENDPOINTS);
-const PROVIDER_METHODS = new Set(['GET','POST','PUT','DELETE']);
+const PROVIDER_METHODS = new Set(['GET','HEAD','POST','PUT','DELETE']);
 const ENDPOINT_PATTERNS = Object.freeze([
   [/^\/workers\/scripts\/[a-z0-9-]+\/deployments(?:\?per_page=1)?$/u, 'deployments'],
   [/^\/workers\/scripts\/[a-z0-9-]+\/versions\?per_page=1$/u, 'versions_list'],
@@ -109,7 +110,7 @@ export function carryProductionAutoFailureMarks(from, to) {
   }
   return to;
 }
-const PROVIDER_TEXT = new RegExp(`^(?:GET|POST|PUT|DELETE):(?:${PRODUCTION_AUTO_PROVIDER_ENDPOINTS.join('|')}):(?:[1-5][0-9]{2}|none)(?::timeout)?$`, 'u');
+const PROVIDER_TEXT = new RegExp(`^(?:GET|HEAD|POST|PUT|DELETE):(?:${PRODUCTION_AUTO_PROVIDER_ENDPOINTS.join('|')}):(?:[1-5][0-9]{2}|none)(?::timeout)?$`, 'u');
 function providerText(value) {
   return value ? `${value.method}:${value.endpoint}:${value.status ?? 'none'}${value.timedOut ? ':timeout' : ''}` : null;
 }

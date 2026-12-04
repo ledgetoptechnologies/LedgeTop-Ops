@@ -345,3 +345,46 @@ test("a failed asset verification keeps the original failure's fixed step and en
   for (const value of [Object.assign(Error("x"), { code: "timeout" }), Object.defineProperty(Error("x"), "code", { get: () => "production_auto_ci_read_failed" }),
     Object.assign(Error("x"), { code: 7 })]) assert.equal(registeredHoldCode(value), null);
 });
+
+test("a refused verifier read names only its fixed method and status in the hold, never path or body", async () => {
+  const { productionAutoOriginalFailureDetails, formatProductionAutoReleaseHold, markProductionAutoStartupFailure } =
+    await import("./production-auto-startup-diagnostics.mjs");
+  const base = { entries: [entry], create: async () => {}, remove: async () => {}, readAbsent: async () => true };
+  const cases = [
+    [async (_row, { method }) => method === "HEAD" ? new Response(null, { status: 502, headers: { "X-Ops-Static-Check": "upstream-status" } }) : response(method),
+      "HEAD:verifier_upstream_status:502"],
+    [async (_row, { method }) => method === "GET" ? new Response("private-sentinel", { status: 404 }) : response(method), "GET:verifier_asset:404"],
+    [async (_row, { method }) => response(method, method === "GET" ? Buffer.from([1, 2, 3, 4, 5, 6]) : bytes), "GET:verifier_asset:200"],
+    [async (_row, { method }) => response(method, bytes, method === "GET" ? { "Content-Type": "text/plain" } : {}), "GET:verifier_asset:200"],
+  ];
+  for (const [fetchAsset, provider] of cases) {
+    const error = await executeAssetVerification({ ...base, fetchAsset }).catch(caught => caught);
+    assert.equal(error.message, "static_asset_verification_refused");
+    assert.equal(productionAutoOriginalFailureDetails(error).provider, provider);
+    assert(!JSON.stringify(productionAutoOriginalFailureDetails(error)).includes("private-sentinel"));
+  }
+  // The coordinator copies the mark into the CI hold line as provider=<fixed text>.
+  const held = Object.defineProperties(Error("Automatic release held; preserve journal and reconcile read-only; no retry or rollback performed"),
+    { holdPhase: { value: "candidate-assets" }, holdCause: { value: "static_asset_verification_refused" },
+      holdProvider: { value: "HEAD:verifier_asset:502" } });
+  assert.match(formatProductionAutoReleaseHold(markProductionAutoStartupFailure(held, "coordination")),
+    /phase=candidate-assets, cause=static_asset_verification_refused, provider=HEAD:verifier_asset:502\)/u);
+});
+
+test("a refused read names only the verifier's allowlisted stage and upstream status; unknown stages stay generic", async () => {
+  const { productionAutoOriginalFailureDetails } = await import("./production-auto-startup-diagnostics.mjs");
+  const base = { entries: [entry], create: async () => {}, remove: async () => {}, readAbsent: async () => true };
+  const denied = headers => async (_row, { method }) => method === "HEAD" ? new Response("private-sentinel", { status: 502, headers }) : response(method);
+  for (const [headers, provider] of [
+    [{ "X-Ops-Static-Check": "upstream-status", "X-Ops-Upstream-Status": "503" }, "HEAD:verifier_upstream_status:503"],
+    [{ "X-Ops-Static-Check": "upstream-mime", "X-Ops-Upstream-Status": "200" }, "HEAD:verifier_upstream_mime:200"],
+    [{ "X-Ops-Static-Check": "upstream-exception" }, "HEAD:verifier_upstream_exception:502"],
+    [{ "X-Ops-Static-Check": "upstream-status", "X-Ops-Upstream-Status": "/private-sentinel" }, "HEAD:verifier_upstream_status:502"],
+    [{ "X-Ops-Static-Check": "private-sentinel", "X-Ops-Upstream-Status": "503" }, "HEAD:verifier_asset:502"],
+  ]) {
+    const error = await executeAssetVerification({ ...base, fetchAsset: denied(headers) }).catch(caught => caught);
+    assert.equal(error.message, "static_asset_verification_refused");
+    const details = productionAutoOriginalFailureDetails(error);
+    assert.equal(details.provider, provider); assert(!JSON.stringify(details).includes("private-sentinel"));
+  }
+});

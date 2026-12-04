@@ -516,6 +516,11 @@ test("verifier readiness never retries marked or non-HTML GET 404s, marked appli
     ["GET", 503, { "Content-Type": "text/html", "X-Ops-Upstream-Status": "503" }],
     ["HEAD", 502, { "Content-Type": "application/json" }],
     ["HEAD", 501, { "Content-Type": "text/html" }],
+    ["GET", 502, { "Content-Type": "text/html", "X-Ops-Static-Check": "upstream-status", "X-Ops-Upstream-Status": "403" }],
+    ["GET", 502, { "Content-Type": "text/html", "X-Ops-Static-Check": "upstream-mime", "X-Ops-Upstream-Status": "200" }],
+    ["GET", 502, { "Content-Type": "text/html", "X-Ops-Static-Check": "upstream-length", "X-Ops-Upstream-Status": "200" }],
+    ["GET", 502, { "Content-Type": "text/html" , "X-Ops-Upstream-Status": "503" }],
+    ["GET", 503, { "Content-Type": "text/html", "X-Ops-Static-Check": "upstream-exception" }],
   ];
   let assetCalls = 0;
   const state = setup(async (url, init) => {
@@ -536,7 +541,7 @@ test("verifier readiness never retries marked or non-HTML GET 404s, marked appli
   assert.equal(assetCalls, cases.length);
 });
 
-test("owned verifier readiness retries do not retry provider mutations or transport failures", async () => {
+test("owned verifier reads retry transport failures within their bound; provider mutations never retry", async () => {
   let mutationCalls = 0;
   const mutation = setup(async () => { mutationCalls++; return new Response("platform", { status: 503, headers: { "Content-Type": "text/html" } }); });
   await assert.rejects(mutation.provider.activateCandidate({ workerName: "ledgetop-ops", parentVersionId: parent,
@@ -556,8 +561,11 @@ test("owned verifier readiness retries do not retry provider mutations or transp
   });
   await transport.provider.createVerifier({ name, workerName: "ledgetop-ops", origin: "https://ops.ledgetop.app", entries: [entry],
     nonceHash: nonce.nonceHash, versionId: parent });
-  await assert.rejects(transport.provider.fetchVerifierAsset({ name, path: entry.path, bearer: nonce.bearer }), /no_retry/u);
-  assert.equal(transportCalls, 1, "transport errors are never retried");
+  const { productionAutoOriginalFailureDetails } = await import("./production-auto-startup-diagnostics.mjs");
+  const transportError = await transport.provider.fetchVerifierAsset({ name, path: entry.path, bearer: nonce.bearer }).catch(caught => caught);
+  assert.match(transportError.message, /no_retry/u);
+  assert.equal(transportCalls, 8, "a verifier read's transport failure retries only up to its fixed attempt bound");
+  assert.equal(productionAutoOriginalFailureDetails(transportError).provider, "GET:verifier_asset:none");
   let hungCalls = 0;
   const hung = setup(async (url, init) => {
     if (url.includes(".workers.dev")) { hungCalls++; return new Promise(() => {}); }
@@ -943,4 +951,49 @@ test("metadata GETs retry transient provider failures with bounded backoff; othe
     const { provider } = setup(async () => { n++; return Response.json({ success: false }, { status }); }, { verifierPause: async () => assert.fail("no retry") });
     await assert.rejects(provider.get(path)); assert.equal(n, 1, String(status));
   }
+});
+
+test("verifier-marked upstream 404/5xx and upstream exceptions retry once each within the bound, then return the 200", async () => {
+  const nonce = createAssetVerificationNonce(), name = newTemporaryVerifierName();
+  const entry = { path: "/assets/test.js", size: 1, sha256: hash("x"), contentType: "application/javascript" };
+  const marked = (upstream, stage = "upstream-status") => new Response(null, { status: 502,
+    headers: { "Cache-Control": "no-store", "X-Ops-Static-Check": stage, ...(upstream ? { "X-Ops-Upstream-Status": upstream } : {}) } });
+  const responses = [marked("503"), marked("404"), marked(null, "upstream-exception"), marked("500"),
+    new Response("x", { status: 200, headers: { "Content-Type": "application/javascript" } })];
+  let calls = 0, transportFailed = false;
+  const pauses = [];
+  const state = setup(async (url, init) => {
+    if (url.includes(".workers.dev")) {
+      calls++;
+      if (!transportFailed) { transportFailed = true; throw TypeError("fetch failed"); }
+      return responses.shift();
+    }
+    if (init.method === "PUT") return ok({ id: candidate });
+    if (url.endsWith("/settings")) return ok({ bindings: [{ name: "SOURCE_ASSETS", type: "service", service: "ledgetop-ops", environment: "production" }] });
+    if (url.endsWith("/subdomain") && init.method === "POST") return ok({ enabled: true, previews_enabled: false });
+    if (url.endsWith("/workers/subdomain")) return ok({ subdomain: "synthetic" });
+    if (url.endsWith("/subdomain")) return ok({ enabled: true, previews_enabled: false });
+    return Response.json({ success: false }, { status: 404 });
+  }, { verifierPause: async ms => { pauses.push(ms); } });
+  await state.provider.createVerifier({ name, workerName: "ledgetop-ops", origin: "https://ops.ledgetop.app", entries: [entry],
+    nonceHash: nonce.nonceHash, versionId: parent });
+  const response = await state.provider.fetchVerifierAsset({ name, path: entry.path, method: "GET", bearer: nonce.bearer });
+  assert.equal(response.status, 200); assert.equal(await response.text(), "x");
+  assert.equal(calls, 6); assert.deepEqual(pauses, [250, 500, 1000, 2000, 3000]);
+  // A marked upstream 5xx that never clears is still refused at the bound, with only its fixed status mark.
+  const stuck = setup(async (url, init) => {
+    if (url.includes(".workers.dev")) return marked("503");
+    if (init.method === "PUT") return ok({ id: candidate });
+    if (url.endsWith("/settings")) return ok({ bindings: [{ name: "SOURCE_ASSETS", type: "service", service: "ledgetop-ops", environment: "production" }] });
+    if (url.endsWith("/subdomain") && init.method === "POST") return ok({ enabled: true, previews_enabled: false });
+    if (url.endsWith("/workers/subdomain")) return ok({ subdomain: "synthetic" });
+    if (url.endsWith("/subdomain")) return ok({ enabled: true, previews_enabled: false });
+    return Response.json({ success: false }, { status: 404 });
+  }, { verifierPause: async () => {} });
+  await stuck.provider.createVerifier({ name, workerName: "ledgetop-ops", origin: "https://ops.ledgetop.app", entries: [entry],
+    nonceHash: nonce.nonceHash, versionId: parent });
+  const { productionAutoOriginalFailureDetails } = await import("./production-auto-startup-diagnostics.mjs");
+  const error = await stuck.provider.fetchVerifierAsset({ name, path: entry.path, method: "HEAD", bearer: nonce.bearer }).catch(caught => caught);
+  assert.match(error.message, /no_retry/u);
+  assert.equal(productionAutoOriginalFailureDetails(error).provider, "HEAD:verifier_asset:502");
 });
