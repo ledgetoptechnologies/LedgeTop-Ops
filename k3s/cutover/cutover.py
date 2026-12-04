@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -68,7 +69,11 @@ def tables(conn: sqlite3.Connection) -> dict[str, dict]:
             continue
         info = conn.execute(f"SELECT name, type, pk FROM pragma_table_info({sql_literal(name)})").fetchall()
         pk = [n for n, _, p in sorted(info, key=lambda r: r[2]) if p > 0]
-        alias = len(pk) == 1 and next(t for n, t, p in info if n == pk[0]).upper() == "INTEGER"
+        # `x INTEGER PRIMARY KEY DESC` is NOT a rowid alias (SQLite quirk): it gets an
+        # autoindex like any other primary key, so trust the index list, not the type.
+        pk_index = any(r[3] == "pk" for r in conn.execute(f"SELECT * FROM pragma_index_list({sql_literal(name)})"))
+        alias = (len(pk) == 1 and not wr and not pk_index
+                 and next(t for n, t, p in info if n == pk[0]).upper() == "INTEGER")
         res[name] = {"wr": bool(wr), "pk": pk, "rowid": not wr and not alias}
     return dict(sorted(res.items()))
 
@@ -109,10 +114,13 @@ def checksum(path: str) -> dict:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
             seq = sorted(conn.execute("SELECT name, seq FROM sqlite_sequence").fetchall())
             result["sqlite_sequence"] = {"rows": len(seq), "sha256": hashlib.sha256(repr(seq).encode()).hexdigest()}
-        return {"schema_sha256": schema.hexdigest(), "tables": result,
-                "fk_violations": len(conn.execute("PRAGMA foreign_key_check").fetchall())}
+        m = {"schema_sha256": schema.hexdigest(), "tables": result,
+             "fk_violations": len(conn.execute("PRAGMA foreign_key_check").fetchall())}
     finally:
         conn.close()
+    with open(path, "rb") as f:
+        m["file_sha256"] = hashlib.sha256(f.read()).hexdigest()  # pins the exact bytes
+    return m
 
 
 def load_manifest(path: str) -> dict:
@@ -123,7 +131,9 @@ def load_manifest(path: str) -> dict:
 
 
 def diff_manifests(a: dict, b: dict) -> list[str]:
-    diffs = []
+    # Matching manifests prove nothing if either side has dangling references.
+    diffs = [f"{side}: {m['fk_violations']} FK violations" for side, m in (("a", a), ("b", b))
+             if m.get("fk_violations", 1)]
     if a["schema_sha256"] != b["schema_sha256"]:
         diffs.append("schema differs")
     for name in sorted(set(a["tables"]) | set(b["tables"])):
@@ -252,10 +262,40 @@ def cmd_compare(a) -> None:
 
 # ---------- wrangler (D1) ----------
 
+def production_ids() -> set[str]:
+    """database_ids bound in the repo's production Worker configs."""
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "apps")
+    ids = set()
+    for app in ("operations", "client", "ops-sync"):
+        path = os.path.join(root, app, "wrangler.jsonc")
+        if not os.path.exists(path):
+            fail(f"{path} missing: cannot tell production D1 ids apart; run from the repo")
+        with open(path, encoding="utf-8") as f:
+            ids |= set(re.findall(r'"database_id"\s*:\s*"([0-9a-fA-F-]{36})"', f.read()))
+    return ids
+
+
+def config_database_id(config: str, db: str) -> str:
+    with open(config, encoding="utf-8") as f:
+        text = f.read()
+    found = [re.search(r'"database_id"\s*:\s*"([^"]+)"', m.group(0))
+             for m in re.finditer(r'\{[^{}]*"database_name"\s*:\s*"' + re.escape(db) + r'"[^{}]*\}', text)]
+    if len(found) != 1 or not found[0]:
+        fail(f"{config} must bind {db} exactly once with a database_id")
+    return found[0].group(1)
+
+
 def guard_db(a) -> None:
-    if "staging" not in a.db and not a.production_go:
-        fail(f"{a.db} is not a staging database. Production needs --production-go "
-             "'<who approved, when>' recorded from Beau's explicit go.")
+    """Exact target: the config must map --db to --database-id, and production ids (from
+    the repo's own configs) or names without 'staging' need Beau's recorded go."""
+    if a.local == a.remote:
+        fail("pass exactly one of --local or --remote")
+    actual = config_database_id(a.config, a.db)
+    if actual != a.database_id:
+        fail(f"{a.config} binds {a.db} to {actual}, not --database-id {a.database_id}")
+    if ("staging" not in a.db or actual in production_ids()) and not a.production_go:
+        fail(f"{a.db} ({actual}) is not a staging database. Production needs --production-go "
+             "'<who approved, when, Hub ref>' recorded from Beau's explicit go.")
 
 
 def wrangler_cmd(spec: str) -> list[str]:
@@ -268,17 +308,22 @@ def wrangler_cmd(spec: str) -> list[str]:
     return cmd
 
 
-def wrangler(a, *args: str) -> str:
+def wrangler_run(a, *args: str) -> tuple[int, str]:
     cmd = wrangler_cmd(a.wrangler) + ["d1", *args, a.db, "--config", a.config,
-                                "--local" if a.local else "--remote"]
+                                      "--local" if a.local else "--remote"]
     env = dict(os.environ, CI="1")  # non-interactive
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
     except FileNotFoundError:
         fail(f"cannot run {cmd[0]}; pass --wrangler 'node <path>/wrangler.js'")
-    if r.returncode != 0:
-        fail(f"wrangler d1 {args[0]} failed: {(r.stderr or r.stdout)[-800:]}")
-    return r.stdout
+    return r.returncode, r.stdout if r.returncode == 0 else (r.stderr or r.stdout)[-800:]
+
+
+def wrangler(a, *args: str) -> str:
+    rc, text = wrangler_run(a, *args)
+    if rc != 0:
+        fail(f"wrangler d1 {args[0]} failed: {text}")
+    return text
 
 
 def d1_query(a, sql: str) -> list[dict]:
@@ -313,78 +358,117 @@ def cmd_d1_export(a) -> None:
     out({"db": a.db, "out": a.out, "bytes": os.path.getsize(a.out), "sha256": digest}, t0)
 
 
-def rowid_stats_sql(conn: sqlite3.Connection, n: str) -> str:
-    """count, max, sum of rowid, and rowid weighted by row length (catches a reshuffle)."""
-    return (f"count(*) AS c, ifnull(max(rowid),0) AS m, ifnull(sum(rowid),0) AS s, "
-            f"ifnull(sum((rowid % 1000003) * length({quoted_row(conn, n)})),0) AS w FROM {ident(n)}")
+def readback_sql(conn: sqlite3.Connection, name: str, meta: dict) -> str:
+    """Every row of a table as (rowid, row text), in a fixed order; WITHOUT ROWID -> 0."""
+    order = ",".join(map(ident, meta["pk"])) if meta["wr"] else "rowid"
+    return (f"SELECT {sql_literal(name)} AS t, {'0' if meta['wr'] else 'rowid'} AS r, "
+            f"{quoted_row(conn, name)} AS q FROM {ident(name)} ORDER BY {order}")
 
 
-def live_rowid_stats(a, conn: sqlite3.Connection, names: list[str]) -> dict:
-    q = [f"SELECT {sql_literal(n)} AS t, {rowid_stats_sql(conn, n)}" for n in names]
-    return {r["t"]: (r["c"], r["m"], r["s"], r["w"]) for r in d1_batched(a, q)}
+def readback(a, conn: sqlite3.Connection, names: list[str]) -> dict[str, list[list]]:
+    """Live D1 rows paired with their rowids, for an exact comparison with a local copy.
+    Aggregates (count/max/sum, even length-weighted) miss two equal rows swapped across
+    rowids; the pairs do not."""
+    meta = tables(conn)
+    live: dict[str, list[list]] = {n: [] for n in names}
+    for r in d1_batched(a, [readback_sql(conn, n, meta[n]) for n in names]):
+        live[r["t"]].append([r["r"], r["q"]])
+    return live
+
+
+def local_readback(conn: sqlite3.Connection, names: list[str]) -> dict[str, list[list]]:
+    meta = tables(conn)
+    return {n: [[r, q] for _, r, q in conn.execute(readback_sql(conn, n, meta[n]))] for n in names}
 
 
 def cmd_d1_rowids(a) -> None:
-    """For tables with a real rowid, find those whose live D1 rowids differ from the
-    copy built from the export, and save their live rowids and row literals."""
+    """For tables with a real rowid, find those whose live D1 (rowid, row) pairs differ
+    from the copy built from the export, and save their live pairs for build --rowids."""
     t0 = time.monotonic()
     guard_db(a)
     conn = sqlite3.connect(f"file:{a.copy}?mode=ro", uri=True)
-    meta = tables(conn)
-    names = [n for n, m in meta.items() if m["rowid"]]
-    live = live_rowid_stats(a, conn, names)
-    differ = [n for n in names if live[n] != conn.execute(f"SELECT {rowid_stats_sql(conn, n)}").fetchone()]
-    saved = {}
-    for n in differ:
-        saved[n] = [[r["r"], r["q"]] for r in d1_query(
-            a, f"SELECT rowid AS r, {quoted_row(conn, n)} AS q FROM {ident(n)} ORDER BY rowid")]
-    write_new(a.out, json.dumps({"db": a.db, "tables": saved}))
+    names = [n for n, m in tables(conn).items() if m["rowid"]]
+    live, copy = readback(a, conn, names), local_readback(conn, names)
+    differ = [n for n in names if live[n] != copy[n]]
+    write_new(a.out, json.dumps({"db": a.db, "tables": {n: live[n] for n in differ}}))
     out({"db": a.db, "rowid_tables": len(names), "renumbered_by_export": differ}, t0)
 
 
 def cmd_d1_counts(a) -> None:
-    """Independent live D1 row counts (and rowid count/max/sum) compared to a manifest."""
+    """Live D1 read back row by row, compared with the copy: every table's (rowid, row)
+    pairs and the table list. On success writes <copy>.live.json, which rqlite-load
+    requires: it ties the exact copy bytes to this live D1 at this time."""
     t0 = time.monotonic()
     guard_db(a)
+    m = load_manifest(a.expect)
+    path = a.expect.removesuffix(".manifest.json")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    if checksum(path) != m:
+        fail(f"{path} no longer matches its manifest")
     names = [r["name"] for r in d1_query(
         a, f"SELECT name FROM sqlite_master WHERE type='table' AND {INTERNAL} "
            "AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'")]
-    counts = {r["t"]: r["c"] for r in d1_batched(
-        a, [f"SELECT {sql_literal(n)} AS t, count(*) AS c FROM {ident(n)}" for n in names])}
-    diffs = []
-    if a.expect:
-        m = load_manifest(a.expect)["tables"]
-        expect = {k: v["rows"] for k, v in m.items() if k != "sqlite_sequence"}
-        diffs = [f"{k}: d1={counts.get(k)} copy={expect.get(k)}"
-                 for k in sorted(set(counts) | set(expect)) if counts.get(k) != expect.get(k)]
-        rowid_tables = [k for k, v in m.items() if "max_rowid" in v]
-        copy = sqlite3.connect(f"file:{a.expect.removesuffix('.manifest.json')}?mode=ro", uri=True)
-        live = live_rowid_stats(a, copy, rowid_tables)
-        diffs += [f"{k}: rowids differ (renumbered? run d1-rowids)" for k in rowid_tables
-                  if live[k] != copy.execute(f"SELECT {rowid_stats_sql(copy, k)}").fetchone()]
-    out({"ok": not diffs, "db": a.db, "tables": len(counts), "rows": sum(counts.values()),
-         "differences": diffs}, t0)
+    expect = sorted(k for k in m["tables"] if k != "sqlite_sequence")
+    diffs = [f"tables: d1 has {sorted(set(names) ^ set(expect))} that the copy does not match"] \
+        if sorted(names) != expect else []
+    if not diffs:
+        live, copy = readback(a, conn, expect), local_readback(conn, expect)
+        # shortcut: REALs compare to 15 significant digits (see quoted_row); the export
+        # itself is exact, so this misses only a change past the 15th digit after export.
+        diffs = [f"{n}: live D1 {len(live[n])} rows differ from copy {len(copy[n])} rows"
+                 for n in expect if live[n] != copy[n]]
+    rows = sum(t["rows"] for k, t in m["tables"].items() if k != "sqlite_sequence")
+    if not diffs:
+        write_new(path + ".live.json", json.dumps({"db": a.db, "database_id": a.database_id,
+                  "file_sha256": m["file_sha256"], "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+    out({"ok": not diffs, "db": a.db, "tables": len(names), "rows": rows, "differences": diffs}, t0)
     if diffs:
         sys.exit(1)
 
 
+def load_parts(parts_json: str) -> list[tuple[str, str]]:
+    """Read and check EVERY part before anything is imported: listed hash, UTF-8, D1's
+    100 kB statement cap, --command size, no transaction control."""
+    with open(parts_json, encoding="utf-8") as f:
+        listing = json.load(f)
+    parts = []
+    for name, digest in zip(listing["parts"], listing["sha256"], strict=True):
+        path = os.path.join(os.path.dirname(parts_json), name)
+        with open(path, "rb") as f:
+            raw = f.read()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            fail(f"{name}: changed since d1-sql wrote it")
+        text = raw.decode("utf-8")
+        for stmt in split_statements(text):
+            if len(stmt.encode()) > D1_MAX_STATEMENT_BYTES:
+                fail(f"{name}: a statement exceeds D1's 100 kB limit")
+            if stmt.lstrip()[:6].upper() in ("BEGIN", "BEGIN;", "COMMIT", "COMMIT;"):
+                fail(f"{name}: contains transaction control")
+        if name.endswith(".query.sql") and len(text) > QUERY_PART_MAX_CHARS:
+            fail(f"{name}: too long for one --command")
+        parts.append((name, text))
+    return parts
+
+
 def cmd_d1_import(a) -> None:
-    """Import d1-sql parts, in order, into an EMPTY D1. Each part is applied atomically;
-    a failed later part leaves a partial DB: delete it, create a fresh one, retry."""
+    """Import d1-sql parts, in order, into an EMPTY, freshly created D1. Each part is
+    atomic, but the import as a whole is not: after any failure or ambiguous error the
+    target is non-empty and this refuses it. Delete it, create a new one, reconcile."""
     t0 = time.monotonic()
     guard_db(a)
+    parts = load_parts(a.parts)
     if d1_query(a, f"SELECT name FROM sqlite_master WHERE type='table' AND {INTERNAL}"):
         fail(f"{a.db} is not empty; rollback imports go into a fresh D1 database only")
-    with open(a.parts, encoding="utf-8") as f:
-        parts = [os.path.join(os.path.dirname(a.parts), p) for p in json.load(f)["parts"]]
     done = []
-    for part in parts:
-        if part.endswith(".query.sql"):  # mutually referencing rows: one transaction
-            with open(part, encoding="utf-8") as f:
-                wrangler(a, "execute", "--command", f.read())
+    for name, text in parts:
+        if name.endswith(".query.sql"):  # mutually referencing rows: one transaction
+            rc, msg = wrangler_run(a, "execute", "--command", text)
         else:
-            wrangler(a, "execute", "--file", part, "--yes")
-        done.append(os.path.basename(part))
+            rc, msg = wrangler_run(a, "execute", "--file", os.path.join(os.path.dirname(a.parts), name), "--yes")
+        if rc != 0:
+            fail(f"import stopped at {name} after {done}: {a.db} may be partial. Do not retry "
+                 f"into it: delete it, create a new database, reconcile, import again. {msg}")
+        done.append(name)
     out({"db": a.db, "imported": done}, t0)
 
 
@@ -443,10 +527,8 @@ def order_cyclic_rows(conn, group: list[str], meta: dict):
     """Order the rows of an FK cycle (or self-referencing table) so each row follows the
     rows it references. Returns (before, cycle, after): `cycle` holds only rows that
     reference each other, directly or through others."""
-    rows, colpos = [], {}
+    rows = []
     for name in group:
-        cols = visible_columns(conn, name)
-        colpos[name] = {c: i + (1 if meta[name]["rowid"] else 0) for i, c in enumerate(cols)}
         rows += [(name, r) for r in table_rows(conn, name, meta[name])]
     fks = {}  # child -> [(parent, from-cols, to-cols)]
     for name in group:
@@ -458,22 +540,25 @@ def order_cyclic_rows(conn, group: list[str], meta: dict):
                 by_id[fid][1].append(frm)
                 by_id[fid][2].append(to if to is not None else meta[parent]["pk"][len(by_id[fid][2])])
         fks[name] = list(by_id.values())
-    keys = {}  # (parent, to-cols) -> {values: row index}
-    for i, (name, r) in enumerate(rows):
-        for child in group:
-            for parent, _, to in fks[child]:
-                if parent == name and all(c in colpos[name] for c in to):
-                    keys.setdefault((parent, tuple(to)), {})[tuple(r[colpos[name][c]] for c in to)] = i
-    deps = []
-    for name, r in rows:
-        d = set()
-        for parent, frm, to in fks[name]:
-            if not all(c in colpos[name] for c in frm):
-                continue
-            vals = tuple(r[colpos[name][c]] for c in frm)
-            if None not in vals and (parent, tuple(to)) in keys and vals in keys[(parent, tuple(to))]:
-                d.add(keys[(parent, tuple(to))][vals])
-        deps.append(d)
+    # Let SQLite match child to parent rows, so the parent key's collation (NOCASE) and
+    # affinity apply exactly as in D1's FK check; Python equality would miss 'A' -> 'a'.
+    def id_cols(alias, name):  # what identifies a row: rowid, or the WITHOUT ROWID key
+        return [f"{alias}.{ident(c)}" for c in meta[name]["pk"]] if meta[name]["wr"] else [f"{alias}.rowid"]
+    index, start = {}, 0  # (table, row id) -> position in rows, in table_rows order
+    for name in group:
+        order = ",".join(id_cols("t", name))
+        ids = conn.execute(f"SELECT {order} FROM {ident(name)} t ORDER BY {order}").fetchall()
+        index.update({(name, k): start + i for i, k in enumerate(ids)})
+        start += len(ids)
+    deps = [set() for _ in rows]
+    for child in group:
+        for parent, frm, to in fks[child]:
+            cid, pid = id_cols("c", child), id_cols("p", parent)
+            on = " AND ".join(f"p.{ident(t)} = c.{ident(f)}" for f, t in zip(frm, to))  # parent's collation
+            notnull = " AND ".join(f"c.{ident(f)} IS NOT NULL" for f in frm)
+            for r in conn.execute(f"SELECT {','.join(cid + pid)} FROM {ident(child)} c "
+                                  f"JOIN {ident(parent)} p ON {on} WHERE {notnull}"):
+                deps[index[(child, r[:len(cid)])]].add(index[(parent, r[len(cid):])])
 
     def kahn(done: set) -> list[int]:
         # shortcut: quadratic passes; fine for the few hundred rows in staging's cycles,
@@ -582,7 +667,13 @@ def cmd_d1_sql(a) -> None:
             fail(f"{files[-1]}: {len(text)} chars of mutually referencing rows exceed one "
                  f"--command ({QUERY_PART_MAX_CHARS}); split it by hand, see RUNBOOK")
         write_new(files[-1], text)
-    write_new(f"{a.out}.parts.json", json.dumps({"parts": [os.path.basename(f) for f in files]}))
+    digests = []
+    for f in files:
+        with open(f, "rb") as fh:
+            digests.append(hashlib.sha256(fh.read()).hexdigest())
+    write_new(f"{a.out}.parts.json", json.dumps({"source_file_sha256": checksum(a.db)["file_sha256"],
+                                                  "parts": [os.path.basename(f) for f in files],
+                                                  "sha256": digests}))
     out({"db": a.db, "parts": files, "parts_list": f"{a.out}.parts.json", "rows": rows, "staged_values": staged,
          "query_parts": [os.path.basename(f) for f in files if f.endswith(".query.sql")],
          "bytes": sum(os.path.getsize(f) for f in files)}, t0)
@@ -594,8 +685,11 @@ def http(url: str, data: bytes | None = None, ctype: str | None = None, timeout:
     req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
     if ctype:
         req.add_header("Content-Type", ctype)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except OSError as e:  # URLError, HTTPError, timeouts: one JSON line, non-zero exit
+        fail(f"{url.split('?')[0]}: {e}")
 
 
 def rqlite_tables(url: str) -> list[str]:
@@ -606,17 +700,47 @@ def rqlite_tables(url: str) -> list[str]:
     return [v[0] for v in res.get("values", [])]
 
 
+def check_voters(url: str, voters: str) -> list[str]:
+    """The cluster behind url must have exactly the intended voters, all reachable. Node
+    ids are per cluster (ops-1.., delivery-1..), so this also proves the target cluster."""
+    expected = sorted(v.strip() for v in voters.split(",") if v.strip())
+    nodes = json.loads(http(f"{url}/nodes")).values()
+    actual = sorted(str(n["id"]) for n in nodes if n.get("voter"))
+    if actual != expected or len(set(expected)) != len(expected):
+        fail(f"cluster at {url} has voters {actual}, not --voters {expected}")
+    if not all(n.get("reachable") for n in nodes if n.get("voter")):
+        fail(f"cluster at {url}: not every voter is reachable")
+    return expected
+
+
 def cmd_rqlite_load(a) -> None:
+    """Load the exact verified copy into an EMPTY cluster, once. Requires the copy to match
+    its manifest byte for byte, have no FK violations, and carry the live D1 receipt from
+    d1-counts. There is no replace: a non-empty, partial or doubtful target is discarded
+    and a fresh cluster loaded instead."""
     t0 = time.monotonic()
     url = a.url.rstrip("/")
-    if rqlite_tables(url) and not a.replace:
-        fail("rqlite already holds tables; pass --replace only for a planned re-copy")
+    m = load_manifest(a.db + ".manifest.json")
+    if m.get("fk_violations", 1):
+        fail(f"{a.db}: manifest records FK violations")
+    try:
+        with open(a.db + ".live.json", encoding="utf-8") as f:
+            live = json.load(f)
+    except FileNotFoundError:
+        fail(f"{a.db}.live.json missing: run d1-counts against the frozen D1 first")
     with open(a.db, "rb") as f:
         body = f.read()
+    digest = hashlib.sha256(body).hexdigest()
+    if not (digest == m.get("file_sha256") == live["file_sha256"]):
+        fail(f"{a.db} is not the copy its manifest and live receipt describe")
+    check_voters(url, a.voters)
+    if rqlite_tables(url):
+        fail("rqlite already holds tables: load only into a fresh cluster")
     res = json.loads(http(f"{url}/db/load", body, "application/octet-stream") or b"{}")
     if any("error" in r for r in res.get("results", [])):
-        fail(f"load failed: {res}")
-    out({"url": url, "loaded": a.db, "bytes": len(body)}, t0)
+        fail(f"load failed: {res}. Treat the cluster as partial: discard it, use a fresh one")
+    out({"url": url, "loaded": a.db, "file_sha256": digest, "source_db": live["db"],
+         "live_verified_at": live["verified_at"], "bytes": len(body)}, t0)
 
 
 def fetch_backup(url: str, path: str, noleader: bool) -> None:
@@ -631,10 +755,10 @@ def cmd_rqlite_verify(a) -> None:
     The node list must be exactly the cluster's voters, so no node is skipped."""
     t0 = time.monotonic()
     urls = [u.rstrip("/") for u in a.nodes.split(",")]
-    voters = [n for n in json.loads(http(f"{urls[0]}/nodes")).values() if n.get("voter")]
+    expected = check_voters(urls[0], a.voters)
     reached = sorted(str(json.loads(http(f"{u}/status"))["store"]["node_id"]) for u in urls)
-    if reached != sorted(str(n["id"]) for n in voters) or not all(n.get("reachable") for n in voters):
-        fail(f"--nodes reach node ids {reached}; must be each of the {len(voters)} reachable voters once")
+    if reached != expected:
+        fail(f"--nodes reach node ids {reached}; must be exactly --voters {expected}, each once")
     expect = load_manifest(a.expect)
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -673,7 +797,9 @@ def main() -> None:
         s = sub.add_parser(name, help=help_)
         s.add_argument("--db", required=True, help="D1 database name")
         s.add_argument("--config", required=True, help="wrangler config that binds --db")
-        s.add_argument("--local", action="store_true", help="local (Miniflare) D1 instead of remote")
+        s.add_argument("--database-id", required=True, help="the id --config must bind --db to")
+        s.add_argument("--local", action="store_true", help="local (Miniflare) D1")
+        s.add_argument("--remote", action="store_true", help="remote D1 (one of --local/--remote is required)")
         s.add_argument("--wrangler", required=True,
                        help="'node <path>/wrangler.js' (never a .cmd/.bat shim)")
         s.add_argument("--production-go", default="", help="record of Beau's go; required for non-staging DBs")
@@ -686,7 +812,7 @@ def main() -> None:
     s.add_argument("--copy", required=True, help="SQLite built from this D1's export")
     s.add_argument("--out", required=True)
     s = d1("d1-counts", cmd_d1_counts, "live per-table row counts and rowids vs a manifest")
-    s.add_argument("--expect")
+    s.add_argument("--expect", required=True, help="the copy's manifest")
     s = d1("d1-import", cmd_d1_import, "import d1-sql parts, in order, into an EMPTY D1")
     s.add_argument("--parts", required=True, help="<prefix>.parts.json written by d1-sql")
 
@@ -706,10 +832,11 @@ def main() -> None:
     s.set_defaults(fn=cmd_d1_sql)
     s = sub.add_parser("rqlite-load", help="load a SQLite file into an rqlite cluster")
     s.add_argument("db"); s.add_argument("--url", required=True)
-    s.add_argument("--replace", action="store_true")
+    s.add_argument("--voters", required=True, help="the target cluster's exact voter node ids, comma-separated")
     s.set_defaults(fn=cmd_rqlite_load)
     s = sub.add_parser("rqlite-verify", help="checksum every voter's copy against a manifest")
     s.add_argument("--nodes", required=True, help="comma-separated node URLs, every voter once")
+    s.add_argument("--voters", required=True, help="the intended voter node ids, comma-separated")
     s.add_argument("--expect", required=True)
     s.add_argument("--retries", type=int, default=5)
     s.set_defaults(fn=cmd_rqlite_verify)

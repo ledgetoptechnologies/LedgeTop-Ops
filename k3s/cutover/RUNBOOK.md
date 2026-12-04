@@ -2,8 +2,11 @@
 
 Hub task `209f352b` (k3s-production, stream E).
 
-**Status:** rehearsed on this PC against real staging data, plus one remote rollback
-drill into scratch staging D1s. The production run needs:
+**Status:** rehearsed on this PC against real staging data (R5/R6), plus one remote
+rollback drill into scratch staging D1s. After Hermes's review (`agent-bus`
+`reviews/k3s-system/ae-source-assist-20261204.md`, section E) the gates below were
+added. This staging lane now rehearses **locally only**, from a synthetic source built
+from the migration chain: no remote D1 exports. The production run needs:
 - Beau's explicit go, recorded in the Hub
 - Hermes's sign-off on the host steps
 
@@ -27,16 +30,39 @@ D1 commands need `--wrangler "node <path>/wrangler.js"`. The tool refuses `.cmd`
 shims such as `npx.cmd`: cmd.exe would re-parse `--command` SQL, which carries client
 data, so `&` or `%VAR%` in a row could run or expand on the operator PC.
 
-Built-in guards:
-- It refuses a D1 name without `staging` in it unless given `--production-go "<who, when, Hub ref>"`.
+Built-in guards. Each one fails closed:
+- **Exact D1 target.**
+  - Every D1 command needs `--database-id`, and `--config` must bind `--db` to that id.
+  - It needs exactly one of `--local` or `--remote`. There is no default.
+  - These need `--production-go "<who, when, Hub ref>"`:
+    - a name without `staging`
+    - an id bound in the repo's production configs (`apps/*/wrangler.jsonc`), whatever
+      the name
+- **Exact rqlite target.**
+  - `rqlite-load` and `rqlite-verify` need `--voters`, the intended voter node ids.
+  - Ids are per cluster (`ops-1..3`, `delivery-1..3`), so the wrong cluster fails.
+  - The cluster's voters must be exactly those ids, all reachable.
+  - `rqlite-verify` also asks each URL's `/status` for its node id, so an alias of one
+    node cannot stand in for another.
+- **Immutable, clean, verified input.**
+  - Every manifest pins the file's SHA-256.
+  - `build` fails on FK violations.
+  - `compare` fails if either side has FK violations, even when the two match.
+  - `d1-counts` reads live D1 back **row by row** and compares every table's
+    `(rowid, row)` pairs with the copy. Only then does it write `<copy>.live.json`.
+  - `rqlite-load` refuses a copy whose bytes differ from its manifest, or that has no
+    live receipt.
+- **No blind replace.**
+  - `rqlite-load` only loads an empty cluster. There is no `--replace`.
+  - `d1-import` only imports into an empty D1.
+  - A partial, failed or doubtful load or import means: discard that target, create a
+    fresh one, reconcile, then copy again.
+- **Every part checked before any is imported.**
+  - `d1-import` reads the part list `d1-sql` wrote (`<prefix>.parts.json`).
+  - It checks each part's SHA-256, encoding, the 100 kB statement cap, the `--command`
+    size, and that there is no transaction control.
+  - Only then does it import the first part.
 - It never overwrites a file.
-- It never loads into a non-empty rqlite unless given `--replace`.
-- It never imports into a non-empty D1.
-- `build` fails if the copy has FK violations.
-- `rqlite-verify` asks each URL's `/status` for its node id, and those ids must be exactly
-  the cluster's reachable voters. An alias of one node cannot stand in for another.
-- `d1-import` reads the part list `d1-sql` wrote (`<prefix>.parts.json`), so no shell
-  glob can drop a part.
 
 ## What rehearsal found about D1 (why the tool looks like this)
 
@@ -56,9 +82,12 @@ Built-in guards:
    App code reads `rowid` (audit timeline cursors and others), so the copy must keep it.
    - `d1-rowids` saves the live rowids and row content of every renumbered table.
    - `build --rowids` restores them, checking each row against live D1.
-   - `d1-rowids` and `d1-counts` compare count, max and sum of rowid per table, plus a
-     sum of rowid weighted by row length. A table exported in a different order with the
-     same rowid set is still caught.
+   - `d1-rowids` and `d1-counts` read every live row back with its rowid and compare the
+     pairs exactly. Aggregates are not enough: Hermes showed that swapping two
+     equal-length rows across rowids leaves count, max, sum and length-weighted sums
+     unchanged. `build --rowids` refuses anything that is not a pure renumbering.
+   - `x INTEGER PRIMARY KEY DESC` is **not** a rowid alias in SQLite. The tool tells
+     aliases apart by the primary key's autoindex, not by the declared type.
    - D1's SQLite formats REALs differently from a current local SQLite: `quote()` and
      `printf('%!.17g')` both differ (`46.54975436` vs `46.549754360000001`). The row
      texts these checks compare across the two therefore print REALs as
@@ -78,7 +107,9 @@ Built-in guards:
    So `d1-sql` never relies on deferral in a file:
    - tables load in FK order
    - inside a cycle, **rows** load in reference order, so a self-referencing tree loads
-     parent first
+     parent first. SQLite itself matches child rows to parent rows, with the parent
+     key's collation and affinity, as D1's FK check does. A `NOCASE` key such as
+     `'A'` → `'a'` is ordered correctly.
    - only rows that truly reference each other go into a `.query.sql` part, which
      `d1-import` sends as one `--command` batch (capped at 24,000 characters by the
      Windows argv limit)
@@ -114,11 +145,28 @@ the freeze closes every way into the Workers:
 | `ThumbnailRendererContainer` DO and its container | Reached only from Ops fetch and queue handlers, so it is fenced along with them. Check for DO alarms in prep | No DO requests in analytics |
 | RPC between the three Workers | Fenced transitively: every caller is one of the three | — |
 | Humans and agents with D1 API rights; CI (`production-auto-release.yml`) | `gh workflow disable`, plus a Hub broadcast | Workflow shows as disabled |
-| **Anything missed** | — | **Freeze check:** two exports ≥5 min apart are identical |
+| **Anything missed** | — | See below: equal exports are a tripwire, not proof |
+
+**What counts as frozen.** Two identical exports cannot prove that nothing wrote: a write
+and its undo, or a write after export B, leave them equal. The copy may start only when:
+1. **Every row above has its evidence recorded** in the Hub before export A, by the
+   operator who checked it:
+   - the 503 results
+   - the cron deploy IDs and the end of the 15 min propagation
+   - backlog 0 and no consumer, with `T_events`
+   - no Workflow instances
+   - the release workflow disabled
+2. **The drain is complete**: queues at 0, Workflows finished or terminated.
+3. **Exports A and B are equal** (the tripwire).
+4. **`d1-counts` after export B** reads every live row back. It matches the copy, so the
+   copy is exactly what D1 holds after the fence. That writes the live receipt
+   `rqlite-load` requires.
+
+If any of these fails, stop. Find the writer, fence it, and start step 2 again.
 
 ## Timings
 
-Staging rehearsals R5 and R6 (2026-12-04, final code). Real staging D1 export on this PC,
+Staging rehearsals R5 and R6 (2026-12-04, code at 72a25c1f8). Real staging D1 export on this PC,
 local 3-node rqlite 10.8.1 in Docker, rollback into a fresh local D1. Seconds per step,
 R5 / R6. `ltds-ops-staging` is 18.8 MB with 545 tables and 10,468 rows.
 `client-data-staging` is 1.3 MB.
@@ -148,9 +196,13 @@ Plan production as:
 - step 2: about 15 min for both DBs, including the 5 min gaps
 - opening
 
-The live D1 checks (`d1-rowids`, `d1-counts`) dominate. They scale with table count rather
-than rows; the production dry run (0.5) measures them. Earlier runs on the same data took
-4–6 s per export. The weighted rowid sum raised the live checks from ~12 s to ~80 s.
+The live D1 checks (`d1-rowids`, `d1-counts`) dominate. R5/R6 measured them with
+aggregate rowid sums, which Hermes showed can miss a swap. The final code reads every row
+back instead; that was timed only against local D1 (L7/L8, synthetic source from the migration chain: ops 487 rows, delivery 185 rows):
+`d1-rowids` 63–66 s / 33–34 s and `d1-counts` 66–70 s / 35–37 s. The whole script
+took 407 s and 412 s. The remote
+time scales with data size as well as table count, and the production dry run (0.5) must
+measure it before a window is planned.
 
 Remote rollback drill (staging, real scratch D1s `rollback-*-staging-*`, deleted
 afterwards): Ops imported 6 parts, including 2 `.query.sql`, in 22 s. Delivery imported
@@ -233,22 +285,29 @@ afterwards): Ops imported 6 parts, including 2 `.query.sql`, in 22 s. Delivery i
 
 ## 2. Copy and verify (per DB: `ops` → `ltds-ops`, `delivery` → `client-data`)
 
+Run it as a script, never by pasting lines: `set -euo pipefail` stops at the first
+failed gate.
+
 ```bash
+set -euo pipefail
 P="python -I k3s/cutover/cutover.py"; W=(--wrangler "node <path>/wrangler.js")
-D1=(--db ltds-ops --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
+D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
+    --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
+V=ops-1,ops-2,ops-3                                                          # intended voters
 [ -f cron-not-before.txt ] || date -u +%FT%TZ > cron-not-before.txt          # notBefore: first DB's export A
 $P d1-export "${D1[@]}" --out ops-a.sql
 sleep 300
 $P d1-export "${D1[@]}" --out ops-b.sql
-$P build ops-a.sql ops-a.sqlite && $P build ops-b.sql ops-b.sqlite
-$P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # FREEZE CHECK
+$P build ops-a.sql ops-a.sqlite
+$P build ops-b.sql ops-b.sqlite
+$P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire
 wrangler d1 time-travel info ltds-ops                                        # record bookmark NOW
 $P d1-rowids "${D1[@]}" --copy ops-b.sqlite --out ops-rowids.json
 $P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
-$P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json               # live counts + rowids
-$P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001
+$P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json               # live readback -> receipt
+$P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001 --voters $V    # fresh cluster only
 $P rqlite-verify --nodes http://<n1>:4001,http://<n2>:4001,http://<n3>:4001 \
-   --expect ops-copy.sqlite.manifest.json                                    # every voter
+   --voters $V --expect ops-copy.sqlite.manifest.json                        # every intended voter
 ```
 
 What each step proves:
@@ -263,8 +322,10 @@ What each step proves:
   - per table: rows, rowid stats and a SHA-256 over `rowid, *`, keeping storage class
     (`1`, `'1'` and `1.0` differ)
 
-**Any failure → Rollback A.** Keep `ops-copy.sqlite` and its manifest: they are the
-cutover baseline.
+**Any failure → Rollback A.** Keep `ops-copy.sqlite`, its manifest and its live
+receipt: they are the cutover baseline. A failed or interrupted `rqlite-load` leaves the
+cluster doubtful. Do not reload it: recreate the cluster empty, prove its voters again,
+and load once.
 
 ## 3. Opening
 
@@ -285,7 +346,8 @@ cutover baseline.
      step 1.2 deploys: trigger removal can take up to 15 min to propagate, so Cloudflare
      may still fire after the deploy.
      - Anything Cloudflare ran before export A is already in the copy.
-     - The freeze check proves nothing wrote between exports A and B.
+     - The fence evidence and drain (Write freeze, "What counts as frozen") show nothing
+       wrote after export A; the live readback ties the copy to D1 after the fence.
      - K3s catches up the slots from export A onward exactly once.
      - Slots between the end of the step 1.2 deploys and export A run on **neither**
        side. List the cron slots in that window (it can be tens of minutes). Periodic
@@ -353,15 +415,21 @@ There is nothing to reconcile.
    ```bash
    $P d1-sql ops-rollback.sqlite ops-rollback            # -> ops-rollback.001.sql, ...002.query.sql ...
    wrangler d1 create ltds-ops-rollback-<date>
-   R=(--db ltds-ops-rollback-<date> --config <cfg-with-new-id> "${W[@]}" --production-go "...")
+   R=(--db ltds-ops-rollback-<date> --database-id <new-id> --remote --config <cfg-with-new-id>
+      "${W[@]}" --production-go "...")
    $P d1-import "${R[@]}" --parts ops-rollback.parts.json
    $P d1-export "${R[@]}" --out check.sql && $P build check.sql check.sqlite
    $P d1-rowids "${R[@]}" --copy check.sqlite --out check-rowids.json
    $P build check.sql check-final.sqlite --rowids check-rowids.json
    $P compare ops-rollback.sqlite.manifest.json check-final.sqlite.manifest.json
    ```
-   Each part is one atomic import. If a later part fails, delete the new database and
-   start this step again.
+   `d1-import` checks every part before importing any. Each part is atomic, but the
+   import as a whole is not. After any failure or ambiguous error:
+   1. Treat the new database as partial and **never retry into it**.
+   2. Read back what it holds, for the record.
+   3. Delete it and create another fresh one.
+   4. Re-check the reconciliation list (step 3).
+   5. Import again.
 5. **Switch back.**
    1. Commit the new `database_id`s to the repo through a reviewed PR.
    2. Deploy the recorded versions with only that change and the saved crons.
@@ -374,25 +442,29 @@ There is nothing to reconcile.
    5. **Only then** re-enable the release workflow. Otherwise it could redeploy the old
       IDs and split the data.
 
-## 5. Rehearsal procedure (this PC)
+## 5. Rehearsal procedure (this PC, local only)
 
 ```bash
-k3s/cutover/rehearsal/rehearse.sh <workdir> <run-id> remote \
-  <main-checkout>/apps/operations/wrangler.staging.json ltds-ops-staging client-data-staging
-python -I k3s/cutover/test_cutover.py   # edge cases: rowids, NUL, FK cycles, 100 kB, types
+WRANGLER="node <path>/wrangler.js" k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>
+python -I k3s/cutover/test_cutover.py   # edge cases, plus D1 commands against fake_wrangler.py
 ```
 
-The script:
-1. Recreates two local 3-node rqlite 10.8.1 clusters:
-   - `cut-ops` on 4201/4211/4221
-   - `cut-delivery` on 4301/4311/4321
+The script never touches remote D1. It:
+1. Builds a synthetic source in local D1 (state under the run's workdir) from the
+   repo's migration chain. It deletes one `role_permissions` row so that the export
+   renumbers a table.
+2. Starts two 3-node rqlite 10.8.1 clusters, pinned by digest:
+   - `cut-<run>-ops` on `BASE`+0/10/20, with voters `ops-1..3`
+   - `cut-<run>-delivery` on `BASE`+100/110/120, with voters `delivery-1..3`
 
-   Stream A uses 4001–4021.
-2. Runs step 2 for both DBs.
-3. Writes one simulated K3s row.
-4. Runs rollback B steps 2 and 4 into a fresh **local** D1.
+   The default `BASE` is 4201; stream A uses 4001–4021. The script removes only its own
+   run's projects, when it exits.
+3. Runs step 2 for both DBs.
+4. Writes one simulated K3s row.
+5. Runs Rollback B steps 2 and 4 into fresh local D1s.
 
-The remote drill repeats step 4 into scratch staging D1s.
+It refuses a run id whose workdir already exists. Earlier runs R5/R6 and the remote
+drill exported real staging D1, before this lane's local-only rule.
 
 ## Not covered here
 

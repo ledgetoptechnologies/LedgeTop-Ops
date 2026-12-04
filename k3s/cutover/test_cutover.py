@@ -165,12 +165,94 @@ with tempfile.TemporaryDirectory() as d:
                                      "INSERT INTO cc VALUES(1, 9);\n")
     assert run("build", j("dangle.sql"), j("dangle.sqlite"), ok=False)["fk_violations"] == 1
 
-    # Production names are refused without a recorded go; .cmd shims (cmd.exe re-parses
-    # --command SQL) are refused before anything runs.
-    W = ("--wrangler", "node wrangler.js")
-    assert "not a staging" in run("d1-export", "--db", "client-data", "--config", "x", *W, "--out", j("x.sql"), ok=False)["error"]
+    # INTEGER PRIMARY KEY DESC is not a rowid alias: its rowid is real, kept and checked.
+    open(j("desc.sql"), "w").write("CREATE TABLE dz(x INTEGER PRIMARY KEY DESC, y TEXT);\n"
+                                   "INSERT INTO dz(rowid,x,y) VALUES(7,1,'a'),(3,2,'b');\n")
+    run("build", j("desc.sql"), j("desc.sqlite"))
+    assert "max_rowid" in json.load(open(j("desc.sqlite.manifest.json")))["tables"]["dz"]
+    dback, _ = roundtrip(j("desc.sqlite"), "desc", j)
+    conn = sqlite3.connect(dback)
+    assert conn.execute("SELECT rowid,x FROM dz ORDER BY rowid").fetchall() == [(3, 2), (7, 1)]
+    conn.close()
+
+    # compare refuses matching manifests whose databases have FK violations.
+    for n in ("fa.sqlite", "fb.sqlite"):
+        conn = sqlite3.connect(j(n))
+        conn.executescript("CREATE TABLE pp(id INTEGER PRIMARY KEY);"
+                           "CREATE TABLE cc(id INTEGER PRIMARY KEY, p INTEGER REFERENCES pp(id));"
+                           "INSERT INTO cc VALUES(1, 9);")
+        conn.close()
+    assert "FK violations" in run("compare", j("fa.sqlite"), j("fb.sqlite"), ok=False)["differences"][0]
+
+    # A NOCASE parent key: the child row ('b' -> 'A') sorts first by rowid but must load
+    # after its parent 'a', as D1 matches FKs with the parent's collation.
+    open(j("nc.sql"), "w").write(
+        "CREATE TABLE nc(code TEXT PRIMARY KEY COLLATE NOCASE, parent TEXT REFERENCES nc(code));\n"
+        "INSERT INTO nc VALUES('b','A');\nINSERT INTO nc VALUES('a',NULL);\n")
+    run("build", j("nc.sql"), j("nc.sqlite"))
+    ncback, res = roundtrip(j("nc.sqlite"), "nc", j)
+    assert d1_like_replay(res["parts"]).execute("SELECT count(*) FROM nc").fetchone()[0] == 2
+    assert run("compare", j("nc.sqlite"), ncback)["differences"] == []
+
+    # D1 commands against a fake D1 (fake_wrangler.py, local SQLite files).
+    fake = os.path.join(d, "d1"); os.mkdir(fake); os.environ["FAKE_D1_DIR"] = fake
+    open(j("cfg.json"), "w").write(json.dumps({"d1_databases": [
+        {"binding": "A", "database_name": "x-staging", "database_id": "11111111-1111-4111-8111-111111111111"},
+        {"binding": "B", "database_name": "client-data", "database_id": "22222222-2222-4222-8222-222222222222"},
+        {"binding": "C", "database_name": "y-staging", "database_id": "6ebf7514-d306-4615-ae56-ad869c874dbd"},
+        {"binding": "D", "database_name": "rb-staging", "database_id": "33333333-3333-4333-8333-333333333333"}]}))
+    W = ("--wrangler", f'"{sys.executable}" -I "{os.path.join(HERE, "fake_wrangler.py")}"', "--config", j("cfg.json"), "--local")
+    X = ("--db", "x-staging", "--database-id", "11111111-1111-4111-8111-111111111111")
+
+    # Exact target: production names, production ids under a staging name, a wrong id,
+    # and a missing --local/--remote are all refused; so are .cmd shims.
+    err = lambda *a: run("d1-export", *a, "--out", j("never.sql"), ok=False)["error"]
+    assert "not a staging" in err("--db", "client-data", "--database-id", "22222222-2222-4222-8222-222222222222", *W)
+    assert "not a staging" in err("--db", "y-staging", "--database-id", "6ebf7514-d306-4615-ae56-ad869c874dbd", *W)
+    assert "not --database-id" in err("--db", "x-staging", "--database-id", "22222222-2222-4222-8222-222222222222", *W)
+    assert "exactly one of" in err(*X, *W[:-1])
     for bad in ("npx.cmd wrangler", '"C:/Program Files/x/wrangler.CMD"'):
-        assert "run node directly" in run("d1-export", "--db", "x-staging", "--config", "x", "--wrangler", bad,
-                                          "--out", j("y.sql"), ok=False)["error"]
+        assert "run node directly" in err(*X, "--wrangler", bad, *W[2:])
+
+    # Two equal-length rows swapped across rowids: every aggregate matches, the
+    # (rowid, row) readback does not.
+    open(j("sw.sql"), "w").write("CREATE TABLE sw(k TEXT PRIMARY KEY, v TEXT);\n"
+                                 "INSERT INTO sw(rowid,k,v) VALUES(1,'a','xx'),(2,'b','yy');\n")
+    run("build", j("sw.sql"), j("sw.sqlite"))
+    live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite"))
+    live.executescript("CREATE TABLE sw(k TEXT PRIMARY KEY, v TEXT);"
+                       "INSERT INTO sw(rowid,k,v) VALUES(1,'b','yy'),(2,'a','xx');")
+    live.close()
+    assert run("d1-rowids", *X, *W, "--copy", j("sw.sqlite"), "--out", j("sw-rowids.json"))["renumbered_by_export"] == ["sw"]
+    assert run("d1-counts", *X, *W, "--expect", j("sw.sqlite.manifest.json"), ok=False)["differences"]
+    assert not os.path.exists(j("sw.sqlite.live.json"))
+    # A swap is not a renumbering the export could have caused: restoring refuses it.
+    assert "differs from live" in run("build", j("sw.sql"), j("swx.sqlite"), "--rowids", j("sw-rowids.json"), ok=False)["error"]
+    # A pure renumbering (same order, live rowids 5 and 9) is restored, then verified live.
+    live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite"))
+    live.executescript("DELETE FROM sw; INSERT INTO sw(rowid,k,v) VALUES(5,'a','xx'),(9,'b','yy');")
+    live.close()
+    run("d1-rowids", *X, *W, "--copy", j("sw.sqlite"), "--out", j("sw-rowids2.json"))
+    run("build", j("sw.sql"), j("sw2.sqlite"), "--rowids", j("sw-rowids2.json"))
+    assert run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"))["ok"]
+
+    # rqlite-load needs the exact verified bytes: no receipt, or a changed file, is refused
+    # before any network call.
+    nowhere = ("--url", "http://127.0.0.1:9", "--voters", "ops-1,ops-2,ops-3")
+    assert "live.json missing" in run("rqlite-load", j("sw.sqlite"), *nowhere, ok=False)["error"]
+    conn = sqlite3.connect(j("sw2.sqlite")); conn.execute("UPDATE sw SET v='zz' WHERE k='a'"); conn.commit(); conn.close()
+    assert "not the copy" in run("rqlite-load", j("sw2.sqlite"), *nowhere, ok=False)["error"]
+
+    # d1-import checks every part before importing any, into an empty target only.
+    RB = ("--db", "rb-staging", "--database-id", "33333333-3333-4333-8333-333333333333")
+    _, res = roundtrip(j("fk.sqlite"), "imp", j)
+    with open(res["parts"][-1], "a", encoding="utf-8") as f:
+        f.write("-- edited\n")
+    assert "changed since" in run("d1-import", *RB, *W, "--parts", j("imp.parts.json"), ok=False)["error"]
+    assert not os.path.exists(os.path.join(fake, "rb-staging.sqlite")) or not sqlite3.connect(
+        os.path.join(fake, "rb-staging.sqlite")).execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+    run("d1-sql", j("fk.sqlite"), j("imp2"))
+    assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["imported"]
+    assert "not empty" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
 
 print("ok")
