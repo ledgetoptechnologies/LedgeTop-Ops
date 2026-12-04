@@ -16,8 +16,8 @@ import { createRqliteD1 } from "../../k3s/d1-rqlite/src/d1-rqlite.ts";
 const OPS_DB = createRqliteD1({
   url: env.RQLITE_OPS_URL,           // e.g. http://rqlite-ops.ops.svc:4001 (a Service over the 3 members)
   authorization: env.RQLITE_OPS_AUTH, // optional "Basic …" header when rqlite auth is on (a Secret)
-  // readConsistency: "linearizable" (default) | "strong". "none"/"weak" are refused.
-  // pinClock: true   only with the rq_pin SQLite extension loaded on every member (see AUDIT.md, remediation 1)
+  // readConsistency: "linearizable" (default) | "strong". Anything else is refused.
+  pinClock: true,   // required in production: needs the rq_pin extension on every member (below)
 });
 // Then pass it wherever the Worker's env.OPS_DB / env.DELIVERY_DB was used.
 ```
@@ -32,7 +32,7 @@ One instance per database: ltds-ops goes to OPS_DB and client-data to DELIVERY_D
 | `first(col?)` | Same as D1. A missing column gives `D1_COLUMN_NOTFOUND`. |
 | `raw({columnNames})` | Arrays of values, with an optional header row. |
 | `batch([...])` | **One atomic multi-statement request** (`?transaction`). Any failure rolls back the whole batch and throws D1's error. An empty batch throws `No SQL statements detected.` |
-| `exec(sql)` | The SQL text goes as one atomic request. `count` comes from a trigger-aware statement splitter. |
+| `exec(sql)` | Like workerd, each line is one statement (a line may hold several, trigger bodies included). All lines go as one atomic request; `count` is the number of lines. Errors are `D1_EXEC_ERROR: Error in line N: …`. |
 | `withSession(c)` | Returns `{prepare, batch, getBookmark}`. Reads are linearizable, so every read already sees every committed write. `getBookmark()` returns `rqlite-<raft index>` after a write, or `null` for `first-primary`/`first-unconstrained` before any write. A bookmark passed in is kept and returned. The code calls `getBookmark` nowhere today. |
 | `dump()` | Rejects. Use rqlite `/db/backup`. |
 
@@ -51,10 +51,22 @@ Errors use D1's shape: `Error("D1_ERROR: <sqlite message>: SQLITE_<CODE> (extend
 Differences:
 - Syntax errors lack D1's `at offset N`.
 - A failed connection gives `D1_ERROR: Network connection lost. (<cause>)`, which the app already treats as retryable. A failed connection is never retried automatically, because the write may have been applied.
+- A timeout (`timeoutMs`, default 30 s) gives `D1_ERROR: rqlite request timed out after N ms; a write may have been applied`. It is deliberately not "Network connection lost", so the app does not retry a write that may have committed.
+- With `pinClock`, a write whose `rq_pin` did not apply gives `D1_ERROR: rq_pin was not applied to a write …` (a sanity check; rqlite always runs writes inside the pinned transaction).
 - An rqlite HTTP error gives `D1_ERROR: rqlite unavailable (HTTP <status>): …`.
 
+### Pinned clock and random (`ext/rqpin.c`, AUDIT.md remediation 1)
+Stock rqlite evaluates time DEFAULTs, triggers and views on each node separately, and the nodes diverge (the suites show it live). The `rq_pin` SQLite extension fixes that:
+- The adapter starts every request with `SELECT rq_pin(<Date.now()>, '<256-bit random key, hex>')` and sets `norwtime&norwrandom`. Both values are literals in the Raft entry, so every node, including one that replays the log later, uses the same clock and seed.
+- For the rest of that transaction, every `'now'` is the pinned time. `random()`/`randomblob()` come from ChaCha20 keyed by the pin, so each row still gets its own unpredictable value.
+- The pin ends with its transaction (commit/rollback hook). On the writable connection, `random()`/`randomblob()` outside a pin raise `rq_pin: … in a write without rq_pin`, so a writer that bypasses the adapter fails the same way on every node. Unpinned `'now'` stays live, because the VFS clock is process-wide.
+- `rq_pin` refuses to run if rqlite has its own commit hook (CDC enabled): SQLite cannot chain hooks.
+- Build: `sh ext/build.sh` (Alpine/musl, `-z nodelete`). Load it with env `CUSTOM_SQLITE_EXTENSIONS_PATH` (see `compose.pin.yaml`; the data dir must allow exec).
+- **Readiness (per member, before the pod takes traffic):** `GET /db/query?level=none&q=SELECT rq_pin_version()` on each member must return `2`. A member without the extension would fail every replicated write locally while the leader reports success.
+- The pinned time is the calling pod's clock. Keep the nodes and pods NTP-synced. A skewed pod writes skewed timestamps, as it would on D1 with its own `Date.now()`.
+
 ### Known gaps (see AUDIT.md)
-- **Schema determinism.** Time DEFAULTs, triggers and views evaluate on each node separately. **Not safe for production until remediation 1 (pinned clock) or an equivalent is in place.** The suite runs show this live: the per-node comparison finds differing timestamps.
+- **Pinned writes need `pinClock: true` on every writer**, including migration tooling. Plain rqlite clients that write time or random values through DEFAULTs or triggers are refused (random) or diverge (time).
 - **Computed blobs.** rqlite 10.8.1 returns a blob that comes from an expression or an untyped column as raw text from the leader. Through a follower it fails (`read protobuf length: EOF`). Stored BLOB columns are fine, and the app returns no computed blobs today.
 - **Per-connection PRAGMAs** such as `foreign_keys=OFF` and `legacy_alter_table` do not replicate reliably. Migrations 0005 (ops) and 0171 (client) use them, which is historic. New migrations must not.
 - **Multi-statement `prepare()`.** D1 returns the last statement's rows; rqlite's behaviour differs. The app does not use it.
@@ -67,4 +79,5 @@ sh k3s/d1-rqlite/scripts/run-suite.sh ops-sync baseline /tmp/out   # same suite 
 sh k3s/d1-rqlite/scripts/clusters.sh down 4
 ```
 - `suites/vitest.rqlite.config.mts` wraps the app's own vitest config. `test/vitest-setup.ts` mocks the app's Miniflare, so that every `getD1Database()` returns this adapter on a freshly loaded, empty cluster (`/db/load`).
-- After each test file, it reads every table from each of the 3 nodes with `level=none` and logs any difference to `<app>-compare.jsonl`.
+- After each test file, and before a cluster is reused within a file, it reads every table from each of the 3 nodes with `level=none` and logs any difference to `<app>-compare.jsonl`, together with how many databases the file allocated.
+- **Coverage limit:** only `getD1Database()` is swapped. A D1 binding used *inside* a Miniflare Worker (`dispatchFetch`, RPC) still runs on Miniflare's D1. A file with `allocations: 0` never touched rqlite. The node comparison skips `sqlite_sequence`, implicit rowids, storage class and indexes.

@@ -1,5 +1,5 @@
 // Determinism across nodes for the constructs the audit flagged, through the adapter.
-// Needs a pinned cluster (PIN=1 clusters.sh up 1 10 → :6001) and a stock one (clusters.sh up 1 11 → :6101).
+// Needs a pinned cluster (PIN=1 clusters.sh up 1 10 → :6001) and a stock one (clusters.sh up 1 9 → :5901).
 //   node --test k3s/d1-rqlite/test/determinism.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { compareNodes } from "./compare-nodes.ts";
 import { resetCluster } from "./rqlite-pool.ts";
 
 const PINNED = process.env.D1_RQLITE_PINNED_URL ?? "http://127.0.0.1:6001";
-const PLAIN = process.env.D1_RQLITE_PLAIN_URL ?? "http://127.0.0.1:6101";
+const PLAIN = process.env.D1_RQLITE_PLAIN_URL ?? "http://127.0.0.1:5901";
 const nodes = (url: string) => { const u = new URL(url), p = Number(u.port); return [p, p + 10, p + 20].map((x) => `http://${u.hostname}:${x}`); };
 
 const SCHEMA = [
@@ -81,4 +81,30 @@ test("pinned clock: a member that replays the log later still converges", { skip
   } finally { execFileSync("docker", ["start", node3]); }
   for (let i = 0; i < 60; i++) { try { if ((await fetch(`${nodes(PINNED)[2]}/readyz`)).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 1_000)); }
   assert.deepEqual(await compareNodes(nodes(PINNED), 20), []);
+});
+
+// Review findings: the pin must end with its transaction, and an unpinned write must fail alike on every node.
+test("pinned cluster: a pin does not leak into the next transaction, and unpinned random() writes are refused", async () => {
+  await resetCluster(PINNED);
+  const raw = async (stmts: unknown[][], q = "transaction&norwtime&norwrandom") =>
+    (await (await fetch(`${PINNED}/db/request?${q}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(stmts) })).json()) as any;
+  const key = "00".repeat(32);
+  await raw([["CREATE TABLE k(id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, r BLOB)"]]);
+  // Pin to 1970, then write without a pin: the DEFAULT must not be 1970.
+  const pinned = await raw([["SELECT rq_pin(0, ?)", key], ["INSERT INTO k(id) VALUES (1)"]]);
+  assert.equal(pinned.results[0].values[0][0], 1);
+  await raw([["INSERT INTO k(id) VALUES (2)"]]);
+  const rows = (await (await fetch(`${PINNED}/db/query?level=linearizable&q=${encodeURIComponent("SELECT id, at FROM k ORDER BY id")}`)).json()) as any;
+  assert.equal(rows.results[0].values[0][1], "1970-01-01 00:00:00");
+  assert.notEqual(rows.results[0].values[1][1].slice(0, 4), "1970");
+  // An unpinned random write errors (on every node), rather than writing per-node values.
+  const r = await raw([["INSERT INTO k(id, r) VALUES (3, randomblob(8))"]]);
+  assert.match(JSON.stringify(r.results), /rq_pin: randomblob\(\) in a write without rq_pin/);
+  // A malformed key is refused.
+  assert.match(JSON.stringify((await raw([["SELECT rq_pin(0, 'x')"], ["INSERT INTO k(id) VALUES (4)"]])).results), /64 hex digits/);
+  await new Promise((res) => setTimeout(res, 500));
+  for (const n of nodes(PINNED)) {
+    const v = (await (await fetch(`${n}/db/query?level=none&q=${encodeURIComponent("SELECT count(*), rq_pin_version() FROM k")}`)).json()) as any;
+    assert.deepEqual(v.results[0].values[0], [2, 2], n);
+  }
 });

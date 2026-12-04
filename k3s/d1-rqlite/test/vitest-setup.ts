@@ -43,10 +43,11 @@ vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/mi
 afterAll(async ({}, suite) => {
   const log = process.env.D1_RQLITE_COMPARE;
   if (!log) return;
-  const { allocatedDatabases, nodeUrls } = await import("./rqlite-pool.ts");
+  const { allocatedDatabases, nodeUrls, takeFileStats } = await import("./rqlite-pool.ts");
   const { compareNodes } = await import("./compare-nodes.ts");
   const { appendFileSync } = await import("node:fs");
-  const diff: string[] = [];
+  const { diverged: diff, allocations } = takeFileStats();
   for (const db of allocatedDatabases()) diff.push(...await compareNodes(nodeUrls(db), 5));
-  appendFileSync(log, JSON.stringify({ file: (suite as any)?.file?.filepath ?? (suite as any)?.filepath ?? "?", diverged: diff.map((d) => d.slice(0, 600)) }) + "\n");
+  // allocations 0: the file never used the adapter (its D1 stayed on Miniflare, e.g. only inside a Worker).
+  appendFileSync(log, JSON.stringify({ file: (suite as any)?.file?.filepath ?? (suite as any)?.filepath ?? "?", allocations, diverged: diff.map((d) => d.slice(0, 600)) }) + "\n");
 }, 600_000);

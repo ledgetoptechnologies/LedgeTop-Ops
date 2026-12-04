@@ -79,7 +79,7 @@ function jsonValue(v: Value): string {
   return JSON.stringify(v);
 }
 
-// Walks SQL outside strings, quoted identifiers and comments. Used for parameter counting and statement splitting.
+// Walks SQL outside strings, quoted identifiers and comments. Used for parameter counting and statement classification.
 function* tokens(sql: string): Generator<string> {
   for (let i = 0; i < sql.length;) {
     const c = sql[i];
@@ -92,7 +92,7 @@ function* tokens(sql: string): Generator<string> {
     else if (c === "/" && sql[i + 1] === "*") { const j = sql.indexOf("*/", i + 2); i = j < 0 ? sql.length : j + 2; }
     else if (/[A-Za-z_]/.test(c)) { const m = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
     else if (c === "?") { const m = /^\?[0-9]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
-    else if ((c === ":" || c === "@" || c === "$") && /[A-Za-z_]/.test(sql[i + 1] ?? "")) { const m = /^.[A-Za-z0-9_]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
+    else if ((c === ":" || c === "@" || c === "$") && /[A-Za-z0-9_]/.test(sql[i + 1] ?? "")) { const m = /^.[A-Za-z0-9_]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
     else { if (!/\s/.test(c)) yield c; i++; }
   }
 }
@@ -110,6 +110,7 @@ export function parameterCount(sql: string): number {
 }
 
 const WRITE = /^(INSERT|UPDATE|DELETE|REPLACE)$/;
+const DDL = /^(CREATE|DROP|ALTER)$/;
 function firstKeyword(sql: string): string { for (const t of tokens(sql)) return t.toUpperCase(); return ""; }
 function isWrite(sql: string): boolean {
   let first: string | undefined;
@@ -126,14 +127,15 @@ class Client {
   lastRaftIndex = 0;
   constructor(o: RqliteD1Options) {
     this.#o = { readConsistency: "linearizable", pinClock: false, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
-    if ((this.#o.readConsistency as string) === "none" || (this.#o.readConsistency as string) === "weak") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
+    if (this.#o.readConsistency !== "linearizable" && this.#o.readConsistency !== "strong") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
   }
   /** One atomic /db/request. Returns one result per statement; throws D1-shaped errors. */
   async request(stmts: { sql: string; values: Value[] }[]): Promise<{ results: RqResult[]; duration: number }> {
     const o = this.#o;
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
     // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
-    if (o.pinClock) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},${crypto.getRandomValues(new Uint32Array(1))[0]}]`);
+    // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
+    if (o.pinClock) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
     const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${o.pinClock ? "&norwtime&norwrandom" : ""}`;
     const started = Date.now();
     let res: Response;
@@ -143,6 +145,9 @@ class Client {
         headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) },
       });
     } catch (e) {
+      // A timeout fires after the request was sent, so a write may still commit: not "Network connection lost",
+      // which the app retries.
+      if ((e as Error)?.name === "TimeoutError") throw d1Error(`rqlite request timed out after ${o.timeoutMs} ms; a write may have been applied`);
       throw d1Error(`Network connection lost. (${e instanceof Error ? e.message : String(e)})`);
     }
     const text = await res.text();
@@ -154,6 +159,9 @@ class Client {
     let results = body.results ?? [];
     if (o.pinClock) {
       if (results[0]?.error || results[0]?.error_v2) throw sqliteError(results[0]);
+      // rqlite runs any request that writes on the writable connection inside the transaction, where rq_pin returns 1.
+      if (results[0]?.values?.[0]?.[0] !== 1 && stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql))))
+        throw d1Error("rq_pin was not applied to a write (rqlite routing changed?); the write may have been applied unpinned");
       results = results.slice(1);
     }
     // The transaction rolled back as a whole; report the first failure like D1 does.
@@ -173,7 +181,7 @@ function toD1Result(sql: string, r: RqResult, duration: number): D1Result {
   });
   const write = isWrite(sql);
   const changes = r.rows_affected ?? (write ? rows.length : 0);
-  const ddl = /^(CREATE|DROP|ALTER)$/.test(firstKeyword(sql)); // D1 reports schema changes as changed_db
+  const ddl = DDL.test(firstKeyword(sql)); // D1 reports schema changes as changed_db
   return {
     success: true, results: rows,
     meta: { served_by: "rqlite", duration, changes, last_row_id: r.last_insert_id ?? 0, changed_db: ddl || (write && changes > 0),

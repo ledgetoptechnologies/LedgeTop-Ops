@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compareNodes } from "./compare-nodes.ts";
 
 export const CLUSTER_URLS = (process.env.D1_RQLITE_URLS || "http://127.0.0.1:5001,http://127.0.0.1:5101,http://127.0.0.1:5201,http://127.0.0.1:5301").split(",");
 const NODE_PORT_STEP = 10; // node n of a cluster listens on base + n*10
@@ -38,11 +39,20 @@ export async function allocate(owner: object, persistKey?: string): Promise<Rqli
   if (slot) { slot.owner = owner; return slot.db!; }
   slot = slots.find((s) => !s.owner && !s.persistKey) ?? slots.find((s) => !s.owner);
   if (!slot) throw new Error(`d1-rqlite pool exhausted: ${slots.length} clusters all in use (raise D1_RQLITE_URLS)`);
+  // Compare the slot's nodes before wiping it, so a file that reuses a cluster is checked for every use.
+  if (slot.db && process.env.D1_RQLITE_COMPARE) diverged.push(...await compareNodes(nodeUrls(slot.db), 5));
   slot.owner = owner;
   slot.persistKey = persistKey;
+  allocations++;
   await resetCluster(slot.url);
   slot.db = new RqliteD1Database({ url: slot.url, pinClock: process.env.D1_RQLITE_PIN === "1" });
   return slot.db;
+}
+
+/** Divergence found at reuse, and the number of allocations, since the last call (one test file). */
+let diverged: string[] = [], allocations = 0;
+export function takeFileStats(): { diverged: string[]; allocations: number } {
+  const r = { diverged, allocations }; diverged = []; allocations = 0; return r;
 }
 
 export function release(owner: object): void {
