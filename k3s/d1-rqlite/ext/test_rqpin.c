@@ -9,9 +9,11 @@ static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } else printf("ok   %s\n", #cond); } while (0)
 #define KEY "'0001020304050607080910111213141516171819202122232425262728293031'"
 
-static sqlite3 *open_db(const char *path, int flags, const char *so) {
+/* As rqlite (mattn/go-sqlite3) does: open, run the DSN's pragmas (pre), then load extensions. */
+static sqlite3 *open_db(const char *path, int flags, const char *pre, const char *so) {
   sqlite3 *db; char *err = 0;
   if (sqlite3_open_v2(path, &db, flags, 0) != SQLITE_OK) { printf("open %s\n", sqlite3_errmsg(db)); exit(2); }
+  if (pre && sqlite3_exec(db, pre, 0, 0, &err) != SQLITE_OK) { printf("pre: %s\n", err); exit(2); }
   sqlite3_enable_load_extension(db, 1);
   if (sqlite3_load_extension(db, so, "sqlite3_rqpin_init", &err) != SQLITE_OK) { printf("load: %s\n", err); exit(2); }
   return db;
@@ -32,9 +34,9 @@ static int ex(sqlite3 *db, const char *sql) { char *e = 0; int rc = sqlite3_exec
 int main(int argc, char **argv) {
   const char *so = argc > 1 ? argv[1] : "./rqpin.so";
   remove("/tmp/rqpin-test.db"); remove("/tmp/rqpin-test.db-wal"); remove("/tmp/rqpin-test.db-shm");
-  sqlite3 *w = open_db("/tmp/rqpin-test.db", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, so);
+  sqlite3 *w = open_db("/tmp/rqpin-test.db", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0, so);
   ex(w, "PRAGMA journal_mode=WAL");
-  sqlite3 *r = open_db("file:/tmp/rqpin-test.db?mode=ro", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, so);
+  sqlite3 *r = open_db("file:/tmp/rqpin-test.db?mode=ro", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "PRAGMA query_only=1", so); /* rqlite's reader DSN */
   char v[256], v2[256];
   ex(w, "CREATE TABLE t(id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, ms INTEGER DEFAULT (unixepoch('now','subsec')*1000), r BLOB DEFAULT (randomblob(8)), "
         "d TEXT CHECK (d IS NULL OR datetime(d) IS NOT NULL))");
@@ -42,8 +44,8 @@ int main(int argc, char **argv) {
   ex(w, "CREATE TABLE lease(id INTEGER PRIMARY KEY, expires_at TEXT)");
   ex(w, "CREATE TRIGGER lease_guard BEFORE UPDATE ON lease WHEN OLD.expires_at > strftime('%Y-%m-%d %H:%M:%f','now') BEGIN SELECT RAISE(ABORT,'lease live'); END");
 
-  one(w, "SELECT rq_pin_version()", v, sizeof v); CHECK(!strcmp(v, "3"), "version %s", v);
-  one(r, "SELECT rq_pin_version()", v, sizeof v); CHECK(!strcmp(v, "3"), "reader version %s", v);
+  one(w, "SELECT rq_pin_version()", v, sizeof v); CHECK(!strcmp(v, "4"), "version %s", v);
+  one(r, "SELECT rq_pin_version()", v, sizeof v); CHECK(!strcmp(v, "4"), "reader version %s", v);
 
   /* 1. Pinned values: every form of 'now' gives the pin (1970-01-02 03:04:05.678 = 97445678 ms). */
   ex(w, "BEGIN");
@@ -88,7 +90,42 @@ int main(int argc, char **argv) {
   ex(w, "BEGIN"); one(w, "SELECT rq_pin(0, " KEY ")", v, sizeof v); ex(w, "ROLLBACK");
   one(w, "SELECT strftime('%Y','now')", v, sizeof v); CHECK(strcmp(v, "1970") != 0, "after rollback %s", v);
   one(w, "SELECT rq_pin(0, " KEY ")", v, sizeof v); CHECK(!strcmp(v, "0"), "pin outside a transaction is ignored: %s", v);
-  one(r, "SELECT rq_pin(0, " KEY ")", v, sizeof v); CHECK(!strcmp(v, "0"), "pin on reader is ignored: %s", v);
+  one(r, "SELECT rq_pin(0, " KEY ")", v, sizeof v); CHECK(!strcmp(v, "0"), "pin outside a transaction on the reader is ignored: %s", v);
+
+  /* 3b. v4: reads are pinned too. rqlite runs a linearizable read request in a transaction on the writer or the
+   * read-only reader; on the reader the pin works the same way, leaves the writer alone and ends with its transaction. */
+  ex(r, "BEGIN");
+  one(r, "SELECT rq_pin(97445678, " KEY ")", v, sizeof v); CHECK(!strcmp(v, "1"), "pin on reader in a transaction: %s", v);
+  one(r, "SELECT strftime('%Y-%m-%d %H:%M:%f','now') || '|' || unixepoch('subsec') || '|' || CURRENT_TIMESTAMP || '|' || count(*) FROM t", v, sizeof v);
+  CHECK(!strcmp(v, "1970-01-02 03:04:05.678|97445.678|1970-01-02 03:04:05|3"), "pinned read on reader %s", v);
+  one(w, "SELECT strftime('%Y','now') > '2025'", v, sizeof v); CHECK(!strcmp(v, "1"), "writer saw reader's pin: %s", v);
+  ex(r, "COMMIT");
+  one(r, "SELECT strftime('%Y','now') > '2025'", v, sizeof v); CHECK(!strcmp(v, "1"), "reader pin ends at commit: %s", v);
+  ex(r, "BEGIN"); one(r, "SELECT rq_pin(0, " KEY ")", v, sizeof v); ex(r, "ROLLBACK");
+  one(r, "SELECT strftime('%Y','now') > '2025'", v, sizeof v); CHECK(!strcmp(v, "1"), "reader pin ends at rollback: %s", v);
+  ex(r, "BEGIN"); one(r, "SELECT strftime('%Y','now') > '2025'", v, sizeof v); CHECK(!strcmp(v, "1"), "unpinned reader transaction is live: %s", v); ex(r, "COMMIT");
+  /* The reader cannot write even TEMP (query_only), so its pin is scoped by the trace hook: a pin must not outlive its
+   * transaction even when nothing reads the clock between COMMIT and the next BEGIN. */
+  rc = one(r, "CREATE TEMP TABLE x(a)", v, sizeof v); CHECK(rc != SQLITE_DONE, "reader is query_only (TEMP write refused): %s", v);
+  ex(r, "BEGIN"); one(r, "SELECT rq_pin(0, " KEY ")", v, sizeof v); ex(r, "COMMIT");
+  ex(r, "BEGIN"); one(r, "SELECT (strftime('%Y','now') > '2025') || (random() != random())", v, sizeof v); CHECK(!strcmp(v, "11"), "next reader transaction is unpinned: %s", v);
+  one(r, "SELECT rq_pin(0, " KEY ")", v, sizeof v); rc = one(r, "SELECT rq_pin(0, " KEY ")", v2, sizeof v2);
+  CHECK(!strcmp(v, "1") && rc != SQLITE_ROW && strstr(v2, "already set"), "second reader pin in one transaction refused: %s / %s", v, v2);
+  ex(r, "ROLLBACK");
+  /* rqlite would replace the trace hook only in its ConnectHook (query logging), right after the extension loads:
+   * then reader pins are refused, never left unscoped. */
+  sqlite3 *r2 = open_db("file:/tmp/rqpin-test.db?mode=ro", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "PRAGMA query_only=1", so);
+  sqlite3_trace_v2(r2, 0, 0, 0);
+  ex(r2, "BEGIN"); rc = one(r2, "SELECT rq_pin(0, " KEY ")", v, sizeof v); ex(r2, "ROLLBACK"); sqlite3_close(r2);
+  CHECK(rc != SQLITE_ROW && strstr(v, "trace hook is not in force"), "reader pin refused without the trace hook: %s", v);
+
+  /* 3c. D1's compound-SELECT limit (5 terms) on both connections, as Miniflare/workerd enforce it. */
+  const char *five = "SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5)";
+  const char *six = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6";
+  one(w, five, v, sizeof v); CHECK(!strcmp(v, "5"), "5-term compound on writer %s", v);
+  rc = one(w, six, v, sizeof v); CHECK(rc != SQLITE_OK && strstr(v, "too many terms in compound SELECT"), "6-term compound refused on writer: %s", v);
+  one(r, five, v, sizeof v); CHECK(!strcmp(v, "5"), "5-term compound on reader %s", v);
+  rc = one(r, six, v, sizeof v); CHECK(rc != SQLITE_OK && strstr(v, "too many terms in compound SELECT"), "6-term compound refused on reader: %s", v);
 
   /* 4. Expiry: a lease expiring at T is live for a pin before T and expired for a pin after T, on any node. */
   ex(w, "BEGIN"); one(w, "SELECT rq_pin(1000000, " KEY ")", v, sizeof v);
@@ -101,7 +138,7 @@ int main(int argc, char **argv) {
   ex(w, "COMMIT");
 
   /* 5. Determinism: a second process-like connection with the same pin and key computes the same values. */
-  sqlite3 *w2 = open_db(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, so);
+  sqlite3 *w2 = open_db(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0, so);
   ex(w2, "CREATE TABLE x(a)");
   const char *seq = "SELECT hex(randomblob(16)) || random() || hex(randomblob(3))";
   ex(w, "BEGIN"); one(w, "SELECT rq_pin(5, " KEY ")", v, sizeof v); one(w, seq, v, sizeof v); ex(w, "ROLLBACK");

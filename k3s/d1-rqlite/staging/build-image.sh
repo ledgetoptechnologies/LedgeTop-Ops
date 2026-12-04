@@ -10,8 +10,8 @@ out=$(mkdir -p "${1:?out-dir}" && cd "$1" && { pwd -W 2>/dev/null || pwd; })  # 
 rev=$(git -C "$here" rev-parse HEAD)
 git -C "$here" diff --quiet HEAD -- . || { echo "k3s/d1-rqlite has uncommitted changes; build from a commit" >&2; exit 1; }
 short=${rev%"${rev#????????????}"}
-name="docker.io/ltops-staging/rqlite:10.6.6-rqpin3-$short"
-tar="$out/rqlite-10.6.6-rqpin3-$short.oci.tar"
+name="docker.io/ltops-staging/rqlite:10.6.6-rqpin4-$short"
+tar="$out/rqlite-10.6.6-rqpin4-$short.oci.tar"
 # Every timestamp (config, history, layer file mtimes) comes from the commit, never from the build clock.
 SOURCE_DATE_EPOCH=$(git -C "$here" log -1 --format=%ct)
 export SOURCE_DATE_EPOCH

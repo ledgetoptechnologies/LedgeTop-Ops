@@ -59,7 +59,7 @@ test("exec skips blank lines like D1 (rqlite returns no result for an empty stat
   await assert.rejects(db.exec("\n  \n"), /^Error: D1_EXEC_ERROR: Error in line 1: : No SQL statements detected\./);
 });
 
-test("pinClock is on by default and only requests that write are pinned", async () => {
+test("pinClock is on by default and pins every request, reads too (rq_pin v4)", async () => {
   const bodies: string[] = [];
   const fetch = async (u: string | URL | Request, i?: RequestInit) => {
     bodies.push(`${u} ${i?.body}`);
@@ -69,8 +69,10 @@ test("pinClock is on by default and only requests that write are pinned", async 
   const db = new RqliteD1Database({ url: "http://x", fetch });
   await db.prepare("SELECT 1 a").all();
   await db.prepare("INSERT INTO t VALUES (1)").run();
-  assert.ok(!bodies[0].includes("rq_pin") && !bodies[0].includes("norwtime"), bodies[0]);
-  assert.match(bodies[1], /norwtime&norwrandom.*\["SELECT rq_pin\(\?, \?\)",\d+,"[0-9a-f]{64}"\]/);
+  for (const body of bodies) assert.match(body, /norwtime&norwrandom.*\["SELECT rq_pin\(\?, \?\)",\d+,"[0-9a-f]{64}"\]/);
+  // A node whose rq_pin ignores the pin (older than v4) fails the read instead of answering on another clock.
+  const old = new RqliteD1Database({ url: "http://x", fetch: async () => new Response(JSON.stringify({ results: [{ columns: ["p"], values: [[0]] }, { columns: ["a"], values: [[1]] }] })) });
+  await assert.rejects(old.prepare("SELECT 1 a").all(), /rq_pin was not applied to a read/);
   assert.throws(() => new RqliteD1Database({ url: "http://x", readConsistency: "weak" as any }));
   assert.throws(() => new RqliteD1Database({ url: "http://x", readConsistency: "linearisable" as any }));
 });

@@ -157,9 +157,10 @@ class Client {
     const o = this._o;
     if (endpoint === "request") await this.checkParse(stmts.filter((s) => isWrite(s.sql) && hasReturning(s.sql)).map((s) => s.sql));
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
-    // Only requests that write are pinned: reads keep the live clock (a pin is the client's time at dispatch).
     const writes = endpoint === "execute" || stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql)));
-    const pin = o.pinClock && writes;
+    // Every request is pinned, reads too (rq_pin v4): its 'now' is this client's clock at dispatch, so a read compares
+    // against stored times on the same clock that wrote them, as on D1 (one host clock), not the rqlite node's.
+    const pin = o.pinClock;
     // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
     // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
     if (pin) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
@@ -189,10 +190,11 @@ class Client {
     let results = body.results ?? [];
     if (pin) {
       if (results[0]?.error || results[0]?.error_v2) throw sqliteError(results[0]);
-      // rqlite runs any request that writes on the writable connection inside the transaction, where rq_pin returns 1.
-      // (/db/execute always uses the writable connection and returns no rows, so the check applies to /db/request.)
+      // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
+      // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
       if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
-        throw d1Error("rq_pin was not applied to a write (rqlite routing changed?); the write may have been applied unpinned");
+        throw d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
+          : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)");
       results = results.slice(1);
     }
     // The transaction rolled back as a whole; report the first failure like D1 does.

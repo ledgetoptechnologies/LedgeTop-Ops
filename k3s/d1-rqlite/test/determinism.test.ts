@@ -108,7 +108,7 @@ test("pinned cluster: a pin does not leak into the next transaction, and unpinne
   for (const n of nodes(PINNED)) assert.ok(Number((await q1(n, "SELECT strftime('%Y','now')", "none")).values[0][0]) > 2025, n);
   await new Promise((res) => setTimeout(res, 500));
   for (const n of nodes(PINNED)) {
-    assert.deepEqual((await q1(n, "SELECT count(*), max(at), rq_pin_version() FROM k", "none")).values[0], [2, "x", 3], n);
+    assert.deepEqual((await q1(n, "SELECT count(*), max(at), rq_pin_version() FROM k", "none")).values[0], [2, "x", 4], n);
   }
 });
 
@@ -135,4 +135,25 @@ test("pinned cluster: write-side expiry follows the pin exactly; reads during a 
   const done = await slow;
   assert.equal(done.results[2].values[0][0], "1970", "the slow write itself was pinned");
   assert.ok(seen.every((v) => Number(v.split(":")[0]) > 2025 && v.endsWith(":0")), `a read saw the pin: ${[...new Set(seen)]}`);
+});
+
+test("pinned cluster: reads use the same clock as writes, whatever the skew to the nodes (rq_pin v4, invite-mail regression)", async () => {
+  await resetCluster(PINNED);
+  const real = Date.now;
+  try {
+    for (const skew of [-100_000, -100, 100, 100_000]) {
+      Date.now = () => real() + skew;
+      const db = new RqliteD1Database({ url: PINNED });
+      await db.prepare("CREATE TABLE IF NOT EXISTS w(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')))").run();
+      const id = (await db.prepare("INSERT INTO w DEFAULT VALUES").run()).meta.last_row_id;
+      // Several reads at once, so rqlite runs some on its writable and some on its read-only connection.
+      const reads = await Promise.all(Array.from({ length: 10 }, () => db.prepare(
+        "SELECT (SELECT at <= strftime('%Y-%m-%d %H:%M:%f','now') FROM w WHERE id = ?) AS ordered, CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER) AS ms",
+      ).bind(id).first<{ ordered: number; ms: number }>()));
+      for (const r of reads) {
+        assert.equal(r!.ordered, 1, `skew ${skew} ms: a read saw a 'now' before the write's`);
+        assert.ok(Math.abs(r!.ms - Date.now()) < 5_000, `skew ${skew} ms: read 'now' ${r!.ms} is not the client clock ${Date.now()}`);
+      }
+    }
+  } finally { Date.now = real; }
 });

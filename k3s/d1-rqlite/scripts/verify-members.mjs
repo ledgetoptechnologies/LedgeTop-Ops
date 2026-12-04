@@ -1,11 +1,12 @@
 // Proves rq_pin is loaded and in force on every member of each rqlite cluster (an unauthenticated /status proves
 // nothing). Fails closed: no cluster, a cluster that is not exactly 3 distinct member URLs, a URL given twice, two
 // URLs answering as the same member, or the same cluster given twice is a failure, never a pass.
-// Per member (bound to the member ID that member reports in /status): rq_pin_version()=3, SQLite 3.53.4, foreign keys
+// Per member (bound to the member ID that member reports in /status): rq_pin_version()=4, SQLite 3.53.4, foreign keys
 // on, read locally (level=none). Per cluster: the 3 reported IDs are exactly the cluster's 3 reachable voters, with a
 // leader; an unpinned clock write is refused; a pinned write of 'now' and randomblob() is read back from every member
 // with the exact pinned time and identical random bytes (rqlite replays statements, so each member computed them
-// with its own rq_pin). Each cluster gets a probe table named for this run; finding it already present when a cluster
+// with its own rq_pin); and pinned read requests (v4: linearizable, and level=none on every member's read-only connection) see exactly
+// the pinned time. Each cluster gets a probe table named for this run; finding it already present when a cluster
 // starts means that cluster was already checked. The probe tables are dropped at the end.
 // Usage: node verify-members.mjs <m1,m2,m3> [<m1,m2,m3> ...]   (member base URLs, one argument per cluster)
 // Env: RQLITE_USER / RQLITE_PASSWORD for basic auth (never printed; the user needs query, execute and status).
@@ -39,7 +40,7 @@ for (const members of clusters) {
       ids.push(id);
       const r = await local(m, "SELECT rq_pin_version(), sqlite_version(), (SELECT foreign_keys FROM pragma_foreign_keys())");
       const [v, sv, fk] = r.values?.[0] ?? [];
-      check(typeof id === "string" && id && !r.error && v === 3 && sv === "3.53.4" && fk === 1, `${m} (member ${id}): rq_pin_version=${v} sqlite=${sv} fk=${fk}${r.error ? ` (${r.error})` : ""}`);
+      check(typeof id === "string" && id && !r.error && v === 4 && sv === "3.53.4" && fk === 1, `${m} (member ${id}): rq_pin_version=${v} sqlite=${sv} fk=${fk}${r.error ? ` (${r.error})` : ""}`);
     } catch (e) { ids.push(undefined); check(false, `${m}: ${e.message}`); }
   }
   if (!check(ids.every(Boolean) && new Set(ids).size === 3, `3 distinct member IDs: ${ids.join(", ")}`)) continue;
@@ -47,7 +48,7 @@ for (const members of clusters) {
     const nodes = await req(members[0], "/nodes?ver=2");
     const list = nodes.nodes ?? Object.values(nodes);
     const voters = list.filter((n) => n.voter && n.reachable).map((n) => n.id).sort();
-    check(voters.length === 3 && voters.join() === [...ids].sort().join() && list.some((n) => n.leader),
+    check(voters.length === 3 && voters.join() === [...ids].sort().join() && list.some((n) => n.leader && n.voter && ids.includes(n.id)),
       `reachable voters [${voters.join(", ")}] = the 3 members, leader=${list.find((n) => n.leader)?.id}`);
 
     const seen = await local(members[0], `SELECT count(*) FROM sqlite_master WHERE name = '${table}'`);
@@ -69,7 +70,16 @@ for (const members of clusters) {
       await new Promise((r) => setTimeout(r, 250));
     }
     const at = rows.map((x) => JSON.parse(x)?.[0]);
-    if (check(new Set(rows).size === 1 && at.every((a) => a === expected), `probe row on members ${ids.join(", ")}: at=${at.join("|")} expected=${expected}, identical randomblob=${new Set(rows).size === 1}`)) verified++;
+    const rowOk = check(new Set(rows).size === 1 && at.every((a) => a === expected), `probe row on members ${ids.join(", ")}: at=${at.join("|")} expected=${expected}, identical randomblob=${new Set(rows).size === 1}`);
+    // v4: a pinned read request sees the pinned time. rqlite runs a linearizable one on the writable or a read-only
+    // connection, so send several at once; level=none always runs on a read-only (query_only) connection: one per member.
+    const pinRead = [["SELECT rq_pin(?, ?)", T, key], ["SELECT strftime('%Y-%m-%d %H:%M:%f','now')"]];
+    const reads = await Promise.all([
+      ...Array.from({ length: 10 }, () => req(members[0], "/db/request?transaction&norwtime&norwrandom&level=linearizable", pinRead)),
+      ...members.map((m) => req(m, "/db/request?transaction&norwtime&norwrandom&level=none", pinRead)),
+    ].map((p) => p.then((j) => j.results)));
+    const readTimes = [...new Set(reads.map((r) => `${r[0]?.values?.[0]?.[0]}:${r[1]?.values?.[0]?.[0] ?? r[1]?.error}`))];
+    if (check(readTimes.length === 1 && readTimes[0] === `1:${expected}`, `pinned reads see the pinned time: ${readTimes.join(", ")}`) && rowOk) verified++;
   } catch (e) { check(false, `cluster probe: ${e.message}`); }
 }
 for (const m of probed) await req(m, "/db/request?transaction&level=strong", [[`DROP TABLE IF EXISTS ${table}`]]).catch((e) => check(false, `drop probe table: ${e.message}`));

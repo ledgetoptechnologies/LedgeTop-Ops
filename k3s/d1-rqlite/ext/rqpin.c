@@ -1,31 +1,42 @@
 /*
- * rqpin: makes SQLite's clock and random functions deterministic inside rqlite write transactions.
+ * rqpin: makes SQLite's clock and random functions deterministic inside rqlite transactions, and gives a request's
+ * reads the same clock as its writes.
  *
  * rqlite replicates SQL statements, and every node executes them itself. 'now', CURRENT_*, random() and
  * randomblob() evaluated inside column DEFAULTs, triggers and views therefore differ per node; rqlite only
  * rewrites them in statement text. With this extension loaded on every node, the D1 adapter (pinClock) starts each
  * write request with  SELECT rq_pin(<unix ms>, '<64 hex: 256-bit key>')  — literals in the replicated Raft entry —
- * and turns rqlite's own rewriting off (norwtime, norwrandom). For the rest of that transaction, on that connection
- * only:
+ * and turns rqlite's own rewriting off (norwtime, norwrandom). The adapter pins reads too (v4): every 'now' a request
+ * sees then comes from one clock, the worker's, as on D1, where one host clock serves both. For the rest of that
+ * transaction, on that connection only:
  *   - every 'now' (statements, bound parameters, DEFAULTs, triggers, views, CURRENT_*) is the pinned time;
  *   - random() and randomblob(N) come from ChaCha20 keyed by the pin, so each row still gets its own value.
  * Every node replays the same entry, including after restarts, so every node computes the same values.
  *
- * Per connection, not per process: on a writable connection the date/time functions are overridden and evaluated by
- * a private in-memory helper connection, which substitutes the pinned time for 'now' only while this connection is
- * pinned. Other connections (rqlite's read-only reader) keep stock SQLite and the live clock.
+ * Per connection, not per process: the date/time functions are overridden and evaluated by a private in-memory helper
+ * connection, which substitutes the pinned time for 'now' only while this connection is pinned. rqlite runs a
+ * linearizable read request in a transaction on either its writable or its read-only connections, so all load the
+ * extension and all can be pinned; a pin on one never affects another.
  *
- * The pin ends with its transaction: rq_pin writes a TEMP marker, so every pinned transaction (even SELECT-only)
- * is a write transaction and fires the commit/rollback hook, which unpins. The hooks are installed once, when the
- * extension loads. SQLite cannot chain hooks: loading REPLACES any hook already set (that hook stops firing, and
- * rq_pin then refuses every pin), and a hook installed later replaces ours (seen only when a later rq_pin finds a
- * pin still set). This is not fail-closed protection: rqlite CDC uses these hooks and must stay off.
+ * The pin ends with its transaction.
+ *   - Writable connection: rq_pin writes a TEMP marker, so every pinned transaction (even SELECT-only) is a write
+ *     transaction and fires the commit/rollback hook, which unpins.
+ *   - Read-only connection (rqlite opens its readers mode=ro with query_only, where even TEMP cannot be written, and
+ *     a read transaction fires no commit/rollback hook): a statement trace hook (SQLITE_TRACE_STMT) runs before every
+ *     statement; one that starts outside a transaction (BEGIN itself, or an autocommit statement) clears the pin.
+ *     rq_pin on a reader is accepted only if the trace hook ran for the rq_pin statement itself.
+ * Hooks are installed once, when the extension loads. SQLite cannot chain hooks: loading REPLACES any hook already set
+ * (that hook stops firing, and rq_pin then refuses every pin), and a hook installed later replaces ours (seen only when
+ * a later rq_pin finds a pin still set). This is not fail-closed protection: rqlite CDC (commit/rollback hooks) and
+ * rqlite query logging (trace hook) must stay off.
  *
  * Clock time-values: 'now', and 'subsec'/'subsecond' (SQLite 3.42+: 'now' with fractional seconds).
  *
  * Unpinned, on the writable connection, inside a write transaction: 'now', CURRENT_*, random() and randomblob()
  * raise an error, so a writer that bypasses the adapter fails the same way on every node instead of diverging.
- * Unpinned reads (no write transaction) get the live clock and stock random().
+ * Unpinned reads (no write transaction) get the live clock and stock random(); a pin outside a transaction is ignored.
+ *
+ * D1 limits: every connection gets D1's compound-SELECT limit (5 terms), so SQL that D1 refuses is refused here too.
  * Build with -Wl,-z,nodelete (ext/build.sh).
  */
 #include <sqlite3ext.h>
@@ -35,8 +46,9 @@ SQLITE_EXTENSION_INIT1
 #include <stdlib.h>
 #include <string.h>
 
-#define RQPIN_VERSION 3
+#define RQPIN_VERSION 4
 #define MAX_ARGS 8
+#define D1_LIMIT_COMPOUND_SELECT 5 /* workerd's D1 (Miniflare: 'too many terms in compound SELECT') */
 
 /* Date/time functions overridden on writable connections. time_args: bitmask of argument positions that are a
  * time-value ('now' is replaced there); for no-argument forms the pinned time is passed instead. */
@@ -52,6 +64,8 @@ typedef struct Conn {
   sqlite3 *db;
   int seeded;                   /* pinned: set by rq_pin, cleared by the commit/rollback hook */
   int hook_conflict;            /* another commit/rollback hook was present when the connection opened */
+  int reader;                   /* read-only connection (mode=ro or query_only): scoped by the trace hook */
+  int traced;                   /* reader: the trace hook saw the current statement start inside a transaction */
   sqlite3_int64 pinned_ms;
   char pinned_text[32];         /* "YYYY-MM-DD HH:MM:SS.SSS" */
   uint32_t key[8], counter;
@@ -97,6 +111,13 @@ static int pinned(Conn *c) {
 static int writing(Conn *c) { return sqlite3_txn_state(c->db, "main") == SQLITE_TXN_WRITE; }
 static int on_commit(void *p) { unpin(p); return 0; }
 static void on_rollback(void *p) { unpin(p); }
+/* Reader scoping: runs before every statement on the connection. */
+static int on_trace(unsigned type, void *p, void *stmt, void *sql) {
+  (void)type; (void)stmt; (void)sql;
+  Conn *c = p;
+  if (sqlite3_get_autocommit(c->db)) { unpin(c); c->traced = 0; } else c->traced = 1;
+  return 0;
+}
 
 static int refuse_unpinned(sqlite3_context *ctx, Conn *c, const char *what) {
   if (pinned(c) || !writing(c)) return 0;
@@ -121,12 +142,12 @@ static void format_ms(sqlite3_int64 ms, char *out, size_t n) {
            (int)(rem / 1000 % 60), (int)(rem % 1000));
 }
 
-/* rq_pin(unix_ms, key_hex64): pins clock and PRNG for the current write transaction on this connection. Returns 1 if
- * pinned, 0 if ignored (read-only connection, or not inside a transaction). */
+/* rq_pin(unix_ms, key_hex64): pins clock and PRNG for the current transaction on this connection (writable or read-only).
+ * Returns 1 if pinned, 0 if ignored (not inside a transaction). */
 static void fn_pin(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   (void)argc;
   Conn *c = (Conn *)sqlite3_user_data(ctx);
-  if (sqlite3_db_readonly(c->db, "main") != 0 || sqlite3_get_autocommit(c->db)) { sqlite3_result_int(ctx, 0); return; }
+  if (sqlite3_get_autocommit(c->db)) { sqlite3_result_int(ctx, 0); return; }
   if (c->hook_conflict) { sqlite3_result_error(ctx, "rq_pin: the connection had another commit/rollback hook (rqlite CDC?); unsupported", -1); return; }
   if (c->seeded) { sqlite3_result_error(ctx, "rq_pin: a pin is already set (called twice in one transaction, or the commit hook was replaced)", -1); return; }
   const unsigned char *hex = sqlite3_value_text(argv[1]);
@@ -137,9 +158,14 @@ static void fn_pin(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     if (hi < 0 || lo < 0) { sqlite3_result_error(ctx, "rq_pin: expects (integer unix ms, 64 hex digits)", -1); return; }
     key[i] = (unsigned char)(hi << 4 | lo);
   }
-  /* Make this a write transaction (TEMP, not replicated) so COMMIT always fires the hook, even if nothing else writes. */
+  if (c->reader) {
+    /* The trace hook must have run for this statement; otherwise nothing would end the pin. Consumed here. */
+    if (!c->traced) { sqlite3_result_error(ctx, "rq_pin: the statement trace hook is not in force on this read-only connection (rqlite query logging?); unsupported", -1); return; }
+    c->traced = 0;
+  }
+  /* Writer: make this a write transaction (TEMP, not replicated) so COMMIT always fires the hook, even if nothing else writes. */
   char *err = 0;
-  if (sqlite3_exec(c->db, "INSERT INTO temp.rq_pin_txn(id, n) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1", 0, 0, &err) != SQLITE_OK) {
+  if (!c->reader && sqlite3_exec(c->db, "INSERT INTO temp.rq_pin_txn(id, n) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1", 0, 0, &err) != SQLITE_OK) {
     char msg[200]; sqlite3_snprintf(sizeof msg, msg, "rq_pin: marker write failed: %s", err ? err : "?"); sqlite3_free(err);
     sqlite3_result_error(ctx, msg, -1); return;
   }
@@ -257,8 +283,14 @@ int sqlite3_rqpin_init(sqlite3 *db, char **err, const sqlite3_api_routines *api)
   /* rq_pin owns the Conn (destroyed with the connection); the other functions share it. */
   int rc = sqlite3_create_function_v2(db, "rq_pin", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, c, fn_pin, 0, 0, conn_destroy);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "rq_pin_version", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_version, 0, 0, 0);
-  if (rc != SQLITE_OK || sqlite3_db_readonly(db, "main") == 1) return rc; /* read-only connection: stock SQLite otherwise */
-  rc = sqlite3_exec(db, "CREATE TEMP TABLE IF NOT EXISTS rq_pin_txn(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", 0, 0, 0);
+  if (rc != SQLITE_OK) return rc;
+  sqlite3_limit(db, SQLITE_LIMIT_COMPOUND_SELECT, D1_LIMIT_COMPOUND_SELECT);
+  /* rqlite's readers: mode=ro, then PRAGMA query_only before extensions load. Either one makes this a reader. */
+  sqlite3_stmt *q = 0;
+  c->reader = sqlite3_db_readonly(db, "main") == 1;
+  if (sqlite3_prepare_v2(db, "PRAGMA query_only", -1, &q, 0) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0)) c->reader = 1;
+  sqlite3_finalize(q);
+  if (!c->reader) rc = sqlite3_exec(db, "CREATE TEMP TABLE IF NOT EXISTS rq_pin_txn(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", 0, 0, 0);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "random", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_random, 0, 0, 0);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "randomblob", 1, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_randomblob, 0, 0, 0);
   for (int i = 0; i < N_TIME_FNS && rc == SQLITE_OK; i++) {
@@ -270,6 +302,7 @@ int sqlite3_rqpin_init(sqlite3 *db, char **err, const sqlite3_api_routines *api)
   }
   if (rc != SQLITE_OK) return rc;
   /* Installed once, at load; this replaces any existing hook (SQLite cannot chain them), so then refuse every pin. */
+  if (c->reader) return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, on_trace, c);
   if (sqlite3_commit_hook(db, on_commit, c) || sqlite3_rollback_hook(db, on_rollback, c)) c->hook_conflict = 1;
   return SQLITE_OK;
 }
