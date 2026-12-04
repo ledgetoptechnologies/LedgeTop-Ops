@@ -1,0 +1,26 @@
+# Local 3-node rqlite for cutover rehearsals only (one cluster holds one database;
+# run two projects, -p cut-ops and -p cut-delivery, with different BASE ports;
+# defaults avoid stream A's rqlite on 4001-4021).
+# Not a K3s manifest: stream A/C own the real deployment.
+x-node: &node
+  image: rqlite/rqlite:10.8.1
+  restart: unless-stopped
+services:
+  rq1:
+    <<: *node
+    hostname: rq1
+    ports: ["127.0.0.1:${BASE:-4201}:4001"]
+    command: ["-node-id=1", "-http-adv-addr=rq1:4001", "-raft-adv-addr=rq1:4002",
+              "-bootstrap-expect=3", "-join=rq1:4002,rq2:4002,rq3:4002"]
+  rq2:
+    <<: *node
+    hostname: rq2
+    ports: ["127.0.0.1:${BASE2:-4211}:4001"]
+    command: ["-node-id=2", "-http-adv-addr=rq2:4001", "-raft-adv-addr=rq2:4002",
+              "-bootstrap-expect=3", "-join=rq1:4002,rq2:4002,rq3:4002"]
+  rq3:
+    <<: *node
+    hostname: rq3
+    ports: ["127.0.0.1:${BASE3:-4221}:4001"]
+    command: ["-node-id=3", "-http-adv-addr=rq3:4001", "-raft-adv-addr=rq3:4002",
+              "-bootstrap-expect=3", "-join=rq1:4002,rq2:4002,rq3:4002"]
