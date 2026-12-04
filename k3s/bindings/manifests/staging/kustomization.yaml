@@ -1,0 +1,7 @@
+# ltops-staging: one renderer pod, so the namespace quota (12 pods, 6 GiB) leaves rqlite its memory.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging
+resources: [../base]
+replicas:
+  - { name: thumbnail-renderer, count: 1 }

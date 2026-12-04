@@ -1,14 +1,13 @@
-# Staging draft. Not applied anywhere. Namespace and labels follow stream B
-# (PR #901): namespace ltops-staging, Workers pods app.kubernetes.io/name:
-# ltds-ops-workers. The image digest is filled in by the cutover tooling.
-# No credential: the NetworkPolicies below are the only access control, so
-# they must stay applied with the Deployment.
+# Renderer base (production values: 2 replicas). No namespace here: overlays set it
+# (staging/ sets ltops-staging and 1 replica). Labels follow stream B (PR #901):
+# Workers pods carry app.kubernetes.io/name: ltds-ops-workers. The image digest
+# is filled in by the cutover tooling. No credential: the NetworkPolicies below
+# are the only access control, so they must stay applied with the Deployment.
 # Replaces the Cloudflare Container (max_instances 4, enableInternet=false).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: thumbnail-renderer
-  namespace: ltops-staging
   labels: { app.kubernetes.io/name: ltds-thumbnail-renderer, app.kubernetes.io/part-of: ltds-ops }
 spec:
   replicas: 2
@@ -41,7 +40,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: thumbnail-renderer
-  namespace: ltops-staging
 spec:
   selector: { app.kubernetes.io/name: ltds-thumbnail-renderer }
   ports: [{ name: http, port: 80, targetPort: http }]
@@ -52,7 +50,6 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: thumbnail-renderer
-  namespace: ltops-staging
 spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } }
   policyTypes: [Ingress, Egress]
@@ -68,7 +65,6 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: ltds-ops-workers-to-renderer
-  namespace: ltops-staging
 spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
   policyTypes: [Egress]
