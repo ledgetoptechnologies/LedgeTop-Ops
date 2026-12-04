@@ -1,5 +1,6 @@
 // Test double: the StateDb shape over node:sqlite. batch() is one transaction.
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { applySchema, type StateDb, type StateStatement } from "../src/state.ts";
 
 class Statement implements StateStatement {
@@ -12,10 +13,22 @@ class Statement implements StateStatement {
   async all<T>() { return { results: this.db.prepare(this.sql).all(...this.args()) as T[] }; }
 }
 
-export async function memoryState(): Promise<StateDb & { raw: DatabaseSync }> {
+// Integration mode: K3S_STATE_RQLITE_URL + K3S_STATE_RQLITE_ADAPTER (path to stream A's d1-rqlite.ts) run the
+// suite against a real rqlite cluster. One shared database, so run with --test-concurrency=1.
+async function rqliteState(url: string, adapter: string): Promise<StateDb> {
+  const { createRqliteD1 } = await import(pathToFileURL(adapter).href);
+  const db = createRqliteD1({ url }) as StateDb;
+  const { results } = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'k3s_%'").all<{ name: string }>();
+  if (results.length) await db.batch(results.map(({ name }) => db.prepare(`DROP TABLE ${name}`)));
+  await applySchema(db);
+  return db;
+}
+
+export async function memoryState(): Promise<StateDb> {
+  const url = process.env.K3S_STATE_RQLITE_URL;
+  if (url) return rqliteState(url, process.env.K3S_STATE_RQLITE_ADAPTER!);
   const raw = new DatabaseSync(":memory:");
   const db = {
-    raw,
     prepare: (sql: string) => new Statement(raw, sql),
     async batch(statements: StateStatement[]) {
       raw.exec("BEGIN");
