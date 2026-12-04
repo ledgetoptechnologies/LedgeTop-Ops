@@ -68,8 +68,8 @@ Built-in guards. Each one fails closed:
     one moment after a recorded fence; the fence evidence itself is the operator's.
 - **No blind replace.**
   - `rqlite-load` only loads an empty cluster. There is no `--replace`.
-  - `d1-import` only imports into an empty D1, and is only complete when the target
-    matches `--source` (below).
+  - `d1-import` only imports into an empty D1, and fails unless the target's object
+    list and row counts match `--source` (below).
   - A partial, failed or doubtful load or import means: discard that target, create a
     fresh one, reconcile, then copy again.
 - **Every part checked before any is imported.**
@@ -83,8 +83,13 @@ Built-in guards. Each one fails closed:
     (`source_file_sha256`). A list cut short but still numbered 001..N passes these
     checks, so after the import the target is compared with `--source`: the same tables,
     indexes, views and triggers, no `_cutover_stage` left, and the same row count per
-    table. Otherwise it fails as incomplete, and the target is discarded. The re-export
-    compare after it (Rollback B step 4) is still the full equivalence check.
+    table. Otherwise it fails as incomplete, and the target is discarded.
+  - `"complete": true` means only that: object names and types, and row counts. It is
+    **not** full equivalence of values, DDL, rowids or sequences.
+  - `--source` must be the closed, immutable backup from `rqlite-backup` (`fmt=delete`,
+    no WAL beside it). A source still changing in a WAL can pass with different values.
+  - The re-export and full compare after the import (Rollback B step 4) stay a
+    **required** step before switching back.
 - It never overwrites a file.
 
 ## What rehearsal found about D1 (why the tool looks like this)
@@ -198,9 +203,11 @@ and its undo, or a write after export B, leave them equal. The copy may start on
      "release_workflow_disabled": true, "hub_ref": "<Hub record>" }
    ```
    The tool refuses a record with a missing or mistyped field (`dbs`, `hosts_503`,
-   `cron_deploys` lists of strings; `workflows_running` the integer 0; both times UTC),
-   running Workflows, an enabled release workflow, another run id or a time more than
-   120 s in the future. It binds each database's live receipt to
+   `cron_deploys` lists of strings; `workflows_running` the integer 0; `fenced_at` and
+   `queues_drained_at` UTC times), running Workflows, an enabled release workflow,
+   another run id, or a `fenced_at` more than 120 s in the future. `queues_drained_at` is
+   only parsed: the tool checks neither its order against `fenced_at` nor whether it is
+   in the future. It binds each database's live receipt to
    the record's exact bytes. Editing the record afterwards voids both receipts.
    - It **cannot** see Cloudflare. The record is the operator's attestation, checked by
      the second operator.
@@ -477,8 +484,12 @@ There is nothing to reconcile.
    $P d1-export "${R[@]}" --out check.sql && $P build check.sql check.sqlite
    $P d1-rowids "${R[@]}" --copy check.sqlite --out check-rowids.json
    $P build check.sql check-final.sqlite --rowids check-rowids.json
-   $P compare ops-rollback.sqlite.manifest.json check-final.sqlite.manifest.json
+   $P compare ops-rollback.sqlite.manifest.json check-final.sqlite.manifest.json   # required
    ```
+   `--source` is the closed backup from step 2, unchanged. `d1-import`'s `complete`
+   covers objects and row counts only; the final `compare` is the full check, and it
+   must pass before step 5.
+
    `d1-import` checks every part before importing any. Each part is atomic, but the
    import as a whole is not. After any failure or ambiguous error:
    1. Treat the new database as partial and **never retry into it**.
