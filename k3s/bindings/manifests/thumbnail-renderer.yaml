@@ -1,5 +1,6 @@
-# Staging draft. Not applied anywhere. Namespace, image digest and the
-# renderer-token Secret are filled in by the cutover tooling (stream E).
+# Staging draft. Not applied anywhere. Namespace and image digest are filled
+# in by the cutover tooling (stream E). No credential: the NetworkPolicy below
+# is the only access control, so it must stay applied with the Deployment.
 # Replaces the Cloudflare Container (max_instances 4, enableInternet=false).
 apiVersion: apps/v1
 kind: Deployment
@@ -22,9 +23,6 @@ spec:
         - name: renderer
           image: REPLACE_WITH_PINNED_IMAGE_DIGEST
           ports: [{ containerPort: 8080, name: http }]
-          env:
-            - name: RENDERER_TOKEN
-              valueFrom: { secretKeyRef: { name: thumbnail-renderer, key: token } }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
           resources:
             requests: { cpu: 250m, memory: 256Mi }

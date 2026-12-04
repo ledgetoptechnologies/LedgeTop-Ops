@@ -52,7 +52,7 @@ test("thumbnail renderer namespace: same call shape, result and error codes as t
     () => new Response(new Uint8Array(3), { headers: { "content-type": "image/webp" } }),
   ];
   let seen: any;
-  const ns = thumbnailRendererNamespace({ url: "http://thumbnail-renderer.ltds-ops", token: "tok", checks,
+  const ns = thumbnailRendererNamespace({ url: "http://thumbnail-renderer.ltds-ops", checks,
     fetch: fakeFetch((url, init) => { seen = { url, init }; return replies.shift()!(); }) });
   const stub = ns.get(ns.idFromName("ltds-thumbnails-2"));
   const src = () => new Blob([new Uint8Array(5)]).stream();

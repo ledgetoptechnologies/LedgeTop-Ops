@@ -2,20 +2,20 @@
 // Container's exec() calls with the same steps: exact-size source write,
 // `node render-thumbnail.mjs`, bounded output read, workspace cleanup.
 // One render at a time per pod, like the Durable Object's serial #tail.
+// No bearer token: the NetworkPolicy admits only Ops pods, and the pod has no
+// egress, like the Container's enableInternet=false.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, stat, open } from "node:fs/promises";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 const PORT = Number(process.env.PORT || 8080);
 const ROOT = process.env.RENDER_ROOT || "/tmp/ltds-renderer";
 const SCRIPT = process.env.RENDER_SCRIPT || "/app/render-thumbnail.mjs";
-const TOKEN = process.env.RENDERER_TOKEN || "";
 const TIMEOUT_MS = 300_000;
 const MAX_OUTPUT_BYTES = 128 * 1024; // CONTAINER_RENDER_MAX_OUTPUT_BYTES
 const KINDS = new Set(["image", "pdf"]);
 
-if (TOKEN.length < 32) { console.error("RENDERER_TOKEN must be set (32+ chars)"); process.exit(1); }
 
 // Bounded wait: past MAX_WAITING the caller gets 503 and its queue retries elsewhere.
 const MAX_WAITING = 4;
@@ -28,11 +28,6 @@ const serial = (task) => {
   return run;
 };
 
-function authorized(header) {
-  const expected = Buffer.from(`Bearer ${TOKEN}`);
-  const given = Buffer.from(header || "");
-  return given.length === expected.length && timingSafeEqual(given, expected);
-}
 
 async function writeExact(request, path, expectedSize) {
   const file = await open(path, "wx", 0o600);
@@ -49,7 +44,7 @@ async function writeExact(request, path, expectedSize) {
 
 function run(args) {
   return new Promise((resolve) => {
-    // The child parses untrusted media: give it only what it needs, never RENDERER_TOKEN.
+    // The child parses untrusted media: give it only the variables it needs.
     const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, VIPS_CONCURRENCY: process.env.VIPS_CONCURRENCY, MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX };
     const child = spawn(process.execPath, [SCRIPT, ...args], { stdio: ["ignore", "ignore", "ignore"], env: Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) });
     const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
@@ -87,7 +82,6 @@ function reply(response, status, body) {
 const server = createServer((request, response) => {
   if (request.method === "GET" && request.url === "/healthz") return reply(response, 200, { ok: true });
   if (request.method !== "POST" || request.url !== "/render") return reply(response, 404, { ok: false });
-  if (!authorized(request.headers.authorization)) { request.resume(); return reply(response, 401, { ok: false }); }
   if (waiting >= MAX_WAITING) { request.resume(); return reply(response, 503, { ok: false, errorCode: "busy" }); }
   serial(() => render(request, response)).catch(() => { if (!response.headersSent) reply(response, 500, { ok: false, errorCode: "render_failed" }); });
 });

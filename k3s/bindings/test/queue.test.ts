@@ -2,8 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Lease } from "../src/lease.ts";
-import { SqlQueue, deliverBatch, consumerConfigFromWrangler } from "../src/queue.ts";
-import { CloudflarePullSource } from "../src/cf-queue-pull.ts";
+import { SqlQueue, deliverBatch, consumerConfigFromWrangler, pruneQueueKeys } from "../src/queue.ts";
 import { memoryState, manualClock } from "./sqlite-state.ts";
 
 const opsWrangler = JSON.parse(readFileSync(new URL("../../../apps/operations/wrangler.jsonc", import.meta.url), "utf8"));
@@ -109,30 +108,16 @@ test("two replicas pulling at once never share a message", async () => {
   assert.equal(ids.length, 20);
 });
 
-test("Cloudflare pull source acks only after the handler and retries on throw", async () => {
-  const calls: Array<{ path: string; body: any }> = [];
-  const fetcher = (async (url: string, init: any) => {
-    const path = String(url).split("/").pop()!;
-    const body = JSON.parse(init.body);
-    calls.push({ path, body });
-    assert.match(init.headers.Authorization, /^Bearer /);
-    const result = path === "pull"
-      ? { messages: [
-        { id: "m1", body: JSON.stringify({ object: { key: "a" } }), attempts: 1, timestamp_ms: 1, lease_id: "L1", metadata: { "CF-Content-Type": "json" } },
-        { id: "m2", body: "plain", attempts: 2, timestamp_ms: 2, lease_id: "L2", metadata: { "CF-Content-Type": "text" } }] }
-      : {};
-    return new Response(JSON.stringify({ success: true, result }), { status: 200 });
-  }) as unknown as typeof fetch;
-  const source = new CloudflarePullSource({ accountId: "acct", queueId: "q", apiToken: "t", fetch: fetcher });
-  const config = { queue: "ltds-file-events", maxBatchSize: 25, maxRetries: 5 };
-  await deliverBatch(source, config, async (batch: any) => {
-    assert.deepEqual(batch.messages.map((m: any) => m.body), [{ object: { key: "a" } }, "plain"]);
-    assert.equal(calls.length, 1, "no ack before the handler returns");
-    batch.messages[0].ack();
-    throw new Error("m2 fails");
-  });
-  assert.deepEqual(calls[0].body, { batch_size: 25, visibility_timeout_ms: 900_000 });
-  assert.deepEqual(calls[1], { path: "ack", body: { acks: [{ lease_id: "L1" }], retries: [{ lease_id: "L2", delay_seconds: 0 }] } });
+test("sendOnce: an idempotency key enqueues once, even after the message was acked", async () => {
+  const { db, queue, config, clock } = await setup();
+  assert.equal(await queue.sendOnce({ n: 1 }, "k1"), true);
+  assert.equal(await queue.sendOnce({ n: 1 }, "k1"), false);
+  assert.equal(await deliverBatch(queue, config, async () => {}), 1);
+  assert.equal(await queue.sendOnce({ n: 1 }, "k1"), false, "key outlives the acked message");
+  assert.equal(await queue.sendOnce({ n: 2 }, "k2"), true);
+  clock.advance(31 * 86_400_000);
+  await pruneQueueKeys(db, clock());
+  assert.equal(await queue.sendOnce({ n: 1 }, "k1"), true, "pruned keys can be reused");
 });
 
 test("a message whose every delivery kills the pod is dead-lettered, not redelivered forever", async () => {

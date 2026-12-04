@@ -1,0 +1,123 @@
+import { Lease } from "./lease.ts";
+import type { SqlQueue } from "./queue.ts";
+import type { Clock, StateDb } from "./state.ts";
+
+/**
+ * K3s-native producer for `ltds-file-events`, replacing R2 event
+ * notifications into a Cloudflare Queue. Bodies keep the shape
+ * consumeFileEvents reads: { action, bucket, object: { key, size, eTag }, eventTime }.
+ *
+ * Two producers, deduplicated by idempotency key on the queue:
+ * - ObjectEventLog: the S3 adapter records every put, multipart completion
+ *   and delete it makes, right after the storage call succeeds.
+ * - BucketScanner: walks the bucket under a lease to find what the adapter
+ *   never sees (presigned browser uploads, NAS rclone writes, lifecycle
+ *   deletes), and anything lost if a pod died between the storage call and
+ *   the event write. Its latency is one scan pass, not seconds.
+ * k3s_object_index holds the last known version (etag + upload second) per
+ * key, which is how both tell a new version from one already announced. The
+ * upload second is part of it so re-uploading identical bytes after a delete
+ * still produces an event.
+ */
+const objectVersion = (etag: string, uploaded: Date) => `${etag}:${Math.floor(uploaded.getTime() / 1000)}`;
+
+export interface FileEvent { action: string; bucket: string; object: { key: string; size?: number; eTag?: string }; eventTime: string }
+
+export class ObjectEventLog {
+  db: StateDb; queue: SqlQueue; clock: Clock;
+  constructor(db: StateDb, queue: SqlQueue, clock: Clock) { this.db = db; this.queue = queue; this.clock = clock; }
+
+  /** The object index row written alongside an event; generation follows the scanner's current pass. */
+  indexPut(bucket: string, key: string, version: string, size: number) {
+    return this.db.prepare(
+      `INSERT INTO k3s_object_index (bucket, key, version, size, generation)
+       VALUES (?, ?, ?, ?, COALESCE((SELECT generation FROM k3s_bucket_scan WHERE bucket = ?), 0))
+       ON CONFLICT (bucket, key) DO UPDATE SET version = excluded.version, size = excluded.size, generation = excluded.generation`,
+    ).bind(bucket, key, version, size, bucket);
+  }
+
+  async put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action = "PutObject"): Promise<void> {
+    const version = objectVersion(etag, uploaded);
+    const event: FileEvent = { action, bucket, object: { key, size, eTag: etag }, eventTime: uploaded.toISOString() };
+    await this.db.batch([...this.queue.insertOnce(event, `put:${bucket}:${key}:${version}`), this.indexPut(bucket, key, version, size)]);
+  }
+
+  async delete(bucket: string, key: string, action = "DeleteObject"): Promise<void> {
+    const known = await this.db.prepare("SELECT version FROM k3s_object_index WHERE bucket = ? AND key = ?").bind(bucket, key).first<{ version: string }>();
+    const eTag = known?.version.slice(0, known.version.lastIndexOf(":"));
+    const event: FileEvent = { action, bucket, object: { key, ...(eTag ? { eTag } : {}) }, eventTime: new Date(this.clock()).toISOString() };
+    await this.db.batch([
+      // An unknown prior version gets a time-based key, so the delete is never mistaken for an earlier one.
+      ...this.queue.insertOnce(event, `delete:${bucket}:${key}:${known?.version ?? `unknown@${this.clock()}`}`),
+      this.db.prepare("DELETE FROM k3s_object_index WHERE bucket = ? AND key = ?").bind(bucket, key),
+    ]);
+  }
+}
+
+interface Lister {
+  list(options: { cursor?: string; limit?: number }): Promise<{ objects: Array<{ key: string; etag: string; size: number; uploaded: Date }>; truncated: boolean; cursor?: string }>;
+}
+
+export class BucketScanner {
+  db: StateDb; bucket: string; source: Lister; events: ObjectEventLog; lease: Lease; clock: Clock; pageSize: number; pagesPerTick: number;
+
+  constructor(options: {
+    db: StateDb; bucket: string; source: Lister; events: ObjectEventLog; holder: string; clock: Clock;
+    leaseMs?: number; pageSize?: number; pagesPerTick?: number;
+  }) {
+    this.db = options.db; this.bucket = options.bucket; this.source = options.source; this.events = options.events; this.clock = options.clock;
+    this.lease = new Lease(options.db, `scan:${options.bucket}`, options.holder, options.leaseMs ?? 60_000, options.clock);
+    this.pageSize = options.pageSize ?? 1000; this.pagesPerTick = options.pagesPerTick ?? 20;
+  }
+
+  /**
+   * Start tracking a bucket. The first pass only records what exists (no
+   * events), so cutover does not replay every object already in R2.
+   */
+  async init(): Promise<void> {
+    await this.db.prepare("INSERT INTO k3s_bucket_scan (bucket, generation, cursor, baseline) VALUES (?, 1, NULL, 1) ON CONFLICT DO NOTHING")
+      .bind(this.bucket).run();
+  }
+
+  /** Advance the scan a few pages. Returns how many events this tick produced. */
+  async tick(): Promise<number> {
+    const hold = await this.lease.acquire();
+    if (!hold) return 0;
+    let state = await this.db.prepare("SELECT generation, cursor, baseline FROM k3s_bucket_scan WHERE bucket = ?").bind(this.bucket)
+      .first<{ generation: number; cursor: string | null; baseline: number }>();
+    if (!state) throw new Error(`bucket scan for ${this.bucket} is not initialised`);
+    let produced = 0;
+    for (let page = 0; page < this.pagesPerTick; page++) {
+      const listed = await this.source.list({ cursor: state.cursor ?? undefined, limit: this.pageSize });
+      for (const object of listed.objects) {
+        const version = objectVersion(object.etag, object.uploaded);
+        const known = await this.db.prepare("SELECT version FROM k3s_object_index WHERE bucket = ? AND key = ?").bind(this.bucket, object.key).first<{ version: string }>();
+        if (known?.version === version) {
+          await this.db.prepare("UPDATE k3s_object_index SET generation = ? WHERE bucket = ? AND key = ?").bind(state.generation, this.bucket, object.key).run();
+        } else if (state.baseline) {
+          await this.events.indexPut(this.bucket, object.key, version, object.size).run();
+        } else {
+          await this.events.put(this.bucket, object.key, object.etag, object.size, object.uploaded);
+          produced++;
+        }
+      }
+      const guard = Lease.guard(hold, this.clock());
+      if (listed.truncated) {
+        const moved = await this.db.prepare(`UPDATE k3s_bucket_scan SET cursor = ? WHERE bucket = ? AND generation = ? AND ${guard.sql}`)
+          .bind(listed.cursor ?? null, this.bucket, state.generation, ...guard.values).run();
+        if (!moved.meta.changes) return produced; // lease lost: the new holder continues from the saved cursor
+        state = { ...state, cursor: listed.cursor ?? null };
+        continue;
+      }
+      // Full pass done: anything not seen in it is gone.
+      const gone = await this.db.prepare("SELECT key FROM k3s_object_index WHERE bucket = ? AND generation < ?")
+        .bind(this.bucket, state.generation).all<{ key: string }>();
+      if (!state.baseline) for (const { key } of gone.results) { await this.events.delete(this.bucket, key, "DeleteObject"); produced++; }
+      else await this.db.prepare("DELETE FROM k3s_object_index WHERE bucket = ? AND generation < ?").bind(this.bucket, state.generation).run();
+      await this.db.prepare(`UPDATE k3s_bucket_scan SET generation = generation + 1, cursor = NULL, baseline = 0 WHERE bucket = ? AND generation = ? AND ${guard.sql}`)
+        .bind(this.bucket, state.generation, ...guard.values).run();
+      return produced;
+    }
+    return produced;
+  }
+}

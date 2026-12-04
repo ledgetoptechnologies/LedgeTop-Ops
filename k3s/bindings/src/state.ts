@@ -28,6 +28,14 @@ export const SCHEMA: readonly string[] = [
     id TEXT PRIMARY KEY, queue TEXT NOT NULL, body TEXT NOT NULL, attempts INTEGER NOT NULL,
     created_at INTEGER NOT NULL, visible_at INTEGER NOT NULL, lease_token TEXT)`,
   `CREATE INDEX IF NOT EXISTS k3s_queue_ready ON k3s_queue_messages (queue, visible_at)`,
+  `CREATE TABLE IF NOT EXISTS k3s_queue_keys (
+    queue TEXT NOT NULL, key TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (queue, key))`,
+  `CREATE TABLE IF NOT EXISTS k3s_object_index (
+    bucket TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL, size INTEGER NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY (bucket, key))`,
+  `CREATE INDEX IF NOT EXISTS k3s_object_generation ON k3s_object_index (bucket, generation)`,
+  `CREATE TABLE IF NOT EXISTS k3s_bucket_scan (
+    bucket TEXT PRIMARY KEY, generation INTEGER NOT NULL, cursor TEXT, baseline INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS k3s_workflow_instances (
     workflow TEXT NOT NULL, id TEXT NOT NULL, params TEXT NOT NULL, status TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, next_run_at INTEGER NOT NULL,

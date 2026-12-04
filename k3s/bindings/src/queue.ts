@@ -66,6 +66,28 @@ export class SqlQueue implements QueueProducer, QueueSource {
     ).bind(crypto.randomUUID(), this.name, serialize(body), now, now + Math.max(0, delaySeconds) * 1000);
   }
 
+  /**
+   * Producer-side dedupe for outbox writers: the message is enqueued only if
+   * `idempotencyKey` was never used on this queue (keys outlive the message;
+   * prune them with pruneQueueKeys). Returns the two statements so callers can
+   * put them in the same atomic batch as their own writes.
+   */
+  insertOnce(body: unknown, idempotencyKey: string, delaySeconds = 0) {
+    const now = this.clock();
+    return [
+      this.db.prepare(
+        `INSERT INTO k3s_queue_messages (id, queue, body, attempts, created_at, visible_at, lease_token)
+         SELECT ?, ?, ?, 0, ?, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM k3s_queue_keys WHERE queue = ? AND key = ?)`,
+      ).bind(crypto.randomUUID(), this.name, serialize(body), now, now + Math.max(0, delaySeconds) * 1000, this.name, idempotencyKey),
+      this.db.prepare("INSERT INTO k3s_queue_keys (queue, key, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING").bind(this.name, idempotencyKey, now),
+    ];
+  }
+
+  async sendOnce(body: unknown, idempotencyKey: string, options: { delaySeconds?: number } = {}): Promise<boolean> {
+    const [inserted] = await this.db.batch(this.insertOnce(body, idempotencyKey, options.delaySeconds));
+    return inserted.meta.changes > 0;
+  }
+
   async send(body: unknown, options: { delaySeconds?: number } = {}): Promise<void> {
     await this.insert(body, options.delaySeconds).run();
   }
@@ -161,4 +183,9 @@ export async function deliverBatch(
   }
   await source.settle(acks, retries);
   return leased.length;
+}
+
+/** Forget idempotency keys older than `retentionMs` (call from a maintenance cron). */
+export async function pruneQueueKeys(db: StateDb, now: number, retentionMs = 30 * 86_400_000): Promise<void> {
+  await db.prepare("DELETE FROM k3s_queue_keys WHERE created_at < ?").bind(now - retentionMs).run();
 }

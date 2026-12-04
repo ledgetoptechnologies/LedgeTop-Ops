@@ -20,7 +20,8 @@ const CODE_BY_EXIT: Record<number, string> = {
 };
 const fail = (errorCode: string, message: string): Result => ({ ok: false, errorCode, message });
 
-export function thumbnailRendererNamespace(options: { url: string; token: string; checks: RendererChecks; fetch?: typeof fetch }) {
+/** `url` is the in-cluster Service, e.g. http://thumbnail-renderer.ltds-ops.svc. No credential: NetworkPolicy scopes callers. */
+export function thumbnailRendererNamespace(options: { url: string; checks: RendererChecks; fetch?: typeof fetch }) {
   const fetcher = options.fetch ?? fetch;
   const stub = {
     async renderThumbnail(input: ReadableStream<Uint8Array>, request: { kind: string; expectedSize: number }): Promise<Result> {
@@ -29,7 +30,7 @@ export function thumbnailRendererNamespace(options: { url: string; token: string
       try {
         response = await fetcher(new URL("/render", options.url), {
           method: "POST",
-          headers: { Authorization: `Bearer ${options.token}`, "x-ltds-kind": request.kind, "x-ltds-expected-size": String(request.expectedSize) },
+          headers: { "x-ltds-kind": request.kind, "x-ltds-expected-size": String(request.expectedSize) },
           body: input,
           duplex: "half",
         } as RequestInit);

@@ -183,9 +183,16 @@ const toBuffer = async (value: string | ArrayBuffer | ArrayBufferView): Promise<
   typeof value === "string" ? Uint8Array.from(value.match(/../g)!.map((h) => parseInt(h, 16))).buffer
     : value instanceof ArrayBuffer ? value : (value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer);
 
+/** Records file events for writes made through this adapter (see object-events.ts). */
+export interface ObjectEventSink {
+  put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action?: string): Promise<void>;
+  delete(bucket: string, key: string, action?: string): Promise<void>;
+}
+
 export class S3Bucket {
-  endpoint: URL; bucket: string; creds: SigV4Credentials; fetcher: typeof fetch;
-  constructor(options: { endpoint: string; bucket: string; accessKeyId: string; secretAccessKey: string; region?: string; fetch?: typeof fetch }) {
+  endpoint: URL; bucket: string; creds: SigV4Credentials; fetcher: typeof fetch; events?: ObjectEventSink;
+  constructor(options: { endpoint: string; bucket: string; accessKeyId: string; secretAccessKey: string; region?: string; fetch?: typeof fetch; events?: ObjectEventSink }) {
+    this.events = options.events;
     this.endpoint = new URL(options.endpoint);
     this.bucket = options.bucket;
     this.creds = { accessKeyId: options.accessKeyId, secretAccessKey: options.secretAccessKey, region: options.region ?? "auto", service: "s3" };
@@ -203,6 +210,14 @@ export class S3Bucket {
     headers.set("x-amz-content-sha256", payloadHash);
     await signV4(method, url, headers, payloadHash, this.creds, new Date());
     return this.fetcher(url, { method, headers, body: init.body && method !== "GET" && method !== "HEAD" ? init.body : undefined });
+  }
+
+  /** The storage write already succeeded; a lost event is recovered by the bucket scanner, so never fail the caller. */
+  async emit(record: () => Promise<void>): Promise<void> {
+    if (!this.events) return;
+    try { await record(); } catch {
+      console.error(JSON.stringify({ event: "k3s.r2.file_event_deferred", bucket: this.bucket }));
+    }
   }
 
   async fail(response: Response, what: string): Promise<never> {
@@ -243,10 +258,11 @@ export class S3Bucket {
     const response = await this.request("PUT", key, { headers, body });
     if (response.status === 412) return null;
     if (!response.ok) return this.fail(response, "put");
-    const written = await this.head(key);
+    const head = await this.head(key);
     // A newer concurrent write can win the race to HEAD; report what we wrote.
-    if (written && written.httpEtag === response.headers.get("etag")) return written;
-    return new S3Object(key, response.headers, body.byteLength);
+    const written = head && head.httpEtag === response.headers.get("etag") ? head : new S3Object(key, response.headers, body.byteLength);
+    await this.emit(() => this.events!.put(this.bucket, key, written.etag, written.size, written.uploaded, "PutObject"));
+    return written;
   }
 
   metadataHeaders(options: { httpMetadata?: Record<string, any> | Headers; customMetadata?: Record<string, string> }): Headers {
@@ -266,6 +282,7 @@ export class S3Bucket {
     for (const key of Array.isArray(keys) ? keys : [keys]) {
       const response = await this.request("DELETE", key);
       if (!response.ok && response.status !== 404) await this.fail(response, "delete");
+      await this.emit(() => this.events!.delete(this.bucket, key, "DeleteObject"));
     }
   }
 
@@ -320,6 +337,7 @@ export class S3Bucket {
         if (!response.ok || /<Error>/.test(text)) throw new Error(`R2/S3 completeMultipartUpload failed: HTTP ${response.status} ${tag(text, "Code") ?? ""}`.trim());
         const object = await bucket.head(key);
         if (!object) throw new Error("R2/S3 completeMultipartUpload: object missing after completion");
+        await bucket.emit(() => bucket.events!.put(bucket.bucket, key, object.etag, object.size, object.uploaded, "CompleteMultipartUpload"));
         return object;
       },
     };

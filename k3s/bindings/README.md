@@ -1,7 +1,9 @@
 # K3s platform bindings (stream C)
 
 Replacements for the Cloudflare-only bindings that `ledgetop-ops`,
-`ledgetop-clients` and `ledgetop-ops-sync` use. Each adapter keeps the shape
+`ledgetop-clients` and `ledgetop-ops-sync` use. Target (Beau, 2026-12-04):
+nothing on Cloudflare except DNS, Access, Tunnel and the email relay. R2 and
+Stream stay as phase-1 backends behind these interfaces, then move in phase 2. Each adapter keeps the shape
 the Worker code calls today, so the Worker code does not change. They are
 built for staging proof only: nothing here is deployed, wired into a Worker,
 or qualified yet. Hub task `ed8335f0-2026-4c0a-a580-a390111942f6`.
@@ -24,19 +26,43 @@ node --test test/*.test.ts test/*.test.mjs     # Node >= 24 (type stripping)
 
 | Today (wrangler) | K3s adapter | Notes |
 |---|---|---|
-| Queue `THUMBNAIL_QUEUE` → `ltds-thumbnail-jobs`, its consumer, and the `-dlq` consumer | `SqlQueue` + `deliverBatch` (`src/queue.ts`) | `send()` resolves after the row commits. Settings come from wrangler: batch size, max_retries, DLQ, max_concurrency. Uses Cloudflare's ack/retry rules. |
-| Queue `ltds-file-events` (fed by R2 event notifications) | `CloudflarePullSource` (`src/cf-queue-pull.ts`) + `deliverBatch` | Phase 1 keeps R2, so its events stay on the Cloudflare Queue and K3s pulls over HTTP. Cloudflare keeps retries and the DLQ. Switching the queue to a pull consumer is a cutover step (stream E). |
+| Queue `THUMBNAIL_QUEUE` → `ltds-thumbnail-jobs`, its consumer, and the `-dlq` consumer | `SqlQueue` + `deliverBatch` (`src/queue.ts`) | A jobs table in rqlite consumed by the workerd pods. `send()` resolves after the row commits. Leases, retries and a dead-letter queue, with settings from wrangler. `sendOnce()` adds idempotency keys for outbox writers. Cloudflare's ack/retry rules. |
+| Queue `ltds-file-events` (fed by R2 event notifications) | `SqlQueue` fed by `ObjectEventLog` + `BucketScanner` (`src/object-events.ts`) | No Cloudflare Queue. See "File events" below. |
 | 6 Workflows: Ops `R2_CRUD`, `INCOMING_LIFECYCLE`, `INCOMING_RCLONE_PROMOTION`, `DROPBOX_IMPORT`; Client `BULK_DOWNLOAD`, `CLOUD_TRANSFER` | `WorkflowBinding` + `WorkflowRunner` (`src/workflow.ts`) | `create({id, params})` rejects a duplicate id, `get(id)`, `status()`, `terminate()`. `step.do` (retries, backoff, timeout, `NonRetryableError`), `step.sleep` and `step.sleepUntil`. `pause`/`resume`/`restart`/`waitForEvent` throw, because no caller uses them. |
 | Cron triggers (Ops 10, Client 2, Sync 1) | `CRON_MANIFEST` + `CronScheduler` (`src/cron.ts`) | Leader lease plus one claim row per slot. See "Crons" below. |
 | 8 Client `ratelimits` | `SharedRateLimiter` (`src/rate-limit.ts`) | Same names and limits, read from `apps/client/wrangler.jsonc`. One shared counter per key and window. |
 | `send_email` `NOTIFICATION_EMAIL` | `EmailServiceRestSender` (`src/send-email.ts`) | See "Email" below. |
 | R2 `DATA_BUCKET`, `INCOMING_BUCKET` | `S3Bucket` (`src/r2-s3.ts`) | S3 API with SigV4. Phase 1 points at R2's S3 endpoint; phase 2 points at the NAS. **One cutover gate:** `object.version`. |
-| `STREAM` | `streamBinding` (`src/stream.ts`) | Only `video(uid).generateToken()` was a binding call. Ops already uses the REST and TUS API for everything else. |
-| DO + Container `THUMBNAIL_RENDERER` | `thumbnailRendererNamespace` (`src/thumbnail-renderer.ts`) + `thumbnail-renderer/` image + `manifests/thumbnail-renderer.yaml` | Same image packages, plus a small HTTP server that does what the Container did through `exec()`. One render per pod at a time. Only Ops pods can reach it (NetworkPolicy), and it has no egress (the Container had `enableInternet=false`). The request and output checks are injected from `thumbnail-renderer-contract.ts`, so they stay the same. |
+| `STREAM` | `streamBinding` (`src/stream.ts`) | Phase 1: Cloudflare Stream API behind this interface. Only `video(uid).generateToken()` was a binding call; Ops already uses the REST and TUS API for the rest. Phase 2: local HLS (see "Stream, phase 2"). |
+| DO + Container `THUMBNAIL_RENDERER` | `thumbnailRendererNamespace` (`src/thumbnail-renderer.ts`) + `thumbnail-renderer/` image + `manifests/thumbnail-renderer.yaml` | Same image packages, plus a small HTTP server that does what the Container did through `exec()`. Called over cluster HTTP, with no Cloudflare Container and no token. One render per pod at a time. Only Ops pods can reach it (NetworkPolicy), and it has no egress (the Container had `enableInternet=false`). The request and output checks are injected from `thumbnail-renderer-contract.ts`, so they stay the same. |
 
 `src/host.ts` runs the background loops in each replica: queue consumers
 call the Worker's own `queue()`, workflow runners, and the cron ticker.
 `stop()` is the SIGTERM path.
+
+## File events
+
+R2 event notifications into a Cloudflare Queue are replaced by two K3s
+producers. Both write the same body `consumeFileEvents` already reads
+(`{action, bucket, object: {key, size, eTag}, eventTime}`) into the
+`ltds-file-events` `SqlQueue`, deduplicated by an idempotency key built from
+bucket, key, etag and upload second.
+
+- **`ObjectEventLog`:** every put, multipart completion and delete made
+  through `S3Bucket` is announced right after the storage call succeeds. If
+  the event write fails, the storage write still succeeds and the scanner
+  catches the change.
+- **`BucketScanner`:** under a lease (one scanner per bucket), it pages
+  through the bucket and compares each object with `k3s_object_index`. It
+  announces new or changed objects, and at the end of each full pass the
+  objects that disappeared. This covers writes the adapter never sees:
+  presigned browser uploads, NAS rclone writes and lifecycle deletes. A
+  handover resumes at the saved cursor.
+- **Cutover:** `init()` makes the first pass a silent baseline, so existing
+  objects are not replayed.
+- **Latency:** changes made outside the adapter now arrive within one scan
+  pass rather than seconds. That is a cost of R2 listing calls (Class A),
+  roughly bucket objects ÷ 1000 per pass. Gate below.
 
 ## Crons: one source of truth
 
@@ -125,6 +151,31 @@ binding using the structured form
   is an owner decision, because it changes the provider.
 - The token is a new credential and needs Beau's go.
 
+## Stream, phase 2 (design only, not built)
+
+Not small enough for this change, so it is a phase-2 gate next to R2.
+Nothing in the repo does HLS today (`apps/proxy-generator` makes Resolve
+proxies only).
+
+- **Ingest:** Ops keeps accepting uploads as now. Instead of TUS to Stream, a
+  Workflow step enqueues a transcode job (`SqlQueue`) for the source object.
+- **Transcode:** a K3s Deployment (ffmpeg, the renderer image pattern: no
+  egress except the NAS store) writes an HLS ladder (for example 1080p,
+  720p, 480p; 6-second segments; `.m3u8` plus `.ts` or fMP4) to
+  `media/<uid>/` in the NAS-backed object store. It reports status back
+  through the job row, which replaces Stream's processing-status polling.
+- **Playback:** Ops mints short-lived signed URLs (HMAC over uid, expiry and
+  viewer scope, active and previous key ids like the share cookies), so
+  `video(uid).generateToken()` keeps its shape. A small segment server
+  checks the signature on every playlist and segment request and supports
+  Range. Players switch from Stream's player to an HLS player (hls.js).
+- **Migration:** existing Stream uids must be re-transcoded from originals or
+  downloaded, then `file_index` stream ids remapped. A file copy is not a
+  Stream migration.
+- **Gates:** NAS write path and capacity, transcode CPU within the N-1
+  memory budget, player change in Ops and Client, segment cache and
+  bandwidth through the Tunnel.
+
 ## R2 custom metadata
 
 S3 returns metadata names lowercased; the Workers read camelCase keys. Objects
@@ -146,23 +197,35 @@ must be added to that list.
      dual-accept) plan with streams A and E.
 2. **R2 metadata round trip:** how R2's S3 API returns metadata that the
    binding wrote (key case, non-ASCII values).
-3. **Pull-consumer API shapes** for `ltds-file-events` (body encoding,
-   `lease_id`), checked against a staging queue.
+3. **File-event latency and listing cost:** measure scan-pass time and Class
+   A calls on the staging bucket. Check whether any Ops flow needs an event
+   sooner than one pass after a presigned upload.
 4. **Stream A's D1-over-rqlite handle:** `RETURNING`, `meta.changes`,
    Linearizable reads, atomic `batch()`. Run this suite against it.
 5. **Pod-kill and partition tests on staging** (acceptance: no double side
    effects). The unit tests cover the logic with a manual clock, not real
    failures.
-6. **Credentials:** an R2 S3 key pair, the Email Sending token, a Stream token
-   for Ops, the Queues pull token, and the renderer shared token. Each needs
-   Beau's explicit go. None is created or read here.
+6. **Credentials** (each needs Beau's explicit go; none is created or read
+   here):
+   - R2 S3 key pair: phase 1 only, retired when storage moves to the NAS.
+   - Email Sending token ("Email Sending Write"): stays, email remains on the
+     Cloudflare relay.
+   - Stream API token: phase 1 only. Ops already has the `STREAM_API_TOKEN`
+     secret (reuse it if its scope covers token minting). Client has none and
+     needs one, because it also mints playback tokens.
+   - No Queues token (no Cloudflare Queues) and no renderer token (cluster
+     NetworkPolicy instead).
 7. **Wiring each Worker's `env`** to these adapters is stream B's runtime
    work. The renderer namespace takes `validateContainerThumbnailRequest`
    and `validWebp` from `thumbnail-renderer-contract.ts` at that point.
+8. **Renderer NetworkPolicy on K3s:** confirm kube-router lets kubelet probes
+   reach the pods, and that Ops pods carry the `app: ledgetop-ops` label.
+9. **Phase 2:** R2 to the NAS S3 endpoint, and the local Stream backend above.
 
 ## Known shortcuts (each also marked in code)
 
 - **Queue bodies are JSON only.** Ops sends plain objects.
+- **Idempotency keys** are kept 30 days (`pruneQueueKeys`).
 - **R2 `put` buffers stream bodies**, because S3 needs a length up front.
 - **`delete([...])` sends one request per key.**
 - **`list({include})` makes one HEAD per object.**
