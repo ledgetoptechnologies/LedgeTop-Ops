@@ -12,7 +12,7 @@
 set -euo pipefail
 umask 022 # context modes are also set explicitly below, whoever runs this (root or not) and with any umask
 echo "toolchain: $(docker version --format 'docker {{.Client.Version}}/{{.Server.Version}}'), $(docker buildx version | cut -d" " -f1-2), buildkit $(docker buildx inspect | sed -n 's/^BuildKit version: *//p' | head -1)"
-COMMIT=HEAD DEV= BINDINGS=9b2f9d007 OUT=out # stream C, PR #900
+COMMIT=HEAD DEV= BINDINGS=eff22bff6 OUT=out # stream C, PR #900
 for a in "$@"; do case "$a" in --dev) DEV=1 ;; --bindings=*) BINDINGS="${a#--bindings=}" ;; --out=*) OUT="${a#--out=}" ;; *) COMMIT="$a" ;; esac; done
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); command -v cygpath >/dev/null && OUT=$(cygpath -m "$OUT") # Git Bash: buildx needs C:/… inside dest=
 ROOT=$(git rev-parse --show-toplevel)
