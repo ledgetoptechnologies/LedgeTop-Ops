@@ -24,7 +24,30 @@ test("a write whose response is lost is not reported as retryable; a read is", a
   await assert.rejects(db.exec("CREATE TABLE z(a);"), /write outcome unknown/);
   await assert.rejects(db.prepare("SELECT 1").all(), /^Error: D1_ERROR: Network connection lost\. \(fetch failed\)/);
   const slow = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 10, fetch: (_u, i) => new Promise((_r, rej) => i!.signal!.addEventListener("abort", () => rej(i!.signal!.reason))) });
-  await assert.rejects(slow.prepare("DELETE FROM t").run(), /write outcome unknown \(timed out after 10 ms\)/);
+  const keepalive = setInterval(() => {}, 1000); // AbortSignal.timeout() is unref'd: without this, node:test cancels the test
+  try { await assert.rejects(slow.prepare("DELETE FROM t").run(), /write outcome unknown \(timed out after 10 ms\)/); } finally { clearInterval(keepalive); }
+});
+
+test("after dispatch, a cut-off body, a 5xx or invalid JSON leaves a write's outcome unknown; a 4xx does not", async () => {
+  const unknown = /^D1_ERROR: rqlite write outcome unknown/;
+  const cut = async () => new Response(new ReadableStream({ pull(c) { c.error(new TypeError("terminated")); } }), { status: 200 });
+  const status = (s: number, body = "boom") => async () => new Response(body, { status: s });
+  const cases: [string, any, RegExp, RegExp][] = [
+    ["body stream error", cut, /write outcome unknown \(terminated\)/, /^D1_ERROR: Network connection lost\. \(terminated\)/],
+    ["HTTP 502", status(502), /write outcome unknown \(HTTP 502: boom\)/, /^D1_ERROR: rqlite unavailable \(HTTP 502\)/],
+    ["HTTP 503", status(503), /write outcome unknown \(HTTP 503/, /rqlite unavailable \(HTTP 503\)/],
+    ["invalid JSON", status(200, "{not json"), /write outcome unknown \(invalid JSON/, /^D1_ERROR: rqlite returned invalid JSON/],
+  ];
+  for (const [what, fetch, write, read] of cases) {
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
+    await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: Error) => unknown.test(e.message) && write.test(e.message), what);
+    await assert.rejects(db.exec("CREATE TABLE z(a);"), (e: Error) => /rqlite write outcome unknown/.test(e.message), `${what} (exec)`);
+    await assert.rejects(db.prepare("SELECT 1").all(), (e: Error) => read.test(e.message) && !/outcome unknown/.test(e.message), `${what} (read)`);
+  }
+  for (const s of [400, 401, 403]) {
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: status(s) });
+    await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: Error) => /rqlite unavailable \(HTTP \d+\)/.test(e.message) && !/outcome unknown/.test(e.message), `HTTP ${s}`);
+  }
 });
 
 test("pinClock is on by default and only requests that write are pinned", async () => {

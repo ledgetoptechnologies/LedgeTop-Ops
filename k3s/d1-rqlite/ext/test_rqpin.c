@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
   one(w, "SELECT rq_pin(97445678, " KEY ")", v, sizeof v); CHECK(!strcmp(v, "1"), "pin returned %s", v);
   one(w, "SELECT strftime('%Y-%m-%d %H:%M:%f','now')", v, sizeof v); CHECK(!strcmp(v, "1970-01-02 03:04:05.678"), "strftime %s", v);
   one(w, "SELECT unixepoch('NOW','subsec')*1000", v, sizeof v); CHECK(!strcmp(v, "97445678.0"), "unixepoch subsec %s", v);
+  /* 'subsec'/'subsecond' as the time-value is also 'now' (Hermes recheck: unixepoch('subsec') read the live clock). */
+  one(w, "SELECT unixepoch('subsec') || '|' || unixepoch('SUBSECOND') || '|' || datetime('subsec') || '|' || unixepoch('subsec','+1 day') || '|' || (julianday('subsec') = julianday('now'))", v, sizeof v);
+  CHECK(!strcmp(v, "97445.678|97445.678|1970-01-02 03:04:05.678|183845.678|1"), "subsec time-value %s", v);
+  one(w, "SELECT timediff('subsec','1970-01-01 00:00:00')", v, sizeof v); CHECK(strstr(v, "0000-00-01 03:04:05.678") != 0, "timediff subsec %s", v);
   one(w, "SELECT datetime() || '|' || date() || '|' || time() || '|' || CURRENT_TIMESTAMP || '|' || CURRENT_DATE || '|' || CURRENT_TIME", v, sizeof v);
   CHECK(!strcmp(v, "1970-01-02 03:04:05|1970-01-02|03:04:05|1970-01-02 03:04:05|1970-01-02|03:04:05"), "zero-arg forms %s", v);
   one(w, "SELECT julianday('now') = julianday('1970-01-02 03:04:05.678')", v, sizeof v); CHECK(!strcmp(v, "1"), "julianday %s", v);
@@ -72,7 +76,9 @@ int main(int argc, char **argv) {
   ex(w, "BEGIN");
   one(w, "SELECT strftime('%Y','now')", v, sizeof v); CHECK(strcmp(v, "1970") != 0, "pin revived in next transaction: %s", v);
   int rc = one(w, "INSERT INTO t(id) VALUES (3)", v, sizeof v); CHECK(rc != SQLITE_DONE && strstr(v, "without rq_pin"), "unpinned DEFAULT 'now' in a write must fail: rc=%d %s", rc, v);
+  rc = one(w, "INSERT INTO t(id, at, ms, r) VALUES (3, unixepoch('subsec'), 1, x'00')", v, sizeof v); CHECK(rc != SQLITE_DONE && strstr(v, "without rq_pin"), "unpinned subsec in a write must fail: rc=%d %s", rc, v);
   ex(w, "ROLLBACK");
+  one(w, "SELECT unixepoch('subsec') > 1.7e9", v, sizeof v); CHECK(!strcmp(v, "1"), "unpinned subsec read is live %s", v);
   rc = one(w, "INSERT INTO t(id, at, ms, r) VALUES (4, 'x', 1, randomblob(4))", v, sizeof v); CHECK(rc != SQLITE_DONE && strstr(v, "randomblob() in a write"), "unpinned random write: %s", v);
   rc = one(w, "INSERT INTO t(id, at, ms, r) VALUES (5, 'x', 1, x'00')", v, sizeof v); CHECK(rc == SQLITE_DONE, "unpinned write without clock/random works: %s", v);
   one(w, "SELECT max(at) FROM t", v, sizeof v); CHECK(1, "%s", v);

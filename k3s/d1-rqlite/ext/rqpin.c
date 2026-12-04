@@ -17,8 +17,11 @@
  *
  * The pin ends with its transaction: rq_pin writes a TEMP marker, so every pinned transaction (even SELECT-only)
  * is a write transaction and fires the commit/rollback hook, which unpins. The hooks are installed once, when the
- * connection opens; rq_pin never replaces a hook. If a pin is still set when rq_pin runs (the hook was replaced,
- * e.g. by rqlite CDC), rq_pin fails.
+ * extension loads. SQLite cannot chain hooks: loading REPLACES any hook already set (that hook stops firing, and
+ * rq_pin then refuses every pin), and a hook installed later replaces ours (seen only when a later rq_pin finds a
+ * pin still set). This is not fail-closed protection: rqlite CDC uses these hooks and must stay off.
+ *
+ * Clock time-values: 'now', and 'subsec'/'subsecond' (SQLite 3.42+: 'now' with fractional seconds).
  *
  * Unpinned, on the writable connection, inside a write transaction: 'now', CURRENT_*, random() and randomblob()
  * raise an error, so a writer that bypasses the adapter fails the same way on every node instead of diverging.
@@ -166,9 +169,13 @@ static sqlite3_stmt *helper_stmt(sqlite3_context *ctx, Conn *c, int fn, const ch
   return *slot;
 }
 
-static int is_now(sqlite3_value *v) {
+/* A time-value that reads the clock: 1 for 'now'; 2 for 'subsec'/'subsecond', which SQLite (3.42+) also accepts as the
+ * time-value, meaning 'now' with fractional seconds (unixepoch('subsec')). Case-insensitive, as in SQLite. */
+static int clock_arg(sqlite3_value *v) {
   if (sqlite3_value_type(v) != SQLITE_TEXT) return 0;
-  return sqlite3_stricmp((const char *)sqlite3_value_text(v), "now") == 0;
+  const char *z = (const char *)sqlite3_value_text(v);
+  if (sqlite3_stricmp(z, "now") == 0) return 1;
+  return sqlite3_stricmp(z, "subsec") == 0 || sqlite3_stricmp(z, "subsecond") == 0 ? 2 : 0;
 }
 
 static void fn_time(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -178,21 +185,28 @@ static void fn_time(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   int pin = pinned(c);
   /* Does this call read the clock? No-argument forms, strftime(fmt), or a 'now' time-value. */
   int uses_now = t->zero_arg_sql != 0 || argc == 0 || (f->fn == 5 && argc == 1);
-  for (int i = 0; i < argc && !uses_now; i++) if ((t->time_args >> i) & 1u && is_now(argv[i])) uses_now = 1;
+  int subsec = 0; /* a pinned 'subsec' time-value becomes the pin plus a trailing 'subsec' modifier (not for timediff) */
+  for (int i = 0; i < argc; i++) if ((t->time_args >> i) & 1u) {
+    int k = clock_arg(argv[i]);
+    if (k) uses_now = 1;
+    if (k == 2 && t->n_arg != 2) subsec = 1;
+  }
   if (uses_now && refuse_unpinned(ctx, c, "'now'")) return;
   /* current_date/time/timestamp -> date/time/datetime(<time>); date() etc. and strftime(fmt) get the time appended.
    * The appended time is the pin, or 'now' (live) when unpinned. */
   const char *now = pin ? c->pinned_text : "now";
   int fn = f->fn, append = t->zero_arg_sql != 0 || argc == 0 || (f->fn == 5 && argc == 1);
   if (t->zero_arg_sql) fn = f->fn == 7 ? 0 : f->fn == 8 ? 1 : 2;
-  int n = argc + append;
+  subsec = subsec && pin;
+  int n = argc + append + subsec;
   sqlite3_stmt *s = helper_stmt(ctx, c, fn, TIME_FNS[fn].name, n);
   if (!s) return;
   for (int i = 0; i < argc; i++) {
-    if (pin && (t->time_args >> i) & 1u && is_now(argv[i])) sqlite3_bind_text(s, i + 1, c->pinned_text, -1, SQLITE_STATIC);
+    if (pin && (t->time_args >> i) & 1u && clock_arg(argv[i])) sqlite3_bind_text(s, i + 1, c->pinned_text, -1, SQLITE_STATIC);
     else sqlite3_bind_value(s, i + 1, argv[i]);
   }
   if (append) sqlite3_bind_text(s, n, now, -1, SQLITE_STATIC);
+  if (subsec) sqlite3_bind_text(s, n, "subsec", -1, SQLITE_STATIC);
   if (sqlite3_step(s) == SQLITE_ROW) sqlite3_result_value(ctx, sqlite3_column_value(s, 0));
   else sqlite3_result_error(ctx, sqlite3_errmsg(c->helper), -1);
   sqlite3_reset(s); sqlite3_clear_bindings(s);
@@ -255,7 +269,7 @@ int sqlite3_rqpin_init(sqlite3 *db, char **err, const sqlite3_api_routines *api)
     rc = sqlite3_create_function_v2(db, TIME_FNS[i].name, TIME_FNS[i].n_arg, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, f, fn_time, 0, 0, sqlite3_free);
   }
   if (rc != SQLITE_OK) return rc;
-  /* Installed once, at open. rq_pin never replaces them: SQLite cannot chain hooks. */
+  /* Installed once, at load; this replaces any existing hook (SQLite cannot chain them), so then refuse every pin. */
   if (sqlite3_commit_hook(db, on_commit, c) || sqlite3_rollback_hook(db, on_rollback, c)) c->hook_conflict = 1;
   return SQLITE_OK;
 }
