@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Build context: a `git archive` of one pinned commit (see build.sh), never a working tree.
 # This folder arrives as the separate `runtime` context, so editing it does not rebuild the apps.
 # Targets:
