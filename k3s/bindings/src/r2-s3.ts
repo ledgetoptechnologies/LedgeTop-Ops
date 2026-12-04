@@ -185,8 +185,8 @@ const toBuffer = async (value: string | ArrayBuffer | ArrayBufferView): Promise<
 
 /** Records file events for writes made through this adapter (see object-events.ts). */
 export interface ObjectEventSink {
-  put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action?: string): Promise<void>;
-  delete(bucket: string, key: string, action?: string): Promise<void>;
+  put(bucket: string, key: string, etag: string, size: number, uploaded: Date, action?: string): Promise<unknown>;
+  delete(bucket: string, key: string, action?: string): Promise<unknown>;
 }
 
 export class S3Bucket {
@@ -213,7 +213,7 @@ export class S3Bucket {
   }
 
   /** The storage write already succeeded; a lost event is recovered by the bucket scanner, so never fail the caller. */
-  async emit(record: () => Promise<void>): Promise<void> {
+  async emit(record: () => Promise<unknown>): Promise<void> {
     if (!this.events) return;
     try { await record(); } catch {
       console.error(JSON.stringify({ event: "k3s.r2.file_event_deferred", bucket: this.bucket }));
