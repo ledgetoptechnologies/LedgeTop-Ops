@@ -5,6 +5,6 @@
   "description": "K3s replacements for the Cloudflare-only platform bindings the Ops Workers use.",
   "engines": { "node": ">=24" },
   "scripts": {
-    "test": "node --test test/*.test.ts test/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.ts test/*.test.mjs"
   }
 }

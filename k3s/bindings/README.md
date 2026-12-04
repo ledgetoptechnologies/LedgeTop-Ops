@@ -213,8 +213,8 @@ must be added to that list.
    Linearizable reads, atomic `batch()`. **Passed locally 2026-12-04** against
    stream A @ 5b942e762 on a 3-node rqlite 10.8.1: 49/49, plus probes (follower
    reads never stale in 200 tries, a failing batch rolls back). Rerun with
-   `K3S_STATE_RQLITE_URL=http://… K3S_STATE_RQLITE_ADAPTER=<path to d1-rqlite.ts>
-   node --test --test-concurrency=1 test/*.test.ts test/*.test.mjs` (the suite
+   `K3S_STATE_RQLITE_URL=http://… K3S_STATE_RQLITE_ADAPTER=<path to d1-rqlite.ts> npm test`
+   (the package script runs files one at a time; the suite
    drops and recreates the `k3s_*` tables, so use a scratch cluster). Staging
    rerun still due.
 5. **Pod-kill and partition tests on staging** (acceptance: no double side

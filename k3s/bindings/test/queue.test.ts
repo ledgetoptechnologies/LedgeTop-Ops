@@ -90,7 +90,7 @@ test("pod kill mid-batch: message reappears after visibility, stale ack is fence
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   const podB = deliverBatch(queue, config, async (b: any) => { handled.push(b.messages[0].attempts); await gate; });
-  await new Promise((r) => setTimeout(r, 0));
+  while (!handled.length) await new Promise((r) => setTimeout(r, 5)); // B's handler runs only after its pull re-leased the message
   await queue.settle(podA, []); // A comes back and tries to ack its old lease
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM k3s_queue_messages").first<{ n: number }>())?.n, 1, "stale ack deleted nothing");
   release(); await podB;

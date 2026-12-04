@@ -14,7 +14,7 @@ class Statement implements StateStatement {
 }
 
 // Integration mode: K3S_STATE_RQLITE_URL + K3S_STATE_RQLITE_ADAPTER (path to stream A's d1-rqlite.ts) run the
-// suite against a real rqlite cluster. One shared database, so run with --test-concurrency=1.
+// suite against a real rqlite cluster. One shared database: the package script runs files one at a time.
 async function rqliteState(url: string, adapter: string): Promise<StateDb> {
   const { createRqliteD1 } = await import(pathToFileURL(adapter).href);
   const db = createRqliteD1({ url }) as StateDb;
