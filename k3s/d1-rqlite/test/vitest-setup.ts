@@ -5,7 +5,7 @@ import { afterAll, vi } from "vitest";
 // Mock the app's own copy by path: a bare "miniflare" would resolve from this folder, not the app's node_modules.
 vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/miniflare/dist/src/index.js`, async (importOriginal) => {
   const mod = await importOriginal<typeof import("miniflare")>();
-  const { allocate, release } = await import("./rqlite-pool.ts");
+  const { allocate, release, isEvicted } = await import("./rqlite-pool.ts");
 
   // Database id the test configured for a binding: d1Databases may be an array of names or a name->id map,
   // at the top level or per worker.
@@ -24,13 +24,12 @@ vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/mi
     readonly #dbs = new Map<string, Promise<unknown>>();
     constructor(opts: any) { super(opts); this.#opts = opts; }
     // Same signature as Miniflare's; the adapter is structurally a D1Database.
-    getD1Database(binding: string, workerName?: string): Promise<any> {
-      let db = this.#dbs.get(binding);
-      if (!db) {
-        const persist = this.#opts?.d1Persist;
-        db = allocate(this, persist ? `${persist}|${databaseId(this.#opts, binding, workerName)}` : undefined);
-        this.#dbs.set(binding, db);
-      }
+    async getD1Database(binding: string, workerName?: string): Promise<any> {
+      const cached = await this.#dbs.get(binding);
+      if (cached && !isEvicted(cached as any)) return cached;
+      const persist = this.#opts?.d1Persist;
+      const db = allocate(this, persist ? `${persist}|${databaseId(this.#opts, binding, workerName)}` : undefined);
+      this.#dbs.set(binding, db);
       return db;
     }
     async dispose(): Promise<void> { release(this); return super.dispose(); }

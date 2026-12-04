@@ -59,7 +59,13 @@ const cases: [string, (db: Db) => Promise<unknown>][] = [
   ["delete none", (db) => db.prepare("DELETE FROM r WHERE a = ?").bind("missing").run()],
   ["read back types", (db) => db.prepare("SELECT a, b, c, typeof(c) tc, n, t, typeof(t) tt FROM r ORDER BY id").all()],
   ["bound types", (db) => db.prepare("SELECT typeof(?) a, typeof(?) b, typeof(?) c, typeof(?) d, typeof(?) e, ? f").bind(1, 1.5, true, -0, null, false).first()],
-  ["byte array binds as blob", (db) => db.prepare("SELECT typeof(?) t, hex(?) h").bind([1, 2, 3], new Uint8Array([4, 5]).buffer).first()],
+  ["bound numbers against TEXT, INTEGER and untyped columns", async (db) => {
+    await db.exec("CREATE TABLE aff(t TEXT, i INTEGER, u, r REAL);\nINSERT INTO aff VALUES ('1', 1, 1, 1), ('2.5', 2, '2', 2.5);");
+    return db.prepare("SELECT (SELECT count(*) FROM aff WHERE t=?) a, (SELECT count(*) FROM aff WHERE i=?) b, (SELECT count(*) FROM aff WHERE u=?) c, (SELECT count(*) FROM aff WHERE u=?) d, (SELECT count(*) FROM aff WHERE r=?) e, (SELECT count(*) FROM aff WHERE t=?) f")
+      .bind(1, 1, 1, 2, 2.5, 2.5).first();
+  }],
+  ["nested JSON from scalar subqueries", (db) => db.prepare("SELECT json_object('m',(SELECT json_object('a',1)),'s',(SELECT json_group_array(x) FROM (SELECT 1 x))) j").first("j")],
+  ["byte array binds as blob",(db) => db.prepare("SELECT typeof(?) t, hex(?) h").bind([1, 2, 3], new Uint8Array([4, 5]).buffer).first()],
   ["unique violation", (db) => db.prepare("INSERT INTO r(a) VALUES (?)").bind("x").run()],
   ["not null violation", (db) => db.prepare("INSERT INTO r(a, n) VALUES (?, NULL)").bind("q").run()],
   ["fk violation", (db) => db.prepare("INSERT INTO ch(pid) VALUES (5)").run()],
@@ -91,7 +97,13 @@ const cases: [string, (db: Db) => Promise<unknown>][] = [
   ["big integer", (db) => db.prepare("SELECT 9007199254740993 v, -1 m, 1e300 f").first()],
   ["exec", (db) => db.exec("CREATE TABLE e2(x);\nINSERT INTO e2 VALUES (1);\nINSERT INTO e2 VALUES (2);").then((r: any) => ({ count: r.count }))],
   ["exec: several statements on one line, trigger body included", async (db) => [(await db.exec("CREATE TABLE e3(x); CREATE TRIGGER e3t AFTER INSERT ON e3 BEGIN UPDATE e3 SET x = x + 1; SELECT CASE WHEN 1 THEN 1 END; END; INSERT INTO e3 VALUES (1);")).count, await db.prepare("SELECT x FROM e3").first("x")]],
-  ["exec error names the line", (db) => db.exec("CREATE TABLE e4(x);\nINSERT INTO nope VALUES (1);")],
+  ["exec: a line starting with a PRAGMA still writes", (db) => db.exec("PRAGMA foreign_keys=ON; CREATE TABLE e5(x); INSERT INTO e5 VALUES (1);").then((r: any) => r.count)],
+  ["a Proxy around the database and a session (the app's tests wrap D1 this way)", async (db) => {
+    const p = new Proxy(db, { get: (t, k) => Reflect.get(t, k, t) });
+    const s = new Proxy(p.withSession("first-primary"), { get: (t, k) => Reflect.get(t, k, t) });
+    return [await p.prepare("SELECT count(*) n FROM e5").first("n"), normalize(await s.batch([s.prepare("SELECT 1 one")]))];
+  }],
+  ["exec error names the line",(db) => db.exec("CREATE TABLE e4(x);\nINSERT INTO nope VALUES (1);")],
   ["session prepare/batch", async (db) => {
     const s = db.withSession("first-primary");
     return [await s.prepare("SELECT count(*) n FROM e2").first("n"), normalize(await s.batch([s.prepare("INSERT INTO e2 VALUES (3)"), s.prepare("SELECT count(*) n FROM e2")]))];
@@ -115,4 +127,16 @@ test("bind() type errors are synchronous with D1's text", () => {
   for (const v of [undefined, 10n, { a: 1 }]) {
     assert.throws(() => rq.prepare("SELECT ?").bind(v), (e: any) => /^D1_TYPE_ERROR: Type '\w+' not supported for value '/.test(e.message));
   }
+});
+
+// Known difference: rqlite's parser rejects a CTE inside a scalar subquery and would then drop RETURNING rows.
+// The adapter refuses such a write before sending it (D1 runs it), so nothing is written and the app sees an error.
+test("a RETURNING write rqlite cannot parse is refused before anything is written", async () => {
+  await rq.exec("CREATE TABLE IF NOT EXISTS cte_ret(a)");
+  await assert.rejects(rq.prepare("INSERT INTO cte_ret(a) SELECT (WITH c(x) AS (VALUES (?)) SELECT x FROM c) RETURNING a").bind(7).all(),
+    /^Error: D1_ERROR: rqlite cannot parse this RETURNING statement .*nothing was written/);
+  assert.equal(await rq.prepare("SELECT count(*) n FROM cte_ret").first("n"), 0);
+  // Without RETURNING it runs as on D1.
+  await rq.prepare("INSERT INTO cte_ret(a) SELECT (WITH c(x) AS (VALUES (?)) SELECT x FROM c)").bind(7).run();
+  assert.equal(await rq.prepare("SELECT a FROM cte_ret").first("a"), 7);
 });

@@ -1,6 +1,6 @@
 // Determinism across nodes for the constructs the audit flagged, through the adapter.
 // Needs a pinned cluster (PIN=1 clusters.sh up 1 10 → :6001) and a stock one (clusters.sh up 1 9 → :5901).
-//   node --test k3s/d1-rqlite/test/determinism.test.ts
+//   node --test --test-concurrency=1 k3s/d1-rqlite/test/determinism.test.ts   (shares the pinned cluster with differential)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RqliteD1Database } from "../src/d1-rqlite.ts";

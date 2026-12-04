@@ -10,7 +10,9 @@ import { compareNodes } from "./compare-nodes.ts";
 export const CLUSTER_URLS = (process.env.D1_RQLITE_URLS || "http://127.0.0.1:5001,http://127.0.0.1:5101,http://127.0.0.1:5201,http://127.0.0.1:5301").split(",");
 const NODE_PORT_STEP = 10; // node n of a cluster listens on base + n*10
 
-interface Slot { url: string; owner: object | null; persistKey?: string; db?: RqliteD1Database }
+interface Slot { url: string; owner: object | null; persistKey?: string; db?: RqliteD1Database; seq?: number }
+const evicted = new WeakSet<RqliteD1Database>();
+let seq = 0;
 const slots: Slot[] = CLUSTER_URLS.map((url) => ({ url, owner: null }));
 
 let emptyDb: Uint8Array | undefined;
@@ -38,6 +40,10 @@ export async function allocate(owner: object, persistKey?: string): Promise<Rqli
   let slot = persistKey ? slots.find((s) => s.persistKey === persistKey && !s.owner) : undefined;
   if (slot) { slot.owner = owner; return slot.db!; }
   slot = slots.find((s) => !s.owner && !s.persistKey) ?? slots.find((s) => !s.owner);
+  // A test file that opens a new binding per test on one long-lived Miniflare: recycle that owner's oldest binding.
+  // The evicted binding then fails every call (see fetch below) instead of reading another test's data.
+  if (!slot) slot = slots.filter((s) => s.owner === owner && !s.persistKey).sort((a, b) => a.seq! - b.seq!)[0];
+  if (slot?.db) evicted.add(slot.db);
   if (!slot) throw new Error(`d1-rqlite pool exhausted: ${slots.length} clusters all in use (raise D1_RQLITE_URLS)`);
   // Compare the slot's nodes before wiping it, so a file that reuses a cluster is checked for every use.
   if (slot.db && process.env.D1_RQLITE_COMPARE) diverged.push(...await compareNodes(nodeUrls(slot.db), 5));
@@ -45,7 +51,12 @@ export async function allocate(owner: object, persistKey?: string): Promise<Rqli
   slot.persistKey = persistKey;
   allocations++;
   await resetCluster(slot.url);
-  slot.db = new RqliteD1Database({ url: slot.url, pinClock: process.env.D1_RQLITE_PIN === "1" });
+  slot.seq = seq++;
+  const db: RqliteD1Database = new RqliteD1Database({
+    url: slot.url, pinClock: process.env.D1_RQLITE_PIN === "1",
+    fetch: (u, i) => (evicted.has(db) ? Promise.reject(new Error("d1-rqlite pool: this binding was evicted (pool full)")) : fetch(u, i)),
+  });
+  slot.db = db;
   return slot.db;
 }
 
@@ -54,6 +65,8 @@ let diverged: string[] = [], allocations = 0;
 export function takeFileStats(): { diverged: string[]; allocations: number } {
   const r = { diverged, allocations }; diverged = []; allocations = 0; return r;
 }
+
+export function isEvicted(db: RqliteD1Database): boolean { return evicted.has(db); }
 
 export function release(owner: object): void {
   for (const s of slots) if (s.owner === owner) s.owner = null;
