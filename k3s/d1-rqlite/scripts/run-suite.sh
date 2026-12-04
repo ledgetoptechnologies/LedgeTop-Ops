@@ -2,7 +2,8 @@
 # Run one app's vitest suite on rqlite (or on Miniflare D1 with mode=baseline), writing a JSON report.
 # Usage: [SHARD=i/n] [D1_RQLITE_PIN=0] sh k3s/d1-rqlite/scripts/run-suite.sh <operations|client|ops-sync> <rqlite|baseline> <out-dir> [cluster-urls]
 # Prints PASS/FAIL per test file and a "SUITE <name> PASS|FAIL" verdict (scripts/suite-summary.mjs, also saved as
-# <name>.summary.txt). Exits 0 only if vitest exited 0 AND the report shows every file passed; a missing or empty
+# <name>.summary.txt). The verdict, and the exit status, are PASS only if vitest exited 0 AND the report shows every file
+# passed with at least one test run and no skipped test outside suites/known-skips.txt; a missing or empty
 # report is FAIL. On rqlite, the adapter is pinned (needs rq_pin on every member) unless D1_RQLITE_PIN=0, and node
 # divergence after a test file fails that file. Run shards in parallel only with a separate cluster pool each.
 set -u
@@ -23,7 +24,7 @@ else
     node node_modules/vitest/vitest.mjs run --config ../../k3s/d1-rqlite/suites/vitest.rqlite.config.mts --reporter=json --outputFile="$out/$name.json" $extra >"$out/$name.log" 2>&1
 fi
 code=$?
-node "$here/suite-summary.mjs" "$name" "$out/$name.json" "$out/$name-compare.jsonl" >"$out/$name.summary.txt"
+node "$here/suite-summary.mjs" "$name" "$out/$name.json" --exit="$code" "$out/$name-compare.jsonl" >"$out/$name.summary.txt"
 summary=$?
 grep -v '^PASS ' "$out/$name.summary.txt"
 echo "$name: vitest exit $code"
