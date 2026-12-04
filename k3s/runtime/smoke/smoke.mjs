@@ -1,0 +1,225 @@
+#!/usr/bin/env node
+// Local smoke test of the workerd images: staff login, client portal, Sync, the 13 cross-Worker
+// RPC bindings and the shared rate limit, across two replicas. Uses a synthetic Access issuer
+// whose key exists only in this process; every other outbound request is blocked and reported.
+//
+//   node k3s/runtime/smoke/smoke.mjs <image-tag> [--keep]
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const TAG = process.argv[2];
+if (!TAG) { console.error("usage: smoke.mjs <image-tag> [--keep]"); process.exit(2); }
+const KEEP = process.argv.includes("--keep");
+const ISSUER_HOST = "ltds-smoke.cloudflareaccess.com";
+const ISSUER = `https://${ISSUER_HOST}`;
+const HOST = { ops: "ops.smoke.test", delivery: "delivery.smoke.test", portal: "portal.smoke.test", sync: "ops-sync.smoke.test" };
+const AUD = { ops: "smoke-ops-aud", portal: "smoke-portal-aud", sync: "smoke-sync-aud" };
+const REPLICAS = [{ name: "a", base: 18000 }, { name: "b", base: 28000 }];
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "ltds-smoke-"));
+const envFile = path.join(work, "smoke.env");
+const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile };
+const compose = (...args) => execFileSync("docker", ["compose", "-f", path.join(HERE, "compose.yaml"), ...args], { env: composeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+// --- synthetic Access issuer ----------------------------------------------------------------
+const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const kid = crypto.randomUUID();
+const jwks = JSON.stringify({ keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] });
+const b64 = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
+function jwt(claims, key = privateKey) {
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg: "RS256", kid, typ: "JWT" })}.${b64({ iss: ISSUER, iat: now - 5, exp: now + 600, ...claims })}`;
+  return `${body}.${crypto.createSign("RSA-SHA256").update(body).sign(key).toString("base64url")}`;
+}
+const staffToken = (email, sub, aud = AUD.ops) => jwt({ type: "app", aud: [aud], email, sub });
+
+// --- environment: production vars from the image, then smoke overrides ------------------------
+function imageEnv() {
+  const id = execFileSync("docker", ["create", `ltds-ops-workers:${TAG}`], { encoding: "utf8" }).trim();
+  try { execFileSync("docker", ["cp", `${id}:/srv/ltds/env`, work]); } finally { execFileSync("docker", ["rm", id]); }
+  const read = (f) => Object.fromEntries(fs.readFileSync(path.join(work, "env", f), "utf8").split("\n").filter(Boolean)
+    .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  return { OPS: read("ledgetop-ops.vars.env"), CLIENTS: read("ledgetop-clients.vars.env"), SYNC: read("ledgetop-ops-sync.vars.env") };
+}
+const secret = () => crypto.randomBytes(32).toString("hex");
+const overrides = {
+  OPS: { ENVIRONMENT: "staging", TEAM_DOMAIN: ISSUER, OPERATIONS_AUD: AUD.ops, EXPECTED_HOST: HOST.ops,
+    OPERATIONS_ORIGINS: `https://${HOST.ops}`, PUBLIC_BASE_URL: `https://${HOST.ops}`, DELIVERY_BASE_URL: `https://${HOST.portal}`,
+    CLIENT_PORTAL_ORIGINS: `https://${HOST.portal}`, PUBLIC_SHARE_ORIGIN: `https://${HOST.delivery}`, OPERATIONS_SESSION_SECRET: secret() },
+  CLIENTS: { ENVIRONMENT: "staging", PUBLIC_BASE_URL: `https://${HOST.delivery}`, PUBLIC_SHARE_ORIGIN: `https://${HOST.delivery}`,
+    EXPECTED_HOST: HOST.delivery, CLIENT_PORTAL_ORIGIN: `https://${HOST.portal}`, CLIENT_PORTAL_ORIGINS: `https://${HOST.portal}`,
+    CLIENT_PORTAL_RETIRED_ORIGINS: "", LEGACY_CLIENT_ORIGINS: "", TEAM_DOMAIN: ISSUER, CLIENT_ACCESS_TEAM_DOMAIN: ISSUER,
+    CLIENT_ACCESS_AUD: AUD.portal, CLIENT_ACCESS_AUDS: AUD.portal, POLICY_AUD: "smoke-policy-aud",
+    CLIENT_PORTAL_NATIVE_RECIPIENT_ENROLLMENT_EXPECTED_HOST: HOST.portal, CLIENT_PORTAL_OPERATIONS_NATIVE_AUTHORITY_EXPECTED_HOST: HOST.portal,
+    AUDIT_IP_SECRET: secret(), DELIVERY_SESSION_SECRET: secret() },
+  SYNC: { EXPECTED_HOST: HOST.sync, TEAM_DOMAIN: ISSUER, CF_ACCESS_AUD: AUD.sync },
+};
+function writeEnv() {
+  const base = imageEnv();
+  const lines = [`SMOKE_ISSUER_HOST='${ISSUER_HOST}'`, `SMOKE_JWKS='${jwks}'`];
+  for (const prefix of ["OPS", "CLIENTS", "SYNC"])
+    for (const [k, v] of Object.entries({ ...base[prefix], ...overrides[prefix] })) {
+      if (v.includes("'")) throw new Error(`${prefix}__${k} contains a single quote`);
+      lines.push(`${prefix}__${k}='${v}'`);
+    }
+  fs.writeFileSync(envFile, lines.join("\n") + "\n", { mode: 0o600 });
+}
+
+// --- helpers -----------------------------------------------------------------------------------
+const results = [];
+async function check(name, fn) {
+  try { const detail = await fn(); results.push({ name, ok: true, detail }); console.log(`PASS ${name}${detail ? ` — ${detail}` : ""}`); }
+  catch (error) { results.push({ name, ok: false, detail: error.message }); console.log(`FAIL ${name} — ${error.message}`); }
+}
+const expect = (cond, msg) => { if (!cond) throw new Error(msg); };
+// node:http, not fetch: fetch replaces the Host header with the URL's, and Host is what routes here.
+function call(replica, port, host, pathname, init = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: replica.base + port, path: pathname, method: init.method ?? "GET",
+      headers: { Host: host, ...init.headers }, timeout: 15000 }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json; try { json = JSON.parse(text); } catch { /* not JSON */ }
+        resolve({ status: res.statusCode, text, json, type: res.headers["content-type"] ?? "" });
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.end(init.body);
+  });
+}
+async function d1(database, sql, params = []) {
+  const res = await fetch("http://127.0.0.1:18787/query", { method: "POST", headers: { "x-ltds-d1-database": database }, body: JSON.stringify({ sql, params }) });
+  const body = await res.json();
+  if (!body.success) throw new Error(`seed failed: ${body.error}`);
+  return body.results;
+}
+async function waitReady() {
+  for (let i = 0; i < 90; i++) {
+    const ready = await Promise.all(REPLICAS.map((r) => call(r, 80, HOST.ops, "/health").then((x) => x.status === 200, () => false)));
+    if (ready.every(Boolean)) return;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error("workers did not become ready:\n" + compose("logs", "--tail", "40"));
+}
+
+// --- run ---------------------------------------------------------------------------------------
+writeEnv();
+compose("up", "-d", "--force-recreate");
+try {
+  await waitReady();
+  const [A, B] = REPLICAS;
+
+  // Staff login: a seeded active staff member signs in through Access on either replica.
+  const staffEmail = "smoke.staff@example.test", staffSub = crypto.randomUUID();
+  const staffId = `smoke-${crypto.randomUUID()}`;
+  await d1("ops", "INSERT INTO staff_users(id,email,display_name,status) VALUES (?,?,?,'active')", [staffId, staffEmail, "Smoke Staff"]);
+  await check("staff login: no Access token is refused", async () => {
+    const r = await call(A, 80, HOST.ops, "/api/session"); expect(r.status === 401, `status ${r.status} ${r.text.slice(0, 120)}`); return "401";
+  });
+  await check("staff login: token for another audience is refused", async () => {
+    const r = await call(A, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken(staffEmail, staffSub, "other-aud") } });
+    expect(r.status === 401, `status ${r.status}`); return "401";
+  });
+  await check("staff login: token signed by an unknown key is refused", async () => {
+    const other = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    const r = await call(A, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": jwt({ type: "app", aud: [AUD.ops], email: staffEmail, sub: staffSub }, other) } });
+    expect(r.status === 401, `status ${r.status}`); return "401";
+  });
+  await check("staff login: unknown person is refused", async () => {
+    const r = await call(A, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken("nobody@example.test", crypto.randomUUID()) } });
+    expect(r.status === 403, `status ${r.status} ${r.text.slice(0, 160)}`); return "403";
+  });
+  for (const replica of [A, B]) await check(`staff login: active staff signs in on replica ${replica.name}`, async () => {
+    const r = await call(replica, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken(staffEmail, staffSub) } });
+    expect(r.status === 200, `status ${r.status} ${r.text.slice(0, 200)}`);
+    expect(JSON.stringify(r.json).includes(staffEmail), "session does not name the staff member");
+    return "200";
+  });
+  await check("staff login: first sign-in bound the Access subject in the database (not in memory)", async () => {
+    const [row] = await d1("ops", "SELECT access_subject FROM staff_users WHERE id=?", [staffId]);
+    expect(row?.access_subject === staffSub, "subject not bound"); return "bound";
+  });
+  await check("staff login: a different subject for the bound account is refused on the other replica", async () => {
+    const r = await call(B, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken(staffEmail, crypto.randomUUID()) } });
+    expect(r.status === 403, `status ${r.status}`); return "403";
+  });
+  await check("ops: SPA shell and run_worker_first routing", async () => {
+    const shell = await call(A, 80, HOST.ops, "/some/client/route", { headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
+    expect(shell.status === 200 && shell.text.includes("<div id=\"root\""), `shell ${shell.status}`);
+    const api = await call(A, 80, HOST.ops, "/api/does-not-exist");
+    expect(api.type.includes("json"), `api went to assets: ${api.type}`);
+    return "ok";
+  });
+
+  // Client portal: shell, Access-verified API, public share path with the shared rate limit.
+  await check("portal: app shell served", async () => {
+    const nav = { Accept: "text/html", "Sec-Fetch-Mode": "navigate" };
+    const root = await call(A, 81, HOST.portal, "/", { headers: nav });
+    expect(root.status === 302, `/ status ${root.status}`);
+    const r = await call(A, 81, HOST.portal, "/portal", { headers: nav });
+    expect(r.status === 200 && r.type.startsWith("text/html"), `/portal status ${r.status} ${r.type}`); return "/ 302, /portal 200";
+  });
+  await check("portal: API without Access token is refused", async () => {
+    const r = await call(A, 81, HOST.portal, "/api/client/session"); expect(r.status === 401 || r.status === 403, `status ${r.status} ${r.text.slice(0, 160)}`); return String(r.status);
+  });
+  await check("portal: verified client with no workspace grant is refused, not errored", async () => {
+    const r = await call(B, 81, HOST.portal, "/api/client/session", { headers: { "Cf-Access-Jwt-Assertion": jwt({ type: "app", aud: [AUD.portal], email: "client@example.test", sub: crypto.randomUUID() }) } });
+    expect(r.status === 401 || r.status === 403 || r.status === 404, `status ${r.status} ${r.text.slice(0, 200)}`); return String(r.status);
+  });
+  await check("portal: public share rate limit is shared across replicas (20/min)", async () => {
+    const statuses = [];
+    for (let i = 0; i < 22; i++) {
+      const r = await call(i % 2 ? B : A, 81, HOST.delivery, "/api/public/shares/not-a-share/session", { method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" }, body: "{}" });
+      statuses.push(r.status);
+    }
+    expect(statuses.slice(0, 20).every((s) => s === 404), `first 20: ${statuses.slice(0, 20).join(",")}`);
+    expect(statuses.slice(20).every((s) => s === 429), `after 20: ${statuses.slice(20).join(",")}`);
+    const other = await call(A, 81, HOST.delivery, "/api/public/shares/not-a-share/session", { method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.10" }, body: "{}" });
+    expect(other.status === 404, `other client ${other.status}`);
+    return "20 x 404 then 429; other client unaffected";
+  });
+
+  // Sync: Access service identity, then a D1 read.
+  await check("sync: health without Access token is refused", async () => {
+    const r = await call(A, 82, HOST.sync, "/health"); expect(r.status === 401, `status ${r.status}`); return "401";
+  });
+  for (const replica of [A, B]) await check(`sync: Access-verified health reads D1 on replica ${replica.name}`, async () => {
+    const r = await call(replica, 82, HOST.sync, "/health", { headers: { "Cf-Access-Jwt-Assertion": jwt({ type: "app", aud: [AUD.sync], sub: "smoke-service", common_name: "smoke" }) } });
+    expect(r.status === 200 && r.json?.status === "ok", `status ${r.status} ${r.text.slice(0, 200)}`); return "200";
+  });
+  await check("sync: wrong host is refused", async () => {
+    const r = await call(A, 82, "ops-sync.ledgetopdroneservices.com", "/health"); expect(r.status === 421, `status ${r.status}`); return "421";
+  });
+
+  // RPC: all configured cross-Worker entrypoints, through the same designators the Workers use.
+  for (const replica of [A, B]) await check(`rpc: all Worker-to-Worker entrypoints reachable on replica ${replica.name}`, async () => {
+    const r = await call(replica, 89, "probe", "/");
+    const broken = (r.json?.results ?? []).filter((x) => x.outcome !== "reached");
+    expect(r.json?.results?.length === 13, `expected 13 bindings, got ${r.json?.results?.length}: ${r.text.slice(0, 200)}`);
+    expect(!broken.length, broken.map((b) => `${b.binding}: ${b.detail}`).join("; "));
+    return "13/13 reached";
+  });
+
+  const blocked = compose("logs", "workers-a", "workers-b").split("\n").filter((l) => l.includes("smoke-egress: blocked"));
+  const hosts = [...new Set(blocked.map((l) => l.split("blocked ")[1]))];
+  console.log(`egress attempts blocked: ${hosts.length ? hosts.join(", ") : "none"}`);
+  const mem = execFileSync("docker", ["stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"], { encoding: "utf8" })
+    .split("\n").filter((l) => l.startsWith("ltds-smoke")).join("; ");
+  console.log(`memory: ${mem}`);
+} finally {
+  if (!KEEP) compose("down", "-v");
+  fs.rmSync(work, { recursive: true, force: true });
+}
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+process.exit(failed.length ? 1 : 0);

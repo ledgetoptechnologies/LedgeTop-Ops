@@ -1,0 +1,27 @@
+# Local smoke environment: two workerd replicas behind no balancer (the test alternates between
+# them), one D1/rate-limit stand-in. Driven by smoke.mjs, which writes $SMOKE_ENV_FILE.
+name: ltds-smoke
+x-workers: &workers
+  image: ltds-ops-workers:${TAG:?}
+  command: ["/srv/ltds/workerd-smoke.capnp"]
+  env_file: ["${SMOKE_ENV_FILE:?}"]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on: { ltds-d1-standin: { condition: service_healthy } }
+services:
+  ltds-d1-standin:
+    image: ltds-ops-standin:${TAG:?}
+    read_only: true
+    tmpfs: ["/data:uid=1000,gid=1000"]
+    ports: ["127.0.0.1:18787:8787"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      retries: 60
+  workers-a:
+    <<: *workers
+    ports: ["127.0.0.1:18080:8080", "127.0.0.1:18081:8081", "127.0.0.1:18082:8082", "127.0.0.1:18089:8089"]
+  workers-b:
+    <<: *workers
+    ports: ["127.0.0.1:28080:8080", "127.0.0.1:28081:8081", "127.0.0.1:28082:8082", "127.0.0.1:28089:8089"]

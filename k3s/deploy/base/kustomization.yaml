@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [workers.yaml, d1-standin.yaml, network-policy.yaml]
+# Production var values, taken from the built image by ../extract-env.sh (never edited by hand).
+configMapGenerator:
+  - { name: ledgetop-ops-vars, envs: [generated/ledgetop-ops.vars.env] }
+  - { name: ledgetop-clients-vars, envs: [generated/ledgetop-clients.vars.env] }
+  - { name: ledgetop-ops-sync-vars, envs: [generated/ledgetop-ops-sync.vars.env] }

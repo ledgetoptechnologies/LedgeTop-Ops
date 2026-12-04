@@ -1,0 +1,49 @@
+# Staging on the K3s cluster. HOSTNAMES AND AUDIENCES BELOW ARE PLACEHOLDERS until Hermes and
+# Beau set the staging target and its Cloudflare Access applications.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltds-ops-staging
+resources: [namespace.yaml, ../base]
+images:
+  # Built by k3s/runtime/build.sh from one commit; tag = first 12 hex of that commit.
+  - { name: ltds-ops-workers, newTag: REPLACE_WITH_COMMIT_TAG }
+  - { name: ltds-ops-standin, newTag: REPLACE_WITH_COMMIT_TAG }
+configMapGenerator:
+  - name: ledgetop-ops-vars
+    behavior: merge
+    literals:
+      - ENVIRONMENT=staging
+      - EXPECTED_HOST=ops-k3s-staging.ledgetop.app
+      - PUBLIC_BASE_URL=https://ops-k3s-staging.ledgetop.app
+      - OPERATIONS_ORIGINS=https://ops-k3s-staging.ledgetop.app
+      - DELIVERY_BASE_URL=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
+      - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
+      - OPERATIONS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+  - name: ledgetop-clients-vars
+    behavior: merge
+    literals:
+      - ENVIRONMENT=staging
+      - EXPECTED_HOST=delivery-k3s-staging.ledgetop.app
+      - PUBLIC_BASE_URL=https://delivery-k3s-staging.ledgetop.app
+      - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGIN=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_RETIRED_ORIGINS=
+      - LEGACY_CLIENT_ORIGINS=
+      - CLIENT_PORTAL_NATIVE_RECIPIENT_ENROLLMENT_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_OPERATIONS_NATIVE_AUTHORITY_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
+      - CLIENT_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - CLIENT_ACCESS_AUDS=REPLACE_WITH_STAGING_ACCESS_AUD
+      - POLICY_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+  - name: ledgetop-ops-sync-vars
+    behavior: merge
+    literals:
+      - EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
+      - CF_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+patches:
+  - target: { kind: Deployment, name: ltds-ops-workers }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/containers/0/startupProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
+      - { op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
+      - { op: replace, path: /spec/template/spec/containers/0/livenessProbe/httpGet/httpHeaders/0/value, value: delivery-k3s-staging.ledgetop.app }

@@ -1,0 +1,21 @@
+# Only the Workers pods may reach the stand-in; Workers accept traffic only inside the namespace
+# (the cloudflared connector pods, added with the tunnel, run here too).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ltds-d1-standin }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
+      ports: [{ port: 8787 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ltds-ops-workers }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: {} }]
+      ports: [{ port: 8080 }, { port: 8081 }, { port: 8082 }]

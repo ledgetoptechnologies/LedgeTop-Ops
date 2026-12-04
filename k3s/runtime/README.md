@@ -1,0 +1,131 @@
+# Ops Workers on workerd (K3s stream B)
+
+Runs `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync` under
+[workerd](https://github.com/cloudflare/workerd), Cloudflare's open-source Workers runtime, as
+container images for the K3s cluster. **Staging only.** No production image promotion without
+Beau. Manifests are in [`../deploy`](../deploy).
+
+## Design
+
+- **One workerd process runs all three Workers.** Each pod holds one copy of every Worker, so
+  the 13 Worker-to-Worker service bindings stay in-process JS RPC, as on Cloudflare. A K8s
+  Service cannot carry `WorkerEntrypoint` RPC, so splitting the Workers into separate pods
+  would mean rewriting those calls as HTTP APIs. Each pod is stateless, so scale is by replicas
+  (3, one per node).
+- **The config is generated, not hand-written.** [`gen-config.mjs`](gen-config.mjs) reads each
+  Worker's *built* Wrangler output (the same `dist/*/wrangler.json` that production uploads) and
+  writes `workerd.capnp`. A binding kind it does not know fails the build rather than being
+  dropped.
+- **Images build from one pinned commit.** [`build.sh`](build.sh) runs `git archive <commit>`,
+  then `npm ci` from the lockfiles and each app's own `npm run build`. Base images are pinned by
+  digest, and layer timestamps are set to the commit time. Tag: first 12 hex of the commit.
+- **Sockets:** 8080 ops, 8081 clients, 8082 ops-sync. Every socket goes through a small front
+  Worker ([`shims/assets-router.js`](shims/assets-router.js)). It sets the scheme to `https`,
+  because TLS ends at Cloudflare and the Workers' host and origin checks expect `https://`.
+  For Ops and Clients it also reproduces Cloudflare's static-asset routing (`run_worker_first`,
+  SPA fallback).
+- **Vars and secrets come from the environment.** Each binding is `fromEnvironment`, prefixed
+  `OPS__`, `CLIENTS__` or `SYNC__` because two Workers share one process (both have an
+  `EXPECTED_HOST`). K8s adds the prefix with `envFrom.prefix`.
+  - workerd gives an unset variable the value `null`, where Cloudflare leaves it absent. The
+    generated entry module ([`shims/null-env.js`](shims/null-env.js)) removes null bindings
+    before the app, its RPC entrypoints, Durable Objects or Workflows see `env`.
+- **Egress:** public internet only (`allow = ["public"]`), as on Cloudflare. Workers cannot
+  reach cluster or LAN addresses.
+
+## Binding map
+
+| Worker | Binding | On workerd |
+|---|---|---|
+| all | `OPS_DB`, `DELIVERY_DB` (D1) | workerd's own `cloudflare-internal:d1-api` binding. Its fetcher is the external service `d1-ops` / `d1-delivery`, which points to the stand-in for now (below). |
+| ops → clients | 4 service bindings: `SHARED_PROFILE_PORTAL_AUTHORITY`, `OPERATIONS_PORTAL_NATIVE_DELIVERY_AUTHORITY`, `OPERATIONS_PORTAL_WORKSPACE_PUBLICATION`, `OPERATIONS_PORTAL_NATIVE_RECIPIENT_AUTHORITY` | in-process RPC to the named entrypoint |
+| clients → ops | 7 service bindings: `SHARED_PROFILE_PORTAL`, `CLIENT_PORTAL_SERVICE_METADATA_READER`, `CLIENT_DELEGATED_SHARE_SIGNER`, `VIEWER_SESSION_ISSUER`, `CLIENT_PORTAL_NATIVE_FINANCIAL_READER`, `OPERATIONS_PORTAL_NATIVE_DELIVERY_AUTHORIZATION_READER`, `OPERATIONS_PORTAL_NATIVE_RECIPIENT_ENROLLMENT` | in-process RPC |
+| sync → both | `CLIENT_PORTAL_PROJECTION_INGRESS` (clients), `OPERATIONS_DELIVERY_INTENT_INGRESS` (ops) | in-process RPC |
+| ops, clients | `ASSETS` | [`shims/assets.js`](shims/assets.js) over a read-only disk service |
+| clients | 8 rate limiters (`ACCESS_CODE_…`, `PUBLIC_SESSION_…`, `PUBLIC_MANIFEST_…`, `PUBLIC_MEDIA_…`, `PUBLIC_BULK_…`, `PUBLIC_THUMBNAIL_…`, `PUBLIC_DOWNLOAD_…`, `PUBLIC_STREAM_…`) | [`shims/ratelimit.js`](shims/ratelimit.js): the same `limit({key})` API, counted in the shared `ltds-ratelimit` service. **Fails closed.** |
+| ops | `DATA_BUCKET`, `INCOMING_BUCKET` (R2), `THUMBNAIL_QUEUE`, 4 Workflows, `NOTIFICATION_EMAIL`, `STREAM`, `THUMBNAIL_RENDERER` (DO + Container) | **stub** ([`shims/platform-stub.js`](shims/platform-stub.js)), stream C |
+| clients | `DATA_BUCKET` (R2), 2 Workflows, `STREAM` | **stub**, stream C |
+
+The task brief said 11 service bindings; the configs have 13 (4 + 7 + 2).
+`bindings.json` in the image lists every binding, var count and secret name for each Worker.
+
+**Stubs.** A stubbed binding exists, so feature checks still see it. Any call on it throws
+`<kind> binding <NAME> is not available on the K3s runtime yet (stream C)`. Stream C replaces
+a stub by pointing the binding's `wrapped` module at a real implementation. The Worker code
+does not change.
+
+**Not wired here (stream C):**
+- workerd does not schedule. The 9 Ops crons, 2 Clients crons and 1 Sync cron do not run.
+- The 3 Ops queue consumers (`ltds-file-events`, `ltds-thumbnail-jobs`, its DLQ) do not run.
+- The `scheduled` and `queue` handlers are exported and can be driven through a service binding
+  once a durable scheduler or lease exists (see the HA assessment, section 3).
+
+## D1 and rate limits: the stand-in
+
+[`standin/server.mjs`](standin/server.mjs) is a single Node process on built-in `node:sqlite`.
+- **D1:** it speaks workerd's D1 fetcher protocol. `POST /query` or `/execute` takes one
+  `{sql, params}` or an array; an array runs as one transaction.
+  - The `resultsFormat` query parameter is honoured, and responses include `meta.changes` and
+    `last_row_id`.
+  - The header `x-ltds-d1-database: ops|delivery` selects the database.
+  - It applies both migration chains in filename order on start (all 238 + 164 apply cleanly).
+- **Rate limits:** `POST /ratelimit {namespace,key,limit,period}` returns `{success}`. Counts
+  are fixed per window and shared by every replica.
+
+**Not HA** (one pod, one RWO volume). It is a stand-in until stream A's rqlite adapter (D1) and
+stream C (rate limits) land. Either can take over without an image change:
+- implement the same HTTP protocol behind the `ltds-d1-standin` Service; or
+- start workerd with `-ed1-ops=<host:port> -ed1-delivery=<host:port> -eltds-ratelimit=<host:port>`.
+
+## Process memory: no durable state
+
+Durable state lives outside the workerd process:
+- sessions are signed tokens or cookies;
+- staff and portal ACL, bindings and grants are read from D1 on every request;
+- rate limits use the shared service.
+
+The smoke test checks these across two replicas. Module-level state found in the Worker source:
+
+| Where | What | Verdict |
+|---|---|---|
+| `operations/src/worker/access-jwks.ts` `resolvers`, `project-alpha-delivery-intents.ts` `registeredAccessJwksResolvers` | Access JWKS key-set cache per issuer (public keys) | Fine: cache of public data, refetched by jose |
+| `operations/src/worker/logs-directory-routes.ts` `windows` | **Per-isolate request budget** for the Logs directory machine identity | In-memory rate limit. Stated as defence in depth (Access admits only one identity). With 3 replicas the effective budget is up to 3×. **Owner decision:** accept, or move to the shared limiter. |
+| `client/src/worker/client-portal/native-feedback-authority.ts`, `native-request-authority.ts` | Schema-readiness cache (`checkedAt`, `ready`) per env | Fine: a migration probe with a TTL, not authority |
+| `client/src/worker/client-portal/repository.ts` `handleKeyCache` | Imported `CryptoKey`s derived from secrets | Fine: derived from config |
+| `WeakMap`s keyed by request/response objects (PA v2 validators, financial witnesses) | Per-request evidence | Fine: dies with the request |
+| constant `Set`s / `Map`s | allow-lists | Fine: immutable config |
+
+## Build, test, run
+
+```bash
+k3s/runtime/build.sh <commit>            # images ltds-ops-workers:<tag> and ltds-ops-standin:<tag>
+k3s/runtime/build.sh --dev               # HEAD's app source + this folder from the working tree
+node --test k3s/runtime/shims.test.mjs k3s/runtime/standin/server.test.mjs
+node k3s/runtime/smoke/smoke.mjs <tag>   # Docker: 2 replicas + stand-in, 19 checks
+```
+
+**What the smoke test covers.** It uses the image's `workerd-smoke.capnp`. That config differs
+from production only in egress: it serves Access JWKS for a synthetic issuer and blocks and
+reports every other outbound request. It also adds an RPC probe on :8089. The checks:
+- **Staff login:** refused with no token, the wrong audience, a foreign key or an unknown
+  person. Accepted on both replicas. The first sign-in binds the subject in D1, and the other
+  replica then refuses a different subject.
+- **Portal:** the shell is served, the API refuses without a token, and an ungranted client
+  is refused.
+- **Shared rate limit:** 22 requests alternating between the replicas give 20 × 404, then 429.
+- **Sync:** its Access-verified `/health` reads D1 on both replicas.
+- **RPC:** all 13 entrypoints are called through the same designators the Workers use, and each
+  answers with its own structured rejection.
+
+## Known limits
+
+- **Stubbed platform bindings.** R2, Queues, Workflows, email, Stream, the thumbnail DO and
+  Container are stubs (stream C). Any feature that uses them fails with the stub error.
+- **No crons or queue consumers** run (stream C).
+- **The D1 stand-in is not HA**, and its semantics are SQLite's rather than proven equal to D1.
+  The tests cover batch atomicity and the result shape. Stream A owns the D1-parity proof.
+- **`request.cf` is empty.** The Workers read the client IP from `CF-Connecting-IP`, which the
+  tunnel forwards. Only cloudflared should be able to reach the pods; the NetworkPolicy limits
+  ingress to the namespace.
+- **No load test yet.** The 256 MiB request is sized from about 120 MiB idle per replica.
+- **The 6-51/15 native-directory cron drift** noted in the migration plan is untouched.
