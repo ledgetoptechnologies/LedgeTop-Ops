@@ -7,14 +7,16 @@ import { afterAll, vi } from "vitest";
 // Mock the app's own copy by path: a bare "miniflare" would resolve from this folder, not the app's node_modules.
 vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/miniflare/dist/src/index.js`, async (importOriginal) => {
   const mod = await importOriginal<typeof import("miniflare")>();
-  const { allocate, release } = await import("./rqlite-pool.ts");
+  const { allocate, release, poolFetch } = await import("./rqlite-pool.ts");
   const { readFileSync } = await import("node:fs");
   const { createRequire } = await import("node:module");
   const esbuild = createRequire(`${process.cwd()}/package.json`)("esbuild");
   const PIN = process.env.D1_RQLITE_PIN === "0" ? "0" : "1";
   // The adapter as one ES module for workerd, plus a default export wrappedBindings calls with the inner bindings.
   const shim = esbuild.transformSync(readFileSync(new URL("../src/d1-rqlite.ts", import.meta.url), "utf8"), { loader: "ts", format: "esm" }).code +
-    '\nexport default function (env) { return new RqliteD1Database({ url: env.URL, pinClock: env.PIN === "1" }); }\n';
+    '\nexport default function (env) { return new RqliteD1Database({ url: `http://d1rq-pool/${env.KEY}`, pinClock: env.PIN === "1", fetch: (u, i) => env.POOL.fetch(u, i) }); }\n';
+  // workerd reaches the pool through this Node function (a service binding), which claims the cluster on first use.
+  const POOL = async (req: Request) => { const r = await poolFetch(req); return new mod.Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
 
   // Options Miniflare takes only at the top level; everything else belongs to a worker.
   const SHARED = new Set(["rootPath", "host", "port", "https", "httpsKey", "httpsKeyPath", "httpsCert", "httpsCertPath", "inspectorPort",
@@ -48,12 +50,12 @@ vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/mi
         if (!db) byId.set(id, (db = allocate(owner, top.d1Persist ? `${top.d1Persist}|${id}` : undefined)));
         byBinding.set(`${w.name ?? ""}|${binding}`, db);
         if (!byBinding.has(binding)) byBinding.set(binding, db); // no workerName: the first worker's, as Miniflare does
-        w.wrappedBindings[binding] = { scriptName: "__d1rq", bindings: { URL: db.url, PIN } };
+        w.wrappedBindings[binding] = { scriptName: "__d1rq", bindings: { KEY: db.key, PIN } };
       }
       delete w.d1Databases;
     }
-    if (byId.size) workers.push({ name: "__d1rq", modules: [{ type: "ESModule", path: "index.mjs", contents: shim }] });
-    return { opts: { ...top, workers }, byBinding, all: [...byId.values()] };
+    if (byId.size) workers.push({ name: "__d1rq", modules: [{ type: "ESModule", path: "index.mjs", contents: shim }], serviceBindings: { POOL } });
+    return { opts: { ...top, workers }, byBinding };
   }
 
   class Miniflare extends mod.Miniflare {
@@ -64,17 +66,12 @@ vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/mi
       super(r.opts);
       this._d1 = r; this._owner = owner;
     }
-    private _ready() { return Promise.all(this._d1.all.map((d) => d.ready)); }
     // Same signature as Miniflare's; the adapter is structurally a D1Database.
     async getD1Database(binding: string, workerName?: string): Promise<any> {
       const d = this._d1.byBinding.get(workerName === undefined ? binding : `${workerName}|${binding}`);
       if (!d) throw new Error(`d1-rqlite: no D1 binding ${binding} declared`);
-      await d.ready;
       return d.db;
     }
-    async dispatchFetch(...a: any[]): Promise<any> { await this._ready(); return (super.dispatchFetch as any)(...a); }
-    async getWorker(...a: any[]): Promise<any> { await this._ready(); return (super.getWorker as any)(...a); }
-    async getBindings(...a: any[]): Promise<any> { await this._ready(); return (super.getBindings as any)(...a); }
     async dispose(): Promise<void> { release(this._owner); return super.dispose(); }
   }
   return { ...mod, Miniflare };
@@ -83,10 +80,10 @@ vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/mi
 // After each test file, compare all 3 nodes of every cluster it used. Any divergence fails the file (pinned runs);
 // D1_RQLITE_COMPARE=<file> also appends one JSON line per file to <file>.
 afterAll(async ({}, suite) => {
-  const { allocatedDatabases, nodeUrls, takeFileStats } = await import("./rqlite-pool.ts");
+  const { usedClusterNodes, takeFileStats } = await import("./rqlite-pool.ts");
   const { compareNodes } = await import("./compare-nodes.ts");
   const { diverged: diff, allocations } = takeFileStats();
-  for (const db of allocatedDatabases()) diff.push(...await compareNodes(nodeUrls(db), 5));
+  for (const nodes of usedClusterNodes()) diff.push(...await compareNodes(nodes, 5));
   const log = process.env.D1_RQLITE_COMPARE;
   if (log) {
     const { appendFileSync } = await import("node:fs");
