@@ -1,4 +1,4 @@
-// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 6938db113, k3s/d1-rqlite/src/d1-rqlite.ts.
+// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 5f49cafce, k3s/d1-rqlite/src/d1-rqlite.ts.
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -288,14 +288,15 @@ export class RqliteD1Database {
   /** Like D1: each line is run as one unit (it may hold several statements; a statement may not span lines), and
    * count is the number of lines. Unlike D1, all lines run in one atomic request. */
   async exec(sql: string): Promise<{ count: number; duration: number }> {
-    const lines = sql.split("\n");
+    const lines = sql.split("\n").filter((line) => line.trim()); // D1 skips blank lines (rqlite drops "" results)
     try {
+      if (!lines.length) throw new Error("No SQL statements detected.");
       const { duration } = await this._client.request(lines.map((line) => ({ sql: line, values: [] })), "execute");
       return { count: lines.length, duration };
     } catch (e) {
       const msg = String((e as Error).message).replace(/^D1_ERROR: /, "");
       const at = Math.max(0, (e as { statementIndex?: number }).statementIndex ?? 0);
-      const detail = `Error in line ${at + 1}: ${lines[at]}: ${msg}`;
+      const detail = `Error in line ${at + 1}: ${lines[at] ?? ""}: ${msg}`;
       throw new Error(`D1_EXEC_ERROR: ${detail}`, { cause: new Error(detail) });
     }
   }
