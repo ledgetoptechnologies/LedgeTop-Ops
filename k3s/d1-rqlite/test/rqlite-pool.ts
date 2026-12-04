@@ -1,0 +1,60 @@
+// Pool of local 3-node rqlite clusters for the app suites (scripts/clusters.sh). Each D1 binding a test asks
+// for gets a whole cluster, emptied first, because rqlite serves one database per cluster.
+import { RqliteD1Database } from "../src/d1-rqlite.ts";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const CLUSTER_URLS = (process.env.D1_RQLITE_URLS || "http://127.0.0.1:5001,http://127.0.0.1:5101,http://127.0.0.1:5201,http://127.0.0.1:5301").split(",");
+const NODE_PORT_STEP = 10; // node n of a cluster listens on base + n*10
+
+interface Slot { url: string; owner: object | null; persistKey?: string; db?: RqliteD1Database }
+const slots: Slot[] = CLUSTER_URLS.map((url) => ({ url, owner: null }));
+
+let emptyDb: Uint8Array | undefined;
+/** A valid SQLite file with no schema objects (rollback journal, as /db/load requires). */
+function emptyDatabase(): Uint8Array {
+  if (!emptyDb) {
+    const path = join(mkdtempSync(join(tmpdir(), "d1rq-")), "empty.sqlite");
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode=DELETE; CREATE TABLE x(a); DROP TABLE x;");
+    db.close();
+    emptyDb = readFileSync(path);
+  }
+  return emptyDb;
+}
+
+/** Replaces the cluster's database with an empty one through Raft (/db/load), so every node starts fresh:
+ * no sqlite_sequence, no connection state left over from the previous test. */
+export async function resetCluster(url: string): Promise<void> {
+  const res = await fetch(`${url}/db/load`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: emptyDatabase() });
+  if (!res.ok) throw new Error(`rqlite ${url}/db/load: HTTP ${res.status} ${await res.text()}`);
+}
+
+/** A D1 database on a free cluster. A persisted database (d1Persist) keeps its cluster and data within one test file. */
+export async function allocate(owner: object, persistKey?: string): Promise<RqliteD1Database> {
+  let slot = persistKey ? slots.find((s) => s.persistKey === persistKey && !s.owner) : undefined;
+  if (slot) { slot.owner = owner; return slot.db!; }
+  slot = slots.find((s) => !s.owner && !s.persistKey) ?? slots.find((s) => !s.owner);
+  if (!slot) throw new Error(`d1-rqlite pool exhausted: ${slots.length} clusters all in use (raise D1_RQLITE_URLS)`);
+  slot.owner = owner;
+  slot.persistKey = persistKey;
+  await resetCluster(slot.url);
+  slot.db = new RqliteD1Database({ url: slot.url, pinClock: process.env.D1_RQLITE_PIN === "1" });
+  return slot.db;
+}
+
+export function release(owner: object): void {
+  for (const s of slots) if (s.owner === owner) s.owner = null;
+}
+
+/** URLs of the three nodes of the cluster a database was allocated on (for per-node comparison). */
+export function nodeUrls(db: RqliteD1Database): string[] {
+  const s = slots.find((x) => x.db === db);
+  if (!s) return [];
+  const u = new URL(s.url), base = Number(u.port);
+  return [0, 1, 2].map((n) => `${u.protocol}//${u.hostname}:${base + n * NODE_PORT_STEP}`);
+}
+
+export function allocatedDatabases(): RqliteD1Database[] { return slots.flatMap((s) => (s.db ? [s.db] : [])); }
