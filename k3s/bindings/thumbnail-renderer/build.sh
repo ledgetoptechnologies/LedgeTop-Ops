@@ -15,7 +15,8 @@ tar="$out/thumbnail-renderer-$short.oci.tar"
 SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct "$rev")
 export SOURCE_DATE_EPOCH
 ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
-git -C "$root" archive "$rev" apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs k3s/bindings/thumbnail-renderer | tar -x -C "$ctx"
+git -C "$root" -c core.autocrlf=false -c core.eol=lf archive "$rev" apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs k3s/bindings/thumbnail-renderer | tar -x -C "$ctx"
+# core.autocrlf=false: a Windows clone would otherwise archive text files with CRLF and change the layer.
 # rewrite-timestamp does not lower mtimes older than SOURCE_DATE_EPOCH, and tar applies the local umask, so set
 # every context entry's mtime and mode exactly (the Dockerfile's COPY --chmod fixes the image modes on top).
 find "$ctx" -type d -exec chmod 0755 {} +
