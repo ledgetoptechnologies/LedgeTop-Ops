@@ -129,3 +129,48 @@ test("terminate stops a waiting instance; prune removes old finished ones", asyn
   assert.equal((await instance.status()).status, "unknown");
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM k3s_workflow_steps").first<{ n: number }>())?.n, 0);
 });
+
+test("sleeps and retries inside run()'s own try/catch never reach the catch (bulk download, Dropbox, cloud transfer pattern)", async () => {
+  const { binding, clock } = await setup();
+  await binding.create({ id: "bulk" });
+  const events: string[] = [];
+  let flaky = 0;
+  class BulkLike { constructor(_: any, __: any) {}
+    async run(_: any, step: any) {
+      try {
+        await step.do("prepare", { retries: { limit: 2, delay: 1000, backoff: "constant" } }, async () => { if (++flaky === 1) throw new Error("transient"); events.push("prepared"); });
+        await step.sleep("retention", "1 day");
+        await step.do("expire", async () => { events.push("expired"); });
+      } catch {
+        await step.do("mark-failed", async () => { events.push("CATCH RAN"); });
+      }
+    } }
+  const runner = new WorkflowRunner(binding, BulkLike, {});
+  await runner.runOnce();                       // prepare fails once -> waiting
+  clock.advance(1000); await runner.runOnce();  // prepare succeeds, sleep -> waiting
+  assert.equal((await (await binding.get("bulk")).status()).status, "waiting");
+  clock.advance(86_400_000); await runner.runOnce();
+  assert.deepEqual(events, ["prepared", "expired"]);
+  assert.equal((await (await binding.get("bulk")).status()).status, "complete");
+});
+
+test("a runner that loses its lease stops without running the Worker's catch", async () => {
+  const { binding, clock } = await setup();
+  await binding.create({ id: "lost" });
+  const events: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let first = true;
+  class Flow { constructor(_: any, __: any) {}
+    async run(_: any, step: any) {
+      try { return await step.do("work", async () => { if (first) { first = false; await gate; } return "ok"; }); }
+      catch { events.push("CATCH RAN"); await step.do("mark-failed", async () => "failed"); }
+    } }
+  const runA = new WorkflowRunner(binding, Flow, {}, { leaseMs: 30_000 }).runOnce();
+  await new Promise((r) => setTimeout(r, 10));
+  clock.advance(31_000);
+  await new WorkflowRunner(binding, Flow, {}, { leaseMs: 30_000 }).runOnce();
+  release(); await runA;
+  assert.deepEqual(events, []);
+  assert.deepEqual(await (await binding.get("lost")).status(), { status: "complete", output: "ok" });
+});

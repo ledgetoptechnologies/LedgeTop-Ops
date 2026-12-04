@@ -35,9 +35,9 @@ test("wrangler consumer settings map with Cloudflare defaults", () => {
 
 async function setup(maxRetries = 2) {
   const db = await memoryState(); const clock = manualClock();
-  const queue = new SqlQueue(db, "jobs", clock, { deadLetterQueue: "jobs-dlq", maxRetries });
-  const dlq = new SqlQueue(db, "jobs-dlq", clock);
   const config = { queue: "jobs", maxBatchSize: 10, maxRetries, deadLetterQueue: "jobs-dlq", visibilityMs: 60_000 };
+  const queue = new SqlQueue(db, "jobs", clock, config);
+  const dlq = new SqlQueue(db, "jobs-dlq", clock);
   return { db, clock, queue, dlq, config };
 }
 
@@ -133,4 +133,17 @@ test("Cloudflare pull source acks only after the handler and retries on throw", 
   });
   assert.deepEqual(calls[0].body, { batch_size: 25, visibility_timeout_ms: 900_000 });
   assert.deepEqual(calls[1], { path: "ack", body: { acks: [{ lease_id: "L1" }], retries: [{ lease_id: "L2", delay_seconds: 0 }] } });
+});
+
+test("a message whose every delivery kills the pod is dead-lettered, not redelivered forever", async () => {
+  const { queue, dlq, config, clock } = await setup(2);
+  await queue.send({ poison: true });
+  for (let i = 0; i < 3; i++) { assert.equal((await queue.pull(10, config.visibilityMs)).length, 1, `delivery ${i + 1}`); clock.advance(config.visibilityMs); }
+  assert.equal((await queue.pull(10, config.visibilityMs)).length, 0, "fourth claim dead-letters instead");
+  assert.deepEqual((await dlq.pull(10, 1000)).map((m) => m.body), [{ poison: true }]);
+});
+
+test("the producer refuses a consumer config for a different queue", async () => {
+  const db = await memoryState();
+  assert.throws(() => new SqlQueue(db, "a", () => 0, { queue: "b", maxBatchSize: 1, maxRetries: 1 }), /not a/);
 });

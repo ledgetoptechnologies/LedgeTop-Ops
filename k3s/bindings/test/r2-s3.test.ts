@@ -173,3 +173,14 @@ test("multipart: create, upload parts out of order, resume by id, complete; abor
   await bad.abort();
   assert.equal(s3.uploads.size, 0);
 });
+
+test("custom metadata keeps camelCase keys and non-ASCII values, for new and binding-written objects", async () => {
+  const s3 = fakeS3(); const b = bucket(s3.fetcher);
+  await b.put("a", "x", { customMetadata: { ltdsDropboxImportItem: "id:1", someNewKey: "v", fileName: "Überflug 北.jpg" } });
+  const head = (await b.head("a"))!;
+  assert.deepEqual(head.customMetadata, { ltdsDropboxImportItem: "id:1", someNewKey: "v", fileName: "Überflug 北.jpg" });
+  // An object written by the R2 binding before cutover: lowercased names, no key-case header.
+  s3.objects.set("legacy", { body: new Uint8Array(1), etag: "e", modified: new Date(), headers: { "x-amz-meta-thumbnailprovider": "truenas", "x-amz-meta-sourceetag": "abc", "x-amz-meta-other": "o" } });
+  assert.deepEqual((await b.head("legacy"))!.customMetadata, { thumbnailProvider: "truenas", sourceEtag: "abc", other: "o" });
+  await assert.rejects(b.put("bad", "x", { customMetadata: { "ltds-key-case": "x" } }), /Unsupported/);
+});

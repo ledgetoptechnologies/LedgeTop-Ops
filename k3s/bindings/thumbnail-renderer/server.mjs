@@ -17,8 +17,16 @@ const KINDS = new Set(["image", "pdf"]);
 
 if (TOKEN.length < 32) { console.error("RENDERER_TOKEN must be set (32+ chars)"); process.exit(1); }
 
+// Bounded wait: past MAX_WAITING the caller gets 503 and its queue retries elsewhere.
+const MAX_WAITING = 4;
 let tail = Promise.resolve();
-const serial = (task) => { const run = tail.then(task, task); tail = run.catch(() => {}); return run; };
+let waiting = 0;
+const serial = (task) => {
+  waiting++;
+  const run = tail.then(() => { waiting--; return task(); }, () => { waiting--; return task(); });
+  tail = run.catch(() => {});
+  return run;
+};
 
 function authorized(header) {
   const expected = Buffer.from(`Bearer ${TOKEN}`);
@@ -41,7 +49,9 @@ async function writeExact(request, path, expectedSize) {
 
 function run(args) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [SCRIPT, ...args], { stdio: ["ignore", "ignore", "ignore"] });
+    // The child parses untrusted media: give it only what it needs, never RENDERER_TOKEN.
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, VIPS_CONCURRENCY: process.env.VIPS_CONCURRENCY, MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX };
+    const child = spawn(process.execPath, [SCRIPT, ...args], { stdio: ["ignore", "ignore", "ignore"], env: Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) });
     const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
     child.on("exit", (code, signal) => { clearTimeout(timer); resolve(signal === "SIGKILL" ? 124 : code ?? 1); });
     child.on("error", () => { clearTimeout(timer); resolve(1); });
@@ -74,9 +84,13 @@ function reply(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-createServer((request, response) => {
+const server = createServer((request, response) => {
   if (request.method === "GET" && request.url === "/healthz") return reply(response, 200, { ok: true });
   if (request.method !== "POST" || request.url !== "/render") return reply(response, 404, { ok: false });
   if (!authorized(request.headers.authorization)) { request.resume(); return reply(response, 401, { ok: false }); }
+  if (waiting >= MAX_WAITING) { request.resume(); return reply(response, 503, { ok: false, errorCode: "busy" }); }
   serial(() => render(request, response)).catch(() => { if (!response.headersSent) reply(response, 500, { ok: false, errorCode: "render_failed" }); });
-}).listen(PORT);
+});
+// Queued requests wait unread behind a render of up to 300 s; Node's default 300 s request timeout would cut them off.
+server.requestTimeout = 0;
+server.listen(PORT);

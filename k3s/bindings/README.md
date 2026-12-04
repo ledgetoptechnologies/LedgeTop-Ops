@@ -62,6 +62,8 @@ test pins it to the repo:
 - After a failover, a missed slot runs once, late, if it is within
   `catchUpMs` (10 min). Older slots are skipped and logged. Cloudflare never
   replays missed slots.
+- Slots before `notBefore` never fire. At cutover, set it to the time the
+  Cloudflare triggers were removed, so no slot runs on both platforms.
 - A slot that was already claimed is not re-run if its pod dies mid-handler.
   The handlers' own leases and outboxes cover that, as they do on Cloudflare
   today.
@@ -75,6 +77,9 @@ test pins it to the repo:
     after the lease and counts as an attempt.
   - Ack, retry and DLQ moves only apply while the lease is current, so a
     stale consumer changes nothing.
+  - A message whose every allowed delivery ended in a pod crash goes to the
+    DLQ on its next claim, as Cloudflare would; it is not redelivered forever.
+  - The retry limit and DLQ come from one `ConsumerConfig` (wrangler values).
   - Handlers must stay idempotent. Ops already dedupes on key, ETag and
     version.
 - **Workflows.**
@@ -82,6 +87,14 @@ test pins it to the repo:
     result.
   - Every journal write is fenced by the instance lease token. A killed or
     paused runner cannot overwrite a newer runner's work.
+  - A sleep, a retry backoff or a lost lease never throws into `run()`. Bulk
+    download, Dropbox import and cloud transfer wrap whole runs in try/catch
+    that marks the job failed, so the pending step call simply never settles
+    and the runner stops waiting on it.
+  - Each replica advances up to `concurrency` (default 4) instances of each
+    Workflow class at once.
+  - A step that times out is not cancelled; its retry can overlap it, as on
+    Cloudflare.
   - A step whose function finished but was never journaled runs again. That
     is Cloudflare's contract too, so side-effect steps (R2, mail, Dropbox,
     PA) rely on their existing idempotency keys and reconciliation jobs.
@@ -112,6 +125,15 @@ binding using the structured form
   is an owner decision, because it changes the provider.
 - The token is a new credential and needs Beau's go.
 
+## R2 custom metadata
+
+S3 returns metadata names lowercased; the Workers read camelCase keys. Objects
+written by the adapter record their exact key names in
+`x-amz-meta-ltds-key-case`. Objects written earlier by the binding are restored
+from `KNOWN_METADATA_KEYS` (the keys the Workers use today). Non-ASCII values
+are RFC 2047 encoded. A new camelCase key read from a binding-written object
+must be added to that list.
+
 ## Gates before any cutover (not done here)
 
 1. **R2 `object.version`.**
@@ -122,17 +144,19 @@ binding using the structured form
      which will not equal stored values.
    - Confirm R2's behavior on staging. If needed, add a reconciliation (or
      dual-accept) plan with streams A and E.
-2. **Pull-consumer API shapes** for `ltds-file-events` (body encoding,
+2. **R2 metadata round trip:** how R2's S3 API returns metadata that the
+   binding wrote (key case, non-ASCII values).
+3. **Pull-consumer API shapes** for `ltds-file-events` (body encoding,
    `lease_id`), checked against a staging queue.
-3. **Stream A's D1-over-rqlite handle:** `RETURNING`, `meta.changes`,
+4. **Stream A's D1-over-rqlite handle:** `RETURNING`, `meta.changes`,
    Linearizable reads, atomic `batch()`. Run this suite against it.
-4. **Pod-kill and partition tests on staging** (acceptance: no double side
+5. **Pod-kill and partition tests on staging** (acceptance: no double side
    effects). The unit tests cover the logic with a manual clock, not real
    failures.
-5. **Credentials:** an R2 S3 key pair, the Email Sending token, a Stream token
+6. **Credentials:** an R2 S3 key pair, the Email Sending token, a Stream token
    for Ops, the Queues pull token, and the renderer shared token. Each needs
    Beau's explicit go. None is created or read here.
-6. **Wiring each Worker's `env`** to these adapters is stream B's runtime
+7. **Wiring each Worker's `env`** to these adapters is stream B's runtime
    work. The renderer namespace takes `validateContainerThumbnailRequest`
    and `validWebp` from `thumbnail-renderer-contract.ts` at that point.
 

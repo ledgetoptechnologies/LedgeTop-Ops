@@ -40,9 +40,9 @@ test("parser: firing minutes of the installed expressions; no two Ops crons shar
   assert.throws(() => parseCron("61 * * * *"));
 });
 
-function scheduler(db: any, holder: string, clock: any, runs: any[]) {
+function scheduler(db: any, holder: string, clock: any, runs: any[], notBefore = Date.UTC(2026, 11, 4, 12, 0, 0)) {
   return new CronScheduler({
-    db, worker: "ledgetop-ops", crons: ["*/5 * * * *", "17 * * * *"], env: {}, holder, clock, leaseMs: 30_000,
+    db, worker: "ledgetop-ops", crons: ["*/5 * * * *", "17 * * * *"], env: {}, holder, clock, leaseMs: 30_000, notBefore,
     handler: async (controller: any) => { runs.push({ holder, cron: controller.cron, at: new Date(controller.scheduledTime).toISOString().slice(11, 16) }); },
   });
 }
@@ -71,10 +71,27 @@ test("leader dies: a survivor takes the lease and runs the missed slot once, lat
   await Promise.all([a.drain(), b.drain()]);
 });
 
+test("cutover: a slot before notBefore (already run on Cloudflare) never fires", async () => {
+  const db = await memoryState(); const clock = manualClock(Date.UTC(2026, 11, 4, 12, 17, 40));
+  const runs: any[] = [];
+  const s = scheduler(db, "a", clock, runs, clock()); // triggers removed at 12:17:40, after Cloudflare ran :15 and :17
+  await s.tick(); clock.set(Date.UTC(2026, 11, 4, 12, 20, 5)); await s.tick(); await s.drain();
+  assert.deepEqual(runs.map((r) => r.at), ["12:20"]);
+});
+
+test("a failed outcome write is logged, not fatal", async () => {
+  const db = await memoryState(); const clock = manualClock(Date.UTC(2026, 11, 4, 12, 0, 0));
+  const s = new CronScheduler({ db, worker: "w", crons: ["* * * * *"], env: {}, holder: "a", clock, notBefore: 0,
+    handler: async () => { (db as any).prepare = () => { throw new Error("rqlite leader change"); }; } });
+  await s.tick();
+  await s.drain().catch(() => {}); // release also fails here; the replica must survive
+  await new Promise((r) => setTimeout(r, 10)); // an unhandled rejection would fail the test run
+});
+
 test("slots older than the catch-up window are skipped, not replayed", async () => {
   const db = await memoryState(); const clock = manualClock(Date.UTC(2026, 11, 4, 12, 0, 0));
   const runs: any[] = [];
-  const s = new CronScheduler({ db, worker: "w", crons: ["17 * * * *"], env: {}, holder: "a", clock, catchUpMs: 10 * 60_000,
+  const s = new CronScheduler({ db, worker: "w", crons: ["17 * * * *"], env: {}, holder: "a", clock, catchUpMs: 10 * 60_000, notBefore: 0,
     handler: async (c: any) => { runs.push(c.scheduledTime); } });
   clock.set(Date.UTC(2026, 11, 4, 12, 40)); await s.tick();
   assert.equal(runs.length, 0);

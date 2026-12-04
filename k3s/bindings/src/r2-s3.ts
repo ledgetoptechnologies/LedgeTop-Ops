@@ -56,6 +56,49 @@ const tag = (xml: string, name: string) => { const m = new RegExp(`<${name}>([\\
 const blocks = (xml: string, name: string) => [...xml.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, "g"))].map((m) => m[1]);
 const escapeXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+/**
+ * S3 metadata names are case-insensitive and come back lowercased, but the
+ * Workers read camelCase keys (customMetadata.ltdsDropboxImportItem, ...).
+ * Objects written here carry their exact key names in x-amz-meta-ltds-key-case;
+ * objects written earlier by the binding are restored from the keys the
+ * Workers use today (grep of apps/operations and apps/client, 2026-12-04).
+ * Non-ASCII values are RFC 2047 encoded, since HTTP headers cannot carry them raw.
+ * Gate: confirm how R2's S3 API returns binding-written metadata on staging.
+ */
+export const KNOWN_METADATA_KEYS = [
+  "attachmentId", "browserUploadSession", "ltdsCrudOperationId", "ltdsCrudSourceEtag", "ltdsDropboxImportItem",
+  "ltdsMoveSourceEtag", "ltdsMoveSourceKey", "ltdsMoveTargetKey", "ltdsMovedSourceEtag", "ltdsMovedSourceProviderVersion",
+  "rendererProfile", "replacementRecoveryId", "replacementRecoveryRestore", "retentionDays", "sourceEtag", "thumbnailProvider",
+];
+const KEY_CASE_HEADER = "x-amz-meta-ltds-key-case";
+const utf8b64 = (s: string) => btoa(String.fromCharCode(...enc.encode(s)));
+const encodeMetaValue = (v: string) => (/^[\x20-\x7e]*$/.test(v) ? v : `=?UTF-8?B?${utf8b64(v)}?=`);
+const decodeMetaValue = (v: string) => {
+  const m = /^=\?UTF-8\?B\?([A-Za-z0-9+/=]*)\?=$/i.exec(v);
+  return m ? new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0))) : v;
+};
+
+function readCustomMetadata(headers: Headers): Record<string, string> {
+  const names = new Map(KNOWN_METADATA_KEYS.map((k) => [k.toLowerCase(), k]));
+  for (const k of (headers.get(KEY_CASE_HEADER) ?? "").split(",").filter(Boolean).map(decodeURIComponent)) names.set(k.toLowerCase(), k);
+  const out: Record<string, string> = {};
+  for (const [name, value] of headers) {
+    if (!name.startsWith("x-amz-meta-") || name === KEY_CASE_HEADER) continue;
+    const lower = name.slice(11);
+    out[names.get(lower) ?? lower] = decodeMetaValue(value);
+  }
+  return out;
+}
+
+function writeCustomMetadata(meta: Record<string, string>, headers: Headers): void {
+  const keys = Object.keys(meta);
+  for (const k of keys) {
+    if (k.toLowerCase() === "ltds-key-case" || !/^[A-Za-z0-9_-]+$/.test(k)) throw new Error(`Unsupported custom metadata key: ${k}`);
+    headers.set(`x-amz-meta-${k}`, encodeMetaValue(String(meta[k])));
+  }
+  if (keys.some((k) => k !== k.toLowerCase())) headers.set(KEY_CASE_HEADER, keys.map(encodeURIComponent).join(","));
+}
+
 const HTTP_METADATA: Array<[string, string]> = [
   ["contentType", "content-type"], ["contentLanguage", "content-language"], ["contentDisposition", "content-disposition"],
   ["contentEncoding", "content-encoding"], ["cacheControl", "cache-control"], ["cacheExpiry", "expires"],
@@ -81,8 +124,7 @@ export class S3Object {
       const value = headers.get(header);
       if (value !== null) this.httpMetadata[field] = field === "cacheExpiry" ? new Date(value) : value;
     }
-    this.customMetadata = {};
-    for (const [name, value] of headers) if (name.startsWith("x-amz-meta-")) this.customMetadata[name.slice(11)] = value;
+    this.customMetadata = readCustomMetadata(headers);
     this.checksums = {};
     const sum = headers.get("x-amz-checksum-sha256");
     if (sum) this.checksums.sha256 = Uint8Array.from(atob(sum), (c) => c.charCodeAt(0)).buffer;
@@ -215,7 +257,7 @@ export class S3Bucket {
       const v = meta[field];
       if (v !== undefined) headers.set(header, v instanceof Date ? v.toUTCString() : String(v));
     }
-    for (const [k, v] of Object.entries(options.customMetadata ?? {})) headers.set(`x-amz-meta-${k}`, v);
+    writeCustomMetadata(options.customMetadata ?? {}, headers);
     return headers;
   }
 

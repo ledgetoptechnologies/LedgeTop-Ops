@@ -37,7 +37,8 @@ export function startBindingsHost(options: {
     for (let i = 0; i < (config.maxConcurrency ?? 1); i++)
       loops.push(loop(`queue:${config.queue}`, async () => (await deliverBatch(source, config, (batch) => options.queue!(batch, options.env, ctx))) > 0));
   }
-  for (const runner of options.workflows ?? []) loops.push(loop(`workflow:${runner.binding.workflow}`, () => runner.runOnce()));
+  for (const runner of options.workflows ?? [])
+    for (let i = 0; i < runner.concurrency; i++) loops.push(loop(`workflow:${runner.binding.workflow}`, () => runner.runOnce()));
   if (options.cron) {
     const cron = options.cron;
     loops.push(loop("cron", async () => { await cron.tick(); return false; }, options.cronTickMs ?? 5000));

@@ -9,7 +9,8 @@ import { memoryState } from "./sqlite-state.ts";
 test("host runs the Worker's queue handler, a workflow and a cron, then stops cleanly", async () => {
   const db = await memoryState();
   const clock = () => Date.now();
-  const queue = new SqlQueue(db, "ltds-thumbnail-jobs", clock, { maxRetries: 5 });
+  const consumer = { queue: "ltds-thumbnail-jobs", maxBatchSize: 1, maxRetries: 5, maxConcurrency: 2 };
+  const queue = new SqlQueue(db, "ltds-thumbnail-jobs", clock, consumer);
   const workflow = new WorkflowBinding(db, "ltds-r2-crud", clock);
   const seen: string[] = [];
   // Stand-in for a Worker module: env carries the K3s bindings, as wrangler bindings did.
@@ -23,9 +24,9 @@ test("host runs the Worker's queue handler, a workflow and a cron, then stops cl
   class R2CrudWorkflow { constructor(_: any, __: any) {} async run(event: any, step: any) { return step.do("op", async () => { seen.push(`workflow:${event.payload.jobId}`); return "done"; }); } }
   const host = startBindingsHost({
     queue: worker.queue, env, idleMs: 10, cronTickMs: 10,
-    consumers: [{ config: { queue: "ltds-thumbnail-jobs", maxBatchSize: 1, maxRetries: 5, maxConcurrency: 2 }, source: queue }],
+    consumers: [{ config: consumer, source: queue }],
     workflows: [new WorkflowRunner(workflow, R2CrudWorkflow, env)],
-    cron: new CronScheduler({ db, worker: "ledgetop-ops", crons: ["* * * * *"], handler: worker.scheduled, env, holder: "pod-a", clock }),
+    cron: new CronScheduler({ db, worker: "ledgetop-ops", crons: ["* * * * *"], handler: worker.scheduled, env, holder: "pod-a", clock, notBefore: 0 }),
   });
   await env.THUMBNAIL_QUEUE.send({ sourceKey: "a.jpg" });
   for (let i = 0; i < 100 && (await (await workflow.get("a.jpg").catch(() => null))?.status())?.status !== "complete"; i++) await new Promise((r) => setTimeout(r, 10));

@@ -20,6 +20,7 @@ test("renderer server", async (t) => {
 const [kind, source, output] = process.argv.slice(2);
 const text = readFileSync(source, "utf8");
 if (/^\\d+$/.test(text)) process.exit(Number(text));
+if (text === "env") { writeFileSync(output, Buffer.from("RIFF0000WEBP" + (process.env.RENDERER_TOKEN ? "LEAKED" : "clean"))); process.exit(0); }
 writeFileSync(output, Buffer.from("RIFF0000WEBP" + kind));`);
   const port = 18000 + Math.floor(Math.random() * 1000);
   const child = spawn(process.execPath, [server], { env: { ...process.env, PORT: String(port), RENDER_ROOT: root, RENDER_SCRIPT: script, RENDERER_TOKEN: TOKEN }, stdio: "ignore" });
@@ -40,6 +41,10 @@ writeFileSync(output, Buffer.from("RIFF0000WEBP" + kind));`);
   assert.equal((await render("abc", 3, "video")).status, 400);
   const parallel = await Promise.all([render("aaa", 3), render("bbb", 3, "pdf"), render("ccc", 3)]);
   assert.deepEqual(await Promise.all(parallel.map((r) => r.text())), ["RIFF0000WEBPimage", "RIFF0000WEBPpdf", "RIFF0000WEBPimage"]);
+  assert.equal(await (await render("env", 3)).text(), "RIFF0000WEBPclean", "render child never sees the token");
+  const burst = await Promise.all(Array.from({ length: 8 }, () => render("aaa", 3)));
+  assert.ok(burst.some((r) => r.status === 503), "excess waiting requests are refused, not left to time out");
+  await Promise.all(burst.map((r) => r.arrayBuffer()));
   // Cleanup runs just after each reply is sent.
   let left = await readdir(root);
   for (let i = 0; i < 20 && left.length; i++) { await new Promise((r) => setTimeout(r, 50)); left = await readdir(root); }

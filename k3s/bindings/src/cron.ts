@@ -73,19 +73,22 @@ type ScheduledHandler = (controller: any, env: unknown, ctx: any) => Promise<voi
  * claimed by one row insert fenced by the lease epoch. A slot missed during a
  * failover runs once, late, if it is no older than `catchUpMs`; older missed
  * slots are skipped and logged, as Cloudflare never replays them.
+ * Slots before `notBefore` never fire: at cutover set it to the time the
+ * Cloudflare triggers were removed, so no slot runs on both platforms.
  */
 export class CronScheduler {
   db: StateDb; worker: string; schedules: CronSchedule[]; handler: ScheduledHandler; env: unknown; clock: Clock;
-  lease: Lease; catchUpMs: number; hold: LeaseHold | null = null; running = new Set<Promise<void>>();
+  lease: Lease; catchUpMs: number; notBefore: number; hold: LeaseHold | null = null; running = new Set<Promise<void>>();
 
   constructor(options: {
     db: StateDb; worker: string; crons: string[]; handler: ScheduledHandler; env: unknown; holder: string;
-    clock: Clock; leaseMs?: number; catchUpMs?: number;
+    clock: Clock; leaseMs?: number; catchUpMs?: number; notBefore?: number;
   }) {
     this.db = options.db; this.worker = options.worker; this.handler = options.handler; this.env = options.env; this.clock = options.clock;
     this.schedules = options.crons.map(parseCron);
     this.lease = new Lease(options.db, `cron:${options.worker}`, options.holder, options.leaseMs ?? 60_000, options.clock);
     this.catchUpMs = options.catchUpMs ?? 10 * 60_000;
+    this.notBefore = options.notBefore ?? options.clock();
   }
 
   /** Call every few seconds (well under the lease TTL). Returns the slots this replica started. */
@@ -104,20 +107,22 @@ export class CronScheduler {
       ).bind(this.worker, schedule.expression, slot, this.hold.holder, this.hold.epoch, now, ...guard.values).run();
       if (!claimed.meta.changes) continue;
       started.push({ cron: schedule.expression, slot });
-      const run = this.fire(schedule.expression, slot);
+      const run = this.fire(schedule.expression, slot, this.hold).catch(() => {
+        // fire() already logs; never let a rejection take the replica down.
+      });
       this.running.add(run);
-      run.finally(() => this.running.delete(run));
+      void run.finally(() => this.running.delete(run));
     }
     return started;
   }
 
   latestSlot(schedule: CronSchedule, now: number): number | null {
     const minute = Math.floor(now / 60_000) * 60_000;
-    for (let t = minute; t >= now - this.catchUpMs; t -= 60_000) if (schedule.matches(new Date(t))) return t;
+    for (let t = minute; t >= Math.max(now - this.catchUpMs, this.notBefore); t -= 60_000) if (schedule.matches(new Date(t))) return t;
     return null;
   }
 
-  async fire(cron: string, slot: number): Promise<void> {
+  async fire(cron: string, slot: number, hold: LeaseHold): Promise<void> {
     const pending: Promise<unknown>[] = [];
     let state = "done";
     try {
@@ -132,8 +137,13 @@ export class CronScheduler {
     }
     // Like Workers, waitUntil work runs to completion even when the handler throws.
     for (const result of await Promise.allSettled(pending)) if (result.status === "rejected") state = "failed";
-    await this.db.prepare("UPDATE k3s_cron_runs SET state = ?, finished_at = ? WHERE worker = ? AND cron = ? AND slot = ?")
-      .bind(state, this.clock(), this.worker, cron, slot).run();
+    try {
+      // Fenced to the claiming holder and epoch, so only the run that claimed the slot records its outcome.
+      await this.db.prepare("UPDATE k3s_cron_runs SET state = ?, finished_at = ? WHERE worker = ? AND cron = ? AND slot = ? AND holder = ? AND epoch = ?")
+        .bind(state, this.clock(), this.worker, cron, slot, hold.holder, hold.epoch).run();
+    } catch {
+      console.error(JSON.stringify({ event: "k3s.cron.record_failed", worker: this.worker, cron, slot }));
+    }
   }
 
   /** Let in-flight handlers finish (SIGTERM path), then give the lease up. */

@@ -46,12 +46,17 @@ function serialize(body: unknown): string {
   return text;
 }
 
-/** Durable queue in the bindings state DB. send() resolves only after the row commits. */
+/**
+ * Durable queue in the bindings state DB. send() resolves only after the row
+ * commits. Retry limit and DLQ come from the same ConsumerConfig the consumer
+ * loop uses, so there is one source for them (Cloudflare default: 3, no DLQ).
+ */
 export class SqlQueue implements QueueProducer, QueueSource {
   db: StateDb; name: string; clock: Clock; deadLetterQueue?: string; maxRetries: number;
-  constructor(db: StateDb, name: string, clock: Clock, options: { deadLetterQueue?: string; maxRetries?: number } = {}) {
+  constructor(db: StateDb, name: string, clock: Clock, consumer?: ConsumerConfig) {
+    if (consumer && consumer.queue !== name) throw new Error(`consumer config is for ${consumer.queue}, not ${name}`);
     this.db = db; this.name = name; this.clock = clock;
-    this.deadLetterQueue = options.deadLetterQueue; this.maxRetries = options.maxRetries ?? 3;
+    this.deadLetterQueue = consumer?.deadLetterQueue; this.maxRetries = consumer?.maxRetries ?? 3;
   }
 
   insert(body: unknown, delaySeconds = 0) {
@@ -83,7 +88,11 @@ export class SqlQueue implements QueueProducer, QueueSource {
         `UPDATE k3s_queue_messages SET lease_token = ?, visible_at = ?, attempts = attempts + 1
          WHERE id = ? AND queue = ? AND visible_at <= ? RETURNING body, attempts, created_at`,
       ).bind(token, now + visibilityMs, id, this.name, now).first<{ body: string; attempts: number; created_at: number }>();
-      if (claimed) leased.push({ id, body: JSON.parse(claimed.body), attempts: claimed.attempts, timestamp: new Date(claimed.created_at), lease: token });
+      if (!claimed) continue;
+      const message = { id, body: JSON.parse(claimed.body), attempts: claimed.attempts, timestamp: new Date(claimed.created_at), lease: token };
+      // Every allowed delivery already happened and the last one never settled (the pod died): dead-letter it, as Cloudflare would.
+      if (claimed.attempts > this.maxRetries + 1) { await this.settle([], [{ message, delaySeconds: 0 }]); continue; }
+      leased.push(message);
     }
     return leased;
   }

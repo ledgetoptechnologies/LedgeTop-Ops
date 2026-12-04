@@ -22,8 +22,6 @@ export function durationMs(value: number | string): number {
   return Number(match[1]) * UNIT_MS[match[2].toLowerCase()];
 }
 
-class Suspend extends Error { until: number; constructor(until: number) { super("suspend"); this.until = until; } }
-class LeaseLost extends Error { constructor() { super("workflow lease lost"); } }
 
 export class WorkflowBinding {
   db: StateDb; workflow: string; clock: Clock;
@@ -103,9 +101,12 @@ export class WorkflowRunner {
   entrypoint: new (ctx: any, env: any) => { run(event: any, step: any): Promise<unknown> };
   env: unknown;
   leaseMs: number;
+  /** Instances of this class one replica advances at once (the host runs this many loops). */
+  concurrency: number;
 
-  constructor(binding: WorkflowBinding, entrypoint: WorkflowRunner["entrypoint"], env: unknown, options: { leaseMs?: number } = {}) {
-    this.binding = binding; this.entrypoint = entrypoint; this.env = env; this.leaseMs = options.leaseMs ?? 60_000;
+  constructor(binding: WorkflowBinding, entrypoint: WorkflowRunner["entrypoint"], env: unknown, options: { leaseMs?: number; concurrency?: number } = {}) {
+    this.binding = binding; this.entrypoint = entrypoint; this.env = env;
+    this.leaseMs = options.leaseMs ?? 60_000; this.concurrency = options.concurrency ?? 4;
   }
 
   /** Claim and advance one runnable instance. Returns false when nothing was runnable. */
@@ -130,25 +131,34 @@ export class WorkflowRunner {
 
   async execute(id: string, token: string, row: { params: string; created_at: number }): Promise<void> {
     const { db, workflow, clock } = this.binding;
-    let lost = false;
+    // Suspending (sleep, retry backoff) or losing the lease must never surface
+    // inside run(): Ops and Client wrap whole runs in try/catch that marks the
+    // job failed. Instead the pending step call never settles and execute()
+    // stops waiting on run(); the abandoned promise is garbage collected.
+    type Halt = { kind: "suspend"; until: number } | { kind: "lost" };
+    let halted: Halt | null = null;
+    let signal!: (h: Halt) => void;
+    const halt = new Promise<Halt>((resolve) => { signal = resolve; });
+    const stop = (h: Halt): Promise<never> => { if (!halted) { halted = h; signal(h); } return new Promise<never>(() => {}); };
     const heartbeat = setInterval(async () => {
       try {
         const renewed = await db.prepare("UPDATE k3s_workflow_instances SET lease_expires_at = ? WHERE workflow = ? AND id = ? AND lease_token = ?")
           .bind(clock() + this.leaseMs, workflow, id, token).run();
-        if (!renewed.meta.changes) lost = true;
+        if (!renewed.meta.changes) stop({ kind: "lost" });
       } catch { /* the next fenced write decides */ }
     }, Math.max(1000, this.leaseMs / 3));
 
     // Every journal write carries this guard, so a runner that lost its lease changes nothing.
     const fence = "EXISTS (SELECT 1 FROM k3s_workflow_instances WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running')";
-    const journal = async (key: string, state: string, result: string | null, attempts: number, wakeAt: number | null) => {
-      if (lost) throw new LeaseLost();
+    const journal = async (key: string, state: string, result: string | null, attempts: number, wakeAt: number | null): Promise<boolean> => {
+      if (halted) return false;
       const written = await db.prepare(
         `INSERT INTO k3s_workflow_steps (workflow, instance_id, step_key, state, result, attempts, wake_at)
          SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${fence}
          ON CONFLICT (workflow, instance_id, step_key) DO UPDATE SET state = excluded.state, result = excluded.result, attempts = excluded.attempts, wake_at = excluded.wake_at`,
       ).bind(workflow, id, key, state, result, attempts, wakeAt, workflow, id, token).run();
-      if (!written.meta.changes) throw new LeaseLost();
+      if (!written.meta.changes) { stop({ kind: "lost" }); return false; }
+      return true;
     };
     const finish = async (sets: string, values: unknown[]) => {
       await db.prepare(`UPDATE k3s_workflow_instances SET ${sets}, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE workflow = ? AND id = ? AND lease_token = ? AND status = 'running'`)
@@ -162,61 +172,66 @@ export class WorkflowRunner {
 
     const step = {
       do: async (name: string, configOrFn: StepConfig | (() => Promise<unknown>), maybeFn?: () => Promise<unknown>) => {
+        if (halted) return stop(halted);
         const config: StepConfig = typeof configOrFn === "function" ? {} : configOrFn;
         const fn = (typeof configOrFn === "function" ? configOrFn : maybeFn)!;
         const key = keyFor(name);
         const prior = await load(key);
         if (prior?.state === "done") return JSON.parse(prior.result!).v;
         if (prior?.state === "failed") { const e = JSON.parse(prior.result!); throw Object.assign(new Error(e.message), { name: e.name }); }
-        if (prior?.wake_at && prior.wake_at > clock()) throw new Suspend(prior.wake_at);
+        if (prior?.wake_at && prior.wake_at > clock()) return stop({ kind: "suspend", until: prior.wake_at });
         const attempt = (prior?.attempts ?? 0) + 1;
+        let value: unknown;
         try {
-          const value = await withTimeout(Promise.resolve().then(fn), durationMs(config.timeout ?? DEFAULT_TIMEOUT_MS));
-          const encoded = JSON.stringify({ v: value });
-          await journal(key, "done", encoded, attempt, null);
-          return value === undefined ? undefined : JSON.parse(encoded).v;
+          // A timed-out fn is not cancelled; its retry may overlap it, so step bodies must tolerate that (as on Cloudflare).
+          value = await withTimeout(Promise.resolve().then(fn), durationMs(config.timeout ?? DEFAULT_TIMEOUT_MS));
         } catch (error) {
-          if (error instanceof LeaseLost || error instanceof Suspend) throw error;
           const err = error instanceof Error ? error : new Error(String(error));
           const limit = config.retries?.limit ?? DEFAULT_RETRIES.limit;
           if (err.name !== "NonRetryableError" && attempt <= limit) {
             const wakeAt = clock() + backoffMs(config, attempt);
-            await journal(key, "retrying", null, attempt, wakeAt);
-            throw new Suspend(wakeAt);
+            if (await journal(key, "retrying", null, attempt, wakeAt)) return stop({ kind: "suspend", until: wakeAt });
+            return stop({ kind: "lost" });
           }
-          await journal(key, "failed", JSON.stringify({ name: err.name, message: err.message }), attempt, null);
+          if (!await journal(key, "failed", JSON.stringify({ name: err.name, message: err.message }), attempt, null)) return stop({ kind: "lost" });
           throw err;
         }
+        const encoded = JSON.stringify({ v: value });
+        if (!await journal(key, "done", encoded, attempt, null)) return stop({ kind: "lost" });
+        return value === undefined ? undefined : JSON.parse(encoded).v;
       },
-      sleep: async (name: string, duration: number | string) => {
-        await sleepStep(keyFor(name), (first) => first + durationMs(duration));
-      },
-      sleepUntil: async (name: string, until: Date | number) => {
-        await sleepStep(keyFor(name), () => (typeof until === "number" ? until : until.getTime()));
-      },
+      sleep: (name: string, duration: number | string) => sleepStep(keyFor(name), (first) => first + durationMs(duration)),
+      sleepUntil: (name: string, until: Date | number) => sleepStep(keyFor(name), () => (typeof until === "number" ? until : until.getTime())),
       waitForEvent: async () => { throw new Error("waitForEvent() is not supported by the K3s workflow adapter"); },
     };
-    const sleepStep = async (key: string, wakeFrom: (now: number) => number) => {
+    const sleepStep = async (key: string, wakeFrom: (now: number) => number): Promise<void> => {
+      if (halted) return stop(halted);
       const prior = await load(key);
       if (prior?.state === "done") return;
       const wakeAt = prior?.wake_at ?? wakeFrom(clock());
       if (wakeAt > clock()) {
-        if (!prior) await journal(key, "sleeping", null, 0, wakeAt);
-        throw new Suspend(wakeAt);
+        if (!prior && !await journal(key, "sleeping", null, 0, wakeAt)) return stop({ kind: "lost" });
+        return stop({ kind: "suspend", until: wakeAt });
       }
-      await journal(key, "done", JSON.stringify({ v: null }), 0, null);
+      if (!await journal(key, "done", JSON.stringify({ v: null }), 0, null)) return stop({ kind: "lost" });
     };
 
     try {
-      const instance = new this.entrypoint({}, this.env);
-      const output = await instance.run({ payload: JSON.parse(row.params), timestamp: new Date(row.created_at), instanceId: id }, step);
-      if (lost) throw new LeaseLost();
-      await finish("status = 'complete', output = ?", [JSON.stringify({ v: output })]);
-    } catch (error) {
-      if (error instanceof LeaseLost) return;
-      if (error instanceof Suspend) { await finish("status = 'waiting', next_run_at = ?", [error.until]); return; }
-      const err = error instanceof Error ? error : new Error(String(error));
-      await finish("status = 'errored', error = ?", [JSON.stringify({ name: err.name, message: err.message })]);
+      const run = (async () => {
+        const instance = new this.entrypoint({}, this.env);
+        return instance.run({ payload: JSON.parse(row.params), timestamp: new Date(row.created_at), instanceId: id }, step);
+      })().then((output) => ({ kind: "done" as const, output }), (error) => ({ kind: "error" as const, error }));
+      const outcome = await Promise.race([run, halt]);
+      if (halted) {
+        const h: Halt = halted;
+        if (h.kind === "suspend") await finish("status = 'waiting', next_run_at = ?", [h.until]);
+        return;
+      }
+      if (outcome.kind === "done") await finish("status = 'complete', output = ?", [JSON.stringify({ v: outcome.output })]);
+      else if (outcome.kind === "error") {
+        const err = outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
+        await finish("status = 'errored', error = ?", [JSON.stringify({ name: err.name, message: err.message })]);
+      }
     } finally {
       clearInterval(heartbeat);
     }
