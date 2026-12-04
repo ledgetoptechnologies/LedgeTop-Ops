@@ -3,4 +3,4 @@
 # operations: it.skip, a known backend gap the test documents.
 test/team-own-users-mounted-access.test.ts|team own-users: mounted Team API with real Access JWT and full local D1 R3 (backend gap): a roles.manage holder cannot grant a permission they do not hold themselves
 # operations: it.runIf(peerNotePath), needs an external peer-note fixture that is not in the repository.
-test/owner-intel-v2-observation.test.ts|unactivated owner Intel v2 preparation reconciles the 23 available canonical draft3 fixtures without hiding the known prose conflict
+test/owner-intel-v2-observation.test.ts|reconciles the 23 available canonical draft3 fixtures without hiding the known prose conflict
