@@ -1,4 +1,4 @@
-// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 91802f235, k3s/d1-rqlite/src/d1-rqlite.ts.
+// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 6938db113, k3s/d1-rqlite/src/d1-rqlite.ts.
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -167,23 +167,25 @@ class Client {
     if (pin) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
     const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${pin ? "&norwtime&norwrandom" : ""}`;
     const started = Date.now();
-    let res: Response;
+    // Once a request that writes is dispatched, anything short of a well-formed rqlite answer (lost or cut-off response,
+    // a 5xx from a proxy or a dying leader, unparseable JSON) leaves its outcome unknown: it may have committed. That
+    // error must not be "Network connection lost", which the app retries. Reads are safe to retry.
+    const lost = (why: string, readMsg: string) =>
+      d1Error(writes ? `rqlite write outcome unknown (${why}); the write may have been applied, read back before retrying` : readMsg);
+    const reason = (e: unknown) => (e as Error)?.name === "TimeoutError" ? `timed out after ${o.timeoutMs} ms` : e instanceof Error ? e.message : String(e);
+    let res: Response, text: string;
     try {
       res = await o.fetch(`${o.url}/db/${endpoint}?${query}`, {
         method: "POST", body: `[${parts.join(",")}]`, signal: AbortSignal.timeout(o.timeoutMs),
         headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) },
       });
-    } catch (e) {
-      // A request that writes may have committed even though the response was lost (timeout, reset): its error must
-      // not be "Network connection lost", which the app retries. Reads are safe to retry.
-      const why = (e as Error)?.name === "TimeoutError" ? `timed out after ${o.timeoutMs} ms` : e instanceof Error ? e.message : String(e);
-      if (writes) throw d1Error(`rqlite write outcome unknown (${why}); the write may have been applied, read back before retrying`);
-      throw d1Error(`Network connection lost. (${why})`);
-    }
-    const text = await res.text();
+      text = await res.text();
+    } catch (e) { throw lost(reason(e), `Network connection lost. (${reason(e)})`); }
+    // 4xx is rqlite (or auth) refusing the request before it ran; 5xx may come after the leader applied it.
+    if (res.status >= 500) throw lost(`HTTP ${res.status}: ${text.trim().slice(0, 200)}`, `rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
     if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
     let body: { results?: RqResult[]; error?: string; raft_index?: number };
-    try { body = JSON.parse(text); } catch { throw d1Error(`rqlite returned invalid JSON: ${text.slice(0, 200)}`); }
+    try { body = JSON.parse(text); } catch { throw lost(`invalid JSON: ${text.slice(0, 200)}`, `rqlite returned invalid JSON: ${text.slice(0, 200)}`); }
     if (body.error) throw d1Error(body.error);
     if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
     let results = body.results ?? [];
