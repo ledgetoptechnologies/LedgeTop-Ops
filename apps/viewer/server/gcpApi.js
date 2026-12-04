@@ -674,7 +674,7 @@ function mountGcpRoutes(router, { repository, processing, storage, authorize, mu
       if (!frozen) return res.json({ attemptId: attempt.id, checkpoints: [], reportStatus: 'no_checkpoints', report: null });
       const checkpoints = frozen.content.points;
       const dsm = attempt.resultModelVersionId && processing.database.prepare("SELECT root_key,relative_path FROM model_assets WHERE version_id=? AND kind='dsm'").get(attempt.resultModelVersionId);
-      if (!dsm) return res.json({ attemptId: attempt.id, checkpoints, reportStatus: attempt.resultModelVersionId ? 'no_dsm' : 'awaiting_output', report: null });
+      if (!dsm) return res.json({ attemptId: attempt.id, checkpoints, reportStatus: attempt.resultModelVersionId ? 'no_dsm' : ['failed', 'cancelled'].includes(attempt.status) ? 'no_output' : 'awaiting_output', report: null });
       let dsmPath;
       try { dsmPath = storage.resolve(dsm.root_key, dsm.relative_path, { mustExist: true }); }
       catch { return res.json({ attemptId: attempt.id, checkpoints, reportStatus: 'dsm_unavailable', report: null }); }

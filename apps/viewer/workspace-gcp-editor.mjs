@@ -18,7 +18,7 @@ const imageName=image=>image?.relativePath?String(image.relativePath).split('/')
 const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
 
 export function gcpHeight(valueM,units,signed=false){if(!Number.isFinite(valueM))return'—';const value=units==='metric'?valueM:valueM/0.3048,text=value.toFixed(units==='metric'?3:2);return`${signed&&value>0?'+':''}${text} ${units==='metric'?'m':'ft'}`}
-const CHECKPOINT_STATUS={awaiting_output:'Waiting for this run to finish.',no_dsm:'This run has no DSM to check against.',dsm_unavailable:'The DSM file is unavailable.',checkpoint_report_crs_unsupported:'The DSM is not in a supported WGS84 UTM projection.',checkpoint_report_vertical_units_unsupported:'The DSM height units are not recognised.'};
+const CHECKPOINT_STATUS={awaiting_output:'Waiting for this run to finish.',no_output:'This run ended without output to check against.',no_dsm:'This run has no DSM to check against.',dsm_unavailable:'The DSM file is unavailable.',checkpoint_report_crs_unsupported:'The DSM is not in a supported WGS84 UTM projection.',checkpoint_report_vertical_units_unsupported:'The DSM height units are not recognised.'};
 const CHECKPOINT_POINT_STATUS={outside_dsm:'Outside DSM',no_dsm_value:'No DSM value',unsupported_frame:'Unmeasured: no validated transform to the DSM frame'};
 export function gcpCheckpointSection(result,units){
   if(!result||result.reportStatus==='no_checkpoints')return'';
