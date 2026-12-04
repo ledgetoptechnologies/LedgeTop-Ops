@@ -10,7 +10,7 @@
 # rewrite-timestamp with an unpacking exporter ("rewrite-timestamp conflicts with unpack").
 # The script builds whatever <commit> names, so a newer copy of it rebuilds an older commit identically.
 set -euo pipefail
-umask 022 # tar -x applies the umask to file modes, which reach the layers
+umask 022 # context modes are also set explicitly below, whoever runs this (root or not) and with any umask
 echo "toolchain: $(docker version --format 'docker {{.Client.Version}}/{{.Server.Version}}'), $(docker buildx version | cut -d" " -f1-2), buildkit $(docker buildx inspect | sed -n 's/^BuildKit version: *//p' | head -1)"
 COMMIT=HEAD DEV= BINDINGS=d7e0f156b OUT=out # stream C, PR #900
 for a in "$@"; do case "$a" in --dev) DEV=1 ;; --bindings=*) BINDINGS="${a#--bindings=}" ;; --out=*) OUT="${a#--out=}" ;; *) COMMIT="$a" ;; esac; done
@@ -29,8 +29,13 @@ git -C "$ROOT" archive "$BSHA" k3s/bindings | tar -x -C "$BT"
 [ -f "$BT/k3s/bindings/src/thumbnail-renderer.ts" ] || { echo "k3s/bindings is not in $BSHA" >&2; exit 1; }
 mv "$CTX/k3s/runtime"/* "$RT"/ && rm -rf "$CTX/k3s"
 # Every context path gets mtime = SOURCE_DATE_EPOCH: rewrite-timestamp only clamps NEWER mtimes, and the
-# bindings archive carries C's commit time. With umask 022 (set above), modes come only from git.
+# bindings archive carries C's commit time.
 find "$CTX" "$RT" "$BT" -exec touch -h -d "@$EPOCH" {} +
+# Fixed modes: git archive writes 664/775 (tar.umask 0002), and tar keeps them as root but applies the umask
+# otherwise. Executable in git -> 0755, other files 0644, dirs 0755. (The Dockerfile also fixes final-layer modes.)
+find "$CTX" "$RT" "$BT" -type d -exec chmod 0755 {} +
+find "$CTX" "$RT" "$BT" -type f -perm /111 -exec chmod 0755 {} +
+find "$CTX" "$RT" "$BT" -type f ! -perm /111 -exec chmod 0644 {} +
 # --provenance/--sbom off: attestations record build time, so the image index digest would vary.
 for target in workers standin; do
   docker buildx build "$CTX" -f "$RT/Dockerfile" --build-context runtime="$RT" --build-context bindings="$BT/k3s/bindings" --target "$target" \
