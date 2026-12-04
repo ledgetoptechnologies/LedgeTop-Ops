@@ -1,0 +1,9 @@
+# Overlay: load the rq_pin extension (ext/build/rqpin.so, see ext/build.sh) on every node.
+# Use with compose.yaml:  docker compose -f compose.yaml -f compose.pin.yaml ...
+x-pin: &pin
+  volumes: ["./ext/build:/ext:ro"]
+  environment: { ENABLE_FK: "1", CUSTOM_SQLITE_EXTENSIONS_PATH: "/ext" }
+services:
+  rq1: *pin
+  rq2: *pin
+  rq3: *pin

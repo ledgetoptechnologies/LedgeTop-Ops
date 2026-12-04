@@ -109,22 +109,8 @@ export function parameterCount(sql: string): number {
   return n;
 }
 
-/** Statement count for exec(): splits on top-level ';', keeping CREATE TRIGGER … BEGIN … END bodies whole. */
-export function statementCount(sql: string): number {
-  let count = 0, inTrigger = false, depth = 0, pending = false, prev = "";
-  for (const raw of tokens(sql)) {
-    const t = raw.toUpperCase();
-    if (t === ";" && depth === 0) { if (pending) count++; pending = false; inTrigger = false; prev = t; continue; }
-    pending = true;
-    if (t === "TRIGGER" && (prev === "CREATE" || prev === "TEMP" || prev === "TEMPORARY")) inTrigger = true;
-    if (inTrigger && (t === "BEGIN" || t === "CASE")) depth++;
-    if (inTrigger && t === "END" && depth > 0) depth--;
-    prev = t;
-  }
-  return count + (pending ? 1 : 0);
-}
-
 const WRITE = /^(INSERT|UPDATE|DELETE|REPLACE)$/;
+function firstKeyword(sql: string): string { for (const t of tokens(sql)) return t.toUpperCase(); return ""; }
 function isWrite(sql: string): boolean {
   let first: string | undefined;
   for (const t of tokens(sql)) {
@@ -171,7 +157,9 @@ class Client {
       results = results.slice(1);
     }
     // The transaction rolled back as a whole; report the first failure like D1 does.
-    for (const r of results) if (r.error !== undefined || r.error_v2 !== undefined) throw sqliteError(r);
+    results.forEach((r, i) => {
+      if (r.error !== undefined || r.error_v2 !== undefined) throw Object.assign(sqliteError(r), { statementIndex: i });
+    });
     if (results.length !== stmts.length) throw d1Error(`rqlite returned ${results.length} results for ${stmts.length} statements`);
     return { results, duration: Date.now() - started };
   }
@@ -185,9 +173,10 @@ function toD1Result(sql: string, r: RqResult, duration: number): D1Result {
   });
   const write = isWrite(sql);
   const changes = r.rows_affected ?? (write ? rows.length : 0);
+  const ddl = /^(CREATE|DROP|ALTER)$/.test(firstKeyword(sql)); // D1 reports schema changes as changed_db
   return {
     success: true, results: rows,
-    meta: { served_by: "rqlite", duration, changes, last_row_id: r.last_insert_id ?? 0, changed_db: write && changes > 0,
+    meta: { served_by: "rqlite", duration, changes, last_row_id: r.last_insert_id ?? 0, changed_db: ddl || (write && changes > 0),
       size_after: 0, rows_read: rows.length, rows_written: write ? changes : 0 },
   };
 }
@@ -249,10 +238,19 @@ export class RqliteD1Database {
   constructor(options: RqliteD1Options) { this.#client = new Client(options); }
   prepare(sql: string): RqlitePreparedStatement { return new RqlitePreparedStatement(this.#client, sql); }
   batch<T = Row>(statements: RqlitePreparedStatement[]): Promise<D1Result<T>[]> { return runBatch(this.#client, statements) as Promise<D1Result<T>[]>; }
-  /** Runs SQL text as one atomic request (D1 runs it without parameters, statement by statement). */
+  /** Like D1: each line is run as one unit (it may hold several statements; a statement may not span lines), and
+   * count is the number of lines. Unlike D1, all lines run in one atomic request. */
   async exec(sql: string): Promise<{ count: number; duration: number }> {
-    const { duration } = await this.#client.request([{ sql, values: [] }]);
-    return { count: statementCount(sql), duration };
+    const lines = sql.split("\n");
+    try {
+      const { duration } = await this.#client.request(lines.map((line) => ({ sql: line, values: [] })));
+      return { count: lines.length, duration };
+    } catch (e) {
+      const msg = String((e as Error).message).replace(/^D1_ERROR: /, "");
+      const at = Math.max(0, (e as { statementIndex?: number }).statementIndex ?? 0);
+      const detail = `Error in line ${at + 1}: ${lines[at]}: ${msg}`;
+      throw new Error(`D1_EXEC_ERROR: ${detail}`, { cause: new Error(detail) });
+    }
   }
   withSession(constraintOrBookmark?: string): RqliteD1DatabaseSession {
     const c = constraintOrBookmark ?? "first-unconstrained";
