@@ -110,7 +110,8 @@ async function d1(database, sql, params = []) {
   if (D1 === "rqlite") {
     let last;
     for (const port of RQ[database]) { // first member that answers; rqlite forwards to the leader
-      try { return (await createRqliteD1({ url: `http://127.0.0.1:${port}`, timeoutMs: 5000 }).prepare(sql).bind(...params).all()).results; }
+      if (!(await rqStatus(port))) continue; // a dead member: send nothing there (a lost write is "outcome unknown")
+      try { return (await createRqliteD1({ url: `http://127.0.0.1:${port}`, timeoutMs: 5000, pinClock: Boolean(RQ_IMAGE) }).prepare(sql).bind(...params).all()).results; }
       catch (error) { last = error; if (!/Network connection lost|rqlite unavailable/.test(error.message)) throw error; }
     }
     throw last;
@@ -281,7 +282,10 @@ try {
     const email = "smoke.failover@example.test", sub = crypto.randomUUID(), id = `smoke-${crypto.randomUUID()}`;
     for (;;) { // the seed write waits for the surviving members to elect a leader
       try { await d1("ops", "INSERT INTO staff_users(id,email,display_name,status) VALUES (?,?,?,'active')", [id, email, "Failover"]); break; }
-      catch (error) { if (Date.now() - started > 30000) throw error; await sleep(500); }
+      catch (error) { // stream A's contract: after "write outcome unknown", read back before retrying
+        if (/outcome unknown/.test(error.message) && (await d1("ops", "SELECT 1 FROM staff_users WHERE id=?", [id]).catch(() => [])).length) break;
+        if (Date.now() - started > 30000) throw error; await sleep(500);
+      }
     }
     const recovered = ((Date.now() - started) / 1000).toFixed(1);
     // Requests in flight on a connection to the killed member stall until the adapter's 30 s timeout and fail as
