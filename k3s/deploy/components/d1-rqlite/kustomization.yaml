@@ -1,6 +1,6 @@
 # Runs D1 on rqlite (stream A's adapter) instead of the stand-in. Add to an overlay's `components:`.
 # Expects ClusterIP Services rqlite-ops and rqlite-delivery (port 4001) in the same namespace, one 3-member
-# cluster per database. The stand-in stays deployed: it still serves rate limits until stream C replaces it.
+# cluster per database. The stand-in stays deployed for rate limits only, on an emptyDir (no PVC).
 # The clock pin is ON: every rqlite member must load stream A's rq_pin extension, or every query fails.
 # rqlite is a proof (stream A): not for production until Beau approves.
 apiVersion: kustomize.config.k8s.io/v1alpha1
@@ -32,3 +32,20 @@ patches:
               - name: standin
                 env:
                   - { name: STANDIN_APPLY_MIGRATIONS, value: "false" }
+  # Rate-limit windows last at most 60 s, so the stand-in needs no PVC here: a restart only resets open windows.
+  # That keeps ltops-staging at 6 PVCs (the 6 rqlite members).
+  - target: { kind: Deployment, name: ltds-d1-standin }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: ltds-d1-standin }
+      spec:
+        template:
+          spec:
+            volumes:
+              - { name: data, persistentVolumeClaim: null, emptyDir: { sizeLimit: 64Mi } }
+  - patch: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata: { name: ltds-d1-standin }
+      $patch: delete

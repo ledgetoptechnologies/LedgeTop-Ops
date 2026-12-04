@@ -17,7 +17,9 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TAG = process.argv[2];
 const D1 = process.argv.includes("--d1") ? process.argv[process.argv.indexOf("--d1") + 1] : "standin";
-if (!TAG || !["standin", "rqlite"].includes(D1)) { console.error("usage: smoke.mjs <image-tag> [--d1 standin|rqlite] [--keep]"); process.exit(2); }
+// --rqlite-image <ref> runs the members on stream A's rq_pin v3 image with pinClock on (the staging pair).
+const RQ_IMAGE = process.argv.includes("--rqlite-image") ? process.argv[process.argv.indexOf("--rqlite-image") + 1] : "";
+if (!TAG || !["standin", "rqlite"].includes(D1) || (RQ_IMAGE && D1 !== "rqlite")) { console.error("usage: smoke.mjs <image-tag> [--d1 standin|rqlite [--rqlite-image <ref>]] [--keep]"); process.exit(2); }
 const KEEP = process.argv.includes("--keep");
 // Host ports of each cluster's members (compose.yaml), in service order rq1..rq3.
 const RQ = { ops: [48001, 48002, 48003], delivery: [48011, 48012, 48013] };
@@ -30,7 +32,7 @@ const PROD = { name: "prod-config", base: 38000 }; // image default command
 const STAGING = { name: "staging-config", base: 39000 }; // workerd-staging.capnp, as the ltops-staging overlay runs it
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "ltds-smoke-"));
 const envFile = path.join(work, "smoke.env");
-const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile };
+const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile, ...(RQ_IMAGE ? { RQLITE_IMAGE: RQ_IMAGE } : {}) };
 const compose = (...args) => execFileSync("docker", ["compose", "-f", path.join(HERE, "compose.yaml"), ...(D1 === "rqlite" ? ["--profile", "rqlite"] : []), ...args], { env: composeEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
 // --- synthetic Access issuer ----------------------------------------------------------------
@@ -68,7 +70,7 @@ const overrides = {
 };
 function writeEnv() {
   const base = imageEnv();
-  const lines = [`SMOKE_ISSUER_HOST='${ISSUER_HOST}'`, `SMOKE_JWKS='${jwks}'`, `LTDS_D1_BACKEND='${D1}'`];
+  const lines = [`SMOKE_ISSUER_HOST='${ISSUER_HOST}'`, `SMOKE_JWKS='${jwks}'`, `LTDS_D1_BACKEND='${D1}'`, `LTDS_RQLITE_PIN_CLOCK='${RQ_IMAGE ? "true" : "false"}'`];
   for (const prefix of ["OPS", "CLIENTS", "SYNC"])
     for (const [k, v] of Object.entries({ ...base[prefix], ...overrides[prefix] })) {
       if (v.includes("'")) throw new Error(`${prefix}__${k} contains a single quote`);

@@ -1,4 +1,4 @@
-// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 5b942e762, k3s/d1-rqlite/src/d1-rqlite.ts.
+// Vendored from stream A: branch claude/k3s-rqlite-proof-e3ac27 @ 91802f235, k3s/d1-rqlite/src/d1-rqlite.ts.
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -81,7 +81,7 @@ function jsonValue(v: Value): string {
   return JSON.stringify(v);
 }
 
-// Walks SQL outside strings, quoted identifiers and comments. Used for parameter counting and statement splitting.
+// Walks SQL outside strings, quoted identifiers and comments. Used for parameter counting and statement classification.
 function* tokens(sql: string): Generator<string> {
   for (let i = 0; i < sql.length;) {
     const c = sql[i];
@@ -94,7 +94,7 @@ function* tokens(sql: string): Generator<string> {
     else if (c === "/" && sql[i + 1] === "*") { const j = sql.indexOf("*/", i + 2); i = j < 0 ? sql.length : j + 2; }
     else if (/[A-Za-z_]/.test(c)) { const m = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
     else if (c === "?") { const m = /^\?[0-9]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
-    else if ((c === ":" || c === "@" || c === "$") && /[A-Za-z_]/.test(sql[i + 1] ?? "")) { const m = /^.[A-Za-z0-9_]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
+    else if ((c === ":" || c === "@" || c === "$") && /[A-Za-z0-9_]/.test(sql[i + 1] ?? "")) { const m = /^.[A-Za-z0-9_]*/.exec(sql.slice(i))![0]; yield m; i += m.length; }
     else { if (!/\s/.test(c)) yield c; i++; }
   }
 }
@@ -111,22 +111,9 @@ export function parameterCount(sql: string): number {
   return n;
 }
 
-/** Statement count for exec(): splits on top-level ';', keeping CREATE TRIGGER … BEGIN … END bodies whole. */
-export function statementCount(sql: string): number {
-  let count = 0, inTrigger = false, depth = 0, pending = false, prev = "";
-  for (const raw of tokens(sql)) {
-    const t = raw.toUpperCase();
-    if (t === ";" && depth === 0) { if (pending) count++; pending = false; inTrigger = false; prev = t; continue; }
-    pending = true;
-    if (t === "TRIGGER" && (prev === "CREATE" || prev === "TEMP" || prev === "TEMPORARY")) inTrigger = true;
-    if (inTrigger && (t === "BEGIN" || t === "CASE")) depth++;
-    if (inTrigger && t === "END" && depth > 0) depth--;
-    prev = t;
-  }
-  return count + (pending ? 1 : 0);
-}
-
 const WRITE = /^(INSERT|UPDATE|DELETE|REPLACE)$/;
+const DDL = /^(CREATE|DROP|ALTER)$/;
+function firstKeyword(sql: string): string { for (const t of tokens(sql)) return t.toUpperCase(); return ""; }
 function isWrite(sql: string): boolean {
   let first: string | undefined;
   for (const t of tokens(sql)) {
@@ -137,29 +124,61 @@ function isWrite(sql: string): boolean {
   return false;
 }
 
+// rqlite decides from its own SQL parser whether a write returns rows. A write it cannot parse (e.g. a CTE inside a
+// scalar subquery: `(WITH x AS (…) SELECT …)`) still runs, but its RETURNING rows are dropped. Such statements are
+// refused before anything is written. shortcut: unbounded per-isolate cache keyed by SQL text (the app's SQL is static).
+const parseChecked = new Map<string, string | null>();
+function hasReturning(sql: string): boolean { for (const t of tokens(sql)) if (t.toUpperCase() === "RETURNING") return true; return false; }
+
 class Client {
-  readonly #o: Required<Omit<RqliteD1Options, "authorization">> & { authorization?: string };
+  private readonly _o: Required<Omit<RqliteD1Options, "authorization">> & { authorization?: string };
   lastRaftIndex = 0;
   constructor(o: RqliteD1Options) {
-    this.#o = { readConsistency: "linearizable", pinClock: false, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
-    if ((this.#o.readConsistency as string) === "none" || (this.#o.readConsistency as string) === "weak") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
+    this._o = { readConsistency: "linearizable", pinClock: true, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
+    if (this._o.readConsistency !== "linearizable" && this._o.readConsistency !== "strong") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
+  }
+  private async checkParse(sqls: string[]): Promise<void> {
+    const unknown = [...new Set(sqls)].filter((q) => !parseChecked.has(q));
+    if (unknown.length) {
+      let res: Response;
+      try {
+        res = await this._o.fetch(`${this._o.url}/db/sql`, { method: "POST", body: JSON.stringify(unknown), signal: AbortSignal.timeout(this._o.timeoutMs),
+          headers: { "content-type": "application/json", ...(this._o.authorization ? { authorization: this._o.authorization } : {}) } });
+      } catch (e) { throw d1Error(`Network connection lost. (${e instanceof Error ? e.message : String(e)})`); }
+      if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${(await res.text()).trim().slice(0, 200)}`);
+      const { results } = (await res.json()) as { results: { error?: string }[] };
+      unknown.forEach((q, i) => parseChecked.set(q, results[i]?.error ?? null));
+    }
+    for (const q of sqls) {
+      const err = parseChecked.get(q);
+      if (err) throw d1Error(`rqlite cannot parse this RETURNING statement (${err}), so it would drop the returned rows; nothing was written: ${q.replace(/s+/g, " ").slice(0, 120)}`);
+    }
   }
   /** One atomic /db/request. Returns one result per statement; throws D1-shaped errors. */
-  async request(stmts: { sql: string; values: Value[] }[]): Promise<{ results: RqResult[]; duration: number }> {
-    const o = this.#o;
+  async request(stmts: { sql: string; values: Value[] }[], endpoint: "request" | "execute" = "request"): Promise<{ results: RqResult[]; duration: number }> {
+    const o = this._o;
+    if (endpoint === "request") await this.checkParse(stmts.filter((s) => isWrite(s.sql) && hasReturning(s.sql)).map((s) => s.sql));
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
+    // Only requests that write are pinned: reads keep the live clock (a pin is the client's time at dispatch).
+    const writes = endpoint === "execute" || stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql)));
+    const pin = o.pinClock && writes;
     // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
-    if (o.pinClock) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},${crypto.getRandomValues(new Uint32Array(1))[0]}]`);
-    const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${o.pinClock ? "&norwtime&norwrandom" : ""}`;
+    // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
+    if (pin) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
+    const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${pin ? "&norwtime&norwrandom" : ""}`;
     const started = Date.now();
     let res: Response;
     try {
-      res = await o.fetch(`${o.url}/db/request?${query}`, {
+      res = await o.fetch(`${o.url}/db/${endpoint}?${query}`, {
         method: "POST", body: `[${parts.join(",")}]`, signal: AbortSignal.timeout(o.timeoutMs),
         headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) },
       });
     } catch (e) {
-      throw d1Error(`Network connection lost. (${e instanceof Error ? e.message : String(e)})`);
+      // A request that writes may have committed even though the response was lost (timeout, reset): its error must
+      // not be "Network connection lost", which the app retries. Reads are safe to retry.
+      const why = (e as Error)?.name === "TimeoutError" ? `timed out after ${o.timeoutMs} ms` : e instanceof Error ? e.message : String(e);
+      if (writes) throw d1Error(`rqlite write outcome unknown (${why}); the write may have been applied, read back before retrying`);
+      throw d1Error(`Network connection lost. (${why})`);
     }
     const text = await res.text();
     if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
@@ -168,12 +187,18 @@ class Client {
     if (body.error) throw d1Error(body.error);
     if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
     let results = body.results ?? [];
-    if (o.pinClock) {
+    if (pin) {
       if (results[0]?.error || results[0]?.error_v2) throw sqliteError(results[0]);
+      // rqlite runs any request that writes on the writable connection inside the transaction, where rq_pin returns 1.
+      // (/db/execute always uses the writable connection and returns no rows, so the check applies to /db/request.)
+      if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
+        throw d1Error("rq_pin was not applied to a write (rqlite routing changed?); the write may have been applied unpinned");
       results = results.slice(1);
     }
     // The transaction rolled back as a whole; report the first failure like D1 does.
-    for (const r of results) if (r.error !== undefined || r.error_v2 !== undefined) throw sqliteError(r);
+    results.forEach((r, i) => {
+      if (r.error !== undefined || r.error_v2 !== undefined) throw Object.assign(sqliteError(r), { statementIndex: i });
+    });
     if (results.length !== stmts.length) throw d1Error(`rqlite returned ${results.length} results for ${stmts.length} statements`);
     return { results, duration: Date.now() - started };
   }
@@ -186,20 +211,22 @@ function toD1Result(sql: string, r: RqResult, duration: number): D1Result {
     return row;
   });
   const write = isWrite(sql);
-  const changes = r.rows_affected ?? (write ? rows.length : 0);
+  // Only DML reports changes: for DDL, rqlite echoes sqlite3_changes() of the last DML (e.g. rq_pin's marker); D1 gives 0.
+  const changes = write ? r.rows_affected ?? rows.length : 0;
+  const ddl = DDL.test(firstKeyword(sql)); // D1 reports schema changes as changed_db
   return {
     success: true, results: rows,
-    meta: { served_by: "rqlite", duration, changes, last_row_id: r.last_insert_id ?? 0, changed_db: write && changes > 0,
+    meta: { served_by: "rqlite", duration, changes, last_row_id: r.last_insert_id ?? 0, changed_db: ddl || (write && changes > 0),
       size_after: 0, rows_read: rows.length, rows_written: write ? changes : 0 },
   };
 }
 
 export class RqlitePreparedStatement {
-  readonly #client: Client;
+  private readonly _client: Client;
   readonly sql: string;
   readonly values: Value[];
-  constructor(client: Client, sql: string, values: Value[] = []) { this.#client = client; this.sql = sql; this.values = values; }
-  bind(...values: unknown[]): RqlitePreparedStatement { return new RqlitePreparedStatement(this.#client, this.sql, values.map(toValue)); }
+  constructor(client: Client, sql: string, values: Value[] = []) { this._client = client; this.sql = sql; this.values = values; }
+  bind(...values: unknown[]): RqlitePreparedStatement { return new RqlitePreparedStatement(this._client, this.sql, values.map(toValue)); }
   /** @internal checks D1's binding rules before sending. */
   checked(): { sql: string; values: Value[] } {
     const want = parameterCount(this.sql);
@@ -208,7 +235,7 @@ export class RqlitePreparedStatement {
     return { sql: this.sql, values: this.values };
   }
   async all<T = Row>(): Promise<D1Result<T>> {
-    const { results, duration } = await this.#client.request([this.checked()]);
+    const { results, duration } = await this._client.request([this.checked()]);
     return toD1Result(this.sql, results[0], duration) as D1Result<T>;
   }
   run<T = Row>(): Promise<D1Result<T>> { return this.all<T>(); }
@@ -220,7 +247,7 @@ export class RqlitePreparedStatement {
     return row[colName] as T;
   }
   async raw<T = unknown[]>(options?: { columnNames?: boolean }): Promise<T[]> {
-    const { results } = await this.#client.request([this.checked()]);
+    const { results } = await this._client.request([this.checked()]);
     const r = results[0], rows = (r.values ?? []) as T[];
     return options?.columnNames ? [r.columns as T, ...rows] : rows;
   }
@@ -234,31 +261,45 @@ async function runBatch(client: Client, statements: RqlitePreparedStatement[]): 
 }
 
 export class RqliteD1DatabaseSession {
-  readonly #client: Client;
-  #bookmark: string | null;
-  constructor(client: Client, bookmark: string | null) { this.#client = client; this.#bookmark = bookmark; }
-  prepare(sql: string): RqlitePreparedStatement { return new RqlitePreparedStatement(this.#client, sql); }
+  private readonly _client: Client;
+  private _bookmark: string | null;
+  constructor(client: Client, bookmark: string | null) { this._client = client; this._bookmark = bookmark; }
+  prepare(sql: string): RqlitePreparedStatement { return new RqlitePreparedStatement(this._client, sql); }
   async batch<T = Row>(statements: RqlitePreparedStatement[]): Promise<D1Result<T>[]> {
-    const r = await runBatch(this.#client, statements); this.#mark(); return r as D1Result<T>[];
+    const r = await runBatch(this._client, statements); this._mark(); return r as D1Result<T>[];
   }
   /** Raft index of the newest write this client has seen. Reads are linearizable, so a bookmark never needs waiting on. */
-  getBookmark(): string | null { this.#mark(); return this.#bookmark; }
-  #mark() { if (this.#client.lastRaftIndex) this.#bookmark = `rqlite-${this.#client.lastRaftIndex.toString(16).padStart(16, "0")}`; }
+  getBookmark(): string | null { this._mark(); return this._bookmark; }
+  // Never moves backwards: a bookmark passed in (or seen earlier) that is newer than this client's last write is kept.
+  _mark() {
+    const own = this._client.lastRaftIndex;
+    const given = /^rqlite-([0-9a-f]{16})$/.exec(this._bookmark ?? "");
+    if (own && (!given || own > Number.parseInt(given[1], 16))) this._bookmark = `rqlite-${own.toString(16).padStart(16, "0")}`;
+  }
 }
 
 export class RqliteD1Database {
-  readonly #client: Client;
-  constructor(options: RqliteD1Options) { this.#client = new Client(options); }
-  prepare(sql: string): RqlitePreparedStatement { return new RqlitePreparedStatement(this.#client, sql); }
-  batch<T = Row>(statements: RqlitePreparedStatement[]): Promise<D1Result<T>[]> { return runBatch(this.#client, statements) as Promise<D1Result<T>[]>; }
-  /** Runs SQL text as one atomic request (D1 runs it without parameters, statement by statement). */
+  private readonly _client: Client;
+  constructor(options: RqliteD1Options) { this._client = new Client(options); }
+  prepare(sql: string): RqlitePreparedStatement { return new RqlitePreparedStatement(this._client, sql); }
+  batch<T = Row>(statements: RqlitePreparedStatement[]): Promise<D1Result<T>[]> { return runBatch(this._client, statements) as Promise<D1Result<T>[]>; }
+  /** Like D1: each line is run as one unit (it may hold several statements; a statement may not span lines), and
+   * count is the number of lines. Unlike D1, all lines run in one atomic request. */
   async exec(sql: string): Promise<{ count: number; duration: number }> {
-    const { duration } = await this.#client.request([{ sql, values: [] }]);
-    return { count: statementCount(sql), duration };
+    const lines = sql.split("\n");
+    try {
+      const { duration } = await this._client.request(lines.map((line) => ({ sql: line, values: [] })), "execute");
+      return { count: lines.length, duration };
+    } catch (e) {
+      const msg = String((e as Error).message).replace(/^D1_ERROR: /, "");
+      const at = Math.max(0, (e as { statementIndex?: number }).statementIndex ?? 0);
+      const detail = `Error in line ${at + 1}: ${lines[at]}: ${msg}`;
+      throw new Error(`D1_EXEC_ERROR: ${detail}`, { cause: new Error(detail) });
+    }
   }
   withSession(constraintOrBookmark?: string): RqliteD1DatabaseSession {
     const c = constraintOrBookmark ?? "first-unconstrained";
-    return new RqliteD1DatabaseSession(this.#client, c === "first-primary" || c === "first-unconstrained" ? null : c);
+    return new RqliteD1DatabaseSession(this._client, c === "first-primary" || c === "first-unconstrained" ? null : c);
   }
   dump(): Promise<ArrayBuffer> { return Promise.reject(d1Error("dump() is not supported over rqlite; use rqlite /db/backup")); }
 }
