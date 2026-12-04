@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Build the workerd image and the D1 stand-in image from one pinned commit, composed with stream C's
 # k3s/bindings from one pinned commit of PR #900.
-#   k3s/runtime/build.sh [<commit>] [--bindings=<commit>] [--dev]
+#   k3s/runtime/build.sh [<commit>] [--bindings=<commit>] [--out=<dir>] [--dev]
 # Source comes from `git archive <commit>`, so local edits never leak in. --dev overlays the
 # working tree's k3s/runtime (for iterating on this folder only) and tags the images -dev.
-# Timestamps are pinned to the commit time (SOURCE_DATE_EPOCH + rewrite-timestamp), so two
-# builds of one commit give the same image layers. Check: NO_CACHE=1 build.sh <commit>, then
-# compare `docker image inspect --format '{{.RootFS.Layers}}'` before and after.
+# Timestamps are pinned to the commit time (SOURCE_DATE_EPOCH + rewrite-timestamp), so two builds of one
+# commit give the same digests. Each image is exported as a byte-stable OCI tarball in <dir> (default ./out),
+# then loaded into Docker (skip with NO_LOAD=1). type=oci, not type=docker: some engines refuse
+# rewrite-timestamp with an unpacking exporter ("rewrite-timestamp conflicts with unpack").
+# The script builds whatever <commit> names, so a newer copy of it rebuilds an older commit identically.
 set -euo pipefail
-COMMIT=HEAD DEV= BINDINGS=52cd9d00f # stream C, PR #900
-for a in "$@"; do case "$a" in --dev) DEV=1 ;; --bindings=*) BINDINGS="${a#--bindings=}" ;; *) COMMIT="$a" ;; esac; done
+echo "toolchain: $(docker version --format 'docker {{.Client.Version}}/{{.Server.Version}}'), $(docker buildx version | cut -d" " -f1-2), buildkit $(docker buildx inspect | sed -n 's/^BuildKit version: *//p' | head -1)"
+COMMIT=HEAD DEV= BINDINGS=52cd9d00f OUT=out # stream C, PR #900
+for a in "$@"; do case "$a" in --dev) DEV=1 ;; --bindings=*) BINDINGS="${a#--bindings=}" ;; --out=*) OUT="${a#--out=}" ;; *) COMMIT="$a" ;; esac; done
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); command -v cygpath >/dev/null && OUT=$(cygpath -m "$OUT") # Git Bash: buildx needs C:/… inside dest=
 ROOT=$(git rev-parse --show-toplevel)
 SHA=$(git -C "$ROOT" rev-parse --verify "$COMMIT^{commit}")
 EPOCH=$(git -C "$ROOT" log -1 --format=%ct "$SHA")
@@ -29,6 +33,11 @@ for target in workers standin; do
     --build-arg SOURCE_DATE_EPOCH="$EPOCH" ${NO_CACHE:+--no-cache} \
     --provenance=false --sbom=false \
     --label org.opencontainers.image.revision="$SHA" --label ltds.bindings.revision="$BSHA" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
-    --output "type=docker,name=ltds-ops-$target:$TAG,rewrite-timestamp=true"
-  echo "built ltds-ops-$target:$TAG"
+    --output "type=oci,dest=$OUT/ltds-ops-$target-$TAG.oci.tar,name=docker.io/library/ltds-ops-$target:$TAG,rewrite-timestamp=true"
+  tar="$OUT/ltds-ops-$target-$TAG.oci.tar"
+  [ -n "${NO_LOAD:-}" ] || docker load -q -i "$tar" >/dev/null
+  # JSON may be pretty-printed: strip whitespace before matching. Read via stdin: tar -f misparses C:/ paths.
+  manifest=$(tar -xO index.json < "$tar" | tr -d ' \n' | grep -o '"digest":"sha256:[0-9a-f]*"' | head -1 | cut -d'"' -f4)
+  config=$(tar -xO "blobs/sha256/${manifest#sha256:}" < "$tar" | tr -d ' \n' | grep -o '"config":{[^}]*' | grep -o 'sha256:[0-9a-f]*')
+  echo "built ltds-ops-$target:$TAG manifest=$manifest config=$config tar_sha256=$(sha256sum "$tar" | cut -c1-64) bytes=$(wc -c < "$tar")"
 done
