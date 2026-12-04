@@ -17,9 +17,11 @@ test("run_worker_first globs match like Cloudflare's", () => {
   assert.equal(workerFirst(undefined, "/api/x"), false);
 });
 
-test("rate limit fails closed when the shared limiter errors", async () => {
+test("rate limit fails closed with {success:false} when the shared limiter errors (stream C's contract)", async () => {
   const down = makeRateLimit({ namespace: "n", limit: 1, period: 60, fetcher: { fetch: async () => { throw new Error("down"); } } });
   assert.deepEqual(await down.limit({ key: "k" }), { success: false });
+  const failing = makeRateLimit({ namespace: "n", limit: 1, period: 60, fetcher: { fetch: async () => new Response("x", { status: 503 }) } });
+  assert.deepEqual(await failing.limit({ key: "k" }), { success: false });
   const sent = [];
   const up = makeRateLimit({ namespace: "n", limit: 3, period: 60, fetcher: { fetch: async (_u, init) => { sent.push(JSON.parse(init.body)); return Response.json({ success: true }); } } });
   assert.deepEqual(await up.limit({ key: "k" }), { success: true });
@@ -49,4 +51,13 @@ test("null env bindings are removed for handlers and entrypoint classes", async 
   assert.equal(inst.ping(), undefined);
   const helper = () => 1;
   assert.equal(wrapExport(helper), helper);
+});
+
+test("service bindings are the union of wrangler config and the production profile", async () => {
+  const { mergeServices } = await import("./gen-config.mjs");
+  const w = { name: "ledgetop-clients" };
+  const source = [{ binding: "A", service: "ledgetop-ops", entrypoint: "A" }];
+  const profile = [{ binding: "A", service: "ledgetop-ops", entrypoint: "A" }, { binding: "B", service: "ledgetop-ops", entrypoint: "B" }];
+  assert.deepEqual(mergeServices(w, source, profile).map((s) => s.binding), ["A", "B"]);
+  assert.throws(() => mergeServices(w, source, [{ binding: "A", service: "ledgetop-ops", entrypoint: "Other" }]), /differs/);
 });

@@ -7,6 +7,7 @@
 // Output layout (becomes /srv/ltds in the image):
 //   workerd.capnp            production config (public egress)
 //   workerd-smoke.capnp      local smoke config (egress blocked, synthetic Access JWKS, RPC probe on :8089)
+//   workerd-staging.capnp    isolated staging (egress blocked, synthetic Access JWKS, no probe socket)
 //   <worker>/worker/*        bundled modules
 //   <worker>/assets/*        static assets (ops, clients)
 //   shims/*.js               assets router, rate-limit and platform-stub binding modules
@@ -22,12 +23,16 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const arg = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 
 export const WORKERS = [
-  { name: "ledgetop-ops", prefix: "OPS", app: "apps/operations", built: "dist/ledgetop_ops", assets: "dist/client", port: 8080 },
-  { name: "ledgetop-clients", prefix: "CLIENTS", app: "apps/client", built: "dist/ledgetop_clients", assets: "dist/client", port: 8081 },
-  { name: "ledgetop-ops-sync", prefix: "SYNC", app: "apps/ops-sync", built: "dist", config: "wrangler.jsonc", port: 8082 },
+  { name: "ledgetop-ops", prefix: "OPS", profile: "operations", app: "apps/operations", built: "dist/ledgetop_ops", assets: "dist/client", port: 8080 },
+  { name: "ledgetop-clients", prefix: "CLIENTS", profile: "client", app: "apps/client", built: "dist/ledgetop_clients", assets: "dist/client", port: 8081 },
+  { name: "ledgetop-ops-sync", prefix: "SYNC", profile: "ops-sync", app: "apps/ops-sync", built: "dist", config: "wrangler.jsonc", port: 8082 },
 ];
 // D1 database_name -> stand-in database (header value). Stream A's rqlite adapter keeps these names.
 export const D1_NAMES = { "ltds-ops": "ops", "client-data": "delivery" };
+// Stream C bindings composed into the image (PR #900): binding name -> wrapped binding.
+const COMPOSED = {
+  THUMBNAIL_RENDERER: `(name = "THUMBNAIL_RENDERER", wrapped = (moduleName = "ltds-internal:thumbnail-renderer", innerBindings = [(name = "renderer", service = "ltds-thumbnail-renderer")]))`,
+};
 // Platform bindings owned by stream C. Each becomes a wrapped binding on shims/platform-stub.js until replaced.
 const STUBBED = { r2_buckets: "r2", send_email: "send_email", workflows: "workflow", durable_objects: "durable_object" };
 // Binding kinds this generator does not handle. Fail the build rather than silently drop one.
@@ -41,6 +46,24 @@ export function readConfig(src, w) {
   return JSON.parse(fs.readFileSync(file, "utf8")); // ops-sync's wrangler.jsonc carries no comments; JSON.parse throws if that changes
 }
 
+// The production deploy profile installs service bindings the source wrangler config may not list
+// (v5: Clients -> Ops CLIENT_ONBOARDING_RECIPIENT_BRIDGE). Install the union; a disagreement fails the build.
+export const PROFILE = "scripts/production-deploy-profile-v5.json";
+export function profileServices(src, w) {
+  const profile = JSON.parse(fs.readFileSync(path.join(src, PROFILE), "utf8"));
+  const worker = profile.workers?.[w.profile];
+  if (!worker) throw new Error(`${PROFILE} has no worker ${w.profile}`);
+  return worker.bindings.filter((b) => b.type === "service").map((b) => ({ binding: b.name, service: b.service, entrypoint: b.entrypoint }));
+}
+export function mergeServices(w, source = [], profile = []) {
+  for (const p of profile) {
+    const s = source.find((x) => x.binding === p.binding);
+    if (s && (s.service !== p.service || (s.entrypoint ?? null) !== (p.entrypoint ?? null)))
+      throw new Error(`${w.name}: service ${p.binding} differs between wrangler config and ${PROFILE}`);
+  }
+  return [...source, ...profile.filter((p) => !source.some((x) => x.binding === p.binding))];
+}
+
 /** Every binding of one Worker, as { name, kind, capnp }. */
 export function bindingsFor(w, cfg, bundleText) {
   for (const key of UNSUPPORTED) if (cfg[key] && (!Array.isArray(cfg[key]) || cfg[key].length)) throw new Error(`${w.name}: unsupported binding kind ${key}`);
@@ -52,7 +75,7 @@ export function bindingsFor(w, cfg, bundleText) {
     const target = D1_NAMES[db.database_name];
     if (!target) throw new Error(`${w.name}: no D1 mapping for ${db.database_name}`);
     // Backend chosen at start-up by LTDS_D1_BACKEND (shims/d1.js); the rqlite Authorization header is optional.
-    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "ltds-internal:d1", innerBindings = [(name = "standin", service = "d1-${target}"), (name = "rqlite", service = "rqlite-${target}"), (name = "backend", fromEnvironment = "LTDS_D1_BACKEND"), (name = "authorization", fromEnvironment = ${str(`LTDS_RQLITE_${target.toUpperCase()}_AUTH`)})]))`);
+    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "ltds-internal:d1", innerBindings = [(name = "standin", service = "d1-${target}"), (name = "rqlite", service = "rqlite-${target}"), (name = "backend", fromEnvironment = "LTDS_D1_BACKEND"), (name = "pinClock", fromEnvironment = "LTDS_RQLITE_PIN_CLOCK"), (name = "authorization", fromEnvironment = ${str(`LTDS_RQLITE_${target.toUpperCase()}_AUTH`)})]))`);
   }
   for (const s of cfg.services ?? [])
     add(s.binding, "service", `(name = ${str(s.binding)}, service = (name = ${str(s.service)}${s.entrypoint ? `, entrypoint = ${str(s.entrypoint)}` : ""}))`);
@@ -62,7 +85,7 @@ export function bindingsFor(w, cfg, bundleText) {
   for (const q of cfg.queues?.producers ?? []) stub(q.binding, "queue");
   for (const [key, kind] of Object.entries(STUBBED)) {
     const list = key === "durable_objects" ? cfg.durable_objects?.bindings ?? [] : cfg[key] ?? [];
-    for (const b of list) stub(b.binding ?? b.name, kind);
+    for (const b of list) { const name = b.binding ?? b.name; if (COMPOSED[name]) add(name, "composed", COMPOSED[name]); else stub(name, kind); }
   }
   if (cfg.stream?.binding) stub(cfg.stream.binding, "stream");
 
@@ -109,19 +132,29 @@ function moduleEntry(file, worker) {
 // Default backend address; override per deployment with workerd `-e<service>=<host:port>` (no image change).
 const STANDIN = "ltds-d1-standin:8787";
 
-export function generate({ src, out }) {
+// workerd loads JavaScript: strip TypeScript, and make the result ASCII (workerd rejects the non-ASCII spaces the
+// stripper leaves where types held "…"; anything else non-ASCII is escaped).
+function tsModule(file, mode = "strip") {
+  return stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode })
+    .replace(/[^\x00-\x7f]/gu, (c) => (/\p{Zs}/u.test(c) ? " " : `\\u{${c.codePointAt(0).toString(16)}}`));
+}
+
+export function generate({ src, bindings, out }) {
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(path.join(out, "env"), { recursive: true });
   copyDir(path.join(HERE, "shims"), path.join(out, "shims"));
   // Stream A's adapter is erasable TypeScript; workerd loads JavaScript.
-  // workerd rejects the non-ASCII spaces the stripper leaves where types held "…"; escape anything else non-ASCII.
-  fs.writeFileSync(path.join(out, "shims", "d1-rqlite.js"), stripTypeScriptTypes(fs.readFileSync(path.join(HERE, "vendor", "d1-rqlite.ts"), "utf8"))
-    .replace(/[^\x00-\x7f]/gu, (c) => (/\p{Zs}/u.test(c) ? " " : `\\u{${c.codePointAt(0).toString(16)}}`)));
-  const services = [], sockets = [], workers = {}, review = {}, probes = [];
+  fs.writeFileSync(path.join(out, "shims", "d1-rqlite.js"), tsModule(path.join(HERE, "vendor", "d1-rqlite.ts")));
+  // Stream C's renderer adapter, and the Ops app's own request/output checks it is given (parameter properties: transform).
+  fs.writeFileSync(path.join(out, "shims", "c-thumbnail-renderer.js"), tsModule(path.join(bindings, "src", "thumbnail-renderer.ts")));
+  fs.writeFileSync(path.join(out, "shims", "thumbnail-renderer-contract.js"),
+    tsModule(path.join(src, "apps/operations/src/worker/thumbnail-renderer-contract.ts"), "transform"));
+  const services = [], sockets = [], workers = {}, review = {}, probes = [], exportsOf = {};
 
   for (const w of WORKERS) {
     const cfg = readConfig(src, w);
     if (cfg.name !== w.name) throw new Error(`expected Worker ${w.name}, built ${cfg.name}`);
+    cfg.services = mergeServices(w, cfg.services, profileServices(src, w));
     const builtDir = path.join(src, w.app, w.built);
     const modules = copyDir(builtDir, path.join(out, w.name, "worker"), (n) => n.endsWith(".map") || n === "wrangler.json" || n === "README.md" || n === ".vite");
     const main = cfg.main ? path.basename(cfg.main).replace(/\.ts$/, ".js") : "index.js";
@@ -130,6 +163,7 @@ export function generate({ src, out }) {
     // Generated entry: re-exports the bundle with null (unset) env bindings removed. See shims/null-env.js.
     const names = exportNames(fs.readFileSync(path.join(out, w.name, "worker", main), "utf8"));
     if (!names.includes("default")) throw new Error(`${w.name}: bundle has no default export`);
+    exportsOf[w.name] = names;
     fs.copyFileSync(path.join(HERE, "shims", "null-env.js"), path.join(out, w.name, "worker", "__ltds_null_env.js"));
     fs.writeFileSync(path.join(out, w.name, "worker", "__ltds_entry.js"), [
       `import * as app from ${str(`./${main}`)};`, `import { wrapExport } from "./__ltds_null_env.js";`,
@@ -167,6 +201,11 @@ export function generate({ src, out }) {
     sockets.push(`(name = "${w.name}", address = "*:${w.port}", http = (), service = "${front}")`);
   }
 
+  // Every service binding must name an entrypoint its target Worker exports (else workerd fails only at call time).
+  for (const p of probes) {
+    const target = p.capnp.match(/service = \(name = "([^"]+)"/)?.[1];
+    if (p.entrypoint && !exportsOf[target]?.includes(p.entrypoint)) throw new Error(`${p.name}: ${target} does not export ${p.entrypoint}`);
+  }
   const shared = [
     ...services,
     `(name = "d1-ops", external = (address = ${str(STANDIN)}, http = (injectRequestHeaders = [(name = "x-ltds-d1-database", value = "ops")])))`,
@@ -175,6 +214,8 @@ export function generate({ src, out }) {
     // rqlite: a Service over each database's 3 members (rqlite forwards writes to the leader itself).
     `(name = "rqlite-ops", external = (address = "rqlite-ops:4001", http = ()))`,
     `(name = "rqlite-delivery", external = (address = "rqlite-delivery:4001", http = ()))`,
+    // Stream C's thumbnail renderer Service (Ops pods reach it on pod port 8080 through Service port 80).
+    `(name = "ltds-thumbnail-renderer", external = (address = "thumbnail-renderer:80", http = ()))`,
     // Same reach as Cloudflare Workers: public internet only, never cluster or LAN addresses.
     `(name = "internet", network = (allow = ["public"], tlsOptions = (trustBrowserCas = true)))`,
   ];
@@ -182,6 +223,9 @@ export function generate({ src, out }) {
     (name = "ltds-internal:ratelimit", esModule = embed "shims/ratelimit.js", internal = true),
     (name = "ltds-internal:d1", esModule = embed "shims/d1.js", internal = true),
     (name = "ltds-internal:d1-rqlite", esModule = embed "shims/d1-rqlite.js", internal = true),
+    (name = "ltds-internal:thumbnail-renderer", esModule = embed "shims/thumbnail-renderer.js", internal = true),
+    (name = "ltds-internal:c-thumbnail-renderer", esModule = embed "shims/c-thumbnail-renderer.js", internal = true),
+    (name = "ltds-internal:thumbnail-renderer-contract", esModule = embed "shims/thumbnail-renderer-contract.js", internal = true),
     (name = "ltds-internal:platform-stub", esModule = embed "shims/platform-stub.js", internal = true)])]`;
   const config = (outbound, extra, extraSockets = []) => `(
   services = [
@@ -197,7 +241,7 @@ export function generate({ src, out }) {
   // Smoke only: calls every configured Worker-to-Worker entrypoint through the same service designators.
   const probeList = str(JSON.stringify(probes.map(({ name, entrypoint }) => ({ name, entrypoint }))));
   const smokeProbe = `(name = "smoke-rpc-probe", worker = (modules = [(name = "probe.js", esModule = embed "shims/smoke-rpc-probe.js")], compatibilityDate = "2026-07-16",
-      bindings = [${[...probes.map((p) => p.capnp), `(name = "PROBES", json = ${probeList})`].join(",\n        ")}]))`;
+      bindings = [${[...probes.map((p) => p.capnp), COMPOSED.THUMBNAIL_RENDERER, `(name = "PROBES", json = ${probeList})`].join(",\n        ")}]))`;
   const probeSocket = `(name = "smoke-rpc-probe", address = "*:8089", http = (), service = "smoke-rpc-probe")`;
   // One Config per file: workerd 2026-07-30 ignores the <const-name> argument when a file has two.
   const header = `# Generated by k3s/runtime/gen-config.mjs. Do not edit.\nusing Workerd = import "/workerd/workerd.capnp";\n\n`;
@@ -205,11 +249,14 @@ export function generate({ src, out }) {
 const config :Workerd.Config = ${config("internet", [])};\n`);
   fs.writeFileSync(path.join(out, "workerd-smoke.capnp"), `${header}# Local smoke test only: all egress blocked and logged, Access JWKS served for a synthetic issuer.
 const smoke :Workerd.Config = ${config("smoke-egress", [smokeEgress, smokeProbe], [probeSocket])};\n`);
+  // Isolated staging: DNS-only sandbox, synthetic issuer. Same Workers and bindings as production; no probe socket.
+  fs.writeFileSync(path.join(out, "workerd-staging.capnp"), `${header}# Isolated staging: all egress blocked and logged, Access JWKS served for a synthetic issuer.
+const staging :Workerd.Config = ${config("smoke-egress", [smokeEgress])};\n`);
   fs.writeFileSync(path.join(out, "bindings.json"), JSON.stringify(review, null, 2) + "\n");
   return review;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  const review = generate({ src: arg("src", process.cwd()), out: arg("out", "/out") });
+  const review = generate({ src: arg("src", process.cwd()), bindings: arg("bindings", "/bindings"), out: arg("out", "/out") });
   for (const [name, r] of Object.entries(review)) console.log(`${name}: ${r.bindings.length} bindings, ${r.vars} vars, ${r.secrets.length} secret names`);
 }

@@ -1,6 +1,6 @@
 // Wrapped binding behind every Workers rate-limit binding: same `limit({key})` API as
 // Cloudflare, but the counter lives in a shared service, so all replicas share one budget.
-// A missing or failing limiter denies (fail closed), never allows.
+// A failing limiter denies with {success:false} (Client 429), never allows: stream C's agreed contract.
 export default function makeRateLimit(env) {
   return {
     async limit(options) {

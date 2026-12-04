@@ -52,6 +52,7 @@ spec:
             # D1 backend: standin (ltds-d1-standin) or rqlite (stream A; Services rqlite-ops and rqlite-delivery
             # on :4001). components/d1-rqlite switches it. The optional auth Secret holds "Basic ..." headers.
             - { name: LTDS_D1_BACKEND, value: standin }
+            - { name: LTDS_RQLITE_PIN_CLOCK, value: "false" } # true needs stream A's rq_pin extension on every member
             - { name: LTDS_RQLITE_OPS_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: ops, optional: true } } }
             - { name: LTDS_RQLITE_DELIVERY_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: delivery, optional: true } } }
           resources:

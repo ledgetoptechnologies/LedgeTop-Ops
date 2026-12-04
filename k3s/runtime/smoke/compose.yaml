@@ -60,3 +60,19 @@ services:
     security_opt: ["no-new-privileges:true"]
     depends_on: { ltds-d1-standin: { condition: service_healthy } }
     ports: ["127.0.0.1:38080:8080", "127.0.0.1:38081:8081"]
+  # The isolated-staging config (workerd-staging.capnp): synthetic issuer, all egress blocked, no probe socket.
+  workers-staging:
+    image: ltds-ops-workers:${TAG:?}
+    command: ["/srv/ltds/workerd-staging.capnp"]
+    env_file: ["${SMOKE_ENV_FILE:?}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { ltds-d1-standin: { condition: service_healthy } }
+    ports: ["127.0.0.1:39080:8080", "127.0.0.1:39081:8081", "127.0.0.1:39089:8089"]
+  # Stand-in for stream C's renderer Service (thumbnail-renderer:80): answers every render with exit code 20
+  # (invalid_input), so a mapped error proves the request crossed the composed binding and came back.
+  thumbnail-renderer:
+    image: ltds-ops-standin:${TAG:?}
+    entrypoint: ["node", "-e", "require('http').createServer((q,s)=>{q.resume();q.on('end',()=>{s.writeHead(422,{'content-type':'application/json'});s.end(JSON.stringify({exitCode:20,path:q.url,kind:q.headers['x-ltds-kind']||null}))})}).listen(80)"]
+    read_only: true

@@ -9,6 +9,7 @@ const METHODS = {
   SharedProfilePortalIngress: "readProfile",
   ClientPortalServiceMetadataReader: "readServiceMetadata",
   ClientDelegatedShareSigner: "createClientDelegatedShare",
+  ClientOnboardingRecipientBridge: "session",
   ViewerSessionIssuer: "issueClientViewerSession",
   ClientPortalNativeFinancialReader: "readFinancialDocuments",
   OperationsPortalNativeDeliveryAuthorizationReader: "readNativeDeliveryAuthorization",
@@ -20,7 +21,12 @@ const METHODS = {
 const WIRING = /does not implement|no such entrypoint|entrypoint .* (not found|does not exist)|is not a function|not a valid service|Cannot call|internal error/i;
 
 export default {
-  async fetch(_request, env) {
+  async fetch(request, env) {
+    // The composed THUMBNAIL_RENDERER binding (stream C's adapter), exactly as Ops calls it.
+    if (new URL(request.url).pathname === "/renderer") {
+      const stub = env.THUMBNAIL_RENDERER.get(env.THUMBNAIL_RENDERER.idFromName("ltds-thumbnails-0"));
+      return Response.json(await stub.renderThumbnail(new Blob([new Uint8Array(5)]).stream(), { kind: "image", expectedSize: 5 }));
+    }
     const results = [];
     for (const { name, entrypoint } of env.PROBES) {
       const method = METHODS[entrypoint];

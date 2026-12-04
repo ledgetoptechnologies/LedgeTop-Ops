@@ -8,7 +8,7 @@ Beau. Manifests are in [`../deploy`](../deploy).
 ## Design
 
 - **One workerd process runs all three Workers.** Each pod holds one copy of every Worker, so
-  the 13 Worker-to-Worker service bindings stay in-process JS RPC, as on Cloudflare. A K8s
+  the 14 Worker-to-Worker service bindings stay in-process JS RPC, as on Cloudflare. A K8s
   Service cannot carry `WorkerEntrypoint` RPC, so splitting the Workers into separate pods
   would mean rewriting those calls as HTTP APIs. Each pod is stateless, so scale is by replicas
   (3, one per node).
@@ -42,11 +42,19 @@ Beau. Manifests are in [`../deploy`](../deploy).
 | clients → ops | 7 service bindings: `SHARED_PROFILE_PORTAL`, `CLIENT_PORTAL_SERVICE_METADATA_READER`, `CLIENT_DELEGATED_SHARE_SIGNER`, `VIEWER_SESSION_ISSUER`, `CLIENT_PORTAL_NATIVE_FINANCIAL_READER`, `OPERATIONS_PORTAL_NATIVE_DELIVERY_AUTHORIZATION_READER`, `OPERATIONS_PORTAL_NATIVE_RECIPIENT_ENROLLMENT` | in-process RPC |
 | sync → both | `CLIENT_PORTAL_PROJECTION_INGRESS` (clients), `OPERATIONS_DELIVERY_INTENT_INGRESS` (ops) | in-process RPC |
 | ops, clients | `ASSETS` | [`shims/assets.js`](shims/assets.js) over a read-only disk service |
-| clients | 8 rate limiters (`ACCESS_CODE_…`, `PUBLIC_SESSION_…`, `PUBLIC_MANIFEST_…`, `PUBLIC_MEDIA_…`, `PUBLIC_BULK_…`, `PUBLIC_THUMBNAIL_…`, `PUBLIC_DOWNLOAD_…`, `PUBLIC_STREAM_…`) | [`shims/ratelimit.js`](shims/ratelimit.js): the same `limit({key})` API, counted in the shared `ltds-ratelimit` service. **Fails closed.** |
-| ops | `DATA_BUCKET`, `INCOMING_BUCKET` (R2), `THUMBNAIL_QUEUE`, 4 Workflows, `NOTIFICATION_EMAIL`, `STREAM`, `THUMBNAIL_RENDERER` (DO + Container) | **stub** ([`shims/platform-stub.js`](shims/platform-stub.js)), stream C |
+| clients | 8 rate limiters (`ACCESS_CODE_…`, `PUBLIC_SESSION_…`, `PUBLIC_MANIFEST_…`, `PUBLIC_MEDIA_…`, `PUBLIC_BULK_…`, `PUBLIC_THUMBNAIL_…`, `PUBLIC_DOWNLOAD_…`, `PUBLIC_STREAM_…`) | [`shims/ratelimit.js`](shims/ratelimit.js): the same `limit({key})` API, counted in the shared `ltds-ratelimit` service (namespace `<worker>:<namespace_id>`, 10 or 60 s). A store error returns `{success:false}` (Client 429), never allows. This is the one installed limiter; stream C's `SharedRateLimiter` is not installed. |
+| ops | `THUMBNAIL_RENDERER` (DO + Container) | **Stream C's adapter** (PR #900, compiled in by `build.sh --bindings=<commit>`), through [`shims/thumbnail-renderer.js`](shims/thumbnail-renderer.js), with the Ops app's own `thumbnail-renderer-contract.ts` checks. It posts to the external service `ltds-thumbnail-renderer` (`thumbnail-renderer:80`). |
+| ops | `DATA_BUCKET`, `INCOMING_BUCKET` (R2), `THUMBNAIL_QUEUE`, 4 Workflows, `NOTIFICATION_EMAIL`, `STREAM` | **stub** ([`shims/platform-stub.js`](shims/platform-stub.js)), stream C |
 | clients | `DATA_BUCKET` (R2), 2 Workflows, `STREAM` | **stub**, stream C |
 
-The task brief said 11 service bindings; the configs have 13 (4 + 7 + 2).
+The task brief said 11 service bindings. The wrangler configs have 13 (4 + 7 + 2). The production deploy
+profile (`scripts/production-deploy-profile-v5.json`) adds a 14th, Clients to Ops
+`CLIENT_ONBOARDING_RECIPIENT_BRIDGE`. `gen-config.mjs` installs the union, fails if the two disagree, and
+checks that every entrypoint is exported by its target Worker.
+
+**Configs in the image:** `workerd.capnp` (default command; public egress only), `workerd-staging.capnp`
+(isolated staging: synthetic Access JWKS from `SMOKE_ISSUER_HOST`/`SMOKE_JWKS`, every other outbound request
+blocked) and `workerd-smoke.capnp` (the staging config plus the RPC probe on :8089, local tests only).
 `bindings.json` in the image lists every binding, var count and secret name for each Worker.
 
 **Stubs.** A stubbed binding exists, so feature checks still see it. Any call on it throws
@@ -128,10 +136,14 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
   is refused.
 - **Shared rate limit:** 22 requests alternating between the replicas give 20 × 404, then 429.
 - **Sync:** its Access-verified `/health` reads D1 on both replicas.
-- **RPC:** all 13 entrypoints are called through the same designators the Workers use, and each
+- **RPC:** all 14 entrypoints are called through the same designators the Workers use, and each
   answers with its own structured rejection.
 - **Production config:** a third container runs the image's default command
   (`workerd.capnp`, as K8s does) and its Ops and Clients `/health` must answer 200.
+- **Renderer:** the probe calls `THUMBNAIL_RENDERER` exactly as Ops does; a fake renderer answers exit code 20,
+  and the adapter must map it to `invalid_input`.
+- **Staging config:** a container runs `workerd-staging.capnp`; a staff member signs in through the synthetic
+  issuer, and the RPC probe port is closed.
 - **Egress:** the run fails if any outbound request was attempted.
 - **rqlite (`--d1 rqlite`):** the migrated SQLite files are loaded into each cluster. Every check runs against
   rqlite, and then the leader of each cluster is killed (SIGKILL). A new staff member is written, signs in on
@@ -154,3 +166,11 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
   images are referenced by tag, not digest; amd64 only.
 - **No load test yet.** The 256 MiB request is sized from about 120 MiB idle per replica.
 - **The 6-51/15 native-directory cron drift** noted in the migration plan is untouched.
+- **Concurrent first sign-in** (inherited app behaviour, `apps/operations/src/worker/auth.ts`): two first
+  sign-ins racing to bind different Access subjects to one staff row are not covered; the smoke test only checks
+  them one after the other. A gap for concurrent acceptance, not new here.
+- **rqlite clock pin** (`LTDS_RQLITE_PIN_CLOCK=true`) is on in `components/d1-rqlite`. It needs stream A's
+  `rq_pin` extension on every member; the local smoke runs stock rqlite with the pin off.
+- **Stream C is partly composed.** The thumbnail renderer is wired. R2, queues, workflows, email and Stream
+  are still stubs: wiring them needs a ticker for C's background loops (workerd runs code only inside
+  requests), a home for its `k3s_*` state tables, and provider endpoints the DNS-only sandbox cannot reach.

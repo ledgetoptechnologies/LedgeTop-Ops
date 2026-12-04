@@ -16,7 +16,9 @@ COPY . .
 RUN --mount=type=cache,target=/root/.npm \
     set -e; for app in ops-sync client operations; do (cd apps/$app && npm ci --loglevel=error && npm run build); done
 COPY --from=runtime . /runtime
-RUN node /runtime/gen-config.mjs --src /src --out /out \
+# Stream C's k3s/bindings (PR #900), a separate pinned context: its adapters are compiled into the image.
+COPY --from=bindings . /bindings
+RUN node /runtime/gen-config.mjs --src /src --bindings /bindings --out /out \
  && mkdir /bin-out && cp apps/operations/node_modules/@cloudflare/workerd-linux-64/bin/workerd /bin-out/workerd \
  && /bin-out/workerd --version
 

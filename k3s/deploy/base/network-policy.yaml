@@ -23,9 +23,9 @@ spec:
       ports: [{ port: 8080 }, { port: 8081 }, { port: 8082 }]
 ---
 # Egress for a default-deny namespace. Workers need: DNS; the stand-in (rate limits, and D1 when
-# LTDS_D1_BACKEND=standin); rqlite (any in-namespace pod on 4001); and public HTTPS, because staff and
-# portal sign-in fetch the Access team's JWKS from <team>.cloudflareaccess.com. Private ranges stay
-# closed, as on Cloudflare (workerd itself also refuses non-public addresses for globalOutbound).
+# LTDS_D1_BACKEND=standin); rqlite (any in-namespace pod on 4001); stream C's thumbnail renderer (pod port
+# 8080, Service thumbnail-renderer:80). No public egress: staging uses a
+# synthetic issuer served inside workerd. A real Access team would also need HTTPS to its JWKS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: ltds-ops-workers-egress }
@@ -39,5 +39,6 @@ spec:
       ports: [{ port: 8787 }]
     - to: [{ podSelector: {} }]
       ports: [{ port: 4001 }]
-    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8] } }]
-      ports: [{ port: 443 }]
+    # THUMBNAIL_RENDERER: stream C's renderer pods (its manifest admits app.kubernetes.io/name=ltds-ops-workers).
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }]
+      ports: [{ port: 8080 }]

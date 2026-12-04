@@ -26,7 +26,8 @@ const ISSUER = `https://${ISSUER_HOST}`;
 const HOST = { ops: "ops.smoke.test", delivery: "delivery.smoke.test", portal: "portal.smoke.test", sync: "ops-sync.smoke.test" };
 const AUD = { ops: "smoke-ops-aud", portal: "smoke-portal-aud", sync: "smoke-sync-aud" };
 const REPLICAS = [{ name: "a", base: 18000 }, { name: "b", base: 28000 }];
-const PROD = { name: "prod-config", base: 38000 }; // image default command, as K8s runs it
+const PROD = { name: "prod-config", base: 38000 }; // image default command
+const STAGING = { name: "staging-config", base: 39000 }; // workerd-staging.capnp, as the ltops-staging overlay runs it
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "ltds-smoke-"));
 const envFile = path.join(work, "smoke.env");
 const composeEnv = { ...process.env, TAG, SMOKE_ENV_FILE: envFile };
@@ -119,7 +120,7 @@ async function d1(database, sql, params = []) {
 }
 async function waitReady() {
   for (let i = 0; i < 90; i++) {
-    const probes = [...REPLICAS, PROD].flatMap((r) => [[r, 80, HOST.ops], [r, 81, HOST.delivery]]);
+    const probes = [...REPLICAS, PROD, STAGING].flatMap((r) => [[r, 80, HOST.ops], [r, 81, HOST.delivery]]);
     const ready = await Promise.all(probes.map(([r, port, host]) => call(r, port, host, "/health").then((x) => x.status === 200, () => false)));
     if (ready.every(Boolean)) return;
     await new Promise((r) => setTimeout(r, 1000));
@@ -205,6 +206,13 @@ try {
     const r = await call(B, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken(staffEmail, crypto.randomUUID()) } });
     expect(r.status === 403, `status ${r.status}`); return "403";
   });
+  await check("staging config (workerd-staging.capnp): synthetic-issuer sign-in, no probe socket", async () => {
+    const r = await call(STAGING, 80, HOST.ops, "/api/session", { headers: { "Cf-Access-Jwt-Assertion": staffToken(staffEmail, staffSub) } });
+    expect(r.status === 200, `sign-in ${r.status} ${r.text.slice(0, 160)}`);
+    const probe = await call(STAGING, 89, "probe", "/").then((x) => `HTTP ${x.status}`, (e) => e.code ?? e.message);
+    expect(!probe.startsWith("HTTP"), `probe port answered: ${probe}`);
+    return "200; :8089 closed";
+  });
   await check("ops: SPA shell and run_worker_first routing", async () => {
     const shell = await call(A, 80, HOST.ops, "/some/client/route", { headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
     expect(shell.status === 200 && shell.text.includes("<div id=\"root\""), `shell ${shell.status}`);
@@ -259,9 +267,9 @@ try {
   for (const replica of [A, B]) await check(`rpc: all Worker-to-Worker entrypoints reachable on replica ${replica.name}`, async () => {
     const r = await call(replica, 89, "probe", "/");
     const broken = (r.json?.results ?? []).filter((x) => x.outcome !== "reached");
-    expect(r.json?.results?.length === 13, `expected 13 bindings, got ${r.json?.results?.length}: ${r.text.slice(0, 200)}`);
+    expect(r.json?.results?.length === 14, `expected 14 bindings, got ${r.json?.results?.length}: ${r.text.slice(0, 200)}`);
     expect(!broken.length, broken.map((b) => `${b.binding}: ${b.detail}`).join("; "));
-    return "13/13 reached";
+    return "14/14 reached";
   });
 
   if (D1 === "rqlite") await check("rqlite: losing each database's leader keeps sign-in, writes and Sync working", async () => {
@@ -296,7 +304,13 @@ try {
     return `killed ${lost.map((l) => l.service).join(" + ")}; rqlite writes after ${recovered}s; Worker sign-in recovered: ${recovery.join(", ")}; subject write + Sync OK`;
   });
 
-  const blocked = compose("logs", "workers-a", "workers-b").split("\n").filter((l) => l.includes("smoke-egress: blocked"));
+  await check("renderer: THUMBNAIL_RENDERER is stream C's adapter, reaching the renderer Service", async () => {
+    const r = await call(A, 89, "probe", "/renderer");
+    expect(r.json?.ok === false && r.json?.errorCode === "invalid_input", `got ${r.status} ${r.text.slice(0, 200)}`);
+    return "exit 20 mapped to invalid_input";
+  });
+
+  const blocked = compose("logs", "workers-a", "workers-b", "workers-staging").split("\n").filter((l) => l.includes("smoke-egress: blocked"));
   const hosts = [...new Set(blocked.map((l) => l.split("blocked ")[1]))];
   await check("no outbound request was attempted (all egress blocked in the smoke config)", async () => {
     expect(!hosts.length, `blocked: ${hosts.join(", ")}`); return "none";

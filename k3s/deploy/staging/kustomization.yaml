@@ -1,4 +1,5 @@
-# Staging on the K3s cluster. HOSTNAMES AND AUDIENCES BELOW ARE PLACEHOLDERS until Hermes and
+# Isolated staging (ltops-staging). Access is a SYNTHETIC issuer and audiences: the test holds the
+# private key; the public JWKS is the Secret ltds-synthetic-issuer. Hostnames are placeholders until Hermes and
 # Beau set the staging target and its Cloudflare Access applications. Every production host,
 # sender, account and bucket in the base vars is overridden here; check-staging.sh enforces it.
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -14,7 +15,7 @@ configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge
     literals:
-      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
       - ENVIRONMENT=staging
       - EXPECTED_HOST=ops-k3s-staging.ledgetop.app
       - PUBLIC_BASE_URL=https://ops-k3s-staging.ledgetop.app
@@ -22,7 +23,7 @@ configMapGenerator:
       - DELIVERY_BASE_URL=https://portal-k3s-staging.ledgetop.app
       - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
       - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
-      - OPERATIONS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - OPERATIONS_AUD=ltops-staging-ops-aud
       - INCOMING_BASE_URL=https://incoming-k3s-staging.ledgetop.app
       - INCOMING_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
       - THUMBNAIL_INGEST_EXPECTED_HOST=ops-k3s-staging.ledgetop.app
@@ -47,8 +48,8 @@ configMapGenerator:
   - name: ledgetop-clients-vars
     behavior: merge
     literals:
-      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
-      - CLIENT_ACCESS_TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
+      - CLIENT_ACCESS_TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
       - ENVIRONMENT=staging
       - EXPECTED_HOST=delivery-k3s-staging.ledgetop.app
       - PUBLIC_BASE_URL=https://delivery-k3s-staging.ledgetop.app
@@ -59,9 +60,9 @@ configMapGenerator:
       - LEGACY_CLIENT_ORIGINS=
       - CLIENT_PORTAL_NATIVE_RECIPIENT_ENROLLMENT_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
       - CLIENT_PORTAL_OPERATIONS_NATIVE_AUTHORITY_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
-      - CLIENT_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
-      - CLIENT_ACCESS_AUDS=REPLACE_WITH_STAGING_ACCESS_AUD
-      - POLICY_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - CLIENT_ACCESS_AUD=ltops-staging-portal-aud
+      - CLIENT_ACCESS_AUDS=ltops-staging-portal-aud
+      - POLICY_AUD=ltops-staging-policy-aud
       - R2_S3_ENDPOINT=
       - R2_BUCKET_NAME=
       - CLOUD_TRANSFER_DROPBOX_ENABLED=false
@@ -70,9 +71,9 @@ configMapGenerator:
   - name: ledgetop-ops-sync-vars
     behavior: merge
     literals:
-      - TEAM_DOMAIN=https://REPLACE_WITH_STAGING_ACCESS_TEAM.cloudflareaccess.com # staging or synthetic issuer, never production
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
       - EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
-      - CF_ACCESS_AUD=REPLACE_WITH_STAGING_ACCESS_AUD
+      - CF_ACCESS_AUD=ltops-staging-sync-aud
       - CF_ACCOUNT_ID=
       - CF_ACCESS_GROUP_ID=
       - PROJECT_ALPHA_ALLOW_LEGACY_HMAC=false
@@ -82,3 +83,12 @@ patches:
       - { op: replace, path: /spec/template/spec/containers/0/startupProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
       - { op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
       - { op: replace, path: /spec/template/spec/containers/0/livenessProbe/httpGet/httpHeaders/0/value, value: delivery-k3s-staging.ledgetop.app }
+      # Isolated sandbox (DNS only): synthetic Access issuer, all egress blocked inside workerd.
+      - { op: add, path: /spec/template/spec/containers/0/args, value: [/srv/ltds/workerd-staging.capnp] }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: SMOKE_ISSUER_HOST, value: ltops-staging-synthetic.cloudflareaccess.com } }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: SMOKE_JWKS, valueFrom: { secretKeyRef: { name: ltds-synthetic-issuer, key: jwks } } } }
+      # Quota (12 pods shared with rqlite and the renderer): 2 replicas, still one per node.
+      - { op: replace, path: /spec/replicas, value: 2 }
+  - target: { kind: PodDisruptionBudget, name: ltds-ops-workers }
+    patch: |
+      - { op: replace, path: /spec/minAvailable, value: 1 }

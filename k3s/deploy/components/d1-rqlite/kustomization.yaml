@@ -1,18 +1,34 @@
 # Runs D1 on rqlite (stream A's adapter) instead of the stand-in. Add to an overlay's `components:`.
 # Expects ClusterIP Services rqlite-ops and rqlite-delivery (port 4001) in the same namespace, one 3-member
 # cluster per database. The stand-in stays deployed: it still serves rate limits until stream C replaces it.
-# rqlite is a proof (stream A): not for production until its determinism gap is closed and Beau approves.
+# The clock pin is ON: every rqlite member must load stream A's rq_pin extension, or every query fails.
+# rqlite is a proof (stream A): not for production until Beau approves.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 patches:
   - target: { kind: Deployment, name: ltds-ops-workers }
     patch: |
-      - op: replace
-        path: /spec/template/spec/containers/0/env/0
-        value: { name: LTDS_D1_BACKEND, value: rqlite }
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: ltds-ops-workers }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: workerd
+                env:
+                  - { name: LTDS_D1_BACKEND, value: rqlite }
+                  - { name: LTDS_RQLITE_PIN_CLOCK, value: "true" }
   # The stand-in then only counts rate limits: skip the D1 migration chains (its limiter table is still created).
   - target: { kind: Deployment, name: ltds-d1-standin }
     patch: |
-      - op: replace
-        path: /spec/template/spec/containers/0/env/0
-        value: { name: STANDIN_APPLY_MIGRATIONS, value: "false" }
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: { name: ltds-d1-standin }
+      spec:
+        template:
+          spec:
+            containers:
+              - name: standin
+                env:
+                  - { name: STANDIN_APPLY_MIGRATIONS, value: "false" }
