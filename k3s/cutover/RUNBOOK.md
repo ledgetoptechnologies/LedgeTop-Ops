@@ -48,10 +48,21 @@ Built-in guards. Each one fails closed:
   - Every manifest pins the file's SHA-256.
   - `build` fails on FK violations.
   - `compare` fails if either side has FK violations, even when the two match.
-  - `d1-counts` reads live D1 back **row by row** and compares every table's
-    `(rowid, row)` pairs with the copy. Only then does it write `<copy>.live.json`.
-  - `rqlite-load` refuses a copy whose bytes differ from its manifest, or that has no
-    live receipt.
+  - `d1-counts` reads live D1 back **row by row**. It compares every table's
+    `(physical rowid, typed values)` with the copy.
+    - Values are compared as exact typed bytes: storage class plus hex of TEXT/BLOB,
+      decimal INTEGER, and REAL as the number.
+    - It deletes any earlier receipt first. Only a passing check writes
+      `<copy>.live.json`, bound to `--run-id` and to the SHA-256 of the operator's fence
+      record (`--fence`).
+  - `rqlite-load` independently re-checks the file against its manifest: integrity, FK
+    violations, SHA-256, rollback journal with no WAL. It refuses the load unless:
+    - the live receipt belongs to this run and this exact fence record
+    - the receipt was written after the fence
+    - the receipt is younger than `--max-age-min` (default 30)
+    - `--voters` names at least 3 voters
+  - The receipt is still **not** a writer fence. It proves the copy equalled live D1 at
+    one moment after a recorded fence; the fence evidence itself is the operator's.
 - **No blind replace.**
   - `rqlite-load` only loads an empty cluster. There is no `--replace`.
   - `d1-import` only imports into an empty D1.
@@ -59,9 +70,11 @@ Built-in guards. Each one fails closed:
     fresh one, reconcile, then copy again.
 - **Every part checked before any is imported.**
   - `d1-import` reads the part list `d1-sql` wrote (`<prefix>.parts.json`).
+  - The list must be complete: `count` matches, and parts are numbered 001..N in order.
   - It checks each part's SHA-256, encoding, the 100 kB statement cap, the `--command`
     size, and that there is no transaction control.
-  - Only then does it import the first part.
+  - Only then does it import the first part, from private copies of the checked bytes,
+    not the original paths.
 - It never overwrites a file.
 
 ## What rehearsal found about D1 (why the tool looks like this)
@@ -89,10 +102,19 @@ Built-in guards. Each one fails closed:
    - `x INTEGER PRIMARY KEY DESC` is **not** a rowid alias in SQLite. The tool tells
      aliases apart by the primary key's autoindex, not by the declared type.
    - D1's SQLite formats REALs differently from a current local SQLite: `quote()` and
-     `printf('%!.17g')` both differ (`46.54975436` vs `46.549754360000001`). The row
-     texts these checks compare across the two therefore print REALs as
-     `printf('%.14e')`, which matched on staging. The checksums stay exact.
-   - Checksums include `rowid`.
+     `printf('%!.17g')` both differ (`46.54975436` vs `46.549754360000001`). `quote()`
+     also stops at an embedded NUL. So text renderings are not compared. Each column is
+     read back as its storage class plus an exact value:
+     - TEXT/BLOB: hex of the bytes
+     - INTEGER: decimal text
+     - REAL: the number, whose JSON form is the shortest round-trip
+     - ±infinity: a word
+
+     Known gap: JSON has no negative zero, so `-0.0` and `0.0` compare equal in the
+     readback. The checksums still tell them apart.
+   - Checksums and readback use the **physical** rowid. A table may have a column named
+     `rowid`, which hides it. The tool then uses `_rowid_` or `oid`, and refuses the
+     table if all three names are taken.
 3. **D1's file import (`execute --file`) doesn't reliably honor
    `PRAGMA defer_foreign_keys`.** Rehearsal showed this three ways:
    - An 18 MB synthetic file with an FK cycle was rolled back:
@@ -106,9 +128,13 @@ Built-in guards. Each one fails closed:
 
    So `d1-sql` never relies on deferral in a file:
    - tables load in FK order
+   - FK parent names match case-insensitively, as in SQLite (`REFERENCES PARENT` →
+     `Parent`)
    - inside a cycle, **rows** load in reference order, so a self-referencing tree loads
-     parent first. SQLite itself matches child rows to parent rows, with the parent
-     key's collation and affinity, as D1's FK check does. A `NOCASE` key such as
+     parent first. SQLite itself matches child rows to parent rows. Each child value
+     is first stored in a temp column declared with the parent key's type, so it takes the
+     parent's affinity. It is then compared under the parent key's collation, as D1's FK
+     check does. An INTEGER `2` matches TEXT `'2'`, not `'02'`. A `NOCASE` key such as
      `'A'` → `'a'` is ordered correctly.
    - only rows that truly reference each other go into a `.query.sql` part, which
      `d1-import` sends as one `--command` batch (capped at 24,000 characters by the
@@ -150,17 +176,25 @@ the freeze closes every way into the Workers:
 **What counts as frozen.** Two identical exports cannot prove that nothing wrote: a write
 and its undo, or a write after export B, leave them equal. The copy may start only when:
 1. **Every row above has its evidence recorded** in the Hub before export A, by the
-   operator who checked it:
-   - the 503 results
-   - the cron deploy IDs and the end of the 15 min propagation
-   - backlog 0 and no consumer, with `T_events`
-   - no Workflow instances
-   - the release workflow disabled
+   operator who checked it. The same evidence also goes into this run's **fence record**
+   `fence.json`:
+   ```json
+   { "run_id": "<run>", "fenced_at": "<UTC, ...Z>", "dbs": ["ltds-ops", "client-data"],
+     "hosts_503": ["<host: curl result>", "..."], "cron_deploys": ["<worker: version id>"],
+     "queues_drained_at": "<T_events>", "workflows_running": 0,
+     "release_workflow_disabled": true, "hub_ref": "<Hub record>" }
+   ```
+   The tool refuses a record with a missing field, running Workflows, an enabled release
+   workflow, another run id or a future time. It binds each database's live receipt to
+   the record's exact bytes. Editing the record afterwards voids both receipts.
+   - It **cannot** see Cloudflare. The record is the operator's attestation, checked by
+     the second operator.
 2. **The drain is complete**: queues at 0, Workflows finished or terminated.
 3. **Exports A and B are equal** (the tripwire).
-4. **`d1-counts` after export B** reads every live row back. It matches the copy, so the
-   copy is exactly what D1 holds after the fence. That writes the live receipt
-   `rqlite-load` requires.
+4. **`d1-counts` after export B** reads every live row back for **both** databases under
+   the same run and fence record. Each matches its copy, so each copy is exactly what D1
+   held at that moment after the fence. That writes the live receipts `rqlite-load`
+   requires, which expire after `--max-age-min`.
 
 If any of these fails, stop. Find the writer, fence it, and start step 2 again.
 
@@ -198,9 +232,13 @@ Plan production as:
 
 The live D1 checks (`d1-rowids`, `d1-counts`) dominate. R5/R6 measured them with
 aggregate rowid sums, which Hermes showed can miss a swap. The final code reads every row
-back instead; that was timed only against local D1 (L7/L8, synthetic source from the migration chain: ops 487 rows, delivery 185 rows):
-`d1-rowids` 63–66 s / 33–34 s and `d1-counts` 66–70 s / 35–37 s. The whole script
-took 407 s and 412 s. The remote
+back instead; that was timed only against local D1. L9/L10, the exact typed readback, on a synthetic source from the migration
+chain (ops 487 rows, delivery 185 rows):
+- `d1-rowids`: 182–197 s (ops), 88–99 s (delivery)
+- `d1-counts`: 183–203 s (ops), 94–96 s (delivery)
+
+The whole script took 959 s and 982 s. The typed per-column SQL is about 3× longer
+than the earlier text form, so it needs more `--command` batches. The remote
 time scales with data size as well as table count, and the production dry run (0.5) must
 measure it before a window is planned.
 
@@ -294,6 +332,7 @@ P="python -I k3s/cutover/cutover.py"; W=(--wrangler "node <path>/wrangler.js")
 D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
     --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
 V=ops-1,ops-2,ops-3                                                          # intended voters
+RUN=(--run-id <run> --fence fence.json)                                      # this run's fence record
 [ -f cron-not-before.txt ] || date -u +%FT%TZ > cron-not-before.txt          # notBefore: first DB's export A
 $P d1-export "${D1[@]}" --out ops-a.sql
 sleep 300
@@ -304,8 +343,8 @@ $P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # t
 wrangler d1 time-travel info ltds-ops                                        # record bookmark NOW
 $P d1-rowids "${D1[@]}" --copy ops-b.sqlite --out ops-rowids.json
 $P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
-$P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json               # live readback -> receipt
-$P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001 --voters $V    # fresh cluster only
+$P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
+$P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001 --voters $V "${RUN[@]}"  # fresh cluster only
 $P rqlite-verify --nodes http://<n1>:4001,http://<n2>:4001,http://<n3>:4001 \
    --voters $V --expect ops-copy.sqlite.manifest.json                        # every intended voter
 ```
@@ -475,3 +514,24 @@ drill exported real staging D1, before this lane's local-only rule.
   the load.
 - The production sizes of the `.query.sql` parts and of the renumbered tables. The dry run
   (0.5) measures them.
+
+## Known limits (Hermes recheck, 2026-12-04)
+
+These stay open. The tool does not claim them.
+- **The writer fence is attested, not observed.** The fence record and receipts bind the
+  copy to one run and one moment. Whether every writer was really fenced, and both
+  databases drained together, rests on the operator's Cloudflare evidence and the
+  second operator's check.
+- **D1 target identity is read from the local config.** For `--remote`, compare the id
+  with the account's own `wrangler d1 list` by hand. The tool does not read it back from
+  the provider.
+- **Ambiguous rqlite writes.**
+  - A `/db/load` whose response is an error, `error_v2` or unreadable fails as "outcome
+    unknown". The cluster is then discarded, never reloaded.
+  - The app adapter's handling of writes with an unknown outcome is stream A's gate,
+    not this tool's.
+- **rqlite CDC must stay off** on both clusters. Stream A found that CDC hooks and the
+  clock-pin extension conflict. This tool neither checks nor needs CDC.
+- **A self-referencing row** whose key needs affinity conversion (`'1'` → `1`) is
+  rejected by SQLite's own FK enforcement, and so by D1, even though
+  `foreign_key_check` passes. Such data cannot be imported as is.

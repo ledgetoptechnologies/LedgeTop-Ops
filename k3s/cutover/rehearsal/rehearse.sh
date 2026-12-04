@@ -55,6 +55,16 @@ for u in $BASE $((BASE+100)); do
   for _ in $(seq 30); do curl -sf "localhost:$u/readyz" >/dev/null && break; sleep 1; done
 done
 
+# The fence record the operator writes after the freeze steps (RUNBOOK). Here nothing
+# writes to the synthetic source, so its evidence fields say so; the tool binds every
+# live receipt to this run id and these exact bytes.
+cat > fence.json <<FENCE
+{ "run_id": "$RID", "fenced_at": "$(date -u +%FT%TZ)",
+  "dbs": ["src-ops-staging-$RID", "src-delivery-staging-$RID"],
+  "hosts_503": ["rehearsal: local synthetic source, no hosts"], "cron_deploys": ["rehearsal: none"],
+  "queues_drained_at": "$(date -u +%FT%TZ)", "workflows_running": 0,
+  "release_workflow_disabled": true, "hub_ref": "rehearsal $RID (not a production fence)" }
+FENCE
 T0=$(date +%s)
 for pair in "ops:a1:a2:$BASE" "delivery:b1:b2:$((BASE+100))"; do
   IFS=: read -r name src rb port <<<"$pair"
@@ -69,8 +79,8 @@ for pair in "ops:a1:a2:$BASE" "delivery:b1:b2:$((BASE+100))"; do
   step "$name exports equal" compare "$name-a.sqlite.manifest.json" "$name-b.sqlite.manifest.json"
   step "$name d1 rowids"     d1-rowids "${D1[@]}" --copy "$name-b.sqlite" --out "$name-rowids.json"
   step "$name build copy"    build "$name-b.sql" "$name-copy.sqlite" --rowids "$name-rowids.json"
-  step "$name live readback" d1-counts "${D1[@]}" --expect "$name-copy.sqlite.manifest.json"
-  step "$name rqlite load"   rqlite-load "$name-copy.sqlite" --url "http://localhost:$port" --voters "$voters"
+  step "$name live readback" d1-counts "${D1[@]}" --expect "$name-copy.sqlite.manifest.json" --run-id "$RID" --fence fence.json
+  step "$name rqlite load"   rqlite-load "$name-copy.sqlite" --url "http://localhost:$port" --voters "$voters" --run-id "$RID" --fence fence.json
   step "$name verify nodes"  rqlite-verify --nodes "$nodes" --voters "$voters" --expect "$name-copy.sqlite.manifest.json"
   # Stand-in for writes accepted on K3s after cutover (explicit value: no rqlite clock rewrite).
   curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \

@@ -103,11 +103,12 @@ with tempfile.TemporaryDirectory() as d:
     run("build", j("r1.sql"), j("r1.sqlite")); run("build", j("r2.sql"), j("r2.sqlite"))
     assert run("compare", j("r1.sqlite"), j("r2.sqlite"), ok=False)["differences"]
     # build --rowids restores live rowids (as D1's export drops them), checking content.
-    live = {"tables": {"r": [[5, "'a','x'"], [9, "'b','y'"]]}}
+    hx = lambda v: ["text", v.encode().hex().upper()]  # d1-rowids' typed row format
+    live = {"tables": {"r": [[5, [hx("a"), hx("x")]], [9, [hx("b"), hx("y")]]]}}
     open(j("rowids.json"), "w").write(json.dumps(live))
     run("build", j("r1.sql"), j("r3.sqlite"), "--rowids", j("rowids.json"))
     assert run("compare", j("r2.sqlite"), j("r3.sqlite"))["differences"] == []
-    live["tables"]["r"][1][1] = "'b','changed'"
+    live["tables"]["r"][1][1] = [hx("b"), hx("changed")]
     open(j("rowids-bad.json"), "w").write(json.dumps(live))
     assert "differs from live" in run("build", j("r1.sql"), j("r4.sqlite"), "--rowids", j("rowids-bad.json"), ok=False)["error"]
 
@@ -203,6 +204,11 @@ with tempfile.TemporaryDirectory() as d:
         {"binding": "D", "database_name": "rb-staging", "database_id": "33333333-3333-4333-8333-333333333333"}]}))
     W = ("--wrangler", f'"{sys.executable}" -I "{os.path.join(HERE, "fake_wrangler.py")}"', "--config", j("cfg.json"), "--local")
     X = ("--db", "x-staging", "--database-id", "11111111-1111-4111-8111-111111111111")
+    fence = {"run_id": "t1", "fenced_at": "2026-12-04T00:00:00Z", "dbs": ["x-staging"],
+             "hosts_503": ["test"], "cron_deploys": ["test"], "queues_drained_at": "2026-12-04T00:00:00Z",
+             "workflows_running": 0, "release_workflow_disabled": True, "hub_ref": "test"}
+    open(j("fence.json"), "w").write(json.dumps(fence))
+    F = ("--run-id", "t1", "--fence", j("fence.json"))
 
     # Exact target: production names, production ids under a staging name, a wrong id,
     # and a missing --local/--remote are all refused; so are .cmd shims.
@@ -224,7 +230,7 @@ with tempfile.TemporaryDirectory() as d:
                        "INSERT INTO sw(rowid,k,v) VALUES(1,'b','yy'),(2,'a','xx');")
     live.close()
     assert run("d1-rowids", *X, *W, "--copy", j("sw.sqlite"), "--out", j("sw-rowids.json"))["renumbered_by_export"] == ["sw"]
-    assert run("d1-counts", *X, *W, "--expect", j("sw.sqlite.manifest.json"), ok=False)["differences"]
+    assert run("d1-counts", *X, *W, "--expect", j("sw.sqlite.manifest.json"), *F, ok=False)["differences"]
     assert not os.path.exists(j("sw.sqlite.live.json"))
     # A swap is not a renumbering the export could have caused: restoring refuses it.
     assert "differs from live" in run("build", j("sw.sql"), j("swx.sqlite"), "--rowids", j("sw-rowids.json"), ok=False)["error"]
@@ -234,14 +240,83 @@ with tempfile.TemporaryDirectory() as d:
     live.close()
     run("d1-rowids", *X, *W, "--copy", j("sw.sqlite"), "--out", j("sw-rowids2.json"))
     run("build", j("sw.sql"), j("sw2.sqlite"), "--rowids", j("sw-rowids2.json"))
-    assert run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"))["ok"]
+    assert run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"), *F)["ok"]
 
-    # rqlite-load needs the exact verified bytes: no receipt, or a changed file, is refused
-    # before any network call.
-    nowhere = ("--url", "http://127.0.0.1:9", "--voters", "ops-1,ops-2,ops-3")
+    # rqlite-load needs the exact verified bytes under this run's fence, freshly read back;
+    # every refusal below happens before any network call.
+    nowhere = ("--url", "http://127.0.0.1:9", "--voters", "ops-1,ops-2,ops-3", *F)
     assert "live.json missing" in run("rqlite-load", j("sw.sqlite"), *nowhere, ok=False)["error"]
+    other = dict(fence, run_id="t0"); open(j("fence-old.json"), "w").write(json.dumps(other))
+    assert "another run" in run("rqlite-load", j("sw2.sqlite"), *nowhere[:4], "--run-id", "t0",
+                                "--fence", j("fence-old.json"), ok=False)["error"]
+    assert "min old" in run("rqlite-load", j("sw2.sqlite"), *nowhere, "--max-age-min", "-1", ok=False)["error"]
+    open(j("fence.json"), "w").write(json.dumps(dict(fence, hub_ref="edited")))  # fence changed after the readback
+    assert "another run or fence" in run("rqlite-load", j("sw2.sqlite"), *nowhere, ok=False)["error"]
+    open(j("fence.json"), "w").write(json.dumps(fence))
+    assert "fence record" in run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"),
+                                 "--run-id", "t1", "--fence", j("fence-old.json"), ok=False)["error"]
+    # A later failed readback invalidates the earlier receipt.
+    live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite"))
+    live.execute("UPDATE sw SET v='xy' WHERE k='a'"); live.commit()
+    run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"), *F, ok=False)
+    assert not os.path.exists(j("sw2.sqlite.live.json"))
+    live.execute("UPDATE sw SET v='xx' WHERE k='a'"); live.commit(); live.close()
+    run("d1-counts", *X, *W, "--expect", j("sw2.sqlite.manifest.json"), *F)
     conn = sqlite3.connect(j("sw2.sqlite")); conn.execute("UPDATE sw SET v='zz' WHERE k='a'"); conn.commit(); conn.close()
-    assert "not the copy" in run("rqlite-load", j("sw2.sqlite"), *nowhere, ok=False)["error"]
+    assert "not the clean copy" in run("rqlite-load", j("sw2.sqlite"), *nowhere, ok=False)["error"]
+
+    # Exact typed comparison (Hermes probe cases): text differing after an embedded NUL,
+    # neighbouring REALs, and the physical rowid behind a user column named rowid.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("cutover", CUT)
+    cut = importlib.util.module_from_spec(spec); spec.loader.exec_module(cut)
+
+    def one(value, kind):
+        c = sqlite3.connect(":memory:"); c.execute(f"CREATE TABLE t(v {kind})")
+        c.execute("INSERT INTO t(v) VALUES (?)", (value,)); return c
+    for kind, left, right in (("TEXT", "a\0b", "a\0c"), ("REAL", 1.0, 1.0000000000000002), ("BLOB", b"a\0b", b"a\0c")):
+        assert cut.local_readback(one(left, kind), ["t"]) != cut.local_readback(one(right, kind), ["t"]), kind
+    assert cut.local_readback(one(1, "BLOB"), ["t"]) != cut.local_readback(one("1", "BLOB"), ["t"])
+    for n, physical in (("sh1.sqlite", 5), ("sh2.sqlite", 9)):
+        c = sqlite3.connect(j(n)); c.execute("CREATE TABLE t(rowid TEXT PRIMARY KEY, value TEXT)")
+        c.execute("INSERT INTO t(_rowid_, rowid, value) VALUES (?, 'key', 'x')", (physical,)); c.commit(); c.close()
+    a1, a2 = sqlite3.connect(j("sh1.sqlite")), sqlite3.connect(j("sh2.sqlite"))
+    assert cut.local_readback(a1, ["t"]) != cut.local_readback(a2, ["t"])
+    a1.close(); a2.close()
+    assert run("compare", j("sh1.sqlite"), j("sh2.sqlite"), ok=False)["differences"]
+    shback, _ = roundtrip(j("sh2.sqlite"), "sh", j)
+    assert run("compare", j("sh2.sqlite"), shback)["differences"] == []
+    # The same cases through live readback: a NUL difference in live D1 is not accepted.
+    open(j("nul.sql"), "w", encoding="utf-8").write(
+        "CREATE TABLE nul(id INTEGER PRIMARY KEY, v TEXT, r REAL);\n"
+        "INSERT INTO nul VALUES(1, CAST(X'610062' AS TEXT), 1.0);\n")
+    run("build", j("nul.sql"), j("nul.sqlite"))
+    for tbl in ("sw",):
+        live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite")); live.execute(f"DROP TABLE {tbl}"); live.commit(); live.close()
+    live = sqlite3.connect(os.path.join(fake, "x-staging.sqlite"))
+    live.executescript("CREATE TABLE nul(id INTEGER PRIMARY KEY, v TEXT, r REAL);")
+    live.execute("INSERT INTO nul VALUES(1, CAST(X'610063' AS TEXT), 1.0)"); live.commit()
+    assert run("d1-counts", *X, *W, "--expect", j("nul.sqlite.manifest.json"), *F, ok=False)["differences"]
+    live.execute("UPDATE nul SET v=CAST(X'610062' AS TEXT), r=1.0000000000000002"); live.commit()
+    assert run("d1-counts", *X, *W, "--expect", j("nul.sqlite.manifest.json"), *F, ok=False)["differences"]
+    live.execute("UPDATE nul SET r=1.0"); live.commit(); live.close()
+    assert run("d1-counts", *X, *W, "--expect", j("nul.sqlite.manifest.json"), *F)["ok"]
+
+    # Reverse copy honours the parent key's affinity: child INTEGER 2 references TEXT '2'
+    # only, not '02', so A('1'->2) and B('02'->1) are no false cycle; and a parent spelled
+    # in another case still orders. (No row references itself: SQLite compares a
+    # self-reference without affinity, so D1 would reject that row anyway.)
+    open(j("aff.sql"), "w").write(
+        "CREATE TABLE aff(id TEXT PRIMARY KEY, parent INTEGER REFERENCES aff(id));\n"
+        "INSERT INTO aff(rowid,id,parent) VALUES(1,'1',2),(2,'02',1),(3,'2',NULL);\n"
+        "CREATE TABLE Kid(id INTEGER PRIMARY KEY, p INTEGER REFERENCES PARENT(id));\n"
+        "CREATE TABLE Parent(id INTEGER PRIMARY KEY);\n"
+        "INSERT INTO Parent VALUES(1);\nINSERT INTO Kid VALUES(1,1);\n")
+    run("build", j("aff.sql"), j("aff.sqlite"))
+    affback, res = roundtrip(j("aff.sqlite"), "aff", j)
+    assert res["query_parts"] == [], res
+    assert d1_like_replay(res["parts"]).execute("SELECT count(*) FROM Kid").fetchone()[0] == 1
+    assert run("compare", j("aff.sqlite"), affback)["differences"] == []
 
     # d1-import checks every part before importing any, into an empty target only.
     RB = ("--db", "rb-staging", "--database-id", "33333333-3333-4333-8333-333333333333")
@@ -252,6 +327,15 @@ with tempfile.TemporaryDirectory() as d:
     assert not os.path.exists(os.path.join(fake, "rb-staging.sqlite")) or not sqlite3.connect(
         os.path.join(fake, "rb-staging.sqlite")).execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
     run("d1-sql", j("fk.sqlite"), j("imp2"))
+    # The part list must be complete and numbered: dropping a middle part is refused.
+    lst = json.load(open(j("imp2.parts.json")))
+    gap = dict(lst, parts=lst["parts"][:1] + lst["parts"][2:], sha256=lst["sha256"][:1] + lst["sha256"][2:],
+               count=lst["count"] - 1)
+    open(j("gap.parts.json"), "w").write(json.dumps(gap))
+    for prt in lst["parts"]:
+        open(j("gap" + prt[4:]), "w", encoding="utf-8").write(open(j(prt), encoding="utf-8").read())
+    gap["parts"] = ["gap" + x[4:] for x in gap["parts"]]; open(j("gap.parts.json"), "w").write(json.dumps(gap))
+    assert "numbered" in run("d1-import", *RB, *W, "--parts", j("gap.parts.json"), ok=False)["error"]
     assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["imported"]
     assert "not empty" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
 
