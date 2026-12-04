@@ -4,14 +4,15 @@
 #   k3s/runtime/build.sh [<commit>] [--bindings=<commit>] [--out=<dir>] [--dev]
 # Source comes from `git archive <commit>`, so local edits never leak in. --dev overlays the
 # working tree's k3s/runtime (for iterating on this folder only) and tags the images -dev.
-# Timestamps are pinned to the commit time (SOURCE_DATE_EPOCH + rewrite-timestamp), so two builds of one
-# commit give the same digests. Each image is exported as a byte-stable OCI tarball in <dir> (default ./out),
+# Timestamps are pinned to the commit time (SOURCE_DATE_EPOCH; context mtimes set to it; rewrite-timestamp),
+# so builds of one commit from any checkout give the same digests. Each image is exported as a byte-stable OCI tarball in <dir> (default ./out),
 # then loaded into Docker (skip with NO_LOAD=1). type=oci, not type=docker: some engines refuse
 # rewrite-timestamp with an unpacking exporter ("rewrite-timestamp conflicts with unpack").
 # The script builds whatever <commit> names, so a newer copy of it rebuilds an older commit identically.
 set -euo pipefail
+umask 022 # tar -x applies the umask to file modes, which reach the layers
 echo "toolchain: $(docker version --format 'docker {{.Client.Version}}/{{.Server.Version}}'), $(docker buildx version | cut -d" " -f1-2), buildkit $(docker buildx inspect | sed -n 's/^BuildKit version: *//p' | head -1)"
-COMMIT=HEAD DEV= BINDINGS=52cd9d00f OUT=out # stream C, PR #900
+COMMIT=HEAD DEV= BINDINGS=9858370df OUT=out # stream C, PR #900
 for a in "$@"; do case "$a" in --dev) DEV=1 ;; --bindings=*) BINDINGS="${a#--bindings=}" ;; --out=*) OUT="${a#--out=}" ;; *) COMMIT="$a" ;; esac; done
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); command -v cygpath >/dev/null && OUT=$(cygpath -m "$OUT") # Git Bash: buildx needs C:/… inside dest=
 ROOT=$(git rev-parse --show-toplevel)
@@ -27,6 +28,9 @@ RT=$(mktemp -d) BT=$(mktemp -d); trap 'rm -rf "$CTX" "$RT" "$BT"' EXIT
 git -C "$ROOT" archive "$BSHA" k3s/bindings | tar -x -C "$BT"
 [ -f "$BT/k3s/bindings/src/thumbnail-renderer.ts" ] || { echo "k3s/bindings is not in $BSHA" >&2; exit 1; }
 mv "$CTX/k3s/runtime"/* "$RT"/ && rm -rf "$CTX/k3s"
+# Every context path gets mtime = SOURCE_DATE_EPOCH: rewrite-timestamp only clamps NEWER mtimes, and the
+# bindings archive carries C's commit time. With umask 022 (set above), modes come only from git.
+find "$CTX" "$RT" "$BT" -exec touch -h -d "@$EPOCH" {} +
 # --provenance/--sbom off: attestations record build time, so the image index digest would vary.
 for target in workers standin; do
   docker buildx build "$CTX" -f "$RT/Dockerfile" --build-context runtime="$RT" --build-context bindings="$BT/k3s/bindings" --target "$target" \

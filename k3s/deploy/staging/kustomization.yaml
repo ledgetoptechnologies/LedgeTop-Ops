@@ -5,7 +5,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: ltops-staging # created by Hermes: restricted pod security, default-deny, quota
-resources: [../base, test-job-limits.yaml] # LimitRange: defaults for test Jobs (Hermes admission check)
+resources: [../base] # no LimitRange here: the namespace has Hermes's; test Jobs set their own resources
 components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh: tag = <B commit 12 hex>-c<C commit 9 hex>. Rebuild recipe: staging-images.md.
