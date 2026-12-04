@@ -28,7 +28,7 @@ spec:
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
           resources:
             requests: { cpu: 250m, memory: 256Mi }
-            limits: { memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi } # ltops-staging quota: every pod needs CPU and memory limits
           readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 30, failureThreshold: 3 }
           volumeMounts:
