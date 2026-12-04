@@ -60,7 +60,7 @@ test("pinned clock: flagged constructs give identical rows on all 3 nodes, and p
 
 test("without the pin (stock rqlite), the same workload diverges across nodes and multi-row randomblob collides", async () => {
   await resetCluster(PLAIN);
-  const db = new RqliteD1Database({ url: PLAIN });
+  const db = new RqliteD1Database({ url: PLAIN, pinClock: false });
   assert.match(String(await workload(db)), /UNIQUE constraint failed: picks.id/);
   const diff = await compareNodes(nodes(PLAIN), 3);
   assert.ok(diff.length > 0, "expected divergence on stock rqlite");
@@ -83,28 +83,56 @@ test("pinned clock: a member that replays the log later still converges", { skip
   assert.deepEqual(await compareNodes(nodes(PINNED), 20), []);
 });
 
-// Review findings: the pin must end with its transaction, and an unpinned write must fail alike on every node.
-test("pinned cluster: a pin does not leak into the next transaction, and unpinned random() writes are refused", async () => {
+// Review findings (independent review, Hermes A1): the pin must end with its transaction, it must never reach another
+// connection, and an unpinned write that reads the clock or random must fail alike on every node.
+const raw = async (stmts: unknown[][], q = "transaction&norwtime&norwrandom&errors=v2") =>
+  (await (await fetch(`${PINNED}/db/request?${q}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(stmts) })).json()) as any;
+const key = "00".repeat(32);
+const q1 = async (url: string, sql: string, level = "linearizable") =>
+  ((await (await fetch(`${url}/db/query?level=${level}&q=${encodeURIComponent(sql)}`)).json()) as any).results[0];
+
+test("pinned cluster: a pin does not leak into the next transaction, and unpinned clock/random writes are refused", async () => {
   await resetCluster(PINNED);
-  const raw = async (stmts: unknown[][], q = "transaction&norwtime&norwrandom") =>
-    (await (await fetch(`${PINNED}/db/request?${q}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(stmts) })).json()) as any;
-  const key = "00".repeat(32);
   await raw([["CREATE TABLE k(id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, r BLOB)"]]);
-  // Pin to 1970, then write without a pin: the DEFAULT must not be 1970.
   const pinned = await raw([["SELECT rq_pin(0, ?)", key], ["INSERT INTO k(id) VALUES (1)"]]);
   assert.equal(pinned.results[0].values[0][0], 1);
-  await raw([["INSERT INTO k(id) VALUES (2)"]]);
-  const rows = (await (await fetch(`${PINNED}/db/query?level=linearizable&q=${encodeURIComponent("SELECT id, at FROM k ORDER BY id")}`)).json()) as any;
-  assert.equal(rows.results[0].values[0][1], "1970-01-01 00:00:00");
-  assert.notEqual(rows.results[0].values[1][1].slice(0, 4), "1970");
-  // An unpinned random write errors (on every node), rather than writing per-node values.
-  const r = await raw([["INSERT INTO k(id, r) VALUES (3, randomblob(8))"]]);
-  assert.match(JSON.stringify(r.results), /rq_pin: randomblob\(\) in a write without rq_pin/);
-  // A malformed key is refused.
-  assert.match(JSON.stringify((await raw([["SELECT rq_pin(0, 'x')"], ["INSERT INTO k(id) VALUES (4)"]])).results), /64 hex digits/);
+  // A pinned SELECT-only transaction, then an unpinned write whose DEFAULT reads the clock: refused, not 1970.
+  await raw([["SELECT rq_pin(0, ?)", key], ["SELECT 1"]]);
+  assert.match(JSON.stringify((await raw([["INSERT INTO k(id) VALUES (2)"]])).results), /rq_pin: 'now' in a write without rq_pin/);
+  assert.match(JSON.stringify((await raw([["INSERT INTO k(id, at, r) VALUES (3, 'x', randomblob(8))"]])).results), /rq_pin: randomblob\(\) in a write without rq_pin/);
+  // A write that reads neither works unpinned.
+  assert.equal((await raw([["INSERT INTO k(id, at, r) VALUES (4, 'x', x'00')"]])).results[0].rows_affected, 1);
+  assert.match(JSON.stringify((await raw([["SELECT rq_pin(0, 'x')"], ["INSERT INTO k(id, at) VALUES (5, 'x')"]])).results), /64 hex digits/);
+  assert.match(JSON.stringify((await raw([["SELECT rq_pin(0, ?)", key], ["SELECT rq_pin(0, ?)", key], ["INSERT INTO k(id, at) VALUES (6, 'x')"]])).results), /already set/);
+  // Reads after all that see the live clock, on the leader and on every member.
+  for (const n of nodes(PINNED)) assert.ok(Number((await q1(n, "SELECT strftime('%Y','now')", "none")).values[0][0]) > 2025, n);
   await new Promise((res) => setTimeout(res, 500));
   for (const n of nodes(PINNED)) {
-    const v = (await (await fetch(`${n}/db/query?level=none&q=${encodeURIComponent("SELECT count(*), rq_pin_version() FROM k")}`)).json()) as any;
-    assert.deepEqual(v.results[0].values[0], [2, 2], n);
+    assert.deepEqual((await q1(n, "SELECT count(*), max(at), rq_pin_version() FROM k", "none")).values[0], [2, "x", 3], n);
   }
+});
+
+test("pinned cluster: write-side expiry follows the pin exactly; reads during a long pinned write see the live clock", async () => {
+  await resetCluster(PINNED);
+  await raw([["CREATE TABLE lease(id INTEGER PRIMARY KEY, expires_at TEXT NOT NULL)"],
+    ["CREATE TRIGGER lease_guard BEFORE UPDATE ON lease WHEN OLD.expires_at > strftime('%Y-%m-%d %H:%M:%f','now') BEGIN SELECT RAISE(ABORT, 'lease live'); END"],
+    ["CREATE TABLE bulk(x)"]]);
+  // Write side: a lease that expires at T (pinned 1 s after creation) is live at T-1 ms and expired at T+1 ms.
+  await raw([["SELECT rq_pin(1000000, ?)", key], ["INSERT INTO lease VALUES (1, strftime('%Y-%m-%d %H:%M:%f','now','+1 seconds'))"]]);
+  assert.match(JSON.stringify((await raw([["SELECT rq_pin(1000999, ?)", key], ["UPDATE lease SET expires_at = expires_at WHERE id = 1"]])).results), /lease live/);
+  assert.equal((await raw([["SELECT rq_pin(1001001, ?)", key], ["UPDATE lease SET expires_at = expires_at WHERE id = 1"]])).results[1].rows_affected, 1);
+  // Read side: while a slow write pinned at 1970 runs on the leader's writer, concurrent reads at every level, on every
+  // member, see the live clock (the 1970 lease row is expired for them).
+  const slow = raw([["SELECT rq_pin(0, ?)", key],
+    ["INSERT INTO bulk WITH RECURSIVE c(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM c WHERE v < 3000000) SELECT v FROM c"],
+    ["SELECT strftime('%Y','now')"]]);
+  const seen: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    for (const [n, level] of [[PINNED, "linearizable"], [PINNED, "strong"], ...nodes(PINNED).map((x) => [x, "none"])]) {
+      seen.push(String((await q1(n, "SELECT strftime('%Y','now') || ':' || (SELECT count(*) FROM lease WHERE expires_at > strftime('%Y-%m-%d %H:%M:%f','now'))", level)).values?.[0]?.[0]));
+    }
+  }
+  const done = await slow;
+  assert.equal(done.results[2].values[0][0], "1970", "the slow write itself was pinned");
+  assert.ok(seen.every((v) => Number(v.split(":")[0]) > 2025 && v.endsWith(":0")), `a read saw the pin: ${[...new Set(seen)]}`);
 });

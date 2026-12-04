@@ -4,93 +4,65 @@
  * rqlite replicates SQL statements, and every node executes them itself. 'now', CURRENT_*, random() and
  * randomblob() evaluated inside column DEFAULTs, triggers and views therefore differ per node; rqlite only
  * rewrites them in statement text. With this extension loaded on every node, the D1 adapter (pinClock) starts each
- * request with  SELECT rq_pin(<unix ms>, '<64 hex: 256-bit key>')  — literals in the replicated Raft entry — and
- * turns rqlite's own rewriting off (norwtime, norwrandom). Then, for the rest of that transaction on the writable
- * connection:
- *   - every 'now' (statements, DEFAULTs, triggers, views, CURRENT_*) is the pinned time;
- *   - random() and randomblob(N) come from ChaCha20 keyed by the pin, so each row still gets its own value and
- *     one output reveals nothing about the others.
+ * write request with  SELECT rq_pin(<unix ms>, '<64 hex: 256-bit key>')  — literals in the replicated Raft entry —
+ * and turns rqlite's own rewriting off (norwtime, norwrandom). For the rest of that transaction, on that connection
+ * only:
+ *   - every 'now' (statements, bound parameters, DEFAULTs, triggers, views, CURRENT_*) is the pinned time;
+ *   - random() and randomblob(N) come from ChaCha20 keyed by the pin, so each row still gets its own value.
  * Every node replays the same entry, including after restarts, so every node computes the same values.
- * The pin ends with its transaction (commit or rollback hook).
  *
- * Outside a pinned transaction:
- *   - reads and other connections see the live clock and stock random();
- *   - on the writable connection random()/randomblob() raise an error, so a write that bypasses the adapter fails
- *     the same way on every node instead of diverging. ('now' cannot be refused there: the VFS clock is
- *     process-wide. An unpinned writer gets the live clock, as on stock rqlite.)
- * Limit: while a pinned write transaction is open, the process-wide VFS clock is pinned, so a concurrent read on
- * another connection sees 'now' as of the pin (stale by at most that transaction's duration).
- * Build with -Wl,-z,nodelete (ext/build.sh): the VFS keeps pointers into this library.
+ * Per connection, not per process: on a writable connection the date/time functions are overridden and evaluated by
+ * a private in-memory helper connection, which substitutes the pinned time for 'now' only while this connection is
+ * pinned. Other connections (rqlite's read-only reader) keep stock SQLite and the live clock.
+ *
+ * The pin ends with its transaction: rq_pin writes a TEMP marker, so every pinned transaction (even SELECT-only)
+ * is a write transaction and fires the commit/rollback hook, which unpins. The hooks are installed once, when the
+ * connection opens; rq_pin never replaces a hook. If a pin is still set when rq_pin runs (the hook was replaced,
+ * e.g. by rqlite CDC), rq_pin fails.
+ *
+ * Unpinned, on the writable connection, inside a write transaction: 'now', CURRENT_*, random() and randomblob()
+ * raise an error, so a writer that bypasses the adapter fails the same way on every node instead of diverging.
+ * Unpinned reads (no write transaction) get the live clock and stock random().
+ * Build with -Wl,-z,nodelete (ext/build.sh).
  */
 #include <sqlite3ext.h>
 SQLITE_EXTENSION_INIT1
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define RQPIN_VERSION 2
-#define JD_UNIX_EPOCH_MS 210866760000000LL /* Julian day of 1970-01-01 in ms */
+#define RQPIN_VERSION 3
+#define MAX_ARGS 8
+
+/* Date/time functions overridden on writable connections. time_args: bitmask of argument positions that are a
+ * time-value ('now' is replaced there); for no-argument forms the pinned time is passed instead. */
+typedef struct TimeFn { const char *name; int n_arg; unsigned time_args; const char *zero_arg_sql; } TimeFn;
+static const TimeFn TIME_FNS[] = {
+  { "date", -1, 1u, 0 }, { "time", -1, 1u, 0 }, { "datetime", -1, 1u, 0 }, { "julianday", -1, 1u, 0 },
+  { "unixepoch", -1, 1u, 0 }, { "strftime", -1, 2u, 0 }, { "timediff", 2, 3u, 0 },
+  { "current_date", 0, 0, "date" }, { "current_time", 0, 0, "time" }, { "current_timestamp", 0, 0, "datetime" },
+};
+#define N_TIME_FNS (int)(sizeof TIME_FNS / sizeof TIME_FNS[0])
 
 typedef struct Conn {
   sqlite3 *db;
-  int seeded;
+  int seeded;                   /* pinned: set by rq_pin, cleared by the commit/rollback hook */
+  int hook_conflict;            /* another commit/rollback hook was present when the connection opened */
+  sqlite3_int64 pinned_ms;
+  char pinned_text[32];         /* "YYYY-MM-DD HH:MM:SS.SSS" */
   uint32_t key[8], counter;
   unsigned char buf[64];
-  int used; /* bytes of buf consumed; 64 = empty */
+  int used;                     /* bytes of buf consumed; 64 = empty */
+  sqlite3 *helper;              /* private :memory: connection that evaluates the stock date functions */
+  sqlite3_stmt *cache[N_TIME_FNS][MAX_ARGS + 2];
 } Conn;
 
-static sqlite3_mutex *g_mutex;
-static sqlite3 *g_pinned_db;      /* connection holding the pin, only while it is inside a transaction */
-static sqlite3_int64 g_pinned_jd; /* pinned time, Julian day in ms */
+typedef struct FnCtx { Conn *c; int fn; } FnCtx;
 
-typedef struct Saved { sqlite3_vfs *vfs; int (*now64)(sqlite3_vfs *, sqlite3_int64 *); int (*now)(sqlite3_vfs *, double *); } Saved;
-static Saved g_saved[16];
-static int g_nsaved, g_patched;
+static __thread int t_opening_helper; /* do not load ourselves into our own helper connection */
 
-static int pinned_time(sqlite3_int64 *out) {
-  int ok = 0;
-  sqlite3_mutex_enter(g_mutex);
-  if (g_pinned_db && !sqlite3_get_autocommit(g_pinned_db)) { *out = g_pinned_jd; ok = 1; }
-  sqlite3_mutex_leave(g_mutex);
-  return ok;
-}
-
-static Saved *saved_for(sqlite3_vfs *vfs) {
-  for (int i = 0; i < g_nsaved; i++) if (g_saved[i].vfs == vfs) return &g_saved[i];
-  return 0;
-}
-
-static int hook_now64(sqlite3_vfs *vfs, sqlite3_int64 *out) {
-  if (pinned_time(out)) return SQLITE_OK;
-  Saved *s = saved_for(vfs);
-  if (s && s->now64) return s->now64(vfs, out);
-  double d = 0; int rc = s && s->now ? s->now(vfs, &d) : SQLITE_ERROR;
-  *out = (sqlite3_int64)(d * 86400000.0);
-  return rc;
-}
-
-static int hook_now(sqlite3_vfs *vfs, double *out) {
-  sqlite3_int64 t;
-  if (pinned_time(&t)) { *out = t / 86400000.0; return SQLITE_OK; }
-  Saved *s = saved_for(vfs);
-  return s && s->now ? s->now(vfs, out) : SQLITE_ERROR;
-}
-
-static void patch_vfs_once(void) {
-  sqlite3_mutex_enter(g_mutex);
-  if (!g_patched) {
-    for (sqlite3_vfs *v = sqlite3_vfs_find(0); v && g_nsaved < 16; v = v->pNext) {
-      if (v->xCurrentTime == hook_now) continue; /* already ours */
-      Saved *s = &g_saved[g_nsaved++];
-      s->vfs = v; s->now = v->xCurrentTime; v->xCurrentTime = hook_now;
-      if (v->iVersion >= 2) { s->now64 = v->xCurrentTimeInt64; v->xCurrentTimeInt64 = hook_now64; }
-    }
-    g_patched = 1;
-  }
-  sqlite3_mutex_leave(g_mutex);
-}
-
-/* ChaCha20 block (RFC 8439), nonce 0, as a keyed stream for random()/randomblob(). */
+/* ---------- ChaCha20 (RFC 8439 block function, nonce 0) ---------- */
 #define ROTL(a, b) (((a) << (b)) | ((a) >> (32 - (b))))
 #define QR(a, b, c, d) (a += b, d ^= a, d = ROTL(d, 16), c += d, b ^= c, b = ROTL(b, 12), a += b, d ^= a, d = ROTL(d, 8), c += d, b ^= c, b = ROTL(b, 7))
 static void chacha_block(Conn *c) {
@@ -113,65 +85,126 @@ static void stream(Conn *c, unsigned char *out, sqlite3_int64 n) {
   }
 }
 
-static int pinned_conn(Conn *c) { return c->seeded && !sqlite3_get_autocommit(c->db); }
-static int writable(Conn *c) { return sqlite3_db_readonly(c->db, "main") == 0; }
-
-static void unpin(Conn *c) {
-  c->seeded = 0;
-  memset(c->key, 0, sizeof c->key);
-  sqlite3_mutex_enter(g_mutex);
-  if (g_pinned_db == c->db) g_pinned_db = 0;
-  sqlite3_mutex_leave(g_mutex);
+/* ---------- pin state ---------- */
+static void unpin(Conn *c) { c->seeded = 0; memset(c->key, 0, sizeof c->key); }
+static int pinned(Conn *c) {
+  if (c->seeded && sqlite3_get_autocommit(c->db)) unpin(c); /* belt and braces: no transaction, no pin */
+  return c->seeded;
 }
+static int writing(Conn *c) { return sqlite3_txn_state(c->db, "main") == SQLITE_TXN_WRITE; }
 static int on_commit(void *p) { unpin(p); return 0; }
 static void on_rollback(void *p) { unpin(p); }
 
-static int hexval(int ch) { return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1; }
-
-/* rq_pin(unix_ms, key_hex64): pins clock and PRNG for the current write transaction. Returns 1 if pinned, 0 if
- * ignored (read-only connection, or not inside a transaction). */
-static void fn_pin(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-  (void)argc;
-  Conn *c = (Conn *)sqlite3_user_data(ctx);
-  if (!writable(c) || sqlite3_get_autocommit(c->db)) { sqlite3_result_int(ctx, 0); return; }
-  const unsigned char *hex = sqlite3_value_text(argv[1]);
-  unsigned char key[32];
-  if (!hex || sqlite3_value_bytes(argv[1]) != 64) { sqlite3_result_error(ctx, "rq_pin: key must be 64 hex digits", -1); return; }
-  for (int i = 0; i < 32; i++) {
-    int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
-    if (hi < 0 || lo < 0) { sqlite3_result_error(ctx, "rq_pin: key must be 64 hex digits", -1); return; }
-    key[i] = (unsigned char)(hi << 4 | lo);
-  }
-  for (int i = 0; i < 8; i++) c->key[i] = (uint32_t)key[4 * i] | (uint32_t)key[4 * i + 1] << 8 | (uint32_t)key[4 * i + 2] << 16 | (uint32_t)key[4 * i + 3] << 24;
-  c->counter = 0; c->used = 64; c->seeded = 1;
-  /* (Re)install the end-of-transaction hooks each time. SQLite cannot chain hooks (it returns only the previous
-   * argument), so if rqlite has its own (CDC enabled) refuse rather than silently replace it. */
-  void *pca = sqlite3_commit_hook(c->db, on_commit, c), *pra = sqlite3_rollback_hook(c->db, on_rollback, c);
-  if ((pca && pca != c) || (pra && pra != c)) {
-    unpin(c);
-    sqlite3_result_error(ctx, "rq_pin: the connection already had a commit/rollback hook (rqlite CDC?); unsupported", -1);
-    return;
-  }
-  sqlite3_mutex_enter(g_mutex);
-  g_pinned_db = c->db; g_pinned_jd = sqlite3_value_int64(argv[0]) + JD_UNIX_EPOCH_MS;
-  sqlite3_mutex_leave(g_mutex);
-  sqlite3_result_int(ctx, 1);
-}
-
-static int refuse_unpinned(sqlite3_context *ctx, Conn *c, const char *fn) {
-  if (pinned_conn(c) || !writable(c)) return 0;
-  char msg[128];
-  sqlite3_snprintf(sizeof msg, msg, "rq_pin: %s() in a write without rq_pin (writes to a pinned cluster must use pinClock)", fn);
+static int refuse_unpinned(sqlite3_context *ctx, Conn *c, const char *what) {
+  if (pinned(c) || !writing(c)) return 0;
+  char msg[160];
+  sqlite3_snprintf(sizeof msg, msg, "rq_pin: %s in a write without rq_pin (writes to a pinned cluster must use pinClock)", what);
   sqlite3_result_error(ctx, msg, -1);
   return 1;
 }
 
+static int hexval(int ch) { return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1; }
+
+/* Unix ms -> "YYYY-MM-DD HH:MM:SS.SSS" (proleptic Gregorian, UTC). */
+static void format_ms(sqlite3_int64 ms, char *out, size_t n) {
+  sqlite3_int64 days = ms / 86400000, rem = ms % 86400000;
+  if (rem < 0) { rem += 86400000; days--; }
+  sqlite3_int64 z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+  sqlite3_int64 doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  sqlite3_int64 y = yoe + era * 400, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+  int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9);
+  if (m <= 2) y++;
+  snprintf(out, n, "%04lld-%02d-%02d %02d:%02d:%02d.%03d", (long long)y, m, d, (int)(rem / 3600000), (int)(rem / 60000 % 60),
+           (int)(rem / 1000 % 60), (int)(rem % 1000));
+}
+
+/* rq_pin(unix_ms, key_hex64): pins clock and PRNG for the current write transaction on this connection. Returns 1 if
+ * pinned, 0 if ignored (read-only connection, or not inside a transaction). */
+static void fn_pin(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  Conn *c = (Conn *)sqlite3_user_data(ctx);
+  if (sqlite3_db_readonly(c->db, "main") != 0 || sqlite3_get_autocommit(c->db)) { sqlite3_result_int(ctx, 0); return; }
+  if (c->hook_conflict) { sqlite3_result_error(ctx, "rq_pin: the connection had another commit/rollback hook (rqlite CDC?); unsupported", -1); return; }
+  if (c->seeded) { sqlite3_result_error(ctx, "rq_pin: a pin is already set (called twice in one transaction, or the commit hook was replaced)", -1); return; }
+  const unsigned char *hex = sqlite3_value_text(argv[1]);
+  unsigned char key[32];
+  if (sqlite3_value_type(argv[0]) != SQLITE_INTEGER || !hex || sqlite3_value_bytes(argv[1]) != 64) { sqlite3_result_error(ctx, "rq_pin: expects (integer unix ms, 64 hex digits)", -1); return; }
+  for (int i = 0; i < 32; i++) {
+    int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) { sqlite3_result_error(ctx, "rq_pin: expects (integer unix ms, 64 hex digits)", -1); return; }
+    key[i] = (unsigned char)(hi << 4 | lo);
+  }
+  /* Make this a write transaction (TEMP, not replicated) so COMMIT always fires the hook, even if nothing else writes. */
+  char *err = 0;
+  if (sqlite3_exec(c->db, "INSERT INTO temp.rq_pin_txn(id, n) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1", 0, 0, &err) != SQLITE_OK) {
+    char msg[200]; sqlite3_snprintf(sizeof msg, msg, "rq_pin: marker write failed: %s", err ? err : "?"); sqlite3_free(err);
+    sqlite3_result_error(ctx, msg, -1); return;
+  }
+  for (int i = 0; i < 8; i++) c->key[i] = (uint32_t)key[4 * i] | (uint32_t)key[4 * i + 1] << 8 | (uint32_t)key[4 * i + 2] << 16 | (uint32_t)key[4 * i + 3] << 24;
+  c->counter = 0; c->used = 64;
+  c->pinned_ms = sqlite3_value_int64(argv[0]);
+  format_ms(c->pinned_ms, c->pinned_text, sizeof c->pinned_text);
+  c->seeded = 1;
+  sqlite3_result_int(ctx, 1);
+}
+
+/* ---------- date/time overrides ---------- */
+static sqlite3_stmt *helper_stmt(sqlite3_context *ctx, Conn *c, int fn, const char *name, int n) {
+  if (!c->helper) {
+    t_opening_helper = 1;
+    int rc = sqlite3_open_v2(":memory:", &c->helper, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, 0);
+    t_opening_helper = 0;
+    if (rc != SQLITE_OK) { sqlite3_result_error(ctx, "rq_pin: helper connection failed", -1); sqlite3_close(c->helper); c->helper = 0; return 0; }
+  }
+  sqlite3_stmt **slot = &c->cache[fn][n];
+  if (!*slot) {
+    char sql[96]; int k = snprintf(sql, sizeof sql, "SELECT %s(", name);
+    for (int i = 0; i < n; i++) k += snprintf(sql + k, sizeof sql - (size_t)k, i ? ",?" : "?");
+    snprintf(sql + k, sizeof sql - (size_t)k, ")");
+    if (sqlite3_prepare_v2(c->helper, sql, -1, slot, 0) != SQLITE_OK) { sqlite3_result_error(ctx, sqlite3_errmsg(c->helper), -1); return 0; }
+  }
+  return *slot;
+}
+
+static int is_now(sqlite3_value *v) {
+  if (sqlite3_value_type(v) != SQLITE_TEXT) return 0;
+  return sqlite3_stricmp((const char *)sqlite3_value_text(v), "now") == 0;
+}
+
+static void fn_time(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  FnCtx *f = (FnCtx *)sqlite3_user_data(ctx);
+  Conn *c = f->c; const TimeFn *t = &TIME_FNS[f->fn];
+  if (argc > MAX_ARGS) { sqlite3_result_error(ctx, "rq_pin: too many arguments", -1); return; }
+  int pin = pinned(c);
+  /* Does this call read the clock? No-argument forms, strftime(fmt), or a 'now' time-value. */
+  int uses_now = t->zero_arg_sql != 0 || argc == 0 || (f->fn == 5 && argc == 1);
+  for (int i = 0; i < argc && !uses_now; i++) if ((t->time_args >> i) & 1u && is_now(argv[i])) uses_now = 1;
+  if (uses_now && refuse_unpinned(ctx, c, "'now'")) return;
+  /* current_date/time/timestamp -> date/time/datetime(<time>); date() etc. and strftime(fmt) get the time appended.
+   * The appended time is the pin, or 'now' (live) when unpinned. */
+  const char *now = pin ? c->pinned_text : "now";
+  int fn = f->fn, append = t->zero_arg_sql != 0 || argc == 0 || (f->fn == 5 && argc == 1);
+  if (t->zero_arg_sql) fn = f->fn == 7 ? 0 : f->fn == 8 ? 1 : 2;
+  int n = argc + append;
+  sqlite3_stmt *s = helper_stmt(ctx, c, fn, TIME_FNS[fn].name, n);
+  if (!s) return;
+  for (int i = 0; i < argc; i++) {
+    if (pin && (t->time_args >> i) & 1u && is_now(argv[i])) sqlite3_bind_text(s, i + 1, c->pinned_text, -1, SQLITE_STATIC);
+    else sqlite3_bind_value(s, i + 1, argv[i]);
+  }
+  if (append) sqlite3_bind_text(s, n, now, -1, SQLITE_STATIC);
+  if (sqlite3_step(s) == SQLITE_ROW) sqlite3_result_value(ctx, sqlite3_column_value(s, 0));
+  else sqlite3_result_error(ctx, sqlite3_errmsg(c->helper), -1);
+  sqlite3_reset(s); sqlite3_clear_bindings(s);
+}
+
+/* ---------- random ---------- */
 static void fn_random(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   (void)argc; (void)argv;
   Conn *c = (Conn *)sqlite3_user_data(ctx);
-  if (refuse_unpinned(ctx, c, "random")) return;
+  if (refuse_unpinned(ctx, c, "random()")) return;
   sqlite3_int64 r;
-  if (pinned_conn(c)) stream(c, (unsigned char *)&r, sizeof r); else sqlite3_randomness(sizeof r, &r);
+  if (pinned(c)) stream(c, (unsigned char *)&r, sizeof r); else sqlite3_randomness(sizeof r, &r);
   if (r < 0) r = -(r & 0x7fffffffffffffffLL); /* as SQLite's random(): never the minimum integer */
   sqlite3_result_int64(ctx, r);
 }
@@ -179,12 +212,12 @@ static void fn_random(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 static void fn_randomblob(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   (void)argc;
   Conn *c = (Conn *)sqlite3_user_data(ctx);
-  if (refuse_unpinned(ctx, c, "randomblob")) return;
+  if (refuse_unpinned(ctx, c, "randomblob()")) return;
   sqlite3_int64 n = sqlite3_value_int64(argv[0]);
   if (n < 1) n = 1;
   unsigned char *p = sqlite3_malloc64((sqlite3_uint64)n);
   if (!p) { sqlite3_result_error_nomem(ctx); return; }
-  if (pinned_conn(c)) stream(c, p, n); else sqlite3_randomness((int)n, p);
+  if (pinned(c)) stream(c, p, n); else sqlite3_randomness((int)n, p);
   sqlite3_result_blob64(ctx, p, (sqlite3_uint64)n, sqlite3_free);
 }
 
@@ -192,9 +225,8 @@ static void fn_version(sqlite3_context *ctx, int argc, sqlite3_value **argv) { (
 
 static void conn_destroy(void *p) {
   Conn *c = (Conn *)p;
-  sqlite3_mutex_enter(g_mutex);
-  if (g_pinned_db == c->db) g_pinned_db = 0;
-  sqlite3_mutex_leave(g_mutex);
+  for (int i = 0; i < N_TIME_FNS; i++) for (int j = 0; j < MAX_ARGS + 2; j++) sqlite3_finalize(c->cache[i][j]);
+  if (c->helper) sqlite3_close(c->helper);
   sqlite3_free(c);
 }
 
@@ -204,15 +236,26 @@ __declspec(dllexport)
 int sqlite3_rqpin_init(sqlite3 *db, char **err, const sqlite3_api_routines *api) {
   (void)err;
   SQLITE_EXTENSION_INIT2(api);
-  g_mutex = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
-  patch_vfs_once();
+  if (t_opening_helper) return SQLITE_OK;
   Conn *c = sqlite3_malloc(sizeof *c);
   if (!c) return SQLITE_NOMEM;
   memset(c, 0, sizeof *c); c->db = db; c->used = 64;
-  /* rq_pin owns the Conn (destroyed with the connection); the others share it. */
+  /* rq_pin owns the Conn (destroyed with the connection); the other functions share it. */
   int rc = sqlite3_create_function_v2(db, "rq_pin", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, c, fn_pin, 0, 0, conn_destroy);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "rq_pin_version", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_version, 0, 0, 0);
+  if (rc != SQLITE_OK || sqlite3_db_readonly(db, "main") == 1) return rc; /* read-only connection: stock SQLite otherwise */
+  rc = sqlite3_exec(db, "CREATE TEMP TABLE IF NOT EXISTS rq_pin_txn(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", 0, 0, 0);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "random", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_random, 0, 0, 0);
   if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "randomblob", 1, SQLITE_UTF8 | SQLITE_INNOCUOUS, c, fn_randomblob, 0, 0, 0);
-  return rc;
+  for (int i = 0; i < N_TIME_FNS && rc == SQLITE_OK; i++) {
+    FnCtx *f = sqlite3_malloc(sizeof *f);
+    if (!f) return SQLITE_NOMEM;
+    f->c = c; f->fn = i;
+    /* DETERMINISTIC like the built-ins (CHECK constraints and indexes use them on stored values). */
+    rc = sqlite3_create_function_v2(db, TIME_FNS[i].name, TIME_FNS[i].n_arg, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, f, fn_time, 0, 0, sqlite3_free);
+  }
+  if (rc != SQLITE_OK) return rc;
+  /* Installed once, at open. rq_pin never replaces them: SQLite cannot chain hooks. */
+  if (sqlite3_commit_hook(db, on_commit, c) || sqlite3_rollback_hook(db, on_rollback, c)) c->hook_conflict = 1;
+  return SQLITE_OK;
 }

@@ -132,7 +132,7 @@ class Client {
   private readonly _o: Required<Omit<RqliteD1Options, "authorization">> & { authorization?: string };
   lastRaftIndex = 0;
   constructor(o: RqliteD1Options) {
-    this._o = { readConsistency: "linearizable", pinClock: false, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
+    this._o = { readConsistency: "linearizable", pinClock: true, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
     if (this._o.readConsistency !== "linearizable" && this._o.readConsistency !== "strong") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
   }
   private async checkParse(sqls: string[]): Promise<void> {
@@ -157,10 +157,13 @@ class Client {
     const o = this._o;
     if (endpoint === "request") await this.checkParse(stmts.filter((s) => isWrite(s.sql) && hasReturning(s.sql)).map((s) => s.sql));
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
+    // Only requests that write are pinned: reads keep the live clock (a pin is the client's time at dispatch).
+    const writes = endpoint === "execute" || stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql)));
+    const pin = o.pinClock && writes;
     // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
     // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
-    if (o.pinClock) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
-    const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${o.pinClock ? "&norwtime&norwrandom" : ""}`;
+    if (pin) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
+    const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${pin ? "&norwtime&norwrandom" : ""}`;
     const started = Date.now();
     let res: Response;
     try {
@@ -169,10 +172,11 @@ class Client {
         headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) },
       });
     } catch (e) {
-      // A timeout fires after the request was sent, so a write may still commit: not "Network connection lost",
-      // which the app retries.
-      if ((e as Error)?.name === "TimeoutError") throw d1Error(`rqlite request timed out after ${o.timeoutMs} ms; a write may have been applied`);
-      throw d1Error(`Network connection lost. (${e instanceof Error ? e.message : String(e)})`);
+      // A request that writes may have committed even though the response was lost (timeout, reset): its error must
+      // not be "Network connection lost", which the app retries. Reads are safe to retry.
+      const why = (e as Error)?.name === "TimeoutError" ? `timed out after ${o.timeoutMs} ms` : e instanceof Error ? e.message : String(e);
+      if (writes) throw d1Error(`rqlite write outcome unknown (${why}); the write may have been applied, read back before retrying`);
+      throw d1Error(`Network connection lost. (${why})`);
     }
     const text = await res.text();
     if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
@@ -181,11 +185,11 @@ class Client {
     if (body.error) throw d1Error(body.error);
     if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
     let results = body.results ?? [];
-    if (o.pinClock) {
+    if (pin) {
       if (results[0]?.error || results[0]?.error_v2) throw sqliteError(results[0]);
       // rqlite runs any request that writes on the writable connection inside the transaction, where rq_pin returns 1.
       // (/db/execute always uses the writable connection and returns no rows, so the check applies to /db/request.)
-      if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1 && stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql))))
+      if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
         throw d1Error("rq_pin was not applied to a write (rqlite routing changed?); the write may have been applied unpinned");
       results = results.slice(1);
     }
@@ -205,7 +209,8 @@ function toD1Result(sql: string, r: RqResult, duration: number): D1Result {
     return row;
   });
   const write = isWrite(sql);
-  const changes = r.rows_affected ?? (write ? rows.length : 0);
+  // Only DML reports changes: for DDL, rqlite echoes sqlite3_changes() of the last DML (e.g. rq_pin's marker); D1 gives 0.
+  const changes = write ? r.rows_affected ?? rows.length : 0;
   const ddl = DDL.test(firstKeyword(sql)); // D1 reports schema changes as changed_db
   return {
     success: true, results: rows,
@@ -263,7 +268,12 @@ export class RqliteD1DatabaseSession {
   }
   /** Raft index of the newest write this client has seen. Reads are linearizable, so a bookmark never needs waiting on. */
   getBookmark(): string | null { this._mark(); return this._bookmark; }
-  _mark() { if (this._client.lastRaftIndex) this._bookmark = `rqlite-${this._client.lastRaftIndex.toString(16).padStart(16, "0")}`; }
+  // Never moves backwards: a bookmark passed in (or seen earlier) that is newer than this client's last write is kept.
+  _mark() {
+    const own = this._client.lastRaftIndex;
+    const given = /^rqlite-([0-9a-f]{16})$/.exec(this._bookmark ?? "");
+    if (own && (!given || own > Number.parseInt(given[1], 16))) this._bookmark = `rqlite-${own.toString(16).padStart(16, "0")}`;
+  }
 }
 
 export class RqliteD1Database {

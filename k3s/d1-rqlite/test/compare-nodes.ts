@@ -1,8 +1,10 @@
 // Multi-node check: reads every table from each rqlite node locally (level=none) and reports differences.
 // Followers may still be applying the newest entries, so a difference must persist across retries.
 
+const realFetch = globalThis.fetch.bind(globalThis); // tests may stub global fetch
+
 async function nodeQuery(node: string, sql: string): Promise<{ columns: string[]; values: unknown[][] }> {
-  const res = await fetch(`${node}/db/request?level=none&blob_array`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify([sql]) });
+  const res = await realFetch(`${node}/db/request?level=none&blob_array`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify([sql]) });
   const r = ((await res.json()) as any).results?.[0];
   if (!r || r.error) throw new Error(`${node}: ${r?.error ?? "no result"} for ${sql}`);
   return { columns: r.columns ?? [], values: r.values ?? [] };
@@ -24,7 +26,10 @@ export async function snapshot(node: string): Promise<Map<string, string>> {
 export async function compareNodes(nodes: string[], attempts = 10): Promise<string[]> {
   let diff: string[] = [];
   for (let i = 0; i < attempts; i++) {
-    const snaps = await Promise.all(nodes.map(snapshot));
+    // A table can be dropped between listing and reading it while the cluster is still applying entries: retry.
+    let snaps: Map<string, string>[];
+    try { snaps = await Promise.all(nodes.map(snapshot)); }
+    catch (e) { diff = [String((e as Error).message)]; await new Promise((r) => setTimeout(r, 300)); continue; }
     diff = [];
     const names = new Set(snaps.flatMap((s) => [...s.keys()]));
     for (const n of names) {

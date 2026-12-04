@@ -50,8 +50,8 @@ Errors use D1's shape: `Error("D1_ERROR: <sqlite message>: SQLITE_<CODE> (extend
 
 Differences:
 - Syntax errors lack D1's `at offset N`.
-- A failed connection gives `D1_ERROR: Network connection lost. (<cause>)`, which the app already treats as retryable. A failed connection is never retried automatically, because the write may have been applied.
-- A timeout (`timeoutMs`, default 30 s) gives `D1_ERROR: rqlite request timed out after N ms; a write may have been applied`. It is deliberately not "Network connection lost", so the app does not retry a write that may have committed.
+- A read whose connection fails or times out (`timeoutMs`, default 30 s) gives `D1_ERROR: Network connection lost. (<cause>)`, which the app treats as retryable.
+- A request that writes (including `batch()` with any write, and `exec()`) and loses its response gives `D1_ERROR: rqlite write outcome unknown (<cause>); the write may have been applied, read back before retrying`. It is deliberately not "Network connection lost", so the app does not blindly retry a write that may have committed. Nothing is retried automatically.
 - With `pinClock`, a write whose `rq_pin` did not apply gives `D1_ERROR: rq_pin was not applied to a write …` (a sanity check; rqlite always runs writes inside the pinned transaction).
 - An rqlite HTTP error gives `D1_ERROR: rqlite unavailable (HTTP <status>): …`.
 
@@ -59,10 +59,13 @@ Differences:
 Stock rqlite evaluates time DEFAULTs, triggers and views on each node separately, and the nodes diverge (the suites show it live). The `rq_pin` SQLite extension fixes that:
 - The adapter starts every request with `SELECT rq_pin(<Date.now()>, '<256-bit random key, hex>')` and sets `norwtime&norwrandom`. Both values are literals in the Raft entry, so every node, including one that replays the log later, uses the same clock and seed.
 - For the rest of that transaction, every `'now'` is the pinned time. `random()`/`randomblob()` come from ChaCha20 keyed by the pin, so each row still gets its own unpredictable value.
-- The pin ends with its transaction (commit/rollback hook). On the writable connection, `random()`/`randomblob()` outside a pin raise `rq_pin: … in a write without rq_pin`, so a writer that bypasses the adapter fails the same way on every node. Unpinned `'now'` stays live, because the VFS clock is process-wide.
-- `rq_pin` refuses to run if rqlite has its own commit hook (CDC enabled): SQLite cannot chain hooks.
+- The pin is per connection (v3): the date/time functions are overridden on each writable connection and read the pin from that connection only, so a read on the read-only connection during a pinned write sees the live clock. rq_pin also writes a temp marker row, so every pinned transaction (even SELECT-only) fires the commit/rollback hook that clears the pin. A second `rq_pin` in one transaction is an error.
+- Inside a write transaction, unpinned `'now'` or `random()`/`randomblob()` raise `rq_pin: … in a write without rq_pin`, so a writer that bypasses the adapter fails the same way on every node. Unpinned reads keep the live clock and stock random.
+- `rq_pin` installs its commit/rollback hooks once, at load, and fails to load if another hook is present (rqlite CDC on): SQLite cannot chain hooks, and it never replaces one. Keep CDC off.
+- Read and write expiry are covered by tests: a lease expiring at T is live for a pin of T−1 ms and expired for T+1 ms on every node (ext/test_rqpin.c), and reads during a long pinned write see the live clock (determinism.test.ts).
 - Build: `sh ext/build.sh` (Alpine/musl, `-z nodelete`). Load it with env `CUSTOM_SQLITE_EXTENSIONS_PATH` (see `compose.pin.yaml`; the data dir must allow exec).
-- **Readiness (per member, before the pod takes traffic):** `GET /db/query?level=none&q=SELECT rq_pin_version()` on each member must return `2`. A member without the extension would fail every replicated write locally while the leader reports success.
+- **Readiness (per member, before the pod takes traffic):** `GET /db/query?level=none&q=SELECT rq_pin_version()` on each member must return `3`. A member without the extension would fail every replicated write locally while the leader reports success.
+- **Proof on a cluster:** `node scripts/verify-members.mjs <m1,m2,m3> [...]` checks every member (version 3, SQLite 3.53.4, FK on), 3 reachable voters, that an unpinned clock write is refused, and that a pinned probe write of 'now' and randomblob() reads back identically, at exactly the pinned time, from every member. Basic auth via `RQLITE_USER`/`RQLITE_PASSWORD`.
 - The pinned time is the calling pod's clock. Keep the nodes and pods NTP-synced. A skewed pod writes skewed timestamps, as it would on D1 with its own `Date.now()`.
 
 ### Known gaps (see AUDIT.md)
@@ -81,6 +84,6 @@ sh k3s/d1-rqlite/scripts/run-suite.sh ops-sync rqlite /tmp/out
 sh k3s/d1-rqlite/scripts/run-suite.sh ops-sync baseline /tmp/out   # same suite on Miniflare D1, for comparison
 sh k3s/d1-rqlite/scripts/clusters.sh down 4
 ```
-- `suites/vitest.rqlite.config.mts` wraps the app's own vitest config. `test/vitest-setup.ts` mocks the app's Miniflare, so that every `getD1Database()` returns this adapter on a freshly loaded, empty cluster (`/db/load`).
-- After each test file, and before a cluster is reused within a file, it reads every table from each of the 3 nodes with `level=none` and logs any difference to `<app>-compare.jsonl`, together with how many databases the file allocated.
-- **Coverage limit:** only `getD1Database()` is swapped. A D1 binding used *inside* a Miniflare Worker (`dispatchFetch`, RPC) still runs on Miniflare's D1. A file with `allocations: 0` never touched rqlite. The node comparison skips `sqlite_sequence`, implicit rowids, storage class and indexes.
+- `suites/vitest.rqlite.config.mts` wraps the app's own vitest config. `test/vitest-setup.ts` mocks the app's Miniflare: every D1 database a Miniflare declares gets its own freshly loaded, empty cluster (`/db/load`). Inside the Workers the binding becomes a wrapped binding onto a `__d1rq` worker that runs this adapter in workerd, so app code reaches rqlite the same way as from `getD1Database()`. Pinned unless `D1_RQLITE_PIN=0` (needs rq_pin on every member).
+- After each test file, and before a cluster is reused, it reads every table from each of the 3 nodes with `level=none`. Any difference fails the file on a pinned run; `D1_RQLITE_COMPARE=<file>` also logs it per file. `run-suite.sh` exits with vitest's exit code.
+- The node comparison skips `sqlite_sequence`, implicit rowids, storage class and indexes. `setOptions()` is not rewritten (no suite uses it).
