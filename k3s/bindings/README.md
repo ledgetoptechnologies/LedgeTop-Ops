@@ -58,8 +58,17 @@ bucket, key, etag and upload second.
   objects that disappeared. This covers writes the adapter never sees:
   presigned browser uploads, NAS rclone writes and lifecycle deletes. A
   handover resumes at the saved cursor.
-- **Cutover:** `init()` makes the first pass a silent baseline, so existing
-  objects are not replayed.
+- **Cutover:** `init({ since: T_events })` makes the first pass a silent
+  baseline, so existing objects are not replayed, except objects with
+  LastModified at or after T_events. Those are announced, because presigned
+  uploads keep landing in R2 between the Worker consumer's removal and
+  `init()` (which can only run after the rqlite load).
+  - T_events is when the file-events backlog reached 0 and the consumer was
+    removed. Pass it a little early for clock skew; duplicates are dropped by
+    idempotency key.
+  - Deletes in that window are not visible to the scanner (the key is just
+    absent). Cover them with the existing file-index reconciliation, or keep
+    deletes frozen until `init()`.
 - **Latency:** changes made outside the adapter now arrive within one scan
   pass rather than seconds. That is a cost of R2 listing calls (Class A),
   roughly bucket objects ÷ 1000 per pass. Gate below.

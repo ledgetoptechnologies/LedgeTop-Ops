@@ -98,3 +98,21 @@ test("the S3 adapter records events for put and delete; event failures never fai
     events: { put: async () => { throw new Error("rqlite down"); }, delete: async () => { throw new Error("rqlite down"); } } });
   assert.ok(await failing.put("p/two", "hi"), "the write still succeeds; the scanner catches the event later");
 });
+
+test("init({ since }): objects landing after the old consumer stopped are announced, older ones stay silent", async () => {
+  const { db, clock, log, drain } = await setup();
+  const bucket = listing();
+  bucket.objects.set("old", { etag: "e-old", size: 1, uploaded: at(0) });           // processed by the Worker consumer
+  bucket.objects.set("edge", { etag: "e-edge", size: 1, uploaded: at(10) });        // same second as T_events: announced
+  bucket.objects.set("gap", { etag: "e-gap", size: 1, uploaded: at(25) });          // presigned upload between consumer removal and init()
+  const scanner = new BucketScanner({ db, bucket: "client-data", source: bucket, events: log, holder: "pod-a", clock, pageSize: 1 });
+  await scanner.init({ since: new Date(at(10).getTime() + 400) });
+  while ((await db.prepare("SELECT baseline FROM k3s_bucket_scan").first<{ baseline: number }>())!.baseline) await scanner.tick();
+  assert.deepEqual((await drain()).sort(), ["PutObject edge@e-edge", "PutObject gap@e-gap"]);
+  await scanner.tick(); await scanner.tick(); await scanner.tick();
+  assert.deepEqual(await drain(), [], "announced once, then tracked like any other object");
+  await log.put("client-data", "gap", "e-gap", 1, at(25));
+  assert.deepEqual(await drain(), [], "an overlapping announcement of the same version is deduplicated");
+  await scanner.init({ since: at(0) });
+  assert.equal((await db.prepare("SELECT since FROM k3s_bucket_scan").first<{ since: number }>())?.since, Math.floor(at(10).getTime() / 1000), "init is one-shot");
+});

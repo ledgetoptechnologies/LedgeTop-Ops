@@ -35,7 +35,7 @@ export const SCHEMA: readonly string[] = [
     PRIMARY KEY (bucket, key))`,
   `CREATE INDEX IF NOT EXISTS k3s_object_generation ON k3s_object_index (bucket, generation)`,
   `CREATE TABLE IF NOT EXISTS k3s_bucket_scan (
-    bucket TEXT PRIMARY KEY, generation INTEGER NOT NULL, cursor TEXT, baseline INTEGER NOT NULL)`,
+    bucket TEXT PRIMARY KEY, generation INTEGER NOT NULL, cursor TEXT, baseline INTEGER NOT NULL, since INTEGER)`,
   `CREATE TABLE IF NOT EXISTS k3s_workflow_instances (
     workflow TEXT NOT NULL, id TEXT NOT NULL, params TEXT NOT NULL, status TEXT NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, next_run_at INTEGER NOT NULL,

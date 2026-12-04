@@ -71,20 +71,26 @@ export class BucketScanner {
   }
 
   /**
-   * Start tracking a bucket. The first pass only records what exists (no
-   * events), so cutover does not replay every object already in R2.
+   * Start tracking a bucket. The first pass only records what exists, so
+   * cutover does not replay every object already in R2, except objects whose
+   * LastModified is at or after `since`: those are announced. Set `since` to
+   * the moment the old file-events consumer stopped (T_events), minus a margin
+   * for clock skew; idempotency keys make the overlap harmless. Compared at
+   * whole seconds, because S3 HEAD reports LastModified in seconds.
+   * Deletes in that window cannot be seen: the key is simply absent.
    */
-  async init(): Promise<void> {
-    await this.db.prepare("INSERT INTO k3s_bucket_scan (bucket, generation, cursor, baseline) VALUES (?, 1, NULL, 1) ON CONFLICT DO NOTHING")
-      .bind(this.bucket).run();
+  async init(options: { since?: Date | number } = {}): Promise<void> {
+    const since = options.since === undefined ? null : Math.floor((typeof options.since === "number" ? options.since : options.since.getTime()) / 1000);
+    await this.db.prepare("INSERT INTO k3s_bucket_scan (bucket, generation, cursor, baseline, since) VALUES (?, 1, NULL, 1, ?) ON CONFLICT DO NOTHING")
+      .bind(this.bucket, since).run();
   }
 
   /** Advance the scan a few pages. Returns how many events this tick produced. */
   async tick(): Promise<number> {
     const hold = await this.lease.acquire();
     if (!hold) return 0;
-    let state = await this.db.prepare("SELECT generation, cursor, baseline FROM k3s_bucket_scan WHERE bucket = ?").bind(this.bucket)
-      .first<{ generation: number; cursor: string | null; baseline: number }>();
+    let state = await this.db.prepare("SELECT generation, cursor, baseline, since FROM k3s_bucket_scan WHERE bucket = ?").bind(this.bucket)
+      .first<{ generation: number; cursor: string | null; baseline: number; since: number | null }>();
     if (!state) throw new Error(`bucket scan for ${this.bucket} is not initialised`);
     let produced = 0;
     for (let page = 0; page < this.pagesPerTick; page++) {
@@ -94,7 +100,7 @@ export class BucketScanner {
         const known = await this.db.prepare("SELECT version FROM k3s_object_index WHERE bucket = ? AND key = ?").bind(this.bucket, object.key).first<{ version: string }>();
         if (known?.version === version) {
           await this.db.prepare("UPDATE k3s_object_index SET generation = ? WHERE bucket = ? AND key = ?").bind(state.generation, this.bucket, object.key).run();
-        } else if (state.baseline) {
+        } else if (state.baseline && (state.since === null || Math.floor(object.uploaded.getTime() / 1000) < state.since)) {
           await this.events.indexPut(this.bucket, object.key, version, object.size).run();
         } else {
           await this.events.put(this.bucket, object.key, object.etag, object.size, object.uploaded);
