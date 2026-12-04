@@ -20,7 +20,10 @@ COPY --from=runtime . /runtime
 COPY --from=bindings . /bindings
 RUN node /runtime/gen-config.mjs --src /src --bindings /bindings --out /out \
  && mkdir /bin-out && cp apps/operations/node_modules/@cloudflare/workerd-linux-64/bin/workerd /bin-out/workerd \
- && /bin-out/workerd --version
+ && /bin-out/workerd --version \
+ && find /out -type d -exec chmod 0755 {} + && find /out -type f -exec chmod 0644 {} + && chmod 0755 /bin-out/workerd
+# Fixed modes above and in standin-files: context modes depend on the client (Windows vs Linux, umask) and
+# copyFileSync keeps them, so no context mode may reach a final layer.
 
 FROM ${RUNTIME_IMAGE} AS workers
 COPY --from=build /bin-out/workerd /usr/local/bin/workerd
@@ -32,11 +35,16 @@ EXPOSE 8080 8081 8082
 ENTRYPOINT ["/usr/local/bin/workerd", "serve"]
 CMD ["/srv/ltds/workerd.capnp"]
 
+FROM ${NODE_IMAGE} AS standin-files
+COPY --from=runtime standin/server.mjs /s/app/
+COPY apps/operations/migrations /s/migrations/ops
+COPY apps/client/migrations /s/migrations/delivery
+RUN find /s -type d -exec chmod 0755 {} + && find /s -type f -exec chmod 0644 {} +
+
 FROM ${NODE_IMAGE} AS standin
 WORKDIR /app
-COPY --from=runtime standin/server.mjs ./
-COPY apps/operations/migrations /migrations/ops
-COPY apps/client/migrations /migrations/delivery
+COPY --from=standin-files /s/app/ ./
+COPY --from=standin-files /s/migrations /migrations
 RUN mkdir /data && chown node:node /data
 USER node
 EXPOSE 8787
