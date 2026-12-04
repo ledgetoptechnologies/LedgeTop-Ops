@@ -8,8 +8,8 @@ resources: [../base]
 components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh from one commit; tag = first 12 hex of that commit.
-  - { name: ltds-ops-workers, newTag: REPLACE_WITH_COMMIT_TAG }
-  - { name: ltds-ops-standin, newTag: REPLACE_WITH_COMMIT_TAG }
+  - { name: ltds-ops-workers, newTag: 74a2f92f4fdf } # reproducible build of PR #901 @74a2f92f4 (staging-images.md)
+  - { name: ltds-ops-standin, newTag: 74a2f92f4fdf } # reproducible build of PR #901 @74a2f92f4 (staging-images.md)
 configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge
