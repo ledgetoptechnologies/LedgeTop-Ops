@@ -2372,7 +2372,18 @@ const MIGRATIONS = [
     const included=database.prepare('PRAGMA table_info(gcp_points)').all().find(column=>column.name==='included');
     return included?.type==='INTEGER'&&included.notnull===1&&included.dflt_value==='1';
   }},
-  // 95 is taken by another branch. A server import finalizes before its photos are hashed; rows wait as 'pending'.
+  // The preset New task selects first; empty means node defaults. Beau's High-res 2D only starts as the default.
+  {version:95,name:'processing_preset_default',sql:`
+    CREATE TABLE processing_preset_default (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      preset_id TEXT,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO processing_preset_default(singleton,preset_id,updated_at) VALUES (1,'high-res-2d-only',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+  `,verify(database){
+    return database.prepare('PRAGMA table_info(processing_preset_default)').all().map(item=>item.name).join()==='singleton,preset_id,updated_at';
+  }},
+  // A server import finalizes before its photos are hashed; rows wait as 'pending'.
   {version:96,name:'dataset_file_hash_state',sql:`
     ALTER TABLE dataset_files ADD COLUMN hash_state TEXT NOT NULL DEFAULT 'verified' CHECK(hash_state IN ('pending','verified','failed'));
     CREATE INDEX IF NOT EXISTS dataset_files_hash_pending ON dataset_files(dataset_id, hash_state);
