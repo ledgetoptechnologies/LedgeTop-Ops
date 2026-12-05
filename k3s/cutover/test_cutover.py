@@ -418,4 +418,44 @@ with tempfile.TemporaryDirectory() as d:
     assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["complete"]
     assert "not empty" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
 
+# rqlite Basic auth: RQLITE_USER / RQLITE_PASSWORD on every request, never in output or URLs.
+import base64, http.server, threading
+seen = []
+with tempfile.TemporaryDirectory() as d:
+    c = sqlite3.connect(os.path.join(d, "s.sqlite")); c.execute("CREATE TABLE t(a)"); c.execute("INSERT INTO t VALUES (1)"); c.commit(); c.close()
+    BODY = open(os.path.join(d, "s.sqlite"), "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen.append(self.headers.get("Authorization"))
+        ok = self.headers.get("Authorization") == "Basic " + base64.b64encode(b"backup:s3cret-pw").decode()
+        self.send_response(200 if ok else 401); self.end_headers()
+        self.wfile.write(BODY if ok else b"unauthorized")
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+u = f"http://127.0.0.1:{srv.server_port}"
+with tempfile.TemporaryDirectory() as d:
+    outs = iter(os.path.join(d, f"b{i}.sqlite") for i in range(9))
+    def env_run(env, *args):
+        old = dict(os.environ)
+        os.environ.pop("RQLITE_USER", None); os.environ.pop("RQLITE_PASSWORD", None); os.environ.update(env)
+        try:
+            r = subprocess.run([sys.executable, "-I", CUT, *args], capture_output=True, text=True)
+        finally:
+            os.environ.clear(); os.environ.update(old)
+        assert "s3cret-pw" not in r.stdout + r.stderr, "password printed"
+        assert r.stdout.strip(), (args, r.stderr[-800:])
+        return r.returncode, json.loads(r.stdout.strip().splitlines()[-1])
+    rc, res = env_run({}, "rqlite-backup", "--url", u, "--out", next(outs))
+    assert rc and "401" in res["error"] and seen[-1] is None, (res, seen)
+    rc, res = env_run({"RQLITE_USER": "backup", "RQLITE_PASSWORD": "s3cret-pw"}, "rqlite-backup", "--url", u, "--out", next(outs))
+    assert seen[-1] == "Basic " + base64.b64encode(b"backup:s3cret-pw").decode(), seen
+    assert rc == 0 and res["rows"] == 1, res
+    n = len(seen)
+    rc, res = env_run({"RQLITE_USER": "backup"}, "rqlite-backup", "--url", u, "--out", next(outs))
+    assert rc and "both" in res["error"] and len(seen) == n, res
+    rc, res = env_run({}, "rqlite-backup", "--url", f"http://backup:s3cret-pw@127.0.0.1:{srv.server_port}", "--out", next(outs))
+    assert rc and "credentials in a URL" in res["error"] and len(seen) == n, res
+srv.shutdown()
+
 print("ok")

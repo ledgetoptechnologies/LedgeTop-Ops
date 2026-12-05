@@ -12,6 +12,7 @@ non-zero exit means stop. Nothing here prints credentials.
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import hashlib
 import json
@@ -828,10 +829,25 @@ def cmd_d1_sql(a) -> None:
 
 # ---------- rqlite ----------
 
+def rqlite_auth() -> str | None:
+    """Basic auth from RQLITE_USER / RQLITE_PASSWORD: both or neither. Never printed."""
+    user, pw = os.environ.get("RQLITE_USER", ""), os.environ.get("RQLITE_PASSWORD", "")
+    if bool(user) != bool(pw):
+        fail("set both RQLITE_USER and RQLITE_PASSWORD, or neither")
+    if ":" in user:
+        fail("RQLITE_USER must not contain ':'")
+    return "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode() if user else None
+
+
 def http(url: str, data: bytes | None = None, ctype: str | None = None, timeout: int = 600) -> bytes:
+    if "@" in urllib.parse.urlsplit(url).netloc:  # would put the password in logs and errors
+        fail("credentials in a URL are refused: use RQLITE_USER / RQLITE_PASSWORD")
     req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
     if ctype:
         req.add_header("Content-Type", ctype)
+    auth = rqlite_auth()
+    if auth:
+        req.add_unredirected_header("Authorization", auth)  # never follows a redirect to another host
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
