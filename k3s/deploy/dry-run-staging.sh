@@ -6,6 +6,8 @@
 # RQLITE_OVERLAY names stream A/E's rqlite overlay (k3s/d1-rqlite/manifests/staging in their checkout). With it,
 # its real objects are checked with B's (quota counted once, flows checked from both sides); without it, A is
 # counted from constants. It is checked here, never applied by B. PYTHON names a Python with PyYAML (default python3).
+# FILES_SYNC_MANIFEST names the Files session's apps/files-sync/deploy/staging.yaml and FILES_SYNC_TAG its image
+# tag; checked with the rest (quota, both ends of its flows), never applied by B.
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 PY=${PYTHON:-python3}
@@ -16,6 +18,12 @@ if [ -n "${RQLITE_OVERLAY:-}" ]; then
   kubectl kustomize "$RQLITE_OVERLAY" > "$T/rqlite.yaml"; renders+=("$T/rqlite.yaml")
 else
   echo "dry run: RQLITE_OVERLAY not set; stream A's rqlite is counted from constants, its policies not checked"
+fi
+if [ -n "${FILES_SYNC_MANIFEST:-}" ]; then
+  [[ "${FILES_SYNC_TAG:-}" =~ ^[0-9a-f]{12}$ ]] || { echo "dry run: FILES_SYNC_TAG must be the 12-hex image tag" >&2; exit 1; }
+  sed "s|files-sync:TAG|files-sync:$FILES_SYNC_TAG|" "$FILES_SYNC_MANIFEST" > "$T/files-sync.yaml"
+  ! grep -q 'files-sync:TAG' "$T/files-sync.yaml" || { echo "dry run: files-sync image tag not set" >&2; exit 1; }
+  renders+=("$T/files-sync.yaml")
 fi
 bash "$DIR/check-staging.sh"
 "$PY" -I "$DIR/check-env-allowlist.py" "$T/b.yaml" "$DIR/staging/env-allowlist.txt"

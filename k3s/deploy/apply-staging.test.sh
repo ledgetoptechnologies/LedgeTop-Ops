@@ -68,6 +68,16 @@ RQLITE_OVERLAY=$E/staging run "3 Workers replicas with E rendered (13 pods): ref
 fresh; good; rq; sed -i '0,/updateStrategy: { type: RollingUpdate }/s//updateStrategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 2 } }/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: refused" 1 no
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
+# With the Files session's files-sync (PR #907 @F_REF): checked, never applied by B. Refused today on E's 4001
+# policy (no files-sync peer yet) and on quota (CPU, PVCs) until E and Hermes act.
+F_REF=${F_REF:-872a31e8866326e193eea85d92d7d8caebefad25}; F_TAG=${F_TAG:-872a31e88663}
+fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
+fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E and the current quota: refused" 1 no
+grep -q 'Deployment/files-sync -> StatefulSet/rqlite-ops :4001 is allowed on one side' "$T/out" && grep -q 'quota pvcs: 7 exceeds 6' "$T/out"   && grep -q 'quota cpu_m: 6100 exceeds 6000' "$T/out" && echo "ok:   ...names E's missing files-sync peer, PVCs 7/6 and CPU 6100/6000" || { echo "FAIL: files-sync refusals not named"; grep FAIL "$T/out"; fail=1; }
+sed -i '0,/values: \[ltds-ops-workers, rqlite-verify\]/s//values: [ltds-ops-workers, rqlite-verify, files-sync]/' "$E/base/rqlite.yaml" # rqlite-ops only
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync once E admits it: still refused on quota only" 1 no
+[ "$(grep -c '^FAIL: ' "$T/out")" = 2 ] && grep -q 'quota pods: rendered 10 + C/Job 2 = 12 of 12' "$T/out"   && echo "ok:   ...only CPU and PVCs fail (pods 12/12)" || { echo "FAIL: unexpected refusals"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
 
 fresh
 SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove
