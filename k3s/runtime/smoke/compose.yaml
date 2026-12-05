@@ -10,7 +10,8 @@ x-workers: &workers
   security_opt: ["no-new-privileges:true"]
   depends_on: { ltds-d1-standin: { condition: service_healthy } }
 # Profile "rqlite" (smoke.mjs --d1 rqlite): one 3-node cluster per database, as stream A specifies.
-# All members of a cluster share a network alias, standing in for the K8s Service in front of them.
+# Each member answers to its StatefulSet DNS name (rqlite-<db>-N.rqlite-<db>), as in K3s. There is no shared
+# rqlite-<db> alias: the Workers must reach rqlite through the per-member names only.
 x-rqlite: &rqlite
   # smoke.mjs --rqlite-image sets RQLITE_IMAGE to stream A's rq_pin v4 image (and turns pinClock on).
   image: ${RQLITE_IMAGE:-rqlite/rqlite:10.8.1@sha256:3d01df3178c110c64e714293e9b44758530aa5a6d7a72a2e690d8fdc912caf0c}
@@ -24,18 +25,16 @@ x-rqlite: &rqlite
 x-rqlite-ops: &rqlite-ops
   <<: *rqlite
   command: ["-bootstrap-expect", "3", "-join", "ops-rq1:4002,ops-rq2:4002,ops-rq3:4002"]
-  networks: { default: { aliases: [rqlite-ops] } }
 x-rqlite-delivery: &rqlite-delivery
   <<: *rqlite
   command: ["-bootstrap-expect", "3", "-join", "delivery-rq1:4002,delivery-rq2:4002,delivery-rq3:4002"]
-  networks: { default: { aliases: [rqlite-delivery] } }
 services:
-  ops-rq1: { <<: *rqlite-ops, hostname: ops-rq1, ports: ["127.0.0.1:48001:4001"] }
-  ops-rq2: { <<: *rqlite-ops, hostname: ops-rq2, ports: ["127.0.0.1:48002:4001"] }
-  ops-rq3: { <<: *rqlite-ops, hostname: ops-rq3, ports: ["127.0.0.1:48003:4001"] }
-  delivery-rq1: { <<: *rqlite-delivery, hostname: delivery-rq1, ports: ["127.0.0.1:48011:4001"] }
-  delivery-rq2: { <<: *rqlite-delivery, hostname: delivery-rq2, ports: ["127.0.0.1:48012:4001"] }
-  delivery-rq3: { <<: *rqlite-delivery, hostname: delivery-rq3, ports: ["127.0.0.1:48013:4001"] }
+  ops-rq1: { <<: *rqlite-ops, hostname: ops-rq1, networks: { default: { aliases: [rqlite-ops-0.rqlite-ops] } }, ports: ["127.0.0.1:48001:4001"] }
+  ops-rq2: { <<: *rqlite-ops, hostname: ops-rq2, networks: { default: { aliases: [rqlite-ops-1.rqlite-ops] } }, ports: ["127.0.0.1:48002:4001"] }
+  ops-rq3: { <<: *rqlite-ops, hostname: ops-rq3, networks: { default: { aliases: [rqlite-ops-2.rqlite-ops] } }, ports: ["127.0.0.1:48003:4001"] }
+  delivery-rq1: { <<: *rqlite-delivery, hostname: delivery-rq1, networks: { default: { aliases: [rqlite-delivery-0.rqlite-delivery] } }, ports: ["127.0.0.1:48011:4001"] }
+  delivery-rq2: { <<: *rqlite-delivery, hostname: delivery-rq2, networks: { default: { aliases: [rqlite-delivery-1.rqlite-delivery] } }, ports: ["127.0.0.1:48012:4001"] }
+  delivery-rq3: { <<: *rqlite-delivery, hostname: delivery-rq3, networks: { default: { aliases: [rqlite-delivery-2.rqlite-delivery] } }, ports: ["127.0.0.1:48013:4001"] }
   ltds-d1-standin:
     image: ltds-ops-standin:${TAG:?}
     read_only: true

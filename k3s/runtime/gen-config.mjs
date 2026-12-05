@@ -27,6 +27,8 @@ export const WORKERS = [
   { name: "ledgetop-clients", prefix: "CLIENTS", profile: "client", app: "apps/client", built: "dist/ledgetop_clients", assets: "dist/client", port: 8081 },
   { name: "ledgetop-ops-sync", prefix: "SYNC", profile: "ops-sync", app: "apps/ops-sync", built: "dist", config: "wrangler.jsonc", port: 8082 },
 ];
+// rqlite members per database: the StatefulSets' replicas (k3s/d1-rqlite/manifests, 3 each).
+const RQ_MEMBERS = [0, 1, 2];
 // D1 database_name -> stand-in database (header value). Stream A's rqlite adapter keeps these names.
 export const D1_NAMES = { "ltds-ops": "ops", "client-data": "delivery" };
 // Stream C bindings composed into the image (PR #900): binding name -> wrapped binding.
@@ -75,7 +77,7 @@ export function bindingsFor(w, cfg, bundleText) {
     const target = D1_NAMES[db.database_name];
     if (!target) throw new Error(`${w.name}: no D1 mapping for ${db.database_name}`);
     // Backend chosen at start-up by LTDS_D1_BACKEND (shims/d1.js); the rqlite Authorization header is optional.
-    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "ltds-internal:d1", innerBindings = [(name = "standin", service = "d1-${target}"), (name = "rqlite", service = "rqlite-${target}"), (name = "backend", fromEnvironment = "LTDS_D1_BACKEND"), (name = "pinClock", fromEnvironment = "LTDS_RQLITE_PIN_CLOCK"), (name = "authorization", fromEnvironment = ${str(`LTDS_RQLITE_${target.toUpperCase()}_AUTH`)})]))`);
+    add(db.binding, "d1", `(name = ${str(db.binding)}, wrapped = (moduleName = "ltds-internal:d1", innerBindings = [(name = "standin", service = "d1-${target}"), ${RQ_MEMBERS.map((i) => `(name = "rqlite${i}", service = "rqlite-${target}-${i}"), `).join("")}(name = "backend", fromEnvironment = "LTDS_D1_BACKEND"), (name = "pinClock", fromEnvironment = "LTDS_RQLITE_PIN_CLOCK"), (name = "authorization", fromEnvironment = ${str(`LTDS_RQLITE_${target.toUpperCase()}_AUTH`)})]))`);
   }
   for (const s of cfg.services ?? [])
     add(s.binding, "service", `(name = ${str(s.binding)}, service = (name = ${str(s.service)}${s.entrypoint ? `, entrypoint = ${str(s.entrypoint)}` : ""}))`);
@@ -211,9 +213,10 @@ export function generate({ src, bindings, out }) {
     `(name = "d1-ops", external = (address = ${str(STANDIN)}, http = (injectRequestHeaders = [(name = "x-ltds-d1-database", value = "ops")])))`,
     `(name = "d1-delivery", external = (address = ${str(STANDIN)}, http = (injectRequestHeaders = [(name = "x-ltds-d1-database", value = "delivery")])))`,
     `(name = "ltds-ratelimit", external = (address = ${str(STANDIN)}, http = ()))`,
-    // rqlite: a Service over each database's 3 members (rqlite forwards writes to the leader itself).
-    `(name = "rqlite-ops", external = (address = "rqlite-ops:4001", http = ()))`,
-    `(name = "rqlite-delivery", external = (address = "rqlite-delivery:4001", http = ()))`,
+    // rqlite: one service per member, by its StatefulSet name (A's per-member URL list). Never the bare
+    // rqlite-<db> name: its headless Service publishes not-ready members too (stream E).
+    ...["ops", "delivery"].flatMap((db) => RQ_MEMBERS.map((i) =>
+      `(name = "rqlite-${db}-${i}", external = (address = "rqlite-${db}-${i}.rqlite-${db}:4001", http = ()))`)),
     // Stream C's thumbnail renderer Service (Ops pods reach it on pod port 8080 through Service port 80).
     `(name = "ltds-thumbnail-renderer", external = (address = "thumbnail-renderer:80", http = ()))`,
     // Same reach as Cloudflare Workers: public internet only, never cluster or LAN addresses.
@@ -253,6 +256,11 @@ const smoke :Workerd.Config = ${config("smoke-egress", [smokeEgress, smokeProbe]
   fs.writeFileSync(path.join(out, "workerd-staging.capnp"), `${header}# Isolated staging: all egress blocked and logged, Access JWKS served for a synthetic issuer.
 const staging :Workerd.Config = ${config("smoke-egress", [smokeEgress])};\n`);
   fs.writeFileSync(path.join(out, "bindings.json"), JSON.stringify(review, null, 2) + "\n");
+  // Guard: the bare rqlite-<db> name also resolves to not-ready members (stream E); only per-member names.
+  for (const f of ["workerd.capnp", "workerd-smoke.capnp", "workerd-staging.capnp"]) {
+    const bare = fs.readFileSync(path.join(out, f), "utf8").match(/"rqlite-(ops|delivery)(:\d+)?"/);
+    if (bare) throw new Error(`${f}: bare rqlite address ${bare[0]}; use the per-member names`);
+  }
   return review;
 }
 
