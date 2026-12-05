@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Step 5: apply the staging overlay only through stream A's clock gate (Hub decision dbf5847a). The gate reads every
-# node's ltops_clock.prom and runs the apply only if each node is synchronised, fresh and within 5 ms of its chrony
-# source. Any failure or unknown refuses the deploy: nothing is applied and this exits non-zero.
-#   k3s/deploy/apply-staging.sh            (CLOCK_GATE_NODES / CLOCK_GATE_READ as in clock/deploy-gate.sh)
+# Step 5: apply the staging overlay. First every local check (dry-run-staging.sh); then, only through stream A's
+# clock gate (Hub decision dbf5847a), kubectl's server-side dry run and the apply itself. Any failure refuses
+# with a non-zero exit, and nothing is applied unless the checks, the gate and the server dry run all pass.
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
-sh "$DIR/clock/deploy-gate.sh" -- kubectl apply -k "$DIR/staging" || { rc=$?; echo "apply-staging: REFUSED, exit $rc (clock gate failed, or kubectl apply failed)" >&2; exit "$rc"; }
+bash "$DIR/dry-run-staging.sh" || { echo "apply-staging: REFUSED, local checks failed; nothing applied" >&2; exit 1; }
+sh "$DIR/clock/deploy-gate.sh" -- sh -c 'kubectl apply --dry-run=server -k "$1" && kubectl apply -k "$1"' sh "$DIR/staging" \
+  || { rc=$?; echo "apply-staging: REFUSED, exit $rc (clock gate, server dry run or kubectl apply failed)" >&2; exit "$rc"; }

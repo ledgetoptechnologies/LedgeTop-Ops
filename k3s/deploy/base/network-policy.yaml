@@ -1,17 +1,22 @@
-# Only the Workers pods may reach the stand-in. Only the cloudflared connector pods (added with the
-# tunnel, labelled app.kubernetes.io/name=cloudflared) may reach the Workers: the Workers trust the
-# CF-Connecting-IP header for rate limits and audit, so no other pod may be able to set it.
-# Kubelet probes come from the node; confirm k3s's policy controller admits them when applying.
+# Exactly the flow table in staging-images.md, nothing wider (gate 2). Policies are additive, so every
+# selector here names one workload; nothing matches "any pod" or "any namespace".
+#   1 cloudflared -> workers 8080-8082     4 workers -> rqlite-ops / rqlite-delivery pods 4001
+#   2 kubelet     -> workers (probes)      5 workers -> kube-system/kube-dns 53
+#   3 workers     -> stand-in 8787         6 workers -> renderer pods 8080
+# Kubelet probes come from the node, not a pod; confirm k3s's policy controller admits them when applying.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: ltds-d1-standin }
 spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } }
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress] # the stand-in calls nothing, whatever the namespace default is
   ingress:
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
-      ports: [{ port: 8787 }]
+      ports: [{ protocol: TCP, port: 8787 }]
+  egress: []
 ---
+# Flow 1. Only cloudflared may reach the Workers: they trust CF-Connecting-IP for rate limits and audit,
+# so no other pod may be able to set it. The cloudflared pods must carry app.kubernetes.io/name=cloudflared.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: ltds-ops-workers }
@@ -20,12 +25,10 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } } }]
-      ports: [{ port: 8080 }, { port: 8081 }, { port: 8082 }]
+      ports: [{ protocol: TCP, port: 8080 }, { protocol: TCP, port: 8081 }, { protocol: TCP, port: 8082 }]
 ---
-# Egress for a default-deny namespace. Workers need: DNS; the stand-in (rate limits, and D1 when
-# LTDS_D1_BACKEND=standin); rqlite (any in-namespace pod on 4001); stream C's thumbnail renderer (pod port
-# 8080, Service thumbnail-renderer:80). No public egress: staging uses a
-# synthetic issuer served inside workerd. A real Access team would also need HTTPS to its JWKS.
+# Flows 3-6. No public egress: staging uses a synthetic issuer served inside workerd (a real Access team
+# would also need HTTPS to its JWKS).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: ltds-ops-workers-egress }
@@ -33,12 +36,14 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
   policyTypes: [Egress]
   egress:
-    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
-      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } } }]
-      ports: [{ port: 8787 }]
-    - to: [{ podSelector: {} }]
-      ports: [{ port: 4001 }]
-    # THUMBNAIL_RENDERER: stream C's renderer pods (its manifest admits app.kubernetes.io/name=ltds-ops-workers).
+      ports: [{ protocol: TCP, port: 8787 }]
+    # Stream A's members: the pods of StatefulSets rqlite-ops and rqlite-delivery must carry
+    # app.kubernetes.io/name=<StatefulSet name>. Peers talk on 4002 among themselves; the Workers never do.
+    - to: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [rqlite-ops, rqlite-delivery] }] } }]
+      ports: [{ protocol: TCP, port: 4001 }]
+    # THUMBNAIL_RENDERER: stream C's renderer pods (C's policy admits app.kubernetes.io/name=ltds-ops-workers).
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }]
-      ports: [{ port: 8080 }]
+      ports: [{ protocol: TCP, port: 8080 }]

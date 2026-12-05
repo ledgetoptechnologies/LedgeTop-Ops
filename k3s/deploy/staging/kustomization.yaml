@@ -28,10 +28,12 @@ configMapGenerator:
       - INCOMING_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
       - THUMBNAIL_INGEST_EXPECTED_HOST=ops-k3s-staging.ledgetop.app
       - THUMBNAIL_RENDERER_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
-      - PROJECT_ALPHA_BASE_URL=REPLACE_WITH_STAGING_PROJECT_ALPHA_URL
-      - VIEWER_BASE_URL=REPLACE_WITH_STAGING_VIEWER_URL
+      # No staging Project Alpha or viewer exists, and egress is blocked: reserved .invalid names, never resolvable.
+      - PROJECT_ALPHA_BASE_URL=https://project-alpha.k3s-staging.invalid
+      - VIEWER_BASE_URL=https://viewer.k3s-staging.invalid
       # Nothing leaves staging by mail, and nothing names a production account, bucket or queue.
       - SMTP_NOTIFICATIONS_ENABLED=false
+      - SMTP_HOST=
       - SMTP_FROM=
       - SMTP_USERNAME=
       - NOTIFICATION_FROM=
@@ -76,6 +78,7 @@ configMapGenerator:
       - CF_ACCESS_AUD=ltops-staging-sync-aud
       - CF_ACCOUNT_ID=
       - CF_ACCESS_GROUP_ID=
+      - CF_ACCESS_GROUP_NAME=ltops-staging-synthetic-group
       - PROJECT_ALPHA_ALLOW_LEGACY_HMAC=false
 patches:
   - target: { kind: Deployment, name: ltds-ops-workers }

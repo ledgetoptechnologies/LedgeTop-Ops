@@ -1,28 +1,36 @@
 #!/usr/bin/env bash
-# Dry run of step 5 with fake node clock files and a stub kubectl: a failing clock gate must refuse the deploy
-# (non-zero exit, kubectl never called); a passing gate must run exactly `kubectl apply -k <deploy>/staging`.
+# Dry run of step 5 (apply-staging.sh) and of rollback-staging.sh, on a copy of k3s/deploy. kubectl is a stub
+# that renders with the real `kubectl kustomize` and records every other call; the clock files are fixtures.
+# Needs base/generated (extract-env.sh) and PYTHON pointing at a Python with PyYAML (default python3).
 #   bash k3s/deploy/apply-staging.test.sh
 set -uo pipefail
-APPLY=$(cd "$(dirname "$0")" && pwd)/apply-staging.sh
+SRC=$(cd "$(dirname "$0")" && pwd)
+REAL_KUBECTL=$(command -v kubectl) || { echo "needs kubectl (for kustomize)"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin"
-printf '#!/bin/sh\necho "$*" >> "%s/kubectl.calls"\nexit "${KUBECTL_EXIT:-0}"\n' "$T" > "$T/bin/kubectl"
-# Fake reader, called as: <reader> <node> cat <file>. Missing node file = unreadable.
+printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\necho "$*" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" > "$T/bin/kubectl"
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
 prom() { # node synced source_offset [age_s] [read_ok]
   printf 'ltops_clock_read_ok %s\nltops_clock_synced %s\nltops_clock_source_offset_seconds %s\nltops_clock_updated_timestamp_seconds %s\n' "${5:-1}" "$2" "$3" $(( $(date +%s) - ${4:-10} )) > "$T/$1.prom"; }
+fresh() { rm -rf "${T:?}/deploy"; cp -r "$SRC" "$T/deploy"; }
+D=$T/deploy
 fail=0
-run() { # name expected_exit expect_kubectl(yes|no)
+run() { # name expected_exit expect_apply(yes|no) [script args...]
+  local name=$1 want=$2 want_apply=$3; shift 3
   rm -f "$T/kubectl.calls"
-  PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "$APPLY" > "$T/out" 2>&1; rc=$?
-  called=no; [ -f "$T/kubectl.calls" ] && called=yes
-  if [ "$rc" = "$2" ] && [ "$called" = "$3" ]; then echo "ok: $1 (exit $rc, kubectl $called)"
-  else echo "FAIL: $1: exit $rc (want $2), kubectl $called (want $3)"; cat "$T/out"; fail=1; fi
+  PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
+  applied=no; grep -qx "apply -k $D/staging" "$T/kubectl.calls" 2>/dev/null && applied=yes
+  if [ "$rc" = "$want" ] && [ "$applied" = "$want_apply" ]; then echo "ok: $name (exit $rc, applied $applied)"
+  else echo "FAIL: $name: exit $rc (want $want), applied $applied (want $want_apply)"; cat "$T/out"; fail=1; fi
 }
+calls_are() { # name expected-calls (newline separated)
+  if [ "$(cat "$T/kubectl.calls" 2>/dev/null)" = "$2" ]; then echo "ok: $1"; else echo "FAIL: $1: kubectl calls were:"; cat "$T/kubectl.calls" 2>/dev/null; fail=1; fi; }
 good() { prom prod1 1 0.0001; prom prod2 1 -0.0049; prom prod3 1 0.0012; }
-good;                                   run "all nodes within 5 ms: apply runs" 0 yes
-grep -qx "apply -k $(dirname "$APPLY")/staging" "$T/kubectl.calls" || { echo "FAIL: unexpected kubectl args: $(cat "$T/kubectl.calls")"; fail=1; }
+
+fresh; good;                            run "all checks pass, all nodes within 5 ms: apply runs" 0 yes
+calls_are "server dry run, then the apply, nothing else" "apply --dry-run=server -k $D/staging
+apply -k $D/staging"
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
 good; prom prod1 1 0.0001 600;          run "prod1 metrics stale (600 s): refused" 1 no
@@ -30,5 +38,29 @@ good; rm "$T/prod2.prom";               run "prod2 unreadable: refused" 1 no
 good; prom prod3 1 0.0001 10 0;         run "prod3 chrony query failed (read_ok 0, UNKNOWN): refused" 1 no
 good; sed -i /read_ok/d "$T/prod1.prom"; run "prod1 read_ok missing (UNKNOWN): refused" 1 no
 good; echo "ltops_clock_source_offset_seconds 0.0001" >> "$T/prod2.prom"; run "prod2 duplicate offset line (ambiguous): refused" 1 no
-good; KUBECTL_EXIT=3 run "gate passes but kubectl apply fails: exit passes through" 3 yes
+good; KUBECTL_DRYRUN_EXIT=4 run "server dry run fails: apply never runs, exit passes through" 4 no
+good; KUBECTL_EXIT=3 run "gate and dry run pass but kubectl apply fails: exit passes through" 3 yes
+
+# Local checks refuse before the cluster is touched at all (no kubectl call, not even the dry run).
+fresh; good; sed -i '/SYNC__CF_ACCESS_GROUP_NAME=/d' "$D/staging/env-allowlist.txt"
+run "env var not on the allowlist: refused" 1 no; calls_are "  ...and kubectl was never called" ""
+fresh; good; sed -i 's|SMTP_HOST=$|SMTP_HOST=smtp.example.test|' "$D/staging/kustomization.yaml"
+run "allowlisted var with another value: refused" 1 no
+fresh; good; sed -i 's|PROJECT_ALPHA_BASE_URL=https://project-alpha.k3s-staging.invalid|PROJECT_ALPHA_BASE_URL=https://ops.ledgetop.app|' "$D/staging/kustomization.yaml"
+run "production hostname in the overlay: refused" 1 no
+fresh; good; printf '    - to: [{ podSelector: {} }]\n      ports: [{ protocol: TCP, port: 4001 }]\n' >> "$D/base/network-policy.yaml"
+run "NetworkPolicy widened to any pod: refused" 1 no
+fresh; good; sed -i 's|value: 2 }|value: 4 }|' "$D/staging/kustomization.yaml"
+run "4 Workers replicas (pod quota): refused" 1 no
+
+fresh
+SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove
+calls_are "  ...deletes only the overlay's objects" "delete -k $D/staging --ignore-not-found=true --wait=true"
+SCRIPT=$D/rollback-staging.sh run "rollback --undo" 0 no --undo
+calls_are "  ...undoes both Deployments, then waits for them" "-n ltops-staging rollout undo deployment/ltds-ops-workers
+-n ltops-staging rollout undo deployment/ltds-d1-standin
+-n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s
+-n ltops-staging rollout status deployment/ltds-d1-standin --timeout=300s"
+SCRIPT=$D/rollback-staging.sh run "rollback with no mode: usage, nothing called" 2 no
+calls_are "  ...kubectl was never called" ""
 exit $fail

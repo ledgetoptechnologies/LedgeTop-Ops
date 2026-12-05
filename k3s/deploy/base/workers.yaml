@@ -91,23 +91,15 @@ spec:
   selector:
     matchLabels: { app.kubernetes.io/name: ltds-ops-workers }
 ---
+# One Service for all three Workers (they are one pod): cloudflared routes each hostname to its port. Three
+# Services selecting the same pods added nothing (Worker-to-Worker RPC is in-process, no one resolves them by
+# name) and pushed ltops-staging to 9 Services against its quota of 8; with one, the namespace needs 7.
 apiVersion: v1
 kind: Service
-metadata: { name: ledgetop-ops }
+metadata: { name: ltds-ops-workers }
 spec:
   selector: { app.kubernetes.io/name: ltds-ops-workers }
-  ports: [{ name: http, port: 80, targetPort: ops }]
----
-apiVersion: v1
-kind: Service
-metadata: { name: ledgetop-clients }
-spec:
-  selector: { app.kubernetes.io/name: ltds-ops-workers }
-  ports: [{ name: http, port: 80, targetPort: clients }]
----
-apiVersion: v1
-kind: Service
-metadata: { name: ledgetop-ops-sync }
-spec:
-  selector: { app.kubernetes.io/name: ltds-ops-workers }
-  ports: [{ name: http, port: 80, targetPort: sync }]
+  ports:
+    - { name: ops, port: 8080, targetPort: ops } # ledgetop-ops
+    - { name: clients, port: 8081, targetPort: clients } # ledgetop-clients
+    - { name: sync, port: 8082, targetPort: sync } # ledgetop-ops-sync
