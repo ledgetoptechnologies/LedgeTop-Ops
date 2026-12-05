@@ -13,11 +13,14 @@ const NODE_PORT_STEP = 10; // node n of a cluster listens on base + n*10
 // Tests stub global fetch (vi.stubGlobal) for their own outbound calls; the pool must keep talking to rqlite.
 const realFetch = globalThis.fetch.bind(globalThis);
 
-interface Slot { url: string; owner: object | null; persistKey?: string; key?: string; seq?: number; ready?: Promise<void> }
+// busy: requests forwarding (or waiting for the reset) on this slot; resetting: its compare + /db/load is running.
+// A slot is wiped only when idle, so a reset never lands under a request still in flight.
+interface Slot { url: string; owner: object | null; persistKey?: string; key?: string; seq?: number; ready?: Promise<void>; busy: number; resetting?: boolean }
 interface Entry { owner: object; persistKey?: string; slot?: Slot; evicted?: boolean }
 const entries = new Map<string, Entry>();
 let seq = 0, nextKey = 0;
-const slots: Slot[] = CLUSTER_URLS.map((url) => ({ url, owner: null }));
+const slots: Slot[] = CLUSTER_URLS.map((url) => ({ url, owner: null, busy: 0 }));
+const idle = (s: Slot) => s.busy === 0 && !s.resetting;
 
 let emptyDb: Uint8Array | undefined;
 /** A valid SQLite file with no schema objects (rollback journal, as /db/load requires). */
@@ -57,11 +60,12 @@ async function claim(key: string): Promise<Slot> {
   if (!e.slot) {
     let slot = e.persistKey ? slots.find((s) => s.persistKey === e.persistKey && !s.owner) : undefined;
     const kept = !!slot;
-    slot ??= slots.find((s) => !s.owner && !s.persistKey) ?? slots.find((s) => !s.owner);
+    slot ??= slots.find((s) => !s.owner && !s.persistKey && idle(s)) ?? slots.find((s) => !s.owner && idle(s));
     // A file that opens a new database per test on one long-lived Miniflare: recycle that owner's least recently
     // claimed cluster. The evicted database then fails every call instead of reading another test's data.
-    slot ??= slots.filter((s) => s.owner === e.owner && !s.persistKey).sort((a, b) => a.seq! - b.seq!)[0];
-    if (!slot) throw new Error(`d1-rqlite pool exhausted: ${slots.length} clusters all in use (raise D1_RQLITE_URLS)`);
+    // Never a slot that is forwarding or resetting: that request would finish on a wiped cluster.
+    slot ??= slots.filter((s) => s.owner === e.owner && !s.persistKey && idle(s)).sort((a, b) => a.seq! - b.seq!)[0];
+    if (!slot) throw new Error(`d1-rqlite pool exhausted: ${slots.length} clusters all owned, forwarding or resetting (raise D1_RQLITE_URLS)`);
     const previous = slot.key, before = slot.ready ?? Promise.resolve(), url = slot.url;
     if (previous && previous !== key) entries.get(previous)!.evicted = true;
     Object.assign(slot, { owner: e.owner, persistKey: e.persistKey, key, seq: seq++ });
@@ -69,23 +73,30 @@ async function claim(key: string): Promise<Slot> {
     if (!kept) {
       allocations++;
       // Compare the slot's nodes before wiping it, so a file that reuses a cluster is checked for every use.
+      slot.resetting = true;
       slot.ready = before.catch(() => {}).then(async () => {
         if (previous) diverged.push(...await compareNodes(nodesOf(url), 5));
         await resetCluster(url);
-      });
+      }).finally(() => { slot!.resetting = false; });
     }
   }
   if (e.evicted) throw new Error("d1-rqlite pool: this binding was evicted (pool full)");
-  await e.slot.ready;
-  return e.slot;
+  const slot = e.slot;
+  slot.busy++; // before any await: the caller releases it once the response is fully read
+  try { await slot.ready; } catch (err) { slot.busy--; throw err; }
+  return slot;
 }
 
 /** Forwards a request for http://d1rq-pool/<key>/<path> to that database's cluster. */
 export async function poolFetch(req: Request): Promise<Response> {
   const u = new URL(req.url), [, key, ...path] = u.pathname.split("/");
   const slot = await claim(key);
-  return realFetch(`${slot.url}/${path.join("/")}${u.search}`, { method: req.method, headers: { "content-type": req.headers.get("content-type") ?? "application/json" }, // body re-buffered: undici sets the length
-    body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(), signal: req.signal });
+  try {
+    const res = await realFetch(`${slot.url}/${path.join("/")}${u.search}`, { method: req.method, headers: { "content-type": req.headers.get("content-type") ?? "application/json" }, // body re-buffered: undici sets the length
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(), signal: req.signal });
+    // Read the body while the slot is still held, so a reset cannot start under it.
+    return new Response(await res.arrayBuffer(), { status: res.status, statusText: res.statusText, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });
+  } finally { slot.busy--; }
 }
 
 /** Divergence found at reuse, and the number of allocations, since the last call (one test file). */
