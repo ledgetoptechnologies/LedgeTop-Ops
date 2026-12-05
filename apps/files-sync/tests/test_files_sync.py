@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,52 @@ class AuthTests(unittest.TestCase):
             with self.subTest(case=case[:40]), self.assertRaises(AuthError):
                 verify_access_jwt(case, jwks(), ISSUER, AUDIENCE)
 
+    def test_non_finite_times_are_refused(self):
+        for claims in ({"exp": float("inf")}, {"nbf": float("nan")}, {"exp": True}):
+            with self.subTest(claims=claims), self.assertRaises(AuthError):
+                verify_access_jwt(token(KEY, **claims), jwks(), ISSUER, AUDIENCE)
+
+    def test_jwks_failure_keeps_good_keys_backs_off_and_never_blocks(self):
+        calls, gate, healthy = [], threading.Event(), [True]
+
+        def fetch(url):
+            calls.append(url)
+            if not healthy[0]:
+                raise OSError("unreachable")
+            if len(calls) > 1:
+                gate.wait(10)  # a slow refresh
+            return jwks_document(KEY)
+
+        keys = Jwks("https://synthetic/certs", ttl=600, fetch=fetch)
+        good = token(KEY)
+        verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+        keys.loaded -= 601  # keys are due for a refresh, and the backoff has passed
+        keys.attempted -= 601
+        refresher = threading.Thread(target=keys.key, args=("k1",))
+        refresher.start()
+        deadline = time.monotonic() + 10
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(calls), 2)
+        started = time.monotonic()
+        verify_access_jwt(good, keys, ISSUER, AUDIENCE)  # served from the cached keys while the refresh hangs
+        self.assertLess(time.monotonic() - started, 1)
+        gate.set()
+        refresher.join(10)
+        healthy[0] = False
+        keys.loaded -= 601
+        keys.attempted -= 601
+        for _ in range(5):
+            verify_access_jwt(good, keys, ISSUER, AUDIENCE)  # a failed refresh keeps the last good keys
+        self.assertEqual(len(calls), 3)  # and is not retried before the backoff
+        with self.assertRaises(AuthError) as unavailable:
+            verify_access_jwt(token(KEY, kid="rotated"), keys, ISSUER, AUDIENCE)
+        self.assertEqual(unavailable.exception.status, 503)
+        empty = Jwks("https://synthetic/certs", fetch=lambda url: (_ for _ in ()).throw(OSError("down")))
+        with self.assertRaises(AuthError) as down:
+            verify_access_jwt(good, empty, ISSUER, AUDIENCE)
+        self.assertEqual(down.exception.status, 503)
+
     def test_staff_lookup_is_parameterized_and_cached(self):
         calls = []
 
@@ -56,6 +103,7 @@ class AuthTests(unittest.TestCase):
 class GrantTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
+        os.makedirs(os.path.join(self.dir.name, ".ledgetop"))
         self.grants = Grants(os.path.join(self.dir.name, ".ledgetop", "grants.json"), frozenset({OWNER}))
 
     def tearDown(self):
@@ -74,6 +122,20 @@ class GrantTests(unittest.TestCase):
         self.assertIsNone(self.grants.access(KOLIN, ("Clients", "A", "Proj2")))
         self.assertIsNone(self.grants.access(BEN, ("Clients", "A", "Proj")))
         self.assertEqual(len(self.grants.snapshot()), 1)  # empty staff lists are dropped
+
+    def test_a_folder_holding_anyones_grant_is_protected(self):
+        self.grants.save([{"path": "Clients/A", "staff": [KOLIN]}, {"path": "Clients/A/B/C", "staff": [BEN]}])
+        for parts in (("Clients", "A"), ("Clients", "A", "B"), ("clients", "a", "b"), ("Clients", "A", "B", "C")):
+            with self.subTest(parts=parts):
+                self.assertTrue(self.grants.protected(KOLIN, parts))
+        self.assertFalse(self.grants.protected(KOLIN, ("Clients", "A", "Other")))
+        self.assertFalse(self.grants.protected(OWNER, ("Clients", "A", "B")))
+
+    def test_root_and_invalid_grant_paths_grant_nothing(self):
+        with open(self.grants.path, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "grants": [{"path": p, "staff": [KOLIN]} for p in ("", "/", "..", ".ledgetop", "a/../b")]}, handle)
+        self.assertIsNone(self.grants.access(KOLIN, ("Clients",)))
+        self.assertIsNone(self.grants.access(KOLIN, ()))
 
 
 class StoreTests(unittest.TestCase):
@@ -166,7 +228,7 @@ class ServerTests(unittest.TestCase):
             f.write(bytes(range(256)) * 10)
         grants = Grants(os.path.join(root, ".ledgetop", "grants.json"), frozenset({OWNER}))
         grants.save([{"path": "Clients/A/Proj", "staff": [KOLIN]}])
-        app = App(Store(root), grants, FakeDirectory(), jwks(), ISSUER, AUDIENCE)
+        app = self.app = App(Store(root), grants, FakeDirectory(), jwks(), ISSUER, AUDIENCE)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (Handler,), {"app": app}))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -176,8 +238,9 @@ class ServerTests(unittest.TestCase):
         self.server.server_close()
         self.dir.cleanup()
 
-    def call(self, method, path, who="kolin@example.test", body=None, headers=None):
-        request = urllib.request.Request(self.base + path, data=body, method=method, headers=headers or {})
+    def call(self, method, path, who="kolin@example.test", body=None, headers=None, client=True):
+        extra = {"X-Files-Client": "1"} if client and method not in ("GET", "HEAD") else {}
+        request = urllib.request.Request(self.base + path, data=body, method=method, headers={**extra, **(headers or {})})
         if who:
             request.add_header("Cf-Access-Jwt-Assertion", token(KEY, email=who))
         try:
@@ -212,6 +275,62 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/v1/move?path=Clients/A/Proj&to=Clients/A/Gone")[0], 403)
         self.assertEqual(self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Edited")[0], 204)
         self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj/Edited")[0], 204)
+
+    def raw(self, data: bytes) -> bytes:
+        """Sends raw bytes on one connection and reads until the server closes it (or 3 s of silence)."""
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=3) as sock:
+            sock.sendall(data)
+            received = b""
+            try:
+                while chunk := sock.recv(65536):
+                    received += chunk
+            except socket.timeout:
+                pass
+            return received
+
+    def test_an_unread_body_is_never_a_second_request(self):
+        smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        jwt = token(KEY, email="kolin@example.test").encode()
+        for head in (b"POST /v1/mkdir?path=Clients/A/Proj/n HTTP/1.1\r\nHost: x\r\n",  # refused before routing (401)
+                     b"GET /v1/list?path=Clients/A/Proj HTTP/1.1\r\nHost: x\r\nCf-Access-Jwt-Assertion: " + jwt + b"\r\n",
+                     b"GET /nowhere HTTP/1.1\r\nHost: x\r\nCf-Access-Jwt-Assertion: " + jwt + b"\r\n"):
+            with self.subTest(head=head[:30]):
+                reply = self.raw(head + b"Content-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+                self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+                self.assertIn(b"Connection: close", reply)
+        reply = self.raw(b"PUT /v1/file?path=Clients/A/Proj/t.txt HTTP/1.1\r\nHost: x\r\nX-Files-Client: 1\r\n"
+                         b"Cf-Access-Jwt-Assertion: " + jwt + b"\r\nTransfer-Encoding: chunked\r\nIf-None-Match: *\r\n\r\n"
+                         b"5\r\nhello\r\n0\r\n\r\n" + smuggled)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "Clients", "A", "Proj", "t.txt")))
+        # a body-less request keeps its connection: two requests, two replies
+        self.assertEqual(self.raw(smuggled + smuggled).count(b"HTTP/1.1 200"), 2)
+
+    def test_state_changes_need_the_client_header(self):
+        self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Keep")
+        for method, path in (("POST", "/v1/move?path=Clients/A/Proj/Keep&to=Clients/A/Proj/Moved"),
+                             ("POST", "/v1/mkdir?path=Clients/A/Proj/New"), ("DELETE", "/v1/file?path=Clients/A/Proj/Keep"),
+                             ("PUT", "/v1/file?path=Clients/A/Proj/f.txt")):
+            with self.subTest(method=method, path=path):
+                status, body, _ = self.call(method, path, body=b"x" if method == "PUT" else None,
+                                            headers={"If-None-Match": "*", "Origin": "https://evil.test"}, client=False)
+                self.assertEqual((status, json.loads(body)["error"]), (403, "client-header-required"))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir.name, "Clients", "A", "Proj"))), ["Keep", "v.mp4"])
+
+    def test_folders_holding_other_grants_cannot_be_deleted_or_moved(self):
+        os.makedirs(os.path.join(self.dir.name, "Clients", "A", "Proj", "Ben", "Cut"))
+        self.app.grants.save([{"path": "Clients/A/Proj", "staff": [KOLIN]}, {"path": "Clients/A/Proj/Ben/Cut", "staff": [BEN]}])
+        self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj/Ben")[0], 403)
+        self.assertEqual(self.call("POST", "/v1/move?path=Clients/A/Proj/Ben&to=Clients/A/Proj/Gone")[0], 403)
+        self.assertTrue(os.path.isdir(os.path.join(self.dir.name, "Clients", "A", "Proj", "Ben", "Cut")))
+        self.assertEqual(self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Mine")[0], 204)
+        self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj/Mine")[0], 204)
+
+    def test_unexpected_errors_are_500_without_detail(self):
+        with mock.patch.object(Store, "list", side_effect=RuntimeError("secret detail /data/Clients")):
+            status, body, _ = self.call("GET", "/v1/list?path=Clients/A/Proj")
+        self.assertEqual((status, json.loads(body)), (500, {"error": "internal"}))
 
     def test_owner_grant_page(self):
         admin = {"X-Files-Admin": "1"}

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import threading
 import time
 import urllib.request
@@ -40,24 +41,41 @@ def rsa_pkcs1_sha256_verify(n: int, e: int, message: bytes, signature: bytes) ->
 
 
 class Jwks:
-    """Public keys by kid, refetched at most every `ttl` seconds and on an unknown kid (rate-limited)."""
+    """Public keys by kid. Refetched every `ttl` seconds and on an unknown kid, at most once per `backoff` seconds and
+    never under the lock: other requests keep using the last good keys meanwhile. With no key for the kid and a
+    failed fetch, requests get 503. Staging and production mount the JWKS as a file unless egress to the issuer is open."""
 
-    def __init__(self, url: str, ttl=600, fetch=None):
-        self.url, self.ttl = url, ttl
+    def __init__(self, url: str, ttl=600, fetch=None, backoff=30):
+        self.url, self.ttl, self.backoff = url, ttl, backoff
         self.fetch = fetch or (lambda u: urllib.request.urlopen(u, timeout=10).read())
         self.keys: dict[str, tuple[int, int]] = {}
-        self.loaded = 0.0
+        self.loaded = self.attempted = -math.inf
+        self.fetching = self.failed = False
         self.lock = threading.Lock()
 
     def key(self, kid: str):
         with self.lock:
             now = time.monotonic()
-            if (kid not in self.keys and now - self.loaded > 30) or now - self.loaded > self.ttl:
+            due = kid not in self.keys or now - self.loaded > self.ttl
+            go = due and not self.fetching and now - self.attempted >= self.backoff
+            if go:
+                self.fetching, self.attempted = True, now
+        if go:
+            try:
                 document = json.loads(self.fetch(self.url))
-                self.keys = {k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
-                             for k in document.get("keys", []) if k.get("kty") == "RSA" and "kid" in k}
-                self.loaded = now
-            return self.keys.get(kid)
+                keys = {k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
+                        for k in document.get("keys", []) if k.get("kty") == "RSA" and "kid" in k}
+            except Exception:
+                keys = None
+            with self.lock:
+                self.fetching, self.failed = False, keys is None
+                if keys is not None:
+                    self.keys, self.loaded = keys, now
+        with self.lock:
+            found = self.keys.get(kid)
+            if found is None and (self.failed or not self.keys):
+                raise AuthError(503, "keys-unavailable")
+            return found
 
 
 def verify_access_jwt(token: str, jwks: Jwks, issuer: str, audience: str, now=None) -> dict:
@@ -76,8 +94,9 @@ def verify_access_jwt(token: str, jwks: Jwks, issuer: str, audience: str, now=No
     now = time.time() if now is None else now
     audiences = claims.get("aud") if isinstance(claims.get("aud"), list) else [claims.get("aud")]
     exp, nbf = claims.get("exp"), claims.get("nbf", 0)
-    if claims.get("iss") != issuer or audience not in audiences or not isinstance(exp, (int, float)) \
-            or exp < now or not isinstance(nbf, (int, float)) or nbf > now + 60:
+    finite = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if claims.get("iss") != issuer or audience not in audiences or not finite(exp) \
+            or exp < now or not finite(nbf) or nbf > now + 60:
         raise AuthError()
     if not isinstance(claims.get("sub"), str) or not claims["sub"] or not isinstance(claims.get("email"), str):
         raise AuthError()

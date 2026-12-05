@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,6 +14,8 @@ from .grants import EDIT, Grants, StaleGrant
 from .store import Store, StoreError, parts_of
 
 MAX_UPLOAD = 256 * 1024**3
+MAX_THREADS = 64
+BODY_ROUTES = {("PUT", "/v1/file"), ("PUT", "/v1/admin/grants")}  # the only routes that read a request body
 RANGE = re.compile(r"bytes=(\d+)-(\d*)\Z")
 
 
@@ -63,6 +67,7 @@ class App:
         return access
 
     def need_removable(self, staff, parts):
+        """Staff can't delete or move a granted folder or any folder that holds one (anyone's grant)."""
         self.need(staff, parts)
         if self.grants.protected(staff.id, parts):
             raise StoreError(403, "granted-folder")
@@ -81,6 +86,11 @@ class Handler(BaseHTTPRequestHandler):
     app: App
     protocol_version = "HTTP/1.1"
     server_version = "files-sync"
+    timeout = 120  # seconds of socket silence before a connection is dropped
+
+    def send_response(self, *args, **kwargs):
+        self.started = True
+        super().send_response(*args, **kwargs)
 
     def log_message(self, format, *args):  # paths and names are not logged
         pass
@@ -90,6 +100,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if body is not None:
             self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
@@ -100,13 +112,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self):
         url = urlsplit(self.path)
-        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        self.started = False
         try:
+            # A body this route doesn't read would be parsed as the next request on a reused connection, so such a
+            # connection is closed after the reply. Chunked bodies are refused outright.
+            route = (self.command, url.path)
+            if "Transfer-Encoding" in self.headers:
+                self.close_connection = True
+                raise StoreError(400, "transfer-encoding")
+            declared = self.headers.get("Content-Length")
+            if declared is not None and not declared.isdigit():
+                self.close_connection = True
+                raise StoreError(400, "bad-length")
+            if declared not in (None, "0") and route not in BODY_ROUTES:
+                self.close_connection = True
+            query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
             if url.path == "/health" and self.command == "GET":
                 return self.reply(200, {"ok": True})
             staff = self.app.staff(self.headers)
-            route = (self.command, url.path)
             parts = parts_of(query.get("path", ""))
+            # Cross-site forms can't set custom headers, and the preflight they'd need is never answered.
+            if self.command not in ("GET", "HEAD") and not url.path.startswith("/v1/admin/") \
+                    and self.headers.get("X-Files-Client") != "1":
+                raise StoreError(403, "client-header-required")
             if route == ("GET", "/admin"):
                 if staff.id not in self.app.grants.owners:
                     raise StoreError(403, "owner-only")
@@ -155,11 +183,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             return self.reply(404, {"error": "unknown-route"})
         except (AuthError, StoreError) as error:
-            self.close_connection = self.command == "PUT"  # an unread upload body can't be reused
+            self.close_connection = self.close_connection or self.command == "PUT"  # an unread upload body can't be reused
             return self.reply(error.status, {"error": error.code})
         except ValueError:
             self.close_connection = True
             return self.reply(400, {"error": "bad-request"})
+        except Exception as error:  # no traceback to the client; a reply already under way is cut off instead
+            self.close_connection = True
+            print(f"files-sync: {self.command} failed: {type(error).__name__}", file=sys.stderr)
+            if not self.started:
+                try:
+                    self.reply(500, {"error": "internal"})
+                except OSError:
+                    pass
 
     def send_page(self):
         data = PAGE.encode()
@@ -208,8 +244,29 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_PUT = do_DELETE = do_POST = handle_any
 
 
+class BoundedServer(ThreadingHTTPServer):
+    """At most MAX_THREADS connections at once; more are closed straight away."""
+    slots = threading.BoundedSemaphore(MAX_THREADS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def serve(app: App, host: str, port: int):
     handler = type("BoundHandler", (Handler,), {"app": app})
-    server = ThreadingHTTPServer((host, port), handler)
+    server = BoundedServer((host, port), handler)
     server.daemon_threads = True
     server.serve_forever()

@@ -14,6 +14,14 @@ gives staff the folders Beau grants them. Standard library only.
   `POST /v1/move?path=&to=` (never overwrites). A stale etag returns 412, and a file etag never matches a folder;
   a folder delete sends no `If-Match`. The server keeps no conflict copies: on a 412 the Windows client keeps the
   local file under a conflict name. Paths use `/`.
+- **Requests:** every PUT, DELETE and POST outside `/v1/admin/` needs `X-Files-Client: 1` (cross-site forms can't
+  send it). A body is read only by the two PUT routes; any other request with a body gets its reply and then the
+  connection is closed, and `Transfer-Encoding` is refused. Staff can't delete or move a folder that holds a grant.
+- **Keys:** the Access JWKS is fetched from `jwksUrl` or read from `jwksFile`. A failed fetch keeps the last good
+  keys and is retried after 30 s; with no usable key, requests get 503. Staging has no egress to
+  `cloudflareaccess.com`, so it mounts the file; production needs the same, or an egress rule to the issuer.
+- **Known limits:** no per-user quota; names are not Unicode-normalized (NFC and NFD forms are different files);
+  one replica (store and grant locks are in-process); stale upload temp files from a killed process are not swept.
 - **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore` and upload temp files. Granted staff
   see everything else, Dump, Raw, Map, Proxy and Archive included; the R2 exclude list is for the client view only.
 

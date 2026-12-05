@@ -12,6 +12,15 @@ import uuid
 EDIT, TRAVERSE, NONE = "edit", "traverse", None
 
 
+def _grant_path(path) -> tuple[str, ...]:
+    """A grant names a real folder below the root; anything else ('', '/', '..', hidden names) is ignored."""
+    from .store import StoreError, parts_of
+    try:
+        return parts_of(path) if isinstance(path, str) else ()
+    except StoreError:
+        return ()
+
+
 class StaleGrant(Exception):
     """The folder's people changed since the editor loaded them."""
 
@@ -36,7 +45,7 @@ class Grants:
             document = json.load(handle)
         if document.get("version") != 1 or not isinstance(document.get("grants"), list):
             raise ValueError("grants.json has an unknown shape")
-        self.grants = [(tuple(p for p in g["path"].split("/") if p), frozenset(g["staff"])) for g in document["grants"]]
+        self.grants = [(parts, frozenset(g["staff"])) for g in document["grants"] if (parts := _grant_path(g["path"]))]
         self.stamp = (stat.st_mtime_ns, stat.st_size)
 
     def snapshot(self):
@@ -59,8 +68,11 @@ class Grants:
         return result
 
     def protected(self, staff_id: str, parts: tuple[str, ...]) -> bool:
-        """Staff can change everything inside a granted folder, but not delete or move the granted folder itself."""
-        return staff_id not in self.owners and any(path == parts for path, _ in self.snapshot())
+        """Staff can change everything inside a granted folder, but not delete or move a granted folder or one that
+        holds a grant (anyone's). Compared case-folded: the dataset may be case-insensitive."""
+        folded = tuple(p.casefold() for p in parts)
+        return staff_id not in self.owners and any(
+            tuple(p.casefold() for p in path[:len(folded)]) == folded for path, _ in self.snapshot())
 
     def set(self, path: tuple[str, ...], staff: list[str], base: list[str]):
         """Replace one path's people, only if they are still `base` (what the editor saw); else 409."""
