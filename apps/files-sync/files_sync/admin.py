@@ -68,14 +68,17 @@ const H={"X-Files-Admin":"1"};let staff=[],grants=[],timer,busy=false;const name
 async function api(p,o={}){const r=await fetch(p,{...o,headers:{...H,...(o.headers||{})}});if(!r.ok)throw new Error(r.status);return r.status===204?null:r.json()}
 function el(t,props={},kids=[]){const e=document.createElement(t);Object.assign(e,props);e.append(...kids);return e}
 function render(){const b=document.getElementById("grants");b.replaceChildren(...grants.map(g=>el("tr",{},[el("td",{},[el("button",{className:"small",textContent:g.path,onclick:()=>open(g.path)})]),
-el("td",{textContent:g.staff.map(name).join(", ")}),el("td",{},[el("button",{className:"small",textContent:"Remove",onclick:()=>save(g.path,[])})])])));
+el("td",{textContent:g.staff.map(name).join(", ")}),el("td",{},[el("button",{className:"small",textContent:"Remove",disabled:busy,onclick:()=>save(g.path,[])})])])));
 document.getElementById("gc").textContent=`Grants (${grants.length})`}
 async function load(){[staff,grants]=await Promise.all([api("/v1/admin/staff"),api("/v1/admin/grants")]);render()}
 const seen=path=>(grants.find(g=>g.path===path)||{staff:[]}).staff;
+function paint(){render();if(!document.getElementById("folder").hidden)open(document.getElementById("fp").textContent)}
+// One save at a time: every control on screen is disabled until it finishes, then everything is redrawn from the server's answer.
 async function save(path,ids){if(busy)return;busy=true;document.body.setAttribute("aria-busy","true");
+for(const c of document.querySelectorAll("#people input,#grants button"))c.disabled=true;
 try{grants=await api("/v1/admin/grants",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,staff:ids,base:seen(path)})})}
-catch(e){alert(e.message==="409"?"Someone else changed this folder. Showing the current access.":"Not saved ("+e.message+").");await load()}
-finally{busy=false;document.body.removeAttribute("aria-busy")}render();if(!document.getElementById("folder").hidden)open(document.getElementById("fp").textContent)}
+catch(e){alert(e.message==="409"?"Someone else changed this folder. Showing the current access.":"Not saved ("+e.message+").");try{await load()}catch{}}
+finally{busy=false;document.body.removeAttribute("aria-busy");paint()}}
 function open(path){document.getElementById("folder").hidden=false;document.getElementById("fp").textContent=path;
 const own=seen(path);const above=grants.filter(g=>path.startsWith(g.path+"/"));
 document.getElementById("inh").textContent=above.length?"Also from "+above.map(g=>g.path+": "+g.staff.map(name).join(", ")).join("; "):"";

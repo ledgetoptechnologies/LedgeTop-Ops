@@ -258,36 +258,45 @@ class RaceTests(unittest.TestCase):
         self.dir.cleanup()
 
     def test_write_returns_its_own_committed_etag(self):
+        """A commits; right after A leaves the store lock, B commits over it; A must still return its own etag."""
         path = ("Clients", "A", "f.txt")
         first = self.store.write(path, io.BytesIO(b"0"), 1, if_none_match="*")
-        a_thread, renamed, b_done, committed, b_result = [], threading.Event(), threading.Event(), {}, {}
-        real_rename, real_stat = os.rename, os.stat
+        a_thread, committed, b_result = [], {}, {}
+        real_rename, inner = os.rename, self.store.lock
 
         def rename(src, dst, **kw):
             real_rename(src, dst, **kw)
             if threading.current_thread() in a_thread and dst == "f.txt":
-                committed["a"] = store_module.etag(real_stat(dst, dir_fd=kw["dst_dir_fd"], follow_symlinks=False))
-                renamed.set()
+                committed["a"] = store_module.etag(os.stat(dst, dir_fd=kw["dst_dir_fd"], follow_symlinks=False))
 
-        def stat(name, *args, **kw):
-            # A, after its commit and outside the store lock, pauses while B commits over it.
-            if threading.current_thread() in a_thread and renamed.is_set() and name == "f.txt"                     and not self.store.lock.locked() and not b_done.is_set():
-                writer = threading.Thread(target=lambda: b_result.setdefault("etag", self.store.write(
-                    path, io.BytesIO(b"bbbbbb"), 6, if_match=committed["a"])))
-                writer.start()
-                writer.join(10)
-                b_done.set()
-            return real_stat(name, *args, **kw)
+        class PausingLock:  # the store's lock; B runs to completion the moment A releases it after its commit
+            def __enter__(self):
+                inner.acquire()
 
-        with mock.patch("os.rename", rename), mock.patch("os.stat", stat):
+            def __exit__(self, *exc):
+                inner.release()
+                if threading.current_thread() in a_thread and "a" in committed and "etag" not in b_result:
+                    b_result["etag"] = None
+                    writer = threading.Thread(target=lambda: b_result.update(etag=self_store.write(
+                        path, io.BytesIO(b"bbbbbb"), 6, if_match=committed["a"])))
+                    writer.start()
+                    writer.join(10)
+
+            def locked(self):
+                return inner.locked()
+
+        self_store = self.store
+        self.store.lock = PausingLock()
+        with mock.patch("os.rename", rename):
             result = {}
-            worker = threading.Thread(target=lambda: result.setdefault("etag", self.store.write(
-                path, io.BytesIO(b"aa"), 2, if_match=first)))
+            worker = threading.Thread(target=lambda: result.update(etag=self.store.write(path, io.BytesIO(b"aa"), 2, if_match=first)))
             a_thread.append(worker)
             worker.start()
             worker.join(10)
+        self.assertTrue(b_result.get("etag"), "B must have committed after A")
+        self.assertEqual(self.store.info(path)["etag"], b_result["etag"])
         self.assertEqual(result["etag"], committed["a"])
-        self.assertNotEqual(result["etag"], b_result.get("etag"))
+        self.assertNotEqual(result["etag"], b_result["etag"])
 
     def test_stale_file_delete_spares_a_folder_that_replaced_it(self):
         path = ("Clients", "A", "x")
@@ -308,25 +317,35 @@ class RaceTests(unittest.TestCase):
         return App(self.store, grants, FakeDirectory(), jwks(), ISSUER, AUDIENCE)
 
     def test_concurrent_owner_edits_keep_a_revoke(self):
+        """An unrelated grant for Clients/B is being written while Proj is revoked; both edits must survive."""
         app = self.app()
-        first, revoked, real_dump = [], threading.Event(), json.dump
+        first, outcome, started, real_dump = [], {}, threading.Event(), json.dump
+
+        def run(name, body):
+            try:
+                outcome[name] = app.set_grant(body)
+            except Exception as error:  # recorded, so the assertions below show it
+                outcome[name] = error
 
         def dump(*args, **kw):
-            if threading.current_thread() in first and not revoked.is_set():
-                revoker = threading.Thread(target=lambda: app.set_grant({"path": "Clients/A/Proj", "staff": [], "base": [KOLIN]}))
+            if threading.current_thread() in first and not started.is_set():
+                started.set()
+                revoker = threading.Thread(target=run, args=("revoke", {"path": "Clients/A/Proj", "staff": [], "base": [KOLIN]}))
                 revoker.start()
-                revoker.join(1)  # blocks behind the edit lock once edits are serialized
-                revoked.set()
+                revoker.join(2)  # old code: finishes here, inside B's write; serialized code: waits for B
+                first.append(revoker)
             return real_dump(*args, **kw)
 
         with mock.patch("json.dump", dump):
-            worker = threading.Thread(target=lambda: app.set_grant({"path": "Clients/B", "staff": [KOLIN], "base": []}))
+            worker = threading.Thread(target=run, args=("grant", {"path": "Clients/B", "staff": [KOLIN], "base": []}))
             first.append(worker)
             worker.start()
             worker.join(10)
-            deadline = time.monotonic() + 10
-            while app.grants.access(KOLIN, ("Clients", "A", "Proj")) is not None and time.monotonic() < deadline:
-                time.sleep(0.01)
+            first[1].join(10)
+        self.assertTrue(started.is_set())
+        self.assertIsInstance(outcome.get("grant"), list, outcome)
+        self.assertIsInstance(outcome.get("revoke"), list, outcome)
+        self.assertEqual(app.grant_rows(), [{"path": "Clients/B", "staff": [KOLIN]}])
         self.assertIsNone(app.grants.access(KOLIN, ("Clients", "A", "Proj", "v.mp4")))
         self.assertEqual(app.grants.access(KOLIN, ("Clients", "B")), EDIT)
         self.assertEqual([n for n in os.listdir(os.path.join(self.root, ".ledgetop")) if n != "grants.json"], [])

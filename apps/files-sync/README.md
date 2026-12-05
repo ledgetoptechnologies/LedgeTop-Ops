@@ -7,17 +7,21 @@ gives staff the folders Beau grants them. Standard library only.
   issuer, audience and JWKS URL), then the email or subject must be active in Ops `staff_users` (rqlite, linearizable).
 - **Grants:** `/data/.ledgetop/grants.json`. A grant on a folder gives read, write and delete below it. Owners
   (`ownerStaffIds`) have everything; the default for everyone else is nothing. Parent folders of a grant show
-  only the names on the way to it.
+  only the names on the way to it. Beau edits them at `/admin` (owners only): each save sends the people the page
+  showed, and a change made elsewhere in the meantime returns 409 and reloads the page.
 - **API:** `GET /v1/me`, `GET /v1/list?path=`, `GET|HEAD /v1/file?path=` (Range), `PUT /v1/file?path=` with
   `If-Match: <etag>` or `If-None-Match: *`, `DELETE /v1/file?path=` (files need `If-Match`), `POST /v1/mkdir?path=`,
-  `POST /v1/move?path=&to=` (never overwrites). A stale etag returns 412. Paths use `/`.
+  `POST /v1/move?path=&to=` (never overwrites). A stale etag returns 412, and a file etag never matches a folder;
+  a folder delete sends no `If-Match`. The server keeps no conflict copies: on a 412 the Windows client keeps the
+  local file under a conflict name. Paths use `/`.
 - **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore` and upload temp files. Granted staff
   see everything else, Dump, Raw, Map, Proxy and Archive included; the R2 exclude list is for the client view only.
 
 Config: see `files_sync/__main__.py`. Staging manifest: `deploy/staging.yaml`.
 
-Tests (Linux; the store uses fd-relative calls):
+Tests (Linux; the store uses fd-relative calls), then the grant page script under Node's built-in runner:
 
 ```
 apps/files-sync/build.sh && docker build -f Dockerfile.test --build-arg IMAGE=files-sync:<tag> -t files-sync-test . && docker run --rm files-sync-test
+node --test apps/files-sync/tests/admin_page.test.cjs
 ```

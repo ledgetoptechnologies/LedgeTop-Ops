@@ -12,6 +12,10 @@ import uuid
 EDIT, TRAVERSE, NONE = "edit", "traverse", None
 
 
+class StaleGrant(Exception):
+    """The folder's people changed since the editor loaded them."""
+
+
 class Grants:
     def __init__(self, path: str, owners: frozenset[str]):
         self.path, self.owners = path, owners
@@ -63,7 +67,7 @@ class Grants:
         with self.edit_lock:
             rows = {p: sorted(s) for p, s in self.snapshot()}
             if rows.get(path, []) != sorted(set(base)):
-                raise ValueError("stale")
+                raise StaleGrant()
             rows[path] = staff
             self.save([{"path": "/".join(p), "staff": s} for p, s in rows.items()])
 

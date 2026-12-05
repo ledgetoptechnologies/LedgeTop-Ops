@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .admin import PAGE, FolderIndex
 from .auth import AuthError, Jwks, StaffDirectory, verify_access_jwt
-from .grants import EDIT, Grants
+from .grants import EDIT, Grants, StaleGrant
 from .store import Store, StoreError, parts_of
 
 MAX_UPLOAD = 256 * 1024**3
@@ -42,7 +42,7 @@ class App:
             raise StoreError(400, "unknown-staff")
         try:
             self.grants.set(parts, ids, base)
-        except ValueError:
+        except StaleGrant:
             raise StoreError(409, "stale")  # someone changed this folder since the page loaded it
         return self.grant_rows()
 
