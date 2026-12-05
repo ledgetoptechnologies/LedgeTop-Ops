@@ -15,6 +15,9 @@
 groups:
   - name: ltops-k3s-writer
     rules:
+      # Every rule that reads ltops_k3s:fresh is in this group, after the recording rule: rules in one group
+      # run in order on each evaluation, while the order of groups is not fixed. Keep it so (a reader of
+      # ltops_k3s:fresh in another group would see the previous evaluation's value, or none, and flap).
       # Per node, present only while that node's writer is fresh (at most 180 s old: 30 s timer + 1 m scrape,
       # and at most 30 s in the future).
       - record: ltops_k3s:fresh
@@ -67,12 +70,10 @@ groups:
         annotations:
           summary: "prod3: no K3s health writer output in Prometheus (writer, textfile collector or scrape missing): this node's workloads are not watched"
 
-  # rqlite 10.6.6 readiness only (no /metrics). noleader = the HTTP service answers ready (not proof of Raft
-  # voter membership); readyz = composite readiness (leader contact, store); sync = also waits for the local
-  # Raft commit index to reach the leader's last-seen one (not SQLite apply). A 0 says which endpoint was not
-  # 200, not why.
-  - name: ltops-rqlite
-    rules:
+      # rqlite 10.6.6 readiness only (no /metrics). noleader = the HTTP service answers ready (not proof of Raft
+      # voter membership); readyz = composite readiness (leader contact, store); sync = also waits for the local
+      # Raft commit index to reach the leader's last-seen one (not SQLite apply). A 0 says which endpoint was not
+      # 200, not why.
       - alert: RqliteClusterNotReady
         expr: >
           count by (cluster) (max by (cluster, member) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh))
@@ -112,8 +113,6 @@ groups:
       - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-delivery-1"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-1 }, annotations: { summary: "rqlite-delivery-1: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
       - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-delivery-2"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-2 }, annotations: { summary: "rqlite-delivery-2: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
 
-  - name: ltops-workloads
-    rules:
       # Workers: one workerd process serves Ops, Clients and Sync; Ops and Clients /health are probed per pod.
       - alert: WorkerUnhealthy
         expr: >
@@ -141,6 +140,38 @@ groups:
           summary: "Thumbnail renderer: /healthz fails on {{ $value }} distinct pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted; the effect on the thumbnail queue is not measured"
       - { alert: RendererHealthUnobserved, expr: 'absent(ltops_renderer_health_ok{job="k3s-nodes"} >= 0 and on(instance) ltops_k3s:fresh)', for: 10m, labels: { severity: warning }, annotations: { summary: "Thumbnail renderer: no fresh, known /healthz result from any watched node: its state is UNKNOWN" } }
 
+      - alert: PvcUsageHigh
+        expr: >
+          kubelet_volume_stats_used_bytes{job="k3s-nodes"} / kubelet_volume_stats_capacity_bytes{job="k3s-nodes"} > 0.8
+          and on(instance) ltops_k3s:fresh
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} on {{ $labels.host }}: {{ $value | humanizePercentage }} full"
+      - alert: LonghornVolumeUsageHigh
+        expr: >
+          ltops_longhorn_volume_actual_size_bytes{job="k3s-nodes"} / ltops_longhorn_volume_size_bytes{job="k3s-nodes"} > 0.8
+          and on(instance) ltops_k3s:fresh
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Longhorn volume {{ $labels.volume }} ({{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }}): replica uses {{ $value | humanizePercentage }} of its size (snapshots included)"
+      # K3s certificates on each node
+      - alert: CertExpiringSoon
+        expr: ltops_cert_not_after_timestamp_seconds{job="k3s-nodes"} - time() < 30 * 86400 and on(instance) ltops_k3s:fresh
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.host }}: {{ $labels.path }} expires in {{ $value | humanizeDuration }} (K3s renews at restart within 120 days of expiry)"
+      - alert: CertExpiryImminent
+        expr: ltops_cert_not_after_timestamp_seconds{job="k3s-nodes"} - time() < 7 * 86400 and on(instance) ltops_k3s:fresh
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.host }}: {{ $labels.path }} expires in {{ $value | humanizeDuration }}"
+
+  - name: ltops-workloads
+    rules:
       - alert: KubeStateMetricsDown
         expr: sum(up{job="kube-state-metrics"}) == 0 or absent(up{job="kube-state-metrics"})
         for: 5m
@@ -187,22 +218,6 @@ groups:
 
   - name: ltops-storage
     rules:
-      - alert: PvcUsageHigh
-        expr: >
-          kubelet_volume_stats_used_bytes{job="k3s-nodes"} / kubelet_volume_stats_capacity_bytes{job="k3s-nodes"} > 0.8
-          and on(instance) ltops_k3s:fresh
-        for: 10m
-        labels: { severity: warning }
-        annotations:
-          summary: "PVC {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} on {{ $labels.host }}: {{ $value | humanizePercentage }} full"
-      - alert: LonghornVolumeUsageHigh
-        expr: >
-          ltops_longhorn_volume_actual_size_bytes{job="k3s-nodes"} / ltops_longhorn_volume_size_bytes{job="k3s-nodes"} > 0.8
-          and on(instance) ltops_k3s:fresh
-        for: 10m
-        labels: { severity: warning }
-        annotations:
-          summary: "Longhorn volume {{ $labels.volume }} ({{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }}): replica uses {{ $value | humanizePercentage }} of its size (snapshots included)"
       # Beau's storage budget: no more than 80% of each node's disk. Longhorn replicas live on /.
       - alert: NodeDiskUsageHigh
         expr: >
@@ -238,19 +253,6 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Ops through the tunnel: {{ $value | humanizePercentage }} of requests end in a 5xx or an origin error (5 min rate)"
-      - alert: CertExpiringSoon
-        expr: ltops_cert_not_after_timestamp_seconds{job="k3s-nodes"} - time() < 30 * 86400 and on(instance) ltops_k3s:fresh
-        for: 1h
-        labels: { severity: warning }
-        annotations:
-          summary: "{{ $labels.host }}: {{ $labels.path }} expires in {{ $value | humanizeDuration }} (K3s renews at restart within 120 days of expiry)"
-      - alert: CertExpiryImminent
-        expr: ltops_cert_not_after_timestamp_seconds{job="k3s-nodes"} - time() < 7 * 86400 and on(instance) ltops_k3s:fresh
-        for: 10m
-        labels: { severity: critical }
-        annotations:
-          summary: "{{ $labels.host }}: {{ $labels.path }} expires in {{ $value | humanizeDuration }}"
-
   # Metric agreed with stream E (PR #905): written by each backup run only after a verified success (gzip -t,
   # SQLite header, sha256, rename, retention) to <NAS export>/metrics/<name>.prom, read by a node-exporter
   # textfile collector on the NAS. Backups ops-rqlite and delivery-rqlite run every 6 h; 26 h = three missed runs.

@@ -11,6 +11,7 @@ kube-state-metrics, cloudflared before the staging deploy). promtool still has t
 not check `for`, templates in annotations, or the unit tests.
 """
 import json
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -38,6 +39,17 @@ def main() -> int:
                 if not r.get("annotations", {}).get("summary"):
                     problems.append(f"{name}: no summary")
             rules.append((group["name"], name, str(r["expr"]).strip()))
+    # A rule that reads a recorded series must come after its recording rule in the same group: groups run in no
+    # fixed order, so a reader in another group sees the previous evaluation's value, or none (promtool flaked).
+    records = {r["record"]: g["name"] for g in doc["groups"] for r in g["rules"] if "record" in r}
+    for group in doc["groups"]:
+        seen = set()
+        for r in group["rules"]:
+            for rec, home in records.items():
+                if re.search(rf"(?<![\w:]){re.escape(rec)}(?![\w:])", str(r["expr"])) and rec not in seen:
+                    problems.append(f"{r.get('alert') or r.get('record')}: reads {rec} from group {home}, not earlier in {group['name']}")
+            if "record" in r:
+                seen.add(r["record"])
     for group, name, expr in rules:
         url = f"{prom}/api/v1/query?" + urllib.parse.urlencode({"query": expr})
         try:
