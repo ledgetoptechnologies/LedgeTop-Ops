@@ -40,7 +40,11 @@ Hermes and Beau set.
    required: pods do not start without them.
 4. **Review.** Run `k3s/deploy/check-staging.sh`, then read `kubectl kustomize k3s/deploy/staging`.
    The image tag must come from a commit that contains `k3s/runtime` (or a `--dev` build).
-5. **Apply** with `kubectl apply -k k3s/deploy/staging`.
+5. **Apply** with `k3s/deploy/apply-staging.sh`, never with a bare `kubectl apply`. It runs
+   `kubectl apply -k k3s/deploy/staging` only through stream A's clock gate (`clock/deploy-gate.sh`,
+   vendored from PR #902 @3c5ad1ca7; Hub decision dbf5847a). If any node is unsynchronised, has stale
+   or unreadable clock metrics, or is more than 5 ms from its chrony source, the gate refuses: nothing
+   is applied and the script exits non-zero. `apply-staging.test.sh` is a dry run of both outcomes.
 
 Not included: cloudflared connectors and their tunnel (Hermes), crons and queue consumers
 (stream C), and the rqlite cluster (stream A).
