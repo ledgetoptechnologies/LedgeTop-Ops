@@ -16,7 +16,7 @@
 #   - renderer pods (app.kubernetes.io/name=ltds-thumbnail-renderer, PR #900): ltops_renderer_health_ok, /healthz;
 #   - PVC usage: this node's kubelet volume stats, complete used/capacity pairs only;
 #   - Longhorn volumes attached to this node: size and actual size, complete rows only;
-#   - expiry of the K3s certificates on this node, subdirectories included.
+#   - expiry of the K3s certificates on this node: server/tls with its subdirectories, agent top level only.
 # Probe values: 1 = HTTP 200; 0 = another HTTP status, or the pod is not Running; -1 = UNKNOWN (curl failed,
 # timed out or the transfer was incomplete, or the probe's Host header is missing). Never 1 without a
 # complete 200.
@@ -26,7 +26,8 @@ set -uo pipefail
 NS=${LTOPS_NAMESPACE:-ltops-staging}
 NODE=${LTOPS_NODE:-$(hostname -s)}
 OUT=${LTOPS_TEXTFILE:-/var/lib/node_exporter/textfile_collector/ltops_k3s.prom}
-CERT_DIRS=${LTOPS_CERT_DIRS:-/var/lib/rancher/k3s/server/tls /var/lib/rancher/k3s/agent}
+CERT_DIRS=${LTOPS_CERT_DIRS:-/var/lib/rancher/k3s/server/tls}  # walked recursively (server/tls/etcd ...)
+CERT_TOP_DIRS=${LTOPS_CERT_TOP_DIRS:-/var/lib/rancher/k3s/agent} # top level only: below are containerd image snapshots
 KUBECTL=${KUBECTL:-k3s kubectl} # word-split on purpose
 CURL=${CURL:-curl}
 OPENSSL=${OPENSSL:-openssl}
@@ -115,16 +116,21 @@ then ok=1; else ok=0; fi
 [ -n "${rows:-}" ] && m "$rows"
 m "ltops_k3s_read_ok{source=\"longhorn\"} $ok"
 
-# ---- K3s certificate expiry, subdirectories included (server/tls/etcd) ----
-# Every root in LTOPS_CERT_DIRS is required and followed if it is a symlink (find -H; nested links are not).
-# A missing root or a failed find (e.g. an unreadable subtree)
-# makes the read partial (certs 0) while the certificates that were found are still reported. A node without
-# one of the default roots (an agent-only node has no server/tls) must set LTOPS_CERT_DIRS in its unit.
+# ---- K3s certificate expiry ----
+# LTOPS_CERT_DIRS roots are walked recursively (server/tls and its etcd, temporary-certs ... subdirectories).
+# LTOPS_CERT_TOP_DIRS roots are read at their top level only: K3s keeps its agent certificates directly in
+# agent/, and agent/containerd holds image snapshots whose CA bundles are not this node's certificates
+# (staging canary on 282c: 156 image certs, two of them unparseable legacy placeholders).
+# Every configured root is required and followed if it is a symlink (find -H; nested links are not). A missing
+# root or a failed find (e.g. an unreadable subtree) makes the read partial (certs 0) while the certificates
+# that were found are still reported. A node without one of the default roots (an agent-only node has no
+# server/tls) must set LTOPS_CERT_DIRS or LTOPS_CERT_TOP_DIRS in its unit.
 certs=1 n=0
 list=$(mktemp) || exit 1
 trap 'rm -f "$tmp" "$list"' EXIT
-for d in $CERT_DIRS; do
-  if [ -d "$d" ]; then find -H "$d" -type f -name '*.crt' -print0 >> "$list" 2>/dev/null || certs=0; else certs=0; fi
+for spec in $(for d in $CERT_DIRS; do echo "r:$d"; done; for d in $CERT_TOP_DIRS; do echo "1:$d"; done); do
+  d=${spec#?:}; depth=(); [ "${spec%%:*}" = 1 ] && depth=(-maxdepth 1)
+  if [ -d "$d" ]; then find -H "$d" "${depth[@]}" -type f -name '*.crt' -print0 >> "$list" 2>/dev/null || certs=0; else certs=0; fi
 done
 # Prometheus label value escaping: backslash, double quote, newline
 esc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "${s//$'\n'/\\n}"; }

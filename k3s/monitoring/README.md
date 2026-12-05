@@ -13,7 +13,7 @@ PrometheusRule CRD and no second Prometheus.
 | Renderer | same writer: `/healthz` on pods labelled `app.kubernetes.io/name=ltds-thumbnail-renderer` (PR #900's label; the Deployment is `thumbnail-renderer`) | |
 | PVC usage | same writer: this node's kubelet `kubelet_volume_stats_*`, complete numeric used/capacity pairs only | No kubelet credential on the NAS. |
 | Longhorn volumes | same writer: `volumes.longhorn.io` size and actual size, attached volumes only, complete rows only | |
-| K3s certificates | same writer: `openssl` on every `*.crt` under `/var/lib/rancher/k3s/server/tls` and `/var/lib/rancher/k3s/agent`, subdirectories included (`tls/etcd`) | Both roots are required, and a root that is a symlink to a directory is followed (`find -H`; links inside a root are not): a missing root, a failed `find` or a failed `openssl` (even one that printed a date) makes the read partial. Paths are read NUL-separated and escaped in the label (backslash, double quote and newline become `\\`, `\"` and `\n`). An agent-only node has no `server/tls`: set `LTOPS_CERT_DIRS` in its unit. |
+| K3s certificates | same writer: `openssl` on every `*.crt` under `/var/lib/rancher/k3s/server/tls`, subdirectories included (`etcd`, `temporary-certs` …), and directly in `/var/lib/rancher/k3s/agent` (top level only: `agent/containerd` holds image snapshots whose CA bundles are not K3s certificates; the staging canary found 156, two unparseable) | Both roots are required, and a root that is a symlink to a directory is followed (`find -H`; links inside a root are not): a missing root, a failed `find` or a failed `openssl` (even one that printed a date) makes the read partial. Paths are read NUL-separated and escaped in the label (backslash, double quote and newline become `\\`, `\"` and `\n`). An agent-only node has no `server/tls`: set `LTOPS_CERT_DIRS` (recursive roots) and `LTOPS_CERT_TOP_DIRS` (top-level roots) in its unit. |
 | Pods, restarts, crash loops, Deployments, nodes | `kube-state-metrics.yaml` → job `kube-state-metrics` | Not present before (no such target on 2026-12-05). |
 | Node disks (Beau's 80% budget) | node-exporter, job `k3s-nodes` (already scraped) | |
 | Tunnel and Worker 5xx | cloudflared `--metrics`, job `cloudflared` (Hermes's connectors) | |
@@ -181,11 +181,12 @@ Severity `critical`: act now. `warning`: act today.
 - `BackupCronJobNotSucceeding`: the CronJob's last successful Job is over 26 h old. This is the cluster's view, independent of the NAS collector. **First fix:** as for `BackupMissing`.
 
 ## Checks run
-- `bash k3s/monitoring/k3s-textfile.test.sh`: 100 checks pass (the 7c31 writer fails 8, each a cert repro; the 0f338 writer fails 1, the symlinked root).
+- `bash k3s/monitoring/k3s-textfile.test.sh`: 110 checks pass (the 7c31 writer fails 8, each a cert repro; the 0f338 writer fails 1, the symlinked root).
   - Baseline: a ready and synced member, a member failing `/readyz`, a pending member, Ops healthy and Clients 503, renderer, a complete PVC pair, Longhorn ownership, nested certs.
   - Hermes's 908c repros: the renderer label; a partial PVC pair, blank Longhorn columns and a failing `openssl`; `/readyz?sync` 503; curl exit 18 with a 200 (UNKNOWN `-1`); a first-probe timeout; every read failing.
   - Hermes's 7c31 repros: a missing cert root and a `find` that fails part-way (found certs kept, `certs` 0); cert paths with `"`, `\` and a newline (one path each, escaped label, valid exposition).
   - Hermes's 0f338 repro: a configured cert root that is a symlink to a directory (its certs are read; `certs` 1). The test refuses to pass if it cannot make a real symlink.
+  - Staging canary on 282c (prod1, `certs` 0): an `agent/containerd/…/snapshots` subtree with image CA bundles, two of them unparseable, is ignored; the 4 real certs in `server/tls` (with `etcd`) and `agent/` are read and `certs` is 1. The 282c writer, run on the same layout, reads `certs` 0.
   - Every run's output is well-formed exposition text.
 - `python -I k3s/monitoring/rule-repros.py`: 7 checks pass (the 7c31 rules fail 5). It covers one member failing on two nodes (counted once), one member failing and passing (not its own peer), a different passing member (control), renderer 0 plus UNKNOWN, a duplicate renderer pod, and the renderer summary making no queue claim. These are read-only instant queries on the NAS Prometheus.
 - `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 45 expressions parse on the NAS Prometheus (GET only).

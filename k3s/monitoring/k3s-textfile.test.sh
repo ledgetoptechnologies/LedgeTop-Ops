@@ -45,7 +45,7 @@ run() { # $1 = case name
   case_=$1; : > "$t/calls"; rm -f "$t/out.prom"
   PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" \
   KUBECTL="$t/bin/kubectl" CURL="$t/bin/curl" OPENSSL="$t/bin/openssl" FIX="$t/f" CALLS="$t/calls" \
-    LTOPS_NODE=prod1 LTOPS_TEXTFILE="$t/out.prom" LTOPS_CERT_DIRS="$t/tls $t/agent" bash "$here/k3s-textfile.sh" \
+    LTOPS_NODE=prod1 LTOPS_TEXTFILE="$t/out.prom" LTOPS_CERT_DIRS="$t/tls" LTOPS_CERT_TOP_DIRS="$t/agent" bash "$here/k3s-textfile.sh" \
     || bad "writer exited non-zero"
   grep -q '^ltops_k3s_updated_timestamp_seconds [0-9]\+$' "$t/out.prom" && ok || bad "no timestamp"
   # every line is valid exposition text: name{labels} value
@@ -218,6 +218,23 @@ if [ -L "$t/agent" ]; then
   check "ltops_cert_not_after_timestamp_seconds{path=\"$t/tls/serving.crt\"} 1798859045"
   check 'ltops_k3s_read_ok{source="certs"} 1'
 else bad "could not create a symlink: the symlinked-root case was not tested"; fi
+
+# 10. Staging canary on 282c (prod1): agent/containerd image snapshots hold CA bundles that are not K3s
+#     certificates (156, two unparseable). Only agent's top level is read; server/tls stays recursive.
+reset; : > "$t/f/pods"; : > "$t/tls/serving.crt"; : > "$t/tls/etcd/server-client.crt"
+: > "$t/agent/client-kubelet.crt"; : > "$t/agent/serving-kubelet.crt"
+snap="$t/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/348/fs/usr/share/pki/ca-trust-legacy"
+mkdir -p "$snap" "$t/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/12/fs/etc/ssl/certs"
+: > "$snap/ca-bundle.legacy.default.crt"; : > "$snap/ca-bundle.legacy.disable.crt"
+: > "$t/agent/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/12/fs/etc/ssl/certs/ca-certificates.crt"
+printf '%s\n' ca-bundle.legacy.default.crt ca-bundle.legacy.disable.crt > "$t/f/badcerts" # as on prod1: openssl fails
+run agent-image-snapshots
+for c in tls/serving.crt tls/etcd/server-client.crt agent/client-kubelet.crt agent/serving-kubelet.crt; do
+  check "ltops_cert_not_after_timestamp_seconds{path=\"$t/$c\"} 1798859045"
+done
+absent containerd; no_call "openssl $t/agent/containerd"
+[ "$(grep -c '^ltops_cert_not_after_timestamp_seconds' "$t/out.prom")" = 4 ] && ok || bad "expected exactly 4 cert lines"
+check 'ltops_k3s_read_ok{source="certs"} 1'
 
 echo "pass $pass, $([ $fail = 0 ] && echo ok || echo FAILED)"
 exit $fail
