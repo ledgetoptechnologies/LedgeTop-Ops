@@ -148,6 +148,9 @@ class FakeDirectory:
     def find(self, subject, email):
         return self.people.get(email)
 
+    def all_active(self):
+        return list(self.people.values())
+
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
@@ -205,6 +208,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/v1/move?path=Clients/A/Proj&to=Clients/A/Gone")[0], 403)
         self.assertEqual(self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Edited")[0], 204)
         self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj/Edited")[0], 204)
+
+    def test_owner_grant_page(self):
+        admin = {"X-Files-Admin": "1"}
+        self.assertEqual(self.call("GET", "/admin")[0], 403)
+        self.assertEqual(self.call("GET", "/admin", who="owner@example.test")[0], 200)
+        self.assertEqual(self.call("GET", "/v1/admin/grants", headers=admin)[0], 403)
+        self.assertEqual(self.call("GET", "/v1/admin/grants", who="owner@example.test")[0], 403)
+        self.assertEqual(self.call("GET", "/v1/admin/grants", who="owner@example.test", headers={**admin, "Origin": "https://evil.test"})[0], 403)
+        status, body, _ = self.call("GET", "/v1/admin/search?q=client%20b", who="owner@example.test", headers=admin)
+        self.assertEqual((status, json.loads(body)), (200, ["Clients/B"]))
+        put = lambda body: self.call("PUT", "/v1/admin/grants", who="owner@example.test", body=json.dumps(body).encode(),
+                                     headers={**admin, "Content-Type": "application/json"})
+        self.assertEqual(put({"path": "Clients/B", "staff": ["nobody"]})[0], 400)
+        self.assertEqual(put({"path": "Clients/Missing", "staff": [KOLIN]})[0], 404)
+        self.assertEqual(put([1])[0], 400)
+        status, body, _ = put({"path": "Clients/B", "staff": [KOLIN]})
+        self.assertEqual((status, len(json.loads(body))), (200, 2))
+        self.assertEqual(self.call("GET", "/v1/list?path=Clients/B")[0], 200)
+        put({"path": "Clients/B", "staff": []})
+        self.assertEqual(self.call("GET", "/v1/list?path=Clients/B")[0], 404)
 
 
 if __name__ == "__main__":

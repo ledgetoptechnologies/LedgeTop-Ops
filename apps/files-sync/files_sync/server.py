@@ -6,6 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from .admin import PAGE, FolderIndex
 from .auth import AuthError, Jwks, StaffDirectory, verify_access_jwt
 from .grants import EDIT, Grants
 from .store import Store, StoreError, parts_of
@@ -18,6 +19,30 @@ class App:
     def __init__(self, store: Store, grants: Grants, directory: StaffDirectory, jwks: Jwks, issuer: str, audience: str):
         self.store, self.grants, self.directory = store, grants, directory
         self.jwks, self.issuer, self.audience = jwks, issuer, audience
+        self.folders = FolderIndex(store.root)
+
+    def owner(self, staff, headers):
+        """Owner only, and only from this page: the custom header forces a CORS preflight, which is never allowed."""
+        origin = headers.get("Origin")
+        if staff.id not in self.grants.owners or headers.get("X-Files-Admin") != "1"                 or (origin is not None and origin != "https://" + headers.get("Host", "")):
+            raise StoreError(403, "owner-only")
+
+    def grant_rows(self):
+        return [{"path": "/".join(path), "staff": sorted(staff)} for path, staff in self.grants.snapshot()]
+
+    def set_grant(self, body):
+        if not isinstance(body, dict):
+            raise StoreError(400, "bad-grant")
+        path, ids = body.get("path"), body.get("staff")
+        parts = parts_of(path)
+        if not parts or not isinstance(ids, list) or not self.store.info(parts)["dir"]:
+            raise StoreError(400, "bad-grant")
+        active = {s.id for s in self.directory.all_active()}
+        if any(not isinstance(i, str) or i not in active for i in ids):
+            raise StoreError(400, "unknown-staff")
+        rows = [g for g in self.grant_rows() if g["path"] != "/".join(parts)] + [{"path": "/".join(parts), "staff": ids}]
+        self.grants.save(rows)
+        return self.grant_rows()
 
     def staff(self, headers):
         token = headers.get("Cf-Access-Jwt-Assertion")
@@ -80,6 +105,24 @@ class Handler(BaseHTTPRequestHandler):
             staff = self.app.staff(self.headers)
             route = (self.command, url.path)
             parts = parts_of(query.get("path", ""))
+            if route == ("GET", "/admin"):
+                if staff.id not in self.app.grants.owners:
+                    raise StoreError(403, "owner-only")
+                return self.send_page()
+            if url.path.startswith("/v1/admin/"):
+                self.app.owner(staff, self.headers)
+                if route == ("GET", "/v1/admin/search"):
+                    return self.reply(200, self.app.folders.search(query.get("q", "")))
+                if route == ("GET", "/v1/admin/staff"):
+                    return self.reply(200, [{"id": s.id, "name": s.name, "owner": s.id in self.app.grants.owners}
+                                            for s in self.app.directory.all_active()])
+                if route == ("GET", "/v1/admin/grants"):
+                    return self.reply(200, self.app.grant_rows())
+                if route == ("PUT", "/v1/admin/grants"):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 65536:
+                        raise StoreError(400, "bad-grant")
+                    return self.reply(200, self.app.set_grant(json.loads(self.rfile.read(length))))
             if route == ("GET", "/v1/me"):
                 return self.reply(200, {"id": staff.id, "email": staff.email, "name": staff.name})
             if route == ("GET", "/v1/list"):
@@ -115,6 +158,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             return self.reply(400, {"error": "bad-request"})
+
+    def send_page(self):
+        data = PAGE.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def send_file(self, parts):
         handle, st = self.app.store.open_read(parts)
