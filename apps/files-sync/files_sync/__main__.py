@@ -1,0 +1,33 @@
+"""python -m files_sync --config /config/files-sync.json
+
+Config (no secrets inline): {"listen": "0.0.0.0:8080", "dataRoot": "/data", "issuer": "https://<team>.cloudflareaccess.com",
+"audience": "<Access AUD>", "jwksUrl": "<issuer>/cdn-cgi/access/certs", "rqliteUrl": "http://rqlite-ops:4001",
+"rqliteAuthFile": "/secrets/rqlite-auth", "ownerStaffIds": ["<Beau's staff id>"]}
+"""
+import argparse
+import json
+import os
+
+from .auth import Jwks, StaffDirectory
+from .grants import Grants
+from .server import App, serve
+from .store import RESERVED, Store
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="files_sync")
+    parser.add_argument("--config", required=True)
+    config = json.load(open(parser.parse_args().config, encoding="utf-8"))
+    owners = frozenset(config["ownerStaffIds"])
+    if not owners or not os.path.isdir(config["dataRoot"]):
+        raise SystemExit("files_sync: ownerStaffIds and an existing dataRoot are required")
+    authorization = None
+    if config.get("rqliteAuthFile"):
+        authorization = open(config["rqliteAuthFile"], encoding="utf-8").read().strip()
+    app = App(Store(config["dataRoot"]), Grants(os.path.join(config["dataRoot"], RESERVED, "grants.json"), owners),
+              StaffDirectory(config["rqliteUrl"], authorization), Jwks(config["jwksUrl"]), config["issuer"], config["audience"])
+    host, port = config.get("listen", "0.0.0.0:8080").rsplit(":", 1)
+    serve(app, host, int(port))
+
+
+main()

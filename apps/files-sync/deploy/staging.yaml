@@ -1,0 +1,35 @@
+# files-sync on k3s staging (ltops-staging). One replica: etag checks use a process lock (see store.py).
+# The ConfigMap `files-sync-config` holds files-sync.json (issuer, audience, jwksUrl, rqliteUrl, ownerStaffIds).
+# The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
+# dataset; on staging a test PVC, in production the NAS mount (wiring out of scope here).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: files-sync, namespace: ltops-staging, labels: {app: files-sync}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: files-sync}}
+  template:
+    metadata: {labels: {app: files-sync}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: files-sync
+          image: files-sync:dev  # set by the staging overlay
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: rqlite, mountPath: /secrets, readOnly: true}
+            - {name: data, mountPath: /data}
+      volumes:
+        - {name: config, configMap: {name: files-sync-config}}
+        - {name: rqlite, secret: {secretName: files-sync-rqlite, items: [{key: auth, path: rqlite-auth}]}}
+        - {name: data, persistentVolumeClaim: {claimName: files-sync-test-data}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: files-sync, namespace: ltops-staging}
+spec: {selector: {app: files-sync}, ports: [{port: 8080, targetPort: 8080}]}

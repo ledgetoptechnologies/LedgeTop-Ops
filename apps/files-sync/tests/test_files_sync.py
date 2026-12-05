@@ -1,0 +1,211 @@
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+from files_sync.auth import AuthError, Jwks, Staff, StaffDirectory, verify_access_jwt
+from files_sync.grants import EDIT, TRAVERSE, Grants
+from files_sync.server import App, Handler
+from files_sync.store import Store, StoreError, parts_of
+from tests.helpers import AUDIENCE, ISSUER, KEY, jwks_document, keypair, sign, token
+
+OWNER, KOLIN, BEN = "staff-owner", "staff-kolin", "staff-ben"
+
+
+def jwks():
+    return Jwks("https://synthetic/certs", fetch=lambda url: jwks_document(KEY))
+
+
+class AuthTests(unittest.TestCase):
+    def test_valid_token(self):
+        self.assertEqual(verify_access_jwt(token(KEY), jwks(), ISSUER, AUDIENCE)["email"], "staff@example.test")
+
+    def test_refusals(self):
+        other = keypair()
+        cases = [token(KEY, aud=["other"]), token(KEY, iss="https://other.test"), token(KEY, exp=int(time.time()) - 1),
+                 token(KEY, nbf=int(time.time()) + 3600), token(KEY, kid="unknown"), token(other), token(KEY, sub=None),
+                 token(KEY)[:-4] + "AAAA", "a.b", "", sign(KEY, {"alg": "none", "kid": "k1"}, {"iss": ISSUER})]
+        for case in cases:
+            with self.subTest(case=case[:40]), self.assertRaises(AuthError):
+                verify_access_jwt(case, jwks(), ISSUER, AUDIENCE)
+
+    def test_staff_lookup_is_parameterized_and_cached(self):
+        calls = []
+
+        def post(url, body):
+            calls.append(json.loads(body))
+            return json.dumps({"results": [{"columns": ["id", "email", "display_name"],
+                                            "values": [["staff-kolin", "k@example.test", "Kolin"]]}]}).encode()
+        directory = StaffDirectory("http://rqlite:4001", None, post=post)
+        self.assertEqual(directory.find("sub", "K@example.test"), Staff("staff-kolin", "k@example.test", "Kolin"))
+        directory.find("sub", "k@example.test")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][1:], ["sub", "K@example.test"])
+
+
+class GrantTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.grants = Grants(os.path.join(self.dir.name, ".ledgetop", "grants.json"), frozenset({OWNER}))
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_default_is_owner_only(self):
+        self.assertEqual(self.grants.access(OWNER, ("Clients", "A")), EDIT)
+        self.assertIsNone(self.grants.access(KOLIN, ()))
+
+    def test_inherits_down_and_traverses_up(self):
+        self.grants.save([{"path": "Clients/A/Proj", "staff": [KOLIN]}, {"path": "Clients/B", "staff": []}])
+        self.assertEqual(self.grants.access(KOLIN, ("Clients", "A", "Proj", "Raw Photos")), EDIT)
+        self.assertEqual(self.grants.access(KOLIN, ("Clients",)), TRAVERSE)
+        self.assertEqual(self.grants.access(KOLIN, ()), TRAVERSE)
+        self.assertIsNone(self.grants.access(KOLIN, ("Clients", "A", "Other")))
+        self.assertIsNone(self.grants.access(KOLIN, ("Clients", "A", "Proj2")))
+        self.assertIsNone(self.grants.access(BEN, ("Clients", "A", "Proj")))
+        self.assertEqual(len(self.grants.snapshot()), 1)  # empty staff lists are dropped
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = self.dir.name
+        os.makedirs(os.path.join(self.root, "Clients", "A"))
+        os.makedirs(os.path.join(self.root, ".ledgetop"))
+        for name in ("photo.jpg", "Thumbs.db", "old.bak", "x.dop"):
+            with open(os.path.join(self.root, "Clients", "A", name), "wb") as f:
+                f.write(b"12345")
+        os.symlink("/etc", os.path.join(self.root, "Clients", "link"))
+        self.store = Store(self.root)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_list_hides_junk_reserved_and_links(self):
+        self.assertEqual([e["name"] for e in self.store.list(())], ["Clients"])
+        self.assertEqual([e["name"] for e in self.store.list(("Clients",))], ["A"])
+        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["photo.jpg"])
+
+    def test_paths(self):
+        for bad in ("..", "a/../b", "a//b", "/a", "a\\b", "a:b", "a\x00", "a ", "a."):
+            with self.subTest(bad=bad), self.assertRaises(StoreError):
+                parts_of(bad)
+        for hidden in (".ledgetop/grants.json", "Clients/A/Thumbs.db"):
+            with self.subTest(hidden=hidden), self.assertRaises(StoreError):
+                parts_of(hidden)
+        with self.assertRaises(StoreError):
+            self.store.list(("Clients", "link"))
+        with self.assertRaises(StoreError):
+            self.store.open_read(("Clients", "link", "passwd"))
+
+    def test_write_needs_matching_etag(self):
+        path = ("Clients", "A", "photo.jpg")
+        old = self.store.info(path)["etag"]
+        with self.assertRaises(StoreError) as missing:
+            self.store.write(path, io.BytesIO(b"new"), 3)
+        self.assertEqual(missing.exception.status, 428)
+        with self.assertRaises(StoreError) as exists:
+            self.store.write(path, io.BytesIO(b"new"), 3, if_none_match="*")
+        self.assertEqual(exists.exception.status, 412)
+        new = self.store.write(path, io.BytesIO(b"new"), 3, if_match=old)
+        with self.assertRaises(StoreError) as stale:
+            self.store.write(path, io.BytesIO(b"again"), 5, if_match=old)
+        self.assertEqual(stale.exception.status, 412)
+        self.assertNotEqual(old, new)
+        with self.assertRaises(StoreError):
+            self.store.write(path, io.BytesIO(b"sh"), 5, if_match=new)  # short body
+        handle, _ = self.store.open_read(path)
+        with handle:
+            self.assertEqual(handle.read(), b"new")
+        self.assertEqual([e["name"] for e in self.store.list(path[:-1])], ["photo.jpg"])  # no temp left behind
+
+    def test_create_move_delete(self):
+        self.store.mkdir(("Clients", "A", "Edited"))
+        tag = self.store.write(("Clients", "A", "Edited", "a.jpg"), io.BytesIO(b"a"), 1, if_none_match="*")
+        with self.assertRaises(StoreError):
+            self.store.move(("Clients", "A", "Edited", "a.jpg"), ("Clients", "A", "photo.jpg"), tag)  # no overwrite
+        self.store.move(("Clients", "A", "Edited", "a.jpg"), ("Clients", "A", "b.jpg"), tag)
+        with self.assertRaises(StoreError):
+            self.store.delete(("Clients", "A", "b.jpg"), '"0-0"')
+        self.store.delete(("Clients", "A", "b.jpg"), self.store.info(("Clients", "A", "b.jpg"))["etag"])
+        self.store.delete(("Clients", "A", "Edited"))
+        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["photo.jpg"])
+        with self.assertRaises(StoreError):
+            self.store.move(("Clients", "A"), ("Clients", "A", "inside"))
+
+
+class FakeDirectory:
+    def __init__(self):
+        self.people = {"owner@example.test": Staff(OWNER, "owner@example.test", "Owner"),
+                       "kolin@example.test": Staff(KOLIN, "kolin@example.test", "Kolin")}
+
+    def find(self, subject, email):
+        return self.people.get(email)
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        root = self.dir.name
+        os.makedirs(os.path.join(root, "Clients", "A", "Proj"))
+        os.makedirs(os.path.join(root, "Clients", "B"))
+        with open(os.path.join(root, "Clients", "A", "Proj", "v.mp4"), "wb") as f:
+            f.write(bytes(range(256)) * 10)
+        grants = Grants(os.path.join(root, ".ledgetop", "grants.json"), frozenset({OWNER}))
+        grants.save([{"path": "Clients/A/Proj", "staff": [KOLIN]}])
+        app = App(Store(root), grants, FakeDirectory(), jwks(), ISSUER, AUDIENCE)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (Handler,), {"app": app}))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.dir.cleanup()
+
+    def call(self, method, path, who="kolin@example.test", body=None, headers=None):
+        request = urllib.request.Request(self.base + path, data=body, method=method, headers=headers or {})
+        if who:
+            request.add_header("Cf-Access-Jwt-Assertion", token(KEY, email=who))
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status, response.read(), response.headers
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), error.headers
+
+    def test_auth_required(self):
+        self.assertEqual(self.call("GET", "/v1/list", who=None)[0], 401)
+        self.assertEqual(self.call("GET", "/v1/list", who="stranger@example.test")[0], 403)
+        self.assertEqual(self.call("GET", "/health", who=None)[0], 200)
+
+    def test_staff_see_only_their_grants(self):
+        status, body, _ = self.call("GET", "/v1/list?path=Clients")
+        listing = json.loads(body)
+        self.assertEqual((status, listing["access"], [e["name"] for e in listing["entries"]]), (200, "traverse", ["A"]))
+        self.assertEqual(self.call("GET", "/v1/list?path=Clients/B")[0], 404)
+        self.assertEqual([e["name"] for e in json.loads(self.call("GET", "/v1/list?path=Clients", who="owner@example.test")[1])["entries"]], ["A", "B"])
+
+    def test_read_range_and_write(self):
+        status, data, headers = self.call("GET", "/v1/file?path=Clients/A/Proj/v.mp4", headers={"Range": "bytes=10-19"})
+        self.assertEqual((status, data, headers["Content-Range"]), (206, bytes(range(10, 20)), "bytes 10-19/2560"))
+        status, body, _ = self.call("PUT", "/v1/file?path=Clients/A/Proj/new.txt", body=b"hello", headers={"If-None-Match": "*"})
+        self.assertEqual(status, 200)
+        tag = json.loads(body)["etag"]
+        self.assertEqual(self.call("PUT", "/v1/file?path=Clients/A/Proj/new.txt", body=b"x", headers={"If-Match": '"1-1"'})[0], 412)
+        self.assertEqual(self.call("PUT", "/v1/file?path=Clients/A/Proj/new.txt", body=b"bye", headers={"If-Match": tag})[0], 200)
+        self.assertEqual(self.call("PUT", "/v1/file?path=Clients/B/x.txt", body=b"x", headers={"If-None-Match": "*"})[0], 404)
+        self.assertEqual(self.call("POST", "/v1/move?path=Clients/A/Proj/v.mp4&to=Clients/B/v.mp4")[0], 404)
+        self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj")[0], 403)
+        self.assertEqual(self.call("POST", "/v1/move?path=Clients/A/Proj&to=Clients/A/Gone")[0], 403)
+        self.assertEqual(self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Edited")[0], 204)
+        self.assertEqual(self.call("DELETE", "/v1/file?path=Clients/A/Proj/Edited")[0], 204)
+
+
+if __name__ == "__main__":
+    unittest.main()
