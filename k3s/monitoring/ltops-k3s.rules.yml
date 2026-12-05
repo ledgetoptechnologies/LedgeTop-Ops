@@ -81,13 +81,13 @@ groups:
         for: 1m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.cluster }}: {{ $value }} distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted; writes fail only if 2 of the 3 are not ready"
+          summary: "{{ $labels.cluster }}: {{ $value }} distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted. Raft voter quorum and write availability are not measured"
       - alert: RqliteMemberUnresponsive
         expr: ltops_rqlite_readyz_noleader_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 2m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.member }} on {{ $labels.host }}: pod not Running or /readyz?noleader not 200: the member does not serve ({{ $labels.cluster }} quorum is 2 of 3)"
+          summary: "{{ $labels.member }} on {{ $labels.host }}: pod not Running or /readyz?noleader not 200: the member does not serve. Raft voter quorum and write availability are not measured"
       - alert: RqliteMemberNotReady
         # Left: members failing on every fresh observation of them (a member with any passing fresh observation is
         # not claimed failing). Right: members passing. So the passing peer is always a different member.

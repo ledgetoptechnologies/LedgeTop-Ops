@@ -13,7 +13,7 @@ PrometheusRule CRD and no second Prometheus.
 | Renderer | same writer: `/healthz` on pods labelled `app.kubernetes.io/name=ltds-thumbnail-renderer` (PR #900's label; the Deployment is `thumbnail-renderer`) | |
 | PVC usage | same writer: this node's kubelet `kubelet_volume_stats_*`, complete numeric used/capacity pairs only | No kubelet credential on the NAS. |
 | Longhorn volumes | same writer: `volumes.longhorn.io` size and actual size, attached volumes only, complete rows only | |
-| K3s certificates | same writer: `openssl` on every `*.crt` under `/var/lib/rancher/k3s/server/tls` and `/var/lib/rancher/k3s/agent`, subdirectories included (`tls/etcd`) | Both roots are required: a missing root, a failed `find` or a failed `openssl` (even one that printed a date) makes the read partial. Paths are read NUL-separated and escaped in the label (backslash, double quote and newline become `\\`, `\"` and `\n`). An agent-only node has no `server/tls`: set `LTOPS_CERT_DIRS` in its unit. |
+| K3s certificates | same writer: `openssl` on every `*.crt` under `/var/lib/rancher/k3s/server/tls` and `/var/lib/rancher/k3s/agent`, subdirectories included (`tls/etcd`) | Both roots are required, and a root that is a symlink to a directory is followed (`find -H`; links inside a root are not): a missing root, a failed `find` or a failed `openssl` (even one that printed a date) makes the read partial. Paths are read NUL-separated and escaped in the label (backslash, double quote and newline become `\\`, `\"` and `\n`). An agent-only node has no `server/tls`: set `LTOPS_CERT_DIRS` in its unit. |
 | Pods, restarts, crash loops, Deployments, nodes | `kube-state-metrics.yaml` → job `kube-state-metrics` | Not present before (no such target on 2026-12-05). |
 | Node disks (Beau's 80% budget) | node-exporter, job `k3s-nodes` (already scraped) | |
 | Tunnel and Worker 5xx | cloudflared `--metrics`, job `cloudflared` (Hermes's connectors) | |
@@ -94,7 +94,7 @@ e-mailer inside the cluster it watches.
   Worker label. `WorkerUnhealthy` and the Workers logs say which Worker.
 - **Sync's `/health` is not probed**, because it needs Access. Sync runs in the same workerd process as Ops and
   Clients, so their health covers its process, not its Access-gated route.
-- **promtool has not been run.** It is blocked pending Beau. The unit tests are committed and run at install.
+- **promtool was run only on 0f338600, by the lead session** (3.16.0: `check rules` exit 0; `test rules` 30 runs, 0 failures). Rerun both on the installed head before loading the rules.
 - **Backups through the NAS collector** need node-exporter's textfile collector on the NAS (a NAS host change).
   Until then `BackupMetricAbsent` fires, and `BackupCronJobNotSucceeding` is the working view.
 - **Detached Longhorn volumes** are not reported: a volume with no owner node does not grow.
@@ -122,8 +122,8 @@ Severity `critical`: act now. `warning`: act today.
   - **First fix:** from the node, `curl -v` the pod IP and port; check the namespace NetworkPolicy and the pod's probe Host header.
 
 **rqlite** (`cluster` = rqlite-ops or rqlite-delivery). The alerts name the endpoint that failed, not a cause:
-- `RqliteClusterNotReady`: every distinct member with a fresh result fails `/readyz` (leader contact or store) and no fresh result passes. `$value` is how many distinct members were seen; members without a fresh result have their own alerts. Writes fail only if 2 of the 3 are not ready, so check the count and the other members' alerts.
-  - **First fix:** `kubectl -n ltops-staging get pods -l app.kubernetes.io/name=<cluster> -o wide`. If fewer than 2 run, bring members back; quorum is 2 of 3.
+- `RqliteClusterNotReady`: every distinct member with a fresh result fails `/readyz` (leader contact or store) and no fresh result passes. `$value` is how many distinct members were seen; members without a fresh result have their own alerts. Raft voter quorum and write availability are not measured: these are HTTP readiness results, so check the count and the other members' alerts before assuming writes fail.
+  - **First fix:** `kubectl -n ltops-staging get pods -l app.kubernetes.io/name=<cluster> -o wide`. Bring stopped or failing members back.
   - Then look at `rqlite-<cluster>-N` logs for election or store errors.
   - Do not delete PVCs.
 - `RqliteMemberUnresponsive`: the pod is not Running, or `/readyz?noleader` is not 200, so the member does not serve.
@@ -181,13 +181,15 @@ Severity `critical`: act now. `warning`: act today.
 - `BackupCronJobNotSucceeding`: the CronJob's last successful Job is over 26 h old. This is the cluster's view, independent of the NAS collector. **First fix:** as for `BackupMissing`.
 
 ## Checks run
-- `bash k3s/monitoring/k3s-textfile.test.sh`: 95 checks pass (the 7c31 writer fails 8: each cert repro).
+- `bash k3s/monitoring/k3s-textfile.test.sh`: 100 checks pass (the 7c31 writer fails 8, each a cert repro; the 0f338 writer fails 1, the symlinked root).
   - Baseline: a ready and synced member, a member failing `/readyz`, a pending member, Ops healthy and Clients 503, renderer, a complete PVC pair, Longhorn ownership, nested certs.
   - Hermes's 908c repros: the renderer label; a partial PVC pair, blank Longhorn columns and a failing `openssl`; `/readyz?sync` 503; curl exit 18 with a 200 (UNKNOWN `-1`); a first-probe timeout; every read failing.
   - Hermes's 7c31 repros: a missing cert root and a `find` that fails part-way (found certs kept, `certs` 0); cert paths with `"`, `\` and a newline (one path each, escaped label, valid exposition).
+  - Hermes's 0f338 repro: a configured cert root that is a symlink to a directory (its certs are read; `certs` 1). The test refuses to pass if it cannot make a real symlink.
   - Every run's output is well-formed exposition text.
 - `python -I k3s/monitoring/rule-repros.py`: 7 checks pass (the 7c31 rules fail 5). It covers one member failing on two nodes (counted once), one member failing and passing (not its own peer), a different passing member (control), renderer 0 plus UNKNOWN, a duplicate renderer pod, and the renderer summary making no queue claim. These are read-only instant queries on the NAS Prometheus.
 - `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 45 expressions parse on the NAS Prometheus (GET only).
   - It also checks locally that every rule reading a recorded series (`ltops_k3s:fresh`) comes after the recording rule in the same group. Groups run in no fixed order, so a reader in another group flaps: the lead's promtool run on 7c31 failed `WorkerUnhealthy` about 1 run in 5, and 20 rules were affected. They now all sit in `ltops-k3s-writer`.
 - `ltops-k3s.rules.test.yml`: 4 scenarios, 27 assertions, 17 expected firing alerts, each with its labels and rendered summary. They cover mixed freshness (a stale "passing" peer), a future-dated writer, UNKNOWN probes, one identity seen by two writers, the real scrape labels and 1 min evaluation.
-- **Not run:** `promtool check rules` / `promtool test rules` (blocked pending Beau), and anything on the cluster or the NAS config.
+- **promtool 3.16.0**, run by the lead session on 0f338600 (archived from origin): `check rules` exit 0; `test rules` 30 runs, 0 failures. Earlier, on 7c31, `test rules` flaked (`WorkerUnhealthy`, about 1 in 5) until the rule-group fix. Not yet run on this head.
+- **Not run:** anything on the cluster or the NAS config.

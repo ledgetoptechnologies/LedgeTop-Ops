@@ -177,7 +177,8 @@ mkdir -p "$t/agent" "$t/findbin"
 cat > "$t/findbin/find" <<EOF
 #!/usr/bin/env bash
 # fails on the tls root after printing what it found (an unreadable subtree), passes elsewhere
-/usr/bin/find "\$@"; rc=\$?; [ "\$1" = "$t/tls" ] && exit 1; exit \$rc
+r=\$1; [ "\$r" = -H ] && r=\$2 # the root is the first operand
+/usr/bin/find "\$@"; rc=\$?; [ "\$r" = "$t/tls" ] && exit 1; exit \$rc
 EOF
 chmod +x "$t/findbin/find"
 EXTRA_PATH="$t/findbin" run cert-find-fails
@@ -189,9 +190,10 @@ check 'ltops_k3s_read_ok{source="certs"} 0'
 #    names, NUL-separated: this test also runs on filesystems that cannot hold them.)
 cat > "$t/findbin/find" <<EOF
 #!/usr/bin/env bash
-[ "\$1" = "$t/agent" ] && printf '%s\0' "$t/agent/a\"b.crt" "$t/agent/a\\\\b.crt" "$t/agent/a
+r=\$1; [ "\$r" = -H ] && r=\$2
+[ "\$r" = "$t/agent" ] && printf '%s\0' "$t/agent/a\"b.crt" "$t/agent/a\\\\b.crt" "$t/agent/a
 b.crt"
-[ "\$1" = "$t/tls" ] && printf '%s\0' "$t/tls/serving.crt"
+[ "\$r" = "$t/tls" ] && printf '%s\0' "$t/tls/serving.crt"
 exit 0
 EOF
 EXTRA_PATH="$t/findbin" run cert-special-names
@@ -204,6 +206,18 @@ check 'ltops_k3s_read_ok{source="certs"} 1'
 grep '^ltops_cert_not_after_timestamp_seconds' "$t/out.prom" | grep -v -E '^ltops_cert_not_after_timestamp_seconds\{path="([^"\\]|\\[\\"n])*"\} [0-9]+$' \
   && bad "badly escaped cert label above" || ok
 [ "$(grep -c '^openssl ' "$t/calls")" = 4 ] && ok || bad "openssl must see 4 whole paths"
+
+# 9. Hermes 0f338 repro: a configured cert root that is a symlink to a directory is traversed (find -H),
+#    so its certificates are read, not silently skipped under a complete read.
+reset; : > "$t/f/pods"; : > "$t/tls/serving.crt"; rmdir "$t/agent"
+mkdir -p "$t/agent-target"; : > "$t/agent-target/client-kubelet.crt"
+MSYS=winsymlinks:nativestrict ln -s "$t/agent-target" "$t/agent" # native symlink also under Git Bash
+if [ -L "$t/agent" ]; then
+  run cert-root-symlink
+  check "ltops_cert_not_after_timestamp_seconds{path=\"$t/agent/client-kubelet.crt\"} 1798859045"
+  check "ltops_cert_not_after_timestamp_seconds{path=\"$t/tls/serving.crt\"} 1798859045"
+  check 'ltops_k3s_read_ok{source="certs"} 1'
+else bad "could not create a symlink: the symlinked-root case was not tested"; fi
 
 echo "pass $pass, $([ $fail = 0 ] && echo ok || echo FAILED)"
 exit $fail

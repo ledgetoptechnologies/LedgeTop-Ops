@@ -1,6 +1,5 @@
-# promtool test rules ltops-k3s.rules.test.yml  (injected series only). NOT RUN where this was written: no
-# promtool (blocked pending Beau). The expressions were parse-checked read-only on the NAS Prometheus. Run it
-# on the NAS before loading the rules.
+# promtool test rules ltops-k3s.rules.test.yml  (injected series only). Run by the lead session with promtool
+# 3.16.0 on 0f338600 (30 runs, 0 failures); rerun it on the installed head before loading the rules.
 # Labels are the real scrape labels from prometheus-scrape.yml and the NAS config: job k3s-nodes carries
 # host/env/role, kube-state-metrics env testing/role k3s, nas-backups host nas/env production/role backups.
 # Evaluation every 1 m, as on the NAS.
@@ -33,7 +32,7 @@ tests:
         alertname: RqliteClusterNotReady
         exp_alerts:
           - exp_labels: { severity: critical, cluster: rqlite-delivery }
-            exp_annotations: { summary: "rqlite-delivery: 2 distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted; writes fail only if 2 of the 3 are not ready" }
+            exp_annotations: { summary: "rqlite-delivery: 2 distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted. Raft voter quorum and write availability are not measured" }
       # the only "passing" delivery peer is stale: no per-member claim of "another member passes"
       - { eval_time: 6m, alertname: RqliteMemberNotReady, exp_alerts: [] }
       - eval_time: 6m
@@ -45,7 +44,7 @@ tests:
         alertname: RqliteMemberUnresponsive
         exp_alerts:
           - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, env: testing, role: k3s, cluster: rqlite-ops, member: rqlite-ops-2, node: prod2 }
-            exp_annotations: { summary: "rqlite-ops-2 on prod2: pod not Running or /readyz?noleader not 200: the member does not serve (rqlite-ops quorum is 2 of 3)" }
+            exp_annotations: { summary: "rqlite-ops-2 on prod2: pod not Running or /readyz?noleader not 200: the member does not serve. Raft voter quorum and write availability are not measured" }
       # delivery-2 has series, but only in prod3's stale file (stale from 4m; for 5m)
       - eval_time: 10m
         alertname: RqliteMemberMissing
@@ -177,7 +176,7 @@ tests:
         alertname: RqliteClusterNotReady
         exp_alerts:
           - exp_labels: { severity: critical, cluster: rqlite-ops }
-            exp_annotations: { summary: "rqlite-ops: 1 distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted; writes fail only if 2 of the 3 are not ready" }
+            exp_annotations: { summary: "rqlite-ops: 1 distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted. Raft voter quorum and write availability are not measured" }
       - { eval_time: 6m, alertname: RqliteMemberNotReady, exp_alerts: [] }
       - eval_time: 6m
         alertname: RendererUnhealthy

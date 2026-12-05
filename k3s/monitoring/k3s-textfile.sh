@@ -116,14 +116,15 @@ then ok=1; else ok=0; fi
 m "ltops_k3s_read_ok{source=\"longhorn\"} $ok"
 
 # ---- K3s certificate expiry, subdirectories included (server/tls/etcd) ----
-# Every root in LTOPS_CERT_DIRS is required: a missing root or a failed find (e.g. an unreadable subtree)
+# Every root in LTOPS_CERT_DIRS is required and followed if it is a symlink (find -H; nested links are not).
+# A missing root or a failed find (e.g. an unreadable subtree)
 # makes the read partial (certs 0) while the certificates that were found are still reported. A node without
 # one of the default roots (an agent-only node has no server/tls) must set LTOPS_CERT_DIRS in its unit.
 certs=1 n=0
 list=$(mktemp) || exit 1
 trap 'rm -f "$tmp" "$list"' EXIT
 for d in $CERT_DIRS; do
-  if [ -d "$d" ]; then find "$d" -type f -name '*.crt' -print0 >> "$list" 2>/dev/null || certs=0; else certs=0; fi
+  if [ -d "$d" ]; then find -H "$d" -type f -name '*.crt' -print0 >> "$list" 2>/dev/null || certs=0; else certs=0; fi
 done
 # Prometheus label value escaping: backslash, double quote, newline
 esc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "${s//$'\n'/\\n}"; }
