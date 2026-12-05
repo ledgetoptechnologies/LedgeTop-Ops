@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Local stand-in for one cluster of base/rqlite.yaml: the same image (read from it), args, member names,
 # uid, read-only root, dropped caps, limits, GOMEMLIMIT, data mount, auth file and probes. Docker only.
-#   bash k3s/d1-rqlite/manifests/local-pods.sh up|check|restart1|stop1|down   (SVC=rqlite-delivery for the other)
+#   bash k3s/d1-rqlite/manifests/local-pods.sh up|check|secret <key>|restart1|stop1|down
+#   SVC=rqlite-delivery for the other cluster; PORT=<base> (default 4301) maps members to PORT, +10, +20.
 # `up` writes a throwaway synthetic auth file (random passwords) into a Docker volume; nothing leaves Docker.
 # `check` runs the readiness and liveness probes in every member and prints the voters as `operator`.
 set -euo pipefail
@@ -12,6 +13,7 @@ SVC=${SVC:-rqlite-ops}
 DOM=$SVC.ltops-staging.svc.cluster.local
 JOIN="$SVC-0.$SVC:4002,$SVC-1.$SVC:4002,$SVC-2.$SVC:4002"
 AUTH=rqm-auth-$SVC
+PORT=${PORT:-4301}
 secret() { docker run --rm -v "$AUTH:/a" --entrypoint cat "$IMG" "/a/$1"; }
 start() {  # start <i>
   local n=$SVC-$1
@@ -20,21 +22,23 @@ start() {  # start <i>
     --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
     --cpus 0.4 --memory 448m -e KUBERNETES_SERVICE_HOST=10.43.0.1 -e GOMEMLIMIT=320MiB \
     -e RQ_PROBE_USER=probe -e "RQ_PROBE_PASSWORD=$(secret probe-password)" \
-    -v "rqm-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((4301 + $1 * 10)):4001" \
+    -v "rqm-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((PORT + $1 * 10)):4001" \
     "$IMG" -bootstrap-expect=3 "-join=$JOIN" -join-as=peer -auth=/etc/rqlite/auth.json >/dev/null
 }
 case $1 in
   up)
-    docker network create $NET >/dev/null
+    docker network inspect $NET >/dev/null 2>&1 || docker network create $NET >/dev/null  # shared by both clusters
     pw() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
-    app=$(pw) peer=$(pw) probe=$(pw) op=$(pw)
+    app=$(pw) peer=$(pw) probe=$(pw) op=$(pw) bk=$(pw) rs=$(pw)
     printf '%s' "[{\"username\":\"app\",\"password\":\"$app\",\"perms\":[\"query\",\"execute\"]},
 {\"username\":\"peer\",\"password\":\"$peer\",\"perms\":[\"join\",\"status\",\"nodes\",\"ready\"]},
 {\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"ready\"]},
 {\"username\":\"operator\",\"password\":\"$op\",\"perms\":[\"query\",\"execute\",\"nodes\",\"status\",\"ready\",\"remove\"]},
+{\"username\":\"backup\",\"password\":\"$bk\",\"perms\":[\"backup\",\"ready\"]},
+{\"username\":\"restore\",\"password\":\"$rs\",\"perms\":[\"load\",\"backup\",\"query\",\"nodes\",\"status\",\"ready\"]},
 {\"username\":\"*\",\"perms\":[\"ready\"]}]" |
       docker run --rm -i --user 0 -v "$AUTH:/a" --entrypoint sh "$IMG" -c \
-        "cat > /a/auth.json; printf %s $probe > /a/probe-password; printf %s $op > /a/operator-password; printf %s $app > /a/app-password; chown -R 0:1000 /a; chmod 0440 /a/*"
+        "cat > /a/auth.json; printf %s $probe > /a/probe-password; printf %s $op > /a/operator-password; printf %s $app > /a/app-password; printf %s $bk > /a/backup-password; printf %s $rs > /a/restore-password; chown -R 0:1000 /a; chmod 0440 /a/*"
     for i in 0 1 2; do  # named volumes start root-owned; fsGroup 1000 does this in Kubernetes
       docker run --rm --user 0 -v "rqm-data-$SVC-$i:/rqlite/file" --entrypoint chown "$IMG" 1000:1000 /rqlite/file
     done
@@ -44,7 +48,7 @@ case $1 in
       printf '%s ready: ' "$SVC-$i"; docker exec "rqm-$SVC-$i" /usr/local/bin/rq-ready.sh && echo yes || true
       printf '%s live: ' "$SVC-$i"; docker exec "rqm-$SVC-$i" wget -q -T 3 -O /dev/null "http://127.0.0.1:4001/readyz?noleader" && echo yes || echo no
     done
-    curl -s -u "operator:$(secret operator-password)" localhost:4301/nodes | tr -d ' '; echo ;;
+    curl -s -u "operator:$(secret operator-password)" "localhost:$PORT/nodes" | tr -d ' '; echo ;;
   secret)
     secret "$2" ;;
   restart1)

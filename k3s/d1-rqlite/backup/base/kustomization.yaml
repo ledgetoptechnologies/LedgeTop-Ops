@@ -1,0 +1,6 @@
+# Backups of the rqlite clusters in ../../manifests (one CronJob per cluster). Overlays set the namespace and the NAS.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [backup.yaml]
+configMapGenerator:
+  - { name: rqlite-backup-script, files: [backup.sh] }
