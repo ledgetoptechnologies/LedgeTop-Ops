@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -373,21 +374,35 @@ def wrangler(a, *args: str) -> str:
     return text
 
 
-def d1_query(a, sql: str) -> list[dict]:
-    raw = wrangler(a, "execute", "--json", "--command", sql)
+def d1_rows(raw: str) -> list[dict]:
     data = json.loads(raw[raw.index("["):])
     return [row for part in data for row in part.get("results", [])]
 
 
+def d1_query(a, sql: str) -> list[dict]:
+    return d1_rows(wrangler(a, "execute", "--json", "--command", sql))
+
+
 def d1_batched(a, queries: list[str]) -> list[dict]:
-    rows, batch = [], []
-    for q in queries + [None]:  # Windows caps a command line at 32K chars
+    """Read-only SELECTs, packed into --command batches (Windows caps a command line at 32K
+    chars) and run --jobs at a time: each wrangler call costs ~4 s whatever it reads, so the
+    calls, not the rows, set the time. Results keep the batch order; any failed call fails all."""
+    batches, batch = [], []
+    for q in queries + [None]:
         if q is None or sum(map(len, batch)) + len(q) > 24_000:
             if batch:
-                rows += d1_query(a, ";".join(batch))
+                batches.append(";".join(batch))
             batch = []
         if q is not None:
             batch.append(q)
+    jobs = 1 if a.local else getattr(a, "jobs", 1)  # local D1 (Miniflare) locks under concurrent processes
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(lambda sql: wrangler_run(a, "execute", "--json", "--command", sql), batches))
+    rows = []
+    for rc, text in results:
+        if rc != 0:
+            fail(f"wrangler d1 execute failed: {text}")
+        rows += d1_rows(text)
     return rows
 
 
@@ -987,6 +1002,8 @@ def main() -> None:
         s.add_argument("--wrangler", required=True,
                        help="'node <path>/wrangler.js' (never a .cmd/.bat shim)")
         s.add_argument("--production-go", default="", help="record of Beau's go; required for non-staging DBs")
+        s.add_argument("--jobs", type=int, default=8, choices=range(1, 17), metavar="1-16",
+                       help="parallel read-only wrangler calls on --remote (default 8; --local runs one)")
         s.set_defaults(fn=fn)
         return s
 

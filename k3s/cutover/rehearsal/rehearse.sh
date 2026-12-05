@@ -18,6 +18,7 @@ REPO=$(cd "$HERE/../../.." && (pwd -W 2>/dev/null || pwd))  # native path for wr
 PY=${PY:-"C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe"}
 WRANGLER=${WRANGLER:?set WRANGLER="node <path>/wrangler.js"}
 BASE=${BASE:-4201}
+GAP=${GAP:-300}  # freeze-check gap between exports A and B, seconds (RUNBOOK step 2)
 SOURCE=${SOURCE:-local}
 case $SOURCE in local|remote) ;; *) echo "SOURCE must be local or remote"; exit 1 ;; esac
 if [ "$SOURCE" = remote ]; then
@@ -40,10 +41,12 @@ CUT="$HERE/../cutover.py"
 mkdir -p "$WORK/$RUN"; cd "$WORK/$RUN"
 LOG="$WORK/$RUN/rehearsal.log"
 
-step() {  # step <name> <cutover.py args...>
-  local name=$1; shift
-  printf '%s %-28s ' "$(date -u +%H:%M:%S)" "$name" | tee -a "$LOG"
-  "$PY" -I "$CUT" "$@" | tee -a "$LOG"
+step() {  # step <name> <cutover.py args...>: one whole line per step (the two DBs run side by side)
+  local name=$1 start res rc=0; shift
+  start=$(date -u +%H:%M:%S)
+  res=$("$PY" -I "$CUT" "$@") || rc=$?
+  printf '%s %-28s %s\n' "$start" "$name" "$res" | tee -a "$LOG"
+  [ $rc = 0 ] || exit $rc  # leaves the copy_db/rollback_db subshell: set -e is off inside an && list
 }
 
 # Synthetic source and fresh rollback targets, all local. Fixed fake ids never match
@@ -87,30 +90,41 @@ cat > fence.json <<FENCE
   "queues_drained_at": "$(date -u +%FT%TZ)", "workflows_running": 0,
   "release_workflow_disabled": true, "hub_ref": "rehearsal $RID (not a production fence)" }
 FENCE
-T0=$(date +%s)
-for pair in "ops:a2:$BASE" "delivery:b2:$((BASE+100))"; do
-  IFS=: read -r name rb port <<<"$pair"
-  nodes="http://localhost:$port,http://localhost:$((port+10)),http://localhost:$((port+20))"
-  voters="$name-1,$name-2,$name-3"
+# Step 2 for one DB. The two DBs run side by side, as the RUNBOOK's step 2 does.
+copy_db() {  # copy_db <name> <rollback id suffix> <port>
+  local name=$1 rb=$2 port=$3 ta tf
+  local nodes="http://localhost:$port,http://localhost:$((port+10)),http://localhost:$((port+20))"
+  local voters="$name-1,$name-2,$name-3"
   if [ "$name" = ops ]; then D1=("${OPS_SRC[@]}"); else D1=("${DEL_SRC[@]}"); fi
   D1+=(--wrangler "$WRANGLER")
+  ta=$(date +%s)
   step "$name export A"      d1-export "${D1[@]}" --out "$name-a.sql"
-  step "$name export B"      d1-export "${D1[@]}" --out "$name-b.sql"
   step "$name build A"       build "$name-a.sql" "$name-a.sqlite"
+  # Live rowids are read inside the gap: D1 is frozen, and export B must equal A, so they hold for B too.
+  step "$name d1 rowids"     d1-rowids "${D1[@]}" --copy "$name-a.sqlite" --out "$name-rowids.json"
+  sleep $(( GAP - ($(date +%s) - ta) > 0 ? GAP - ($(date +%s) - ta) : 0 ))
+  step "$name export B"      d1-export "${D1[@]}" --out "$name-b.sql"
   step "$name build B"       build "$name-b.sql" "$name-b.sqlite"
   step "$name exports equal" compare "$name-a.sqlite.manifest.json" "$name-b.sqlite.manifest.json"
-  step "$name d1 rowids"     d1-rowids "${D1[@]}" --copy "$name-b.sqlite" --out "$name-rowids.json"
   step "$name build copy"    build "$name-b.sql" "$name-copy.sqlite" --rowids "$name-rowids.json"
   step "$name live readback" d1-counts "${D1[@]}" --expect "$name-copy.sqlite.manifest.json" --run-id "$RID" --fence fence.json
   step "$name rqlite load"   rqlite-load "$name-copy.sqlite" --url "http://localhost:$port" --voters "$voters" --run-id "$RID" --fence fence.json
   step "$name verify nodes"  rqlite-verify --nodes "$nodes" --voters "$voters" --expect "$name-copy.sqlite.manifest.json"
+  tf=$(date +%s)
+  echo "$name step2_s=$((tf - ta)) (gap $GAP)" | tee -a "$LOG"
+}
+# Rollback B for one DB into a fresh LOCAL D1. Local D1 (Miniflare) locks under concurrent
+# processes, so the two run one after the other here; remote D1 has no such limit.
+rollback_db() {  # rollback_db <name> <rollback id suffix> <port>
+  local name=$1 rb=$2 port=$3 tf
+  tf=$(date +%s)
   # Stand-in for writes accepted on K3s after cutover (explicit value: no rqlite clock rewrite).
   curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \
     -d "[[\"INSERT INTO d1_migrations(name, applied_at) VALUES(?, ?)\", \"9999_k3s_rehearsal_$RID.sql\", \"2026-12-04 00:00:00\"]]" >/dev/null
   step "$name rqlite backup" rqlite-backup --url "http://localhost:$port" --out "$name-rollback.sqlite"
   step "$name reconcile list" compare "$name-copy.sqlite.manifest.json" "$name-rollback.sqlite.manifest.json" --report-only
   step "$name d1-sql"        d1-sql "$name-rollback.sqlite" "$name-rollback"
-  RB=(--db "rollback-$name-staging-$RID" --database-id "00000000-0000-4000-8000-0000000000$rb"
+  local RB=(--db "rollback-$name-staging-$RID" --database-id "00000000-0000-4000-8000-0000000000$rb"
       --config d1.wrangler.jsonc --wrangler "$WRANGLER" --local)
   step "$name d1 import"     d1-import "${RB[@]}" --parts "$name-rollback.parts.json" --source "$name-rollback.sqlite"
   step "$name d1 re-export"  d1-export "${RB[@]}" --out "$name-rollback-check.sql"
@@ -118,5 +132,17 @@ for pair in "ops:a2:$BASE" "delivery:b2:$((BASE+100))"; do
   step "$name check rowids"  d1-rowids "${RB[@]}" --copy "$name-rollback-check.sqlite" --out "$name-rollback-rowids.json"
   step "$name build check2"  build "$name-rollback-check.sql" "$name-rollback-final.sqlite" --rowids "$name-rollback-rowids.json"
   step "$name rollback verify" compare "$name-rollback.sqlite.manifest.json" "$name-rollback-final.sqlite.manifest.json"
-done
+  echo "$name rollback_s=$(($(date +%s) - tf))" | tee -a "$LOG"
+}
+T0=$(date +%s)
+rc=0
+if [ "$SOURCE" = remote ]; then  # side by side; a local source would lock (see rollback_db)
+  ( set -e; copy_db ops a2 "$BASE" ) & p1=$!
+  ( set -e; copy_db delivery b2 "$((BASE+100))" ) & p2=$!
+  wait $p1 || rc=1; wait $p2 || rc=1
+else
+  ( set -e; copy_db ops a2 "$BASE" ) && ( set -e; copy_db delivery b2 "$((BASE+100))" ) || rc=1
+fi
+[ $rc = 0 ] && ( set -e; rollback_db ops a2 "$BASE" ) && ( set -e; rollback_db delivery b2 "$((BASE+100))" ) || rc=1
 echo "total_s=$(( $(date +%s) - T0 ))" | tee -a "$LOG"
+exit $rc

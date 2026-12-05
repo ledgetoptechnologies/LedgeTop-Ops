@@ -418,6 +418,35 @@ with tempfile.TemporaryDirectory() as d:
     assert run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"))["complete"]
     assert "not empty" in run("d1-import", *RB, *W, "--parts", j("imp2.parts.json"), ok=False)["error"]
 
+# Parallel live reads (--jobs): many batches, results identical to one call at a time,
+# and a renumbered table in a late batch is still found.
+with tempfile.TemporaryDirectory() as d:
+    j = lambda n: os.path.join(d, n)
+    fake = os.path.join(d, "d1"); os.mkdir(fake); os.environ["FAKE_D1_DIR"] = fake
+    open(j("cfg.json"), "w").write(json.dumps({"d1_databases": [
+        {"binding": "P", "database_name": "par-staging", "database_id": "44444444-4444-4444-8444-444444444444"}]}))
+    W = ("--wrangler", f'"{sys.executable}" -I "{os.path.join(HERE, "fake_wrangler.py")}"', "--config", j("cfg.json"), "--remote")  # --local runs one call at a time
+    P = ("--db", "par-staging", "--database-id", "44444444-4444-4444-8444-444444444444")
+    cols = ", ".join(f"column_with_a_rather_long_name_{i:02d}" for i in range(8))
+    ddl = "".join(f"CREATE TABLE t{n:03d}({cols});\n" for n in range(120))
+    rows = "".join(f"INSERT INTO t{n:03d}(rowid, column_with_a_rather_long_name_00) VALUES({r}, {n * 10 + r});\n"
+                   for n in range(120) for r in (1, 2))
+    open(j("par.sql"), "w").write(ddl + rows)
+    run("build", j("par.sql"), j("par.sqlite"))
+    live = sqlite3.connect(os.path.join(fake, "par-staging.sqlite"))
+    live.executescript(ddl + rows.replace("INSERT INTO t117(rowid, column_with_a_rather_long_name_00) VALUES(2,",
+                                          "INSERT INTO t117(rowid, column_with_a_rather_long_name_00) VALUES(7,"))
+    live.close()
+    sys.path.insert(0, HERE)
+    import cutover as cut
+    conn = sqlite3.connect(j("par.sqlite")); meta = cut.tables(conn)
+    assert sum(len(cut.readback_sql(conn, n, meta[n])) for n in meta) > 3 * 24_000, "need several batches"
+    conn.close()
+    one = run("d1-rowids", *P, *W, "--jobs", "1", "--copy", j("par.sqlite"), "--out", j("r1.json"))
+    many = run("d1-rowids", *P, *W, "--copy", j("par.sqlite"), "--out", j("r8.json"))
+    assert one["renumbered_by_export"] == many["renumbered_by_export"] == ["t117"], (one, many)
+    assert open(j("r1.json")).read() == open(j("r8.json")).read()
+
 # rqlite Basic auth: RQLITE_USER / RQLITE_PASSWORD on every request, never in output or URLs.
 import base64, http.server, threading
 seen = []
