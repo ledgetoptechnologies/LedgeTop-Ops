@@ -318,6 +318,90 @@ afterwards): Ops imported 6 parts, including 2 `.query.sql`, in 22 s. Delivery i
    the K3s Service. **Don't create the public DNS records yet**: a hostname cannot be a
    custom domain and a CNAME at once.
 
+## Cutover dry run R7 (2026-12-05): step times and expected downtime
+
+Run R7 used the code at a9f4398f1 and `rehearse.sh` with `SOURCE=remote`:
+- **Source:** the real staging D1s, read only (export, `d1-rowids`, live readback). Nothing wrote to them.
+  - `ltds-ops-staging`: 18.8 MB export, 545 tables, 10,468 rows.
+  - `client-data-staging`: 1.3 MB export, 336 tables, 1,215 rows.
+- **rqlite:** local 3-node clusters.
+- **Rollback target:** fresh local D1s.
+
+All gates passed:
+- exports A and B equal;
+- every voter matched;
+- the reconcile list showed exactly the one simulated K3s write;
+- rollback re-export and compare showed no differences.
+
+Whole script: 2,239 s. **Measured** means R7's own `elapsed_s`. **Estimate** means an operator step that
+was not run against staging Workers ("Not covered here"). Treat estimates as planning numbers, not results.
+
+### Forward: freeze → export → import → verify → switch
+
+| # | Step | ops | delivery | Kind |
+|---|---|---|---|---|
+| 1.1 | Hub broadcast, disable the release workflow | 2 min | | estimate |
+| 1.2 | Deploy 3 Workers with `crons: []` | 5 min | | estimate |
+| — | Cron propagation, runs alongside 1.3–1.5 | ≤ 15 min after 1.2 | | estimate |
+| 1.3 | 10 hostnames → tunnel 503, one at a time, `curl -sI` each. **Downtime starts here** | 10 min | | estimate |
+| 1.4 | Queue drain to 0, `T_events`, remove 3 consumers | 5 min | | estimate |
+| 1.5 | Workflows drained or terminated; fence record and second-operator check | 5–15 min | | estimate |
+| 2 | `d1-export` A | 14.8 s | 9.3 s | measured |
+| 2 | Freeze-check gap | 300 s | 300 s | runbook |
+| 2 | `d1-export` B | 10.7 s | 8.2 s | measured |
+| 2 | `build` A + B, `compare` | 5.3 s | 1.1 s | measured |
+| 2 | `d1-rowids` (live) | 341.5 s | 180.9 s | measured |
+| 2 | `build --rowids` | 5.2 s | 0.8 s | measured |
+| 2 | `d1-counts` (live, every row) | 425.7 s | 241.3 s | measured |
+| 2 | `rqlite-load` | 8.8 s | 6.6 s | measured |
+| 2 | `rqlite-verify` (3 voters) | 20.3 s | 15.3 s | measured |
+| 2 | **Step 2 per DB** | **14.0 min + 5 min gap** | **7.9 min + 5 min gap** | measured + gap |
+| 3.1 | Smoke host only: staff, portal, share link, `incoming` | 10 min | | estimate |
+| 3.2 | 10 public hostnames → K3s Service. **Downtime ends** with the last one | 10 min | | estimate |
+| 3.3 | Schedulers, `BucketScanner.init`, file-index reconciliation, remove R2 notifications | 10 min | | estimate, after downtime |
+
+**Expected forward downtime**, from the first 503 (1.3) to the last host on K3s (3.2):
+
+| Part | Minutes |
+|---|---|
+| Freeze 1.3–1.5 | 20–30 (the cron propagation ends inside it) |
+| Step 2, both DBs one after the other | 22 measured + 10 gaps = **32** |
+| Opening 3.1–3.2 | 20 |
+| **Total** | **≈ 75–80 min** |
+
+Plan a **2 h window**.
+
+The two live checks take 90 % of the tool time: `d1-rowids` and `d1-counts`, 19.8 of 21.9 min. They are
+remote reads whose cost grows mainly with table count and `wrangler` calls (see L13 below).
+- Running the two DBs side by side (two shells, each with its own fence receipt) would make step 2
+  max(14.0, 7.9) + 5 = **19 min** and the total ≈ 62–67 min. That is not rehearsed; the script runs them in
+  turn.
+- Production row counts differ from staging; 0.5's production dry run sizes the live checks before the
+  window is booked.
+
+### Roll back
+
+| Step | ops | delivery | Kind |
+|---|---|---|---|
+| **A** (before any K3s write): undo 1.3, re-attach the 10 custom domains | 10 min | | estimate |
+| **A**: redeploy recorded versions with saved crons; re-add consumers and R2 notifications | 10 min | | estimate |
+| **A: added downtime** after the decision | **≈ 20 min** | | estimate |
+| **B** 1: fence K3s (ingress 503, R2 notifications, scale to 0, two backups compared) | 10 min | | estimate |
+| **B** 2: `rqlite-backup` + `compare` (reconcile list) | 4.0 s | 2.4 s | measured |
+| **B** 3: reconcile side effects in `*_outbox`/`*_jobs`/... | 15–60 min | | estimate, human |
+| **B** 4: `wrangler d1 create` ×2 | 2 min | | estimate |
+| **B** 4: `d1-sql` | 3.0 s | 0.5 s | measured |
+| **B** 4: `d1-import` (local D1; remote drill on 2026-12-04: 22 s / 16.5 s) | 114.8 s | 37.4 s | measured |
+| **B** 4: re-export, build, `d1-rowids`, build, `compare` | 526.4 s | 215.4 s | measured |
+| **B** 4: **copy and verify per DB** | **10.9 min** | **4.4 min** | measured |
+| **B** 5: new `database_id`s PR (reviewed), deploy, hosts back, consumers, smoke | 35–50 min | | estimate |
+| **B: downtime** from the decision to D1 serving again | **≈ 75–140 min** | | the reconcile is the spread |
+
+B's copy and verify run one DB after the other. Run side by side, they would take max(10.9, 4.4) ≈ 11 min.
+
+Local synthetic run L13 at 925e14052 on the same day: 2,442 s. It is no faster than R7 although it holds
+far fewer rows (487 / 185). The live checks' cost there is per `wrangler` call and per table, not per row.
+
 ## 1. Freeze (T+0)
 
 1. Hub broadcast. Disable the release workflow.
@@ -353,6 +437,8 @@ failed gate.
 ```bash
 set -euo pipefail
 P="python -I k3s/cutover/cutover.py"; W=(--wrangler "node <path>/wrangler.js")
+export RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)"  # never echo it; user `restore` has
+                                                    # load, backup, query, nodes, status: every call below
 D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
     --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
 V=ops-1,ops-2,ops-3                                                          # intended voters
@@ -513,6 +599,8 @@ There is nothing to reconcile.
 
 ```bash
 WRANGLER="node <path>/wrangler.js" k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>
+# Real staging data, read only (R7). The config names ltds-ops-staging and client-data-staging:
+SOURCE=remote STAGING_CFG=apps/operations/wrangler.staging.json WRANGLER=... rehearse.sh <workdir> <run-id>
 python -I k3s/cutover/test_cutover.py   # edge cases, plus D1 commands against fake_wrangler.py
 ```
 
@@ -530,8 +618,10 @@ The script never touches remote D1. It:
 4. Writes one simulated K3s row.
 5. Runs Rollback B steps 2 and 4 into fresh local D1s.
 
-It refuses a run id whose workdir already exists. Earlier runs R5/R6 and the remote
-drill exported real staging D1, before this lane's local-only rule.
+It refuses a run id whose workdir already exists. With `SOURCE=remote` it reads the
+staging D1s and writes nothing to them: no migrations, no row deletion, rollback into local
+D1 only. cutover.py refuses a database without "staging" in its name or with a production id.
+R5/R6, R7 and the remote drill used real staging data; the lead allowed read-only exports for R7.
 
 ## Not covered here
 
@@ -540,6 +630,10 @@ drill exported real staging D1, before this lane's local-only rule.
   work and this PC.
 - rqlite on the K3s nodes: the network, the Longhorn latency, and a leader lost during
   the load.
+- The rehearsal clusters run upstream rqlite 10.8.1 without auth, not A's pinned
+  `10.6.6-rqpin4` image with its auth file. Basic auth (`RQLITE_USER`/`RQLITE_PASSWORD`) is
+  covered by `test_cutover.py` against a local fake, and the restore drill (#905) ran
+  `/db/load` and `/db/backup` against the pinned image with auth.
 - The production sizes of the `.query.sql` parts and of the renumbered tables. The dry run
   (0.5) measures them.
 
