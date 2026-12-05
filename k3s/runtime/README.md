@@ -171,6 +171,9 @@ reports every other outbound request. It also adds an RPC probe on :8089. The ch
   them one after the other. A gap for concurrent acceptance, not new here.
 - **rqlite clock pin** (`LTDS_RQLITE_PIN_CLOCK=true`) is on in `components/d1-rqlite`. It needs stream A's
   `rq_pin` extension on every member; the local smoke runs stock rqlite with the pin off.
+  The vendored adapter (A @5bcac2417) pins reads too, so it needs **rq_pin v4** (`rqpin4-c261a611ea54`);
+  an older member refuses every read. That gives **same-caller parity only**: two worker pods are two clocks
+  (cross-caller bound pending Beau). rqlite **query logging and CDC must stay off** (they replace rq_pin's hooks).
 - **Stream C is partly composed.** The thumbnail renderer is wired. R2, queues, workflows, email and Stream
   are still stubs: wiring them needs a ticker for C's background loops (workerd runs code only inside
   requests), a home for its `k3s_*` state tables, and provider endpoints the DNS-only sandbox cannot reach.
