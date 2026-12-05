@@ -9,6 +9,8 @@ any allowlisted line the render lacks. The allowlist is reviewed by hand: regene
 see the diff, never to bless it. Needs PyYAML.
 The --secrets form checks a Secret env file before `kubectl create secret --from-env-file`: its names must be
 exactly the image's secret names, and every value a synthetic 32-byte hex key. It never prints a value.
+--secrets-subset is the same, except the names need only be some of the image's (production carries just the
+names set in Cloudflare today; create-prod-secrets.test.sh checks its output with it).
 """
 import json
 import re
@@ -64,7 +66,7 @@ def check_render(render, allowlist, print_only):
     return 0
 
 
-def check_secrets(names_file, env_file):
+def check_secrets(names_file, env_file, subset=False):
     names = {l.strip() for l in open(names_file, encoding="utf-8") if l.strip() and not l.strip().startswith("#")}
     seen, bad = {}, []
     for n, raw in enumerate(open(env_file, encoding="utf-8"), 1):
@@ -81,7 +83,7 @@ def check_secrets(names_file, env_file):
         if not re.fullmatch(r"[0-9a-f]{64}", value):
             bad.append(f"{key}: value is not a synthetic 32-byte lowercase hex key")
     bad += [f"{k}: not one of the image's secret names" for k in sorted(set(seen) - names)]
-    bad += [f"{k}: missing" for k in sorted(names - set(seen))]
+    bad += [] if subset else [f"{k}: missing" for k in sorted(names - set(seen))]
     for b in bad:
         print(f"SECRET {b}")
     print(f"secrets: {'FAIL' if bad else 'ok'} ({len(seen)} names checked, values not shown)")
@@ -90,8 +92,8 @@ def check_secrets(names_file, env_file):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if len(a) == 3 and a[0] == "--secrets":
-        sys.exit(check_secrets(a[1], a[2]))
+    if len(a) == 3 and a[0] in ("--secrets", "--secrets-subset"):
+        sys.exit(check_secrets(a[1], a[2], a[0] == "--secrets-subset"))
     if len(a) == 2 and a[0] == "--print":
         sys.exit(check_render(a[1], None, True))
     if len(a) == 2:
