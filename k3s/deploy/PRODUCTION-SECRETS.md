@@ -36,7 +36,7 @@ The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold o
 |---|---|---|
 | ledgetop-ops | WINDOWS_EMPLOYEE_GATEWAY_SIGNING_KEY, WINDOWS_EMPLOYEE_HANDLE_KEY, WINDOWS_EMPLOYEE_QUEUE_KEY | Read only by `windows-files-staging-worker.ts`, a separate Worker, not one of these three. Nothing to carry. |
 | ledgetop-clients | WINDOWS_PORTAL_QUEUE_KEY | The same, for the clients side. |
-| ledgetop-clients | PROJECT_ALPHA_CATALOG_HMAC_SECRET, PROJECT_ALPHA_CATALOG_PREVIOUS_HMAC_SECRET, PROJECT_ALPHA_CONNECTOR_CREDENTIALS | Current source reads these with `env.X`, so the image is older than the source. **Rebuild the image from the commit production runs before the cutover.** If Cloudflare holds these, the script refuses until the image reads them. |
+| ledgetop-clients | PROJECT_ALPHA_CATALOG_HMAC_SECRET, PROJECT_ALPHA_CATALOG_PREVIOUS_HMAC_SECRET, PROJECT_ALPHA_CONNECTOR_CREDENTIALS | Source files declare them, but no code path reachable from `src/worker/index.ts` reads them. The bundler drops that code, and the shipped bundle contains none of these names. The image matches current source: `apps/` is unchanged since 745bf1eac, and main has not moved. wrangler bundles the same way, so the deployed Worker doesn't read them either. If Cloudflare still holds them they are stale. The script refuses until Beau decides: delete the stale secret in Cloudflare, or tell us which code should read it. |
 
 ## 2. rqlite (new: production has no rqlite today, and D1 needs no password)
 
