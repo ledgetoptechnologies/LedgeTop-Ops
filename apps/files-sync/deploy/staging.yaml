@@ -18,7 +18,8 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: files-sync
-          image: files-sync:dev  # set by the staging overlay
+          image: docker.io/library/files-sync:TAG  # TAG from build.sh; loaded on each node, never pulled
+          imagePullPolicy: Never
           ports: [{containerPort: 8080}]
           readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
           resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 250m, memory: 256Mi}}
