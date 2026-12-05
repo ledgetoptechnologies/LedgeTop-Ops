@@ -84,7 +84,7 @@ async function claim(key: string): Promise<Slot> {
 export async function poolFetch(req: Request): Promise<Response> {
   const u = new URL(req.url), [, key, ...path] = u.pathname.split("/");
   const slot = await claim(key);
-  return realFetch(`${slot.url}/${path.join("/")}${u.search}`, { method: req.method, headers: req.headers,
+  return realFetch(`${slot.url}/${path.join("/")}${u.search}`, { method: req.method, headers: { "content-type": req.headers.get("content-type") ?? "application/json" }, // body re-buffered: undici sets the length
     body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(), signal: req.signal });
 }
 
