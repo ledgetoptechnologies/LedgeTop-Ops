@@ -70,7 +70,7 @@ RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: r
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
 # With the Files session's files-sync (PR #907 manifest @F_REF, image tag F_TAG): checked, never applied by B. Refused today on E's 4001
 # policy (no files-sync peer yet) and on quota (CPU, PVCs) until E and Hermes act.
-F_REF=${F_REF:-f082fdadd3b3dd25e2404a778f39448fce3b8b9f}; F_TAG=${F_TAG:-f082fdadd3b3}
+F_REF=${F_REF:-cb2a462d3517a1293417db9fa6be2235eb138e74}; F_TAG=${F_TAG:-cb2a462d3517}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
 FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E and the current quota: refused" 1 no
