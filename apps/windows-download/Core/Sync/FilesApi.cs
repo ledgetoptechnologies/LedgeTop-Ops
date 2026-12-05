@@ -1,0 +1,180 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+
+namespace LedgeTop.WindowsDownload.Sync;
+
+public sealed record RemoteEntry(string Name, bool Dir, long Size, long Mtime, string? Etag, string? Access);
+public sealed record RemoteListing(string Path, string? Access, IReadOnlyList<RemoteEntry> Entries);
+public sealed record RemoteUser(string Id, string Email, string Name);
+
+/// <summary>A files-sync error reply. <see cref="Code"/> is the server's short reason, such as "granted-folder".</summary>
+public sealed class FilesApiException(int status, string code) : Exception($"files-sync answered {status} {code}")
+{
+    public int Status { get; } = status;
+    public string Code { get; } = code;
+}
+
+/// <summary>
+/// The files-sync API (apps/files-sync). Paths use '/' and are relative to the dataset root. Each request carries one
+/// auth header: the Access token as cf-access-token through the Cloudflare edge, or, in developer builds only, a local
+/// test token as Cf-Access-Jwt-Assertion straight to a local server. Tokens are never logged or stored by this class.
+/// </summary>
+public sealed class FilesApi : IDisposable
+{
+    private readonly HttpClient http;
+    private readonly Uri origin;
+    private readonly string header;
+    private readonly Func<bool, CancellationToken, Task<string>> token;
+
+    /// <param name="token">Returns the current token; true asks for a fresh one after a 401.</param>
+    public FilesApi(Uri origin, string header, Func<bool, CancellationToken, Task<string>> token, HttpMessageHandler? handler = null)
+    {
+        this.origin = new Uri(origin.GetLeftPart(UriPartial.Authority));
+        this.header = header; this.token = token;
+        http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = true }) {
+            // shortcut: no overall timeout so multi-GB transfers finish; callers cancel. Add an inactivity bound if uploads hang.
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+    }
+
+    /// <summary>Production: the Access token from cloudflared's cache, reused for two minutes and refreshed after a 401.</summary>
+    public static FilesApi WithAccess(Uri origin, CloudflareAccessSession session)
+    {
+        string? cached = null; var at = DateTime.MinValue; var gate = new SemaphoreSlim(1, 1);
+        return new FilesApi(origin, "cf-access-token", async (refresh, cancel) => {
+            await gate.WaitAsync(cancel);
+            try {
+                if (refresh || cached is null || DateTime.UtcNow - at > TimeSpan.FromMinutes(2)) {
+                    cached = await session.GetTokenAsync(cancel); at = DateTime.UtcNow;
+                }
+                return cached;
+            } finally { gate.Release(); }
+        });
+    }
+
+    /// <summary>Developer builds only: a test token read from a local file, sent directly to a local server.</summary>
+    public static FilesApi WithTokenFile(Uri origin, string path) =>
+        new(origin, "Cf-Access-Jwt-Assertion", async (_, cancel) => (await File.ReadAllTextAsync(path, cancel)).Trim());
+
+    private Uri Url(string route, string path, string? to = null) =>
+        new(origin, route + "?path=" + Uri.EscapeDataString(path) + (to is null ? "" : "&to=" + Uri.EscapeDataString(to)));
+
+    private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> make, CancellationToken cancel,
+        HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+    {
+        for (var attempt = 0; ; attempt++) {
+            var request = make();
+            request.Headers.TryAddWithoutValidation(header, await token(attempt > 0, cancel));
+            var response = await http.SendAsync(request, completion, cancel);
+            if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0) { response.Dispose(); continue; }
+            if (response.IsSuccessStatusCode) return response;
+            using (response) {
+                var code = "error";
+                try {
+                    using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancel));
+                    code = json.RootElement.GetProperty("error").GetString() ?? code;
+                } catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException) { }
+                if (response.StatusCode == HttpStatusCode.Unauthorized) throw new LoginRequiredException();
+                throw new FilesApiException((int)response.StatusCode, code);
+            }
+        }
+    }
+
+    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, CancellationToken cancel)
+    {
+        using (response) {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancel));
+            return json.RootElement.Clone();
+        }
+    }
+
+    public async Task<RemoteUser> MeAsync(CancellationToken cancel = default)
+    {
+        var me = await JsonAsync(await SendAsync(() => new(HttpMethod.Get, new Uri(origin, "/v1/me")), cancel), cancel);
+        return new(me.GetProperty("id").GetString()!, me.GetProperty("email").GetString() ?? "", me.GetProperty("name").GetString() ?? "");
+    }
+
+    public async Task<RemoteListing> ListAsync(string path, CancellationToken cancel = default)
+    {
+        var body = await JsonAsync(await SendAsync(() => new(HttpMethod.Get, Url("/v1/list", path)), cancel), cancel);
+        var entries = body.GetProperty("entries").EnumerateArray().Select(e => new RemoteEntry(
+            e.GetProperty("name").GetString()!, e.GetProperty("dir").GetBoolean(), e.GetProperty("size").GetInt64(),
+            e.GetProperty("mtime").GetInt64(), e.TryGetProperty("etag", out var tag) ? tag.GetString() : null,
+            e.TryGetProperty("access", out var access) ? access.GetString() : null)).ToList();
+        return new(body.GetProperty("path").GetString() ?? path, body.TryGetProperty("access", out var a) ? a.GetString() : null, entries);
+    }
+
+    /// <summary>Bytes [offset, offset+length) of exactly version <paramref name="etag"/>; a changed file fails before any byte is used.</summary>
+    public async Task<Stream> ReadRangeAsync(string path, string etag, long offset, long length, CancellationToken cancel = default)
+    {
+        var response = await SendAsync(() => {
+            var request = new HttpRequestMessage(HttpMethod.Get, Url("/v1/file", path));
+            request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
+            return request;
+        }, cancel, HttpCompletionOption.ResponseHeadersRead);
+        var range = response.Content.Headers.ContentRange;
+        if (response.Headers.ETag?.ToString() != etag || response.StatusCode != HttpStatusCode.PartialContent
+            || range?.From != offset || range.To != offset + length - 1) {
+            response.Dispose();
+            throw new FilesApiException(412, "changed");
+        }
+        return new OwnedStream(await response.Content.ReadAsStreamAsync(cancel), response);
+    }
+
+    /// <summary>Uploads <paramref name="length"/> bytes from the start of <paramref name="body"/>. A null etag means "only if new".
+    /// Returns the server's new etag. 412: the file changed (or exists) on the server.</summary>
+    public async Task<string> PutAsync(string path, Stream body, long length, string? ifMatch, CancellationToken cancel = default)
+    {
+        var response = await SendAsync(() => {
+            body.Position = 0;
+            var request = new HttpRequestMessage(HttpMethod.Put, Url("/v1/file", path)) { Content = new NonDisposingContent(body) };
+            request.Content.Headers.ContentLength = length;
+            if (ifMatch is null) request.Headers.TryAddWithoutValidation("If-None-Match", "*");
+            else request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+            return request;
+        }, cancel);
+        return (await JsonAsync(response, cancel)).GetProperty("etag").GetString()!;
+    }
+
+    public async Task DeleteAsync(string path, string? ifMatch, CancellationToken cancel = default) =>
+        (await SendAsync(() => {
+            var request = new HttpRequestMessage(HttpMethod.Delete, Url("/v1/file", path));
+            if (ifMatch is not null) request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+            return request;
+        }, cancel)).Dispose();
+
+    public async Task MkdirAsync(string path, CancellationToken cancel = default) =>
+        (await SendAsync(() => new(HttpMethod.Post, Url("/v1/mkdir", path)), cancel)).Dispose();
+
+    public async Task MoveAsync(string path, string to, string? ifMatch, CancellationToken cancel = default) =>
+        (await SendAsync(() => {
+            var request = new HttpRequestMessage(HttpMethod.Post, Url("/v1/move", path, to));
+            if (ifMatch is not null) request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+            return request;
+        }, cancel)).Dispose();
+
+    public void Dispose() => http.Dispose();
+
+    // The upload stream belongs to the caller, who may retry with it or convert its handle afterwards.
+    private sealed class NonDisposingContent(Stream body) : StreamContent(body)
+    {
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private sealed class OwnedStream(Stream inner, IDisposable owner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) { inner.Dispose(); owner.Dispose(); } base.Dispose(disposing); }
+    }
+}

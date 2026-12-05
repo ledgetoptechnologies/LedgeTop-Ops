@@ -15,6 +15,7 @@ var screenshots = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "
 var passed = 0; var failed = 0;
 var groups = new (string Name, Func<Task> Run)[] {
     ("client and employee backends construct and route only their selected source", BackendModeTests.Run),
+    ("the sync client takes its developer token only in developer builds; packaged builds use their profile", SyncSetupTests.Run),
     ("file type labels and sizes read like the Operations badges", TextLabels),
     ("every transfer state has a plain status and next step", StateTexts),
     ("unsafe download folders are refused with a reason", Destinations),

@@ -10,9 +10,11 @@ public enum ReleaseChannel { Pilot, Stable }
 /// build: not by a settings file, a command-line argument or an environment variable. The sign-in helper is
 /// found relative to the installation folder and must match <see cref="CloudflaredSha256"/>.
 /// A null hash means the helper hasn't been reviewed yet, and the release refuses to start.
+/// <see cref="FilesSyncApplicationUrl"/> is the path-scoped Access application of the files-sync server (the sync client
+/// talks to its origin); null until that hostname is set up, and the sync client then says it isn't ready.
 /// </summary>
 public sealed record ReleaseProfile(ReleaseChannel Channel, Uri PortalApplicationUrl, Uri? StaffApplicationUrl,
-    string CloudflaredRelativePath, string? CloudflaredSha256);
+    string CloudflaredRelativePath, string? CloudflaredSha256, Uri? FilesSyncApplicationUrl = null);
 
 public static class ReleaseProfiles
 {

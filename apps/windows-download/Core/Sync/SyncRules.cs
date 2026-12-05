@@ -1,0 +1,115 @@
+using System.Text.Json;
+
+namespace LedgeTop.WindowsDownload.Sync;
+
+/// <summary>What the client knows about one local item: a placeholder (with its server etag) or a plain local file.</summary>
+public sealed record LocalItem(string Name, bool Dir, bool Placeholder, bool InSync, string? Etag);
+
+public enum SyncAction { None, CreatePlaceholder, UpdatePlaceholder, DeleteLocal, ConflictCopy, Upload }
+
+/// <summary>Pure sync decisions, kept apart from Windows so the harness can check them.</summary>
+public static class SyncRules
+{
+    private static readonly string[] Junk = ["thumbs.db", ".ds_store", ".stfolder", ".stignore"];
+    private static readonly string[] Reserved = ["CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+
+    /// <summary>OS and sync-tool junk and Office lock files: never uploaded. The server hides the same names (and its temp files).</summary>
+    public static bool IsJunk(string name) => name.StartsWith("~$", StringComparison.Ordinal)
+        || name.StartsWith(".~ltsync-", StringComparison.OrdinalIgnoreCase) || Junk.Contains(name.ToLowerInvariant());
+
+    /// <summary>A server name Windows can hold as-is. Others (made on Linux) are skipped rather than renamed.</summary>
+    public static bool IsWindowsName(string name) =>
+        name.Length is > 0 and <= 255 && name.IndexOfAny(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) < 0
+        && !name.Any(char.IsControl) && name == name.TrimEnd(' ', '.')
+        && !Reserved.Contains(name.Split('.')[0].TrimEnd(' '), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>"Report.docx" becomes "Report (conflict Ana Diaz 2026-12-05 1430).docx".</summary>
+    public static string ConflictName(string name, string user, DateTime localTime)
+    {
+        var extension = Path.GetExtension(name);
+        var stem = name[..^extension.Length];
+        if (stem.Length == 0) { stem = name; extension = ""; }
+        var who = new string(user.Where(c => IsWindowsName(c.ToString()) || c == ' ').ToArray()).Trim();
+        return $"{stem} (conflict {(who.Length == 0 ? "user" : who)} {localTime:yyyy-MM-dd HHmm}){extension}";
+    }
+
+    /// <summary>The server path for a local path under <paramref name="root"/>: "" for the root, null outside it.</summary>
+    public static string? ToRemote(string root, string fullPath)
+    {
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(fullPath));
+        if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase)) return "";
+        if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return null;
+        return full[(root.Length + 1)..].Replace(Path.DirectorySeparatorChar, '/');
+    }
+
+    public static string ToLocal(string root, string remote) =>
+        remote.Length == 0 ? root : Path.Combine(root, remote.Replace('/', Path.DirectorySeparatorChar));
+
+    public static string Parent(string remote) => remote.LastIndexOf('/') is var i and >= 0 ? remote[..i] : "";
+
+    /// <summary>The placeholder identity: the server etag and the path it was made for (the path is informational).</summary>
+    public static byte[] Identity(string? etag, string path)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new IdentityBlob(etag, path));
+        return bytes.Length <= 4000 ? bytes : JsonSerializer.SerializeToUtf8Bytes(new IdentityBlob(etag, null));
+    }
+
+    public static string? EtagOf(ReadOnlySpan<byte> identity)
+    {
+        try { return JsonSerializer.Deserialize<IdentityBlob>(identity)?.Etag; }
+        catch (JsonException) { return null; }
+    }
+
+    private sealed record IdentityBlob(string? Etag, string? Path);
+
+    /// <summary>What one remote/local pair needs. Remote-only, local-only, changed on either side, or both.</summary>
+    public static SyncAction Decide(RemoteEntry? remote, LocalItem? local)
+    {
+        if (local is null) return remote is null ? SyncAction.None : SyncAction.CreatePlaceholder;
+        if (!local.Placeholder) return SyncAction.Upload; // new locally (or a same-named new file on both sides: the upload sorts it out)
+        if (remote is null) return local.Dir || local.InSync ? SyncAction.DeleteLocal : SyncAction.ConflictCopy;
+        if (remote.Dir != local.Dir) return SyncAction.None; // shortcut: a file replaced by a folder (or back) waits for a person
+        if (local.Dir) return SyncAction.None;
+        if (!local.InSync) return SyncAction.Upload; // the upload's If-Match finds a remote change and keeps a conflict copy
+        return remote.Etag == local.Etag ? SyncAction.None : SyncAction.UpdatePlaceholder;
+    }
+
+    /// <summary>Pairs one folder's listing with its local items by Windows (case-insensitive) name. Junk and names Windows
+    /// can't hold are skipped; of two server names that differ only by case, the first wins.</summary>
+    public static List<(string Name, RemoteEntry? Remote, LocalItem? Local, SyncAction Action)> Diff(
+        IEnumerable<RemoteEntry> remote, IEnumerable<LocalItem> local)
+    {
+        var remotes = new Dictionary<string, RemoteEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in remote)
+            if (!IsJunk(entry.Name) && IsWindowsName(entry.Name)) remotes.TryAdd(entry.Name, entry);
+        var locals = local.Where(item => !IsJunk(item.Name)).ToDictionary(item => item.Name, StringComparer.OrdinalIgnoreCase);
+        return remotes.Keys.Union(locals.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)
+            .Select(name => (name, remotes.GetValueOrDefault(name), locals.GetValueOrDefault(name)))
+            .Select(pair => (pair.name, pair.Item2, pair.Item3, Decide(pair.Item2, pair.Item3))).ToList();
+    }
+
+    /// <summary>Pinned folders that have no pinned folder above them: the unit that is kept offline or expires.</summary>
+    public static List<string> TopPinned(IEnumerable<string> pinned)
+    {
+        var set = pinned.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return set.Where(path => !Ancestors(path).Any(set.Contains)).Order(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>The topmost pinned folder holding <paramref name="path"/> (itself included), or null.</summary>
+    public static string? PinnedOwner(string path, Func<string, bool> isPinned) =>
+        Ancestors(path).Reverse().Append(path).FirstOrDefault(p => p.Length > 0 && isPinned(p));
+
+    private static IEnumerable<string> Ancestors(string path)
+    {
+        for (var parent = Parent(path); parent.Length > 0; parent = Parent(parent)) yield return parent;
+    }
+
+    public static bool IdleExpired(DateTimeOffset lastActivity, DateTimeOffset now, int idleDays) =>
+        now - lastActivity >= TimeSpan.FromDays(idleDays);
+
+    /// <summary>One Windows FILETIME from the server's nanoseconds since 1970.</summary>
+    public static long FileTime(long unixNanoseconds) => unixNanoseconds / 100 + 116444736000000000L;
+
+}
