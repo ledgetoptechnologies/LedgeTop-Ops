@@ -1,17 +1,20 @@
 # rqlite for the D1-on-rqlite proof (stream A): one 3-member cluster per database, rqlite-ops (ltds-ops)
 # and rqlite-delivery (client-data). No namespace here: overlays set it. Kept apart from B's Workers overlay,
-# so a Workers rollback never deletes the databases or their volumes.
+# so a Workers rollback never deletes the databases or their volumes. Pod spec per the rqlite section of
+# agent-bus plans/k3s-system/staging-images.md (v21), except the Services (below).
 #
-# - Members: rqlite-ops-0..2. The headless Service rqlite-ops gives each one a stable name,
+# - Members: rqlite-ops-0..2. One headless Service, rqlite-ops, gives each a stable name,
 #   rqlite-ops-N.rqlite-ops:4001 (A's per-member URL list). It publishes not-ready members too: they must
-#   find each other by name before any of them can be ready.
+#   find each other by name before any of them can be ready. So the bare name also lists not-ready members.
 # - Bootstrap and join as in A's proof (k3s/d1-rqlite/compose.yaml): -bootstrap-expect 3 and -join to all
-#   three raft addresses. The image's entrypoint advertises `hostname -f` (the member's own DNS name) and
-#   uses the pod name as node id. A member with existing state ignores -join. Pods start in parallel:
-#   ordered start would wait for member 0 to be ready, which needs a quorum.
-# - Readiness is A's rq-ready.sh: rqlite ready with a leader AND rq_pin v4 loaded in this member.
+#   three raft addresses, as user `peer`. The image's entrypoint advertises `hostname -f` and uses the pod
+#   name as node id. Pods start in parallel: ordered start would wait for member 0 to be ready, which needs
+#   a quorum.
+# - Auth: Secret rqlite-ops-auth (synthetic, Hermes): key auth.json is rqlite's auth file (users app, peer,
+#   probe, operator; anonymous only `ready`), key probe-password is the probe user's password.
+# - Probes: A's rq-ready.sh (leader known AND rq_pin v4 in this member) for startup and readiness; liveness
+#   is /readyz?noleader.
 # - rq_pin is copied into the data dir at start: the volume must not be mounted noexec.
-# - No rqlite auth (as in A's proof); the NetworkPolicy is the access control.
 # rqlite-delivery below is the same with every rqlite-ops replaced.
 apiVersion: apps/v1
 kind: StatefulSet
@@ -30,27 +33,46 @@ spec:
       labels: { app.kubernetes.io/name: rqlite-ops, app.kubernetes.io/part-of: ltds-ops }
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 30
       affinity:
-        podAntiAffinity: # one member per node: losing a node leaves a quorum of 2
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }
+        podAntiAffinity: # one member per node where possible: two on one node lose the quorum with it
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm: { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }
       securityContext:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
           image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
-          args: [-bootstrap-expect, "3", -join, "rqlite-ops-0.rqlite-ops:4002,rqlite-ops-1.rqlite-ops:4002,rqlite-ops-2.rqlite-ops:4002"]
+          args:
+            - -bootstrap-expect=3
+            - -join=rqlite-ops-0.rqlite-ops:4002,rqlite-ops-1.rqlite-ops:4002,rqlite-ops-2.rqlite-ops:4002
+            - -join-as=peer
+            - -auth=/etc/rqlite/auth.json
+          env:
+            - { name: GOMEMLIMIT, value: 320MiB }
+            - { name: RQ_PROBE_USER, value: probe }
+            - { name: RQ_PROBE_PASSWORD, valueFrom: { secretKeyRef: { name: rqlite-ops-auth, key: probe-password } } }
           ports: [{ name: http, containerPort: 4001 }, { name: raft, containerPort: 4002 }]
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
           resources: # ltops-staging quota (B's check-render.py): 6 members at 400m / 448Mi limits
-            requests: { cpu: 100m, memory: 256Mi }
+            requests: { cpu: 100m, memory: 192Mi }
             limits: { cpu: 400m, memory: 448Mi }
-          startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 60 }
+          startupProbe: { exec: { command: [/usr/local/bin/rq-ready.sh] }, periodSeconds: 5, timeoutSeconds: 8, failureThreshold: 60 }
           readinessProbe: { exec: { command: [/usr/local/bin/rq-ready.sh] }, periodSeconds: 5, timeoutSeconds: 8, failureThreshold: 3 }
-          livenessProbe: { tcpSocket: { port: http }, periodSeconds: 10, failureThreshold: 6 }
-          volumeMounts: [{ name: data, mountPath: /rqlite/file }]
+          livenessProbe:
+            exec: { command: [wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:4001/readyz?noleader"] }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - { name: data, mountPath: /rqlite/file }
+            - { name: auth, mountPath: /etc/rqlite, readOnly: true }
+      volumes:
+        - name: auth
+          secret: { secretName: rqlite-ops-auth, defaultMode: 0440, items: [{ key: auth.json, path: auth.json }] }
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:
@@ -74,11 +96,11 @@ kind: PodDisruptionBudget
 metadata:
   name: rqlite-ops
 spec:
-  maxUnavailable: 1 # keep a quorum of 2
+  minAvailable: 2 # the quorum
   selector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } }
 ---
-# Ingress: the Workers on 4001 (B's egress side admits the same); the members among themselves on 4001
-# and 4002. Egress: DNS and the other members only.
+# The flows in staging-images.md: Workers and the verify Job (pods app.kubernetes.io/name=rqlite-verify)
+# -> members :4001; members <-> members :4002; members -> kube-dns :53. Nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -87,15 +109,15 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } }
   policyTypes: [Ingress, Egress]
   ingress:
-    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
+    - from: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [ltds-ops-workers, rqlite-verify] }] } }]
       ports: [{ protocol: TCP, port: 4001 }]
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }]
-      ports: [{ protocol: TCP, port: 4001 }, { protocol: TCP, port: 4002 }]
+      ports: [{ protocol: TCP, port: 4002 }]
   egress:
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
       ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }]
-      ports: [{ protocol: TCP, port: 4001 }, { protocol: TCP, port: 4002 }]
+      ports: [{ protocol: TCP, port: 4002 }]
 ---
 # rqlite-delivery: client-data. Identical to rqlite-ops apart from the name.
 apiVersion: apps/v1
@@ -115,27 +137,46 @@ spec:
       labels: { app.kubernetes.io/name: rqlite-delivery, app.kubernetes.io/part-of: ltds-ops }
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 30
       affinity:
-        podAntiAffinity: # one member per node: losing a node leaves a quorum of 2
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } } }
+        podAntiAffinity: # one member per node where possible: two on one node lose the quorum with it
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm: { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } } }
       securityContext:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
           image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
-          args: [-bootstrap-expect, "3", -join, "rqlite-delivery-0.rqlite-delivery:4002,rqlite-delivery-1.rqlite-delivery:4002,rqlite-delivery-2.rqlite-delivery:4002"]
+          args:
+            - -bootstrap-expect=3
+            - -join=rqlite-delivery-0.rqlite-delivery:4002,rqlite-delivery-1.rqlite-delivery:4002,rqlite-delivery-2.rqlite-delivery:4002
+            - -join-as=peer
+            - -auth=/etc/rqlite/auth.json
+          env:
+            - { name: GOMEMLIMIT, value: 320MiB }
+            - { name: RQ_PROBE_USER, value: probe }
+            - { name: RQ_PROBE_PASSWORD, valueFrom: { secretKeyRef: { name: rqlite-delivery-auth, key: probe-password } } }
           ports: [{ name: http, containerPort: 4001 }, { name: raft, containerPort: 4002 }]
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
           resources: # ltops-staging quota (B's check-render.py): 6 members at 400m / 448Mi limits
-            requests: { cpu: 100m, memory: 256Mi }
+            requests: { cpu: 100m, memory: 192Mi }
             limits: { cpu: 400m, memory: 448Mi }
-          startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 60 }
+          startupProbe: { exec: { command: [/usr/local/bin/rq-ready.sh] }, periodSeconds: 5, timeoutSeconds: 8, failureThreshold: 60 }
           readinessProbe: { exec: { command: [/usr/local/bin/rq-ready.sh] }, periodSeconds: 5, timeoutSeconds: 8, failureThreshold: 3 }
-          livenessProbe: { tcpSocket: { port: http }, periodSeconds: 10, failureThreshold: 6 }
-          volumeMounts: [{ name: data, mountPath: /rqlite/file }]
+          livenessProbe:
+            exec: { command: [wget, -q, -T, "3", -O, /dev/null, "http://127.0.0.1:4001/readyz?noleader"] }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - { name: data, mountPath: /rqlite/file }
+            - { name: auth, mountPath: /etc/rqlite, readOnly: true }
+      volumes:
+        - name: auth
+          secret: { secretName: rqlite-delivery-auth, defaultMode: 0440, items: [{ key: auth.json, path: auth.json }] }
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:
@@ -159,11 +200,11 @@ kind: PodDisruptionBudget
 metadata:
   name: rqlite-delivery
 spec:
-  maxUnavailable: 1 # keep a quorum of 2
+  minAvailable: 2 # the quorum
   selector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } }
 ---
-# Ingress: the Workers on 4001 (B's egress side admits the same); the members among themselves on 4001
-# and 4002. Egress: DNS and the other members only.
+# The flows in staging-images.md: Workers and the verify Job (pods app.kubernetes.io/name=rqlite-verify)
+# -> members :4001; members <-> members :4002; members -> kube-dns :53. Nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -172,12 +213,12 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } }
   policyTypes: [Ingress, Egress]
   ingress:
-    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
+    - from: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [ltds-ops-workers, rqlite-verify] }] } }]
       ports: [{ protocol: TCP, port: 4001 }]
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } } }]
-      ports: [{ protocol: TCP, port: 4001 }, { protocol: TCP, port: 4002 }]
+      ports: [{ protocol: TCP, port: 4002 }]
   egress:
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
       ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-delivery } } }]
-      ports: [{ protocol: TCP, port: 4001 }, { protocol: TCP, port: 4002 }]
+      ports: [{ protocol: TCP, port: 4002 }]

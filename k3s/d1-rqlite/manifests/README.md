@@ -17,26 +17,35 @@ go, after Hermes's clock gate.
   - The headless Service publishes members before they are ready, because they need each other's names to
     form the cluster.
   - So the bare name `rqlite-ops:4001` resolves to all three members, ready or not.
+- **Spec:** the rqlite section of agent-bus `plans/k3s-system/staging-images.md` (v21), except the
+  Services: one headless Service per cluster instead of a ClusterIP plus `-peers` (agreed with B).
 - **Bootstrap:** the same as A's proof (`compose.yaml`): `-bootstrap-expect 3 -join` all three raft
-  addresses.
+  addresses, joining as user `peer`.
   - The image advertises the member's own DNS name and uses the pod name as node id.
   - Pods start in parallel.
   - A member with existing state rejoins under its own id.
 - **Probes:**
-  - startup: TCP 4001, up to 5 min
-  - readiness: A's `rq-ready.sh` (leader known AND `rq_pin_version()` = 4)
-  - liveness: TCP 4001
-- **Quota:** each member has limits 400m / 448Mi and requests 100m / 256Mi, plus a 1 GiB Longhorn PVC.
+  - startup and readiness: A's `rq-ready.sh` (leader known AND `rq_pin_version()` = 4), as user `probe`;
+    startup allows 5 min
+  - liveness: `/readyz?noleader`
+- **Auth:** Secret `rqlite-ops-auth` / `rqlite-delivery-auth`, created by Hermes with synthetic values
+  before the apply. It has two keys:
+  - `auth.json` is rqlite's auth file: `app` (query, execute), `peer` (join, status, nodes, ready),
+    `probe` (query, ready), `operator` (query, execute, nodes, status, ready, remove), and `*` (ready only).
+  - `probe-password` is the probe user's password.
+- **Quota:** each member has limits 400m / 448Mi, requests 100m / 192Mi and `GOMEMLIMIT=320MiB`, plus a
+  1 GiB Longhorn PVC.
   - The PVC must not be mounted `noexec`: rqlite copies rq_pin into the data dir.
   - With B's overlay, C's renderer and one Job: pods 11/12, Services 5/8, PVCs 6/6, CPU 5.85/6,
     memory 5,632/6,144 MiB.
 - **Availability:**
-  - required anti-affinity (one member per node, so 3 nodes are needed)
-  - PDB `maxUnavailable: 1`
+  - preferred anti-affinity (one member per node where possible)
+  - PDB `minAvailable: 2`
   - rolling updates one member at a time
   - PVCs kept when a StatefulSet is deleted or scaled down
-- **Access:** there is no rqlite auth, as in A's proof. The NetworkPolicy admits the Workers on 4001 and the
-  members among themselves on 4001/4002. Egress goes to DNS and the other members only.
+- **Network:** ingress on 4001 from the Workers and the verify Job (pods `app.kubernetes.io/name:
+  rqlite-verify`); 4002 between members. Egress goes to kube-dns and the other members' 4002 only.
 
 Verify after apply, for each cluster, from a Job or a port-forward to each member:
-`node k3s/d1-rqlite/scripts/verify-members.mjs <m0,m1,m2>` (stream A, PR #902).
+`RQLITE_USER=operator node k3s/d1-rqlite/scripts/verify-members.mjs <m0,m1,m2>` (stream A, PR #902), with
+`RQLITE_PASSWORD` from the auth Secret.
