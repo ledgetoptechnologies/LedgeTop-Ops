@@ -1,0 +1,97 @@
+# Isolated staging (ltops-staging). Access is a SYNTHETIC issuer and audiences: the test holds the
+# private key; the public JWKS is the Secret ltds-synthetic-issuer. Hostnames are placeholders until Hermes and
+# Beau set the staging target and its Cloudflare Access applications. Every production host,
+# sender, account and bucket in the base vars is overridden here; check-staging.sh enforces it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging # created by Hermes: restricted pod security, default-deny, quota
+resources: [../base] # no LimitRange here: the namespace has Hermes's; test Jobs set their own resources
+components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
+images:
+  # Built by k3s/runtime/build.sh: tag = <B commit 12 hex>-c<C commit 9 hex>. Rebuild recipe: staging-images.md.
+  - { name: ltds-ops-workers, newTag: 745bf1eac803-ceff22bff6 } # reproducible build of PR #901 @745bf1eac (A adapter @5bcac2417, rq_pin v4; pair: rqpin4-c261a611ea54) + #900 @eff22bff6 (staging-images.md)
+  - { name: ltds-ops-standin, newTag: 745bf1eac803-ceff22bff6 } # reproducible build of PR #901 @745bf1eac (A adapter @5bcac2417, rq_pin v4; pair: rqpin4-c261a611ea54) + #900 @eff22bff6 (staging-images.md)
+configMapGenerator:
+  - name: ledgetop-ops-vars
+    behavior: merge
+    literals:
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
+      - ENVIRONMENT=staging
+      - EXPECTED_HOST=ops-k3s-staging.ledgetop.app
+      - PUBLIC_BASE_URL=https://ops-k3s-staging.ledgetop.app
+      - OPERATIONS_ORIGINS=https://ops-k3s-staging.ledgetop.app
+      - DELIVERY_BASE_URL=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
+      - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
+      - OPERATIONS_AUD=ltops-staging-ops-aud
+      - INCOMING_BASE_URL=https://incoming-k3s-staging.ledgetop.app
+      - INCOMING_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
+      - THUMBNAIL_INGEST_EXPECTED_HOST=ops-k3s-staging.ledgetop.app
+      - THUMBNAIL_RENDERER_EXPECTED_HOST=incoming-k3s-staging.ledgetop.app
+      # No staging Project Alpha or viewer exists, and egress is blocked: reserved .invalid names, never resolvable.
+      - PROJECT_ALPHA_BASE_URL=https://project-alpha.k3s-staging.invalid
+      - VIEWER_BASE_URL=https://viewer.k3s-staging.invalid
+      # Nothing leaves staging by mail, and nothing names a production account, bucket or queue.
+      - SMTP_NOTIFICATIONS_ENABLED=false
+      - SMTP_HOST=
+      - SMTP_FROM=
+      - SMTP_USERNAME=
+      - NOTIFICATION_FROM=
+      - ALERT_TO=
+      - CLIENT_REQUEST_TRIAGE_TO=
+      - DROPBOX_IMPORT_ENABLED=false
+      - DROPBOX_CLIENT_ID=
+      - R2_ACCOUNT_ID=
+      - R2_BUCKET_NAME=
+      - R2_INCOMING_BUCKET_NAME=
+      - FILE_EVENTS_QUEUE_NAME=
+      - THUMBNAIL_QUEUE_NAME=
+      - THUMBNAIL_DLQ_NAME=
+  - name: ledgetop-clients-vars
+    behavior: merge
+    literals:
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
+      - CLIENT_ACCESS_TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
+      - ENVIRONMENT=staging
+      - EXPECTED_HOST=delivery-k3s-staging.ledgetop.app
+      - PUBLIC_BASE_URL=https://delivery-k3s-staging.ledgetop.app
+      - PUBLIC_SHARE_ORIGIN=https://delivery-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGIN=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_ORIGINS=https://portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_RETIRED_ORIGINS=
+      - LEGACY_CLIENT_ORIGINS=
+      - CLIENT_PORTAL_NATIVE_RECIPIENT_ENROLLMENT_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
+      - CLIENT_PORTAL_OPERATIONS_NATIVE_AUTHORITY_EXPECTED_HOST=portal-k3s-staging.ledgetop.app
+      - CLIENT_ACCESS_AUD=ltops-staging-portal-aud
+      - CLIENT_ACCESS_AUDS=ltops-staging-portal-aud
+      - POLICY_AUD=ltops-staging-policy-aud
+      - R2_S3_ENDPOINT=
+      - R2_BUCKET_NAME=
+      - CLOUD_TRANSFER_DROPBOX_ENABLED=false
+      - DROPBOX_CLIENT_ID=
+      - CLIENT_PORTAL_OPERATIONS_NATIVE_DELIVERY_DEPLOYMENT_PROFILE=
+  - name: ledgetop-ops-sync-vars
+    behavior: merge
+    literals:
+      - TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com # synthetic issuer (workerd-staging.capnp serves its JWKS)
+      - EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
+      - CF_ACCESS_AUD=ltops-staging-sync-aud
+      - CF_ACCOUNT_ID=
+      - CF_ACCESS_GROUP_ID=
+      - CF_ACCESS_GROUP_NAME=ltops-staging-synthetic-group
+      - PROJECT_ALPHA_ALLOW_LEGACY_HMAC=false
+patches:
+  - target: { kind: Deployment, name: ltds-ops-workers }
+    patch: |-
+      - { op: replace, path: /spec/template/spec/containers/0/startupProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
+      - { op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/httpHeaders/0/value, value: ops-k3s-staging.ledgetop.app }
+      - { op: replace, path: /spec/template/spec/containers/0/livenessProbe/httpGet/httpHeaders/0/value, value: delivery-k3s-staging.ledgetop.app }
+      # Isolated sandbox (DNS only): synthetic Access issuer, all egress blocked inside workerd.
+      - { op: add, path: /spec/template/spec/containers/0/args, value: [/srv/ltds/workerd-staging.capnp] }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: SMOKE_ISSUER_HOST, value: ltops-staging-synthetic.cloudflareaccess.com } }
+      - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: SMOKE_JWKS, valueFrom: { secretKeyRef: { name: ltds-synthetic-issuer, key: jwks } } } }
+      # Quota (12 pods shared with rqlite and the renderer): 2 replicas, still one per node.
+      - { op: replace, path: /spec/replicas, value: 2 }
+  - target: { kind: PodDisruptionBudget, name: ltds-ops-workers }
+    patch: |
+      - { op: replace, path: /spec/minAvailable, value: 1 }

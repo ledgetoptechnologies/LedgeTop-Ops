@@ -1,0 +1,79 @@
+# Local smoke environment: two workerd replicas behind no balancer (the test alternates between
+# them), one D1/rate-limit stand-in. Driven by smoke.mjs, which writes $SMOKE_ENV_FILE.
+name: ltds-smoke
+x-workers: &workers
+  image: ltds-ops-workers:${TAG:?}
+  command: ["/srv/ltds/workerd-smoke.capnp"]
+  env_file: ["${SMOKE_ENV_FILE:?}"]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on: { ltds-d1-standin: { condition: service_healthy } }
+# Profile "rqlite" (smoke.mjs --d1 rqlite): one 3-node cluster per database, as stream A specifies.
+# All members of a cluster share a network alias, standing in for the K8s Service in front of them.
+x-rqlite: &rqlite
+  # smoke.mjs --rqlite-image sets RQLITE_IMAGE to stream A's rq_pin v4 image (and turns pinClock on).
+  image: ${RQLITE_IMAGE:-rqlite/rqlite:10.8.1@sha256:3d01df3178c110c64e714293e9b44758530aa5a6d7a72a2e690d8fdc912caf0c}
+  profiles: [rqlite]
+  tmpfs: ["/rqlite/file:mode=1777,exec"] # exec: rqlite loads rq_pin from data/extensions (stream A)
+  environment: { ENABLE_FK: "1" }
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- 'http://localhost:4001/readyz' | grep -q ok"]
+    interval: 1s
+    retries: 60
+x-rqlite-ops: &rqlite-ops
+  <<: *rqlite
+  command: ["-bootstrap-expect", "3", "-join", "ops-rq1:4002,ops-rq2:4002,ops-rq3:4002"]
+  networks: { default: { aliases: [rqlite-ops] } }
+x-rqlite-delivery: &rqlite-delivery
+  <<: *rqlite
+  command: ["-bootstrap-expect", "3", "-join", "delivery-rq1:4002,delivery-rq2:4002,delivery-rq3:4002"]
+  networks: { default: { aliases: [rqlite-delivery] } }
+services:
+  ops-rq1: { <<: *rqlite-ops, hostname: ops-rq1, ports: ["127.0.0.1:48001:4001"] }
+  ops-rq2: { <<: *rqlite-ops, hostname: ops-rq2, ports: ["127.0.0.1:48002:4001"] }
+  ops-rq3: { <<: *rqlite-ops, hostname: ops-rq3, ports: ["127.0.0.1:48003:4001"] }
+  delivery-rq1: { <<: *rqlite-delivery, hostname: delivery-rq1, ports: ["127.0.0.1:48011:4001"] }
+  delivery-rq2: { <<: *rqlite-delivery, hostname: delivery-rq2, ports: ["127.0.0.1:48012:4001"] }
+  delivery-rq3: { <<: *rqlite-delivery, hostname: delivery-rq3, ports: ["127.0.0.1:48013:4001"] }
+  ltds-d1-standin:
+    image: ltds-ops-standin:${TAG:?}
+    read_only: true
+    tmpfs: ["/data:uid=1000,gid=1000"]
+    ports: ["127.0.0.1:18787:8787"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      retries: 60
+  workers-a:
+    <<: *workers
+    ports: ["127.0.0.1:18080:8080", "127.0.0.1:18081:8081", "127.0.0.1:18082:8082", "127.0.0.1:18089:8089"]
+  workers-b:
+    <<: *workers
+    ports: ["127.0.0.1:28080:8080", "127.0.0.1:28081:8081", "127.0.0.1:28082:8082", "127.0.0.1:28089:8089"]
+  # The image's default command (production workerd.capnp), exactly as the K8s Deployment runs it.
+  # Only /health is called on it, so it makes no outbound request.
+  workers-prod:
+    image: ltds-ops-workers:${TAG:?}
+    env_file: ["${SMOKE_ENV_FILE:?}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { ltds-d1-standin: { condition: service_healthy } }
+    ports: ["127.0.0.1:38080:8080", "127.0.0.1:38081:8081"]
+  # The isolated-staging config (workerd-staging.capnp): synthetic issuer, all egress blocked, no probe socket.
+  workers-staging:
+    image: ltds-ops-workers:${TAG:?}
+    command: ["/srv/ltds/workerd-staging.capnp"]
+    env_file: ["${SMOKE_ENV_FILE:?}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { ltds-d1-standin: { condition: service_healthy } }
+    ports: ["127.0.0.1:39080:8080", "127.0.0.1:39081:8081", "127.0.0.1:39089:8089"]
+  # Stand-in for stream C's renderer Service (thumbnail-renderer:80): answers every render with exit code 20
+  # (invalid_input), so a mapped error proves the request crossed the composed binding and came back.
+  thumbnail-renderer:
+    image: ltds-ops-standin:${TAG:?}
+    entrypoint: ["node", "-e", "require('http').createServer((q,s)=>{q.resume();q.on('end',()=>{s.writeHead(422,{'content-type':'application/json'});s.end(JSON.stringify({exitCode:20,path:q.url,kind:q.headers['x-ltds-kind']||null}))})}).listen(80)"]
+    read_only: true

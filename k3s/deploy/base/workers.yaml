@@ -1,0 +1,105 @@
+# The three Ops Workers in one workerd process per pod. One pod = one copy of every Worker,
+# so the 13 Worker-to-Worker service bindings stay in-process JS RPC (no network hop to fail).
+# 3 replicas, at most one per node: losing any one node leaves two serving copies.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ltds-ops-workers
+  labels: { app.kubernetes.io/name: ltds-ops-workers, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: { app.kubernetes.io/name: ltds-ops-workers }
+  strategy:
+    type: RollingUpdate
+    # Required one-per-node anti-affinity on 3 nodes leaves no room to surge: replace one at a time.
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ltds-ops-workers, app.kubernetes.io/part-of: ltds-ops }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 40
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: { app.kubernetes.io/name: ltds-ops-workers }
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: workerd
+          image: ltds-ops-workers # pinned to a commit tag/digest by the overlay
+          ports:
+            - { name: ops, containerPort: 8080 }
+            - { name: clients, containerPort: 8081 }
+            - { name: sync, containerPort: 8082 }
+          # Every Worker's vars and secrets reach workerd as prefixed env vars (fromEnvironment in workerd.capnp).
+          envFrom:
+            - { prefix: OPS__, configMapRef: { name: ledgetop-ops-vars } }
+            - { prefix: CLIENTS__, configMapRef: { name: ledgetop-clients-vars } }
+            - { prefix: SYNC__, configMapRef: { name: ledgetop-ops-sync-vars } }
+            - { prefix: OPS__, secretRef: { name: ledgetop-ops-secrets } }
+            - { prefix: CLIENTS__, secretRef: { name: ledgetop-clients-secrets } }
+            - { prefix: SYNC__, secretRef: { name: ledgetop-ops-sync-secrets } }
+          env:
+            # D1 backend: standin (ltds-d1-standin) or rqlite (stream A; Services rqlite-ops and rqlite-delivery
+            # on :4001). components/d1-rqlite switches it. The optional auth Secret holds "Basic ..." headers.
+            - { name: LTDS_D1_BACKEND, value: standin }
+            - { name: LTDS_RQLITE_PIN_CLOCK, value: "false" } # true needs stream A's rq_pin extension on every member
+            - { name: LTDS_RQLITE_OPS_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: ops, optional: true } } }
+            - { name: LTDS_RQLITE_DELIVERY_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: delivery, optional: true } } }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi } # ~120 MiB measured idle in the smoke test; re-measure under load
+            limits: { cpu: "1", memory: 768Mi } # ltops-staging quota: every pod needs CPU and memory limits
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          # One workerd process serves all three Workers, so one HTTP check covers the process. Ops and
+          # Clients /health make no DB call; Sync's /health needs Access, so it is not probed. Host must
+          # equal that Worker's EXPECTED_HOST: the overlay patches these together with the ConfigMaps.
+          startupProbe:
+            httpGet: { path: /health, port: ops, httpHeaders: [{ name: Host, value: ops.example.invalid }] }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /health, port: ops, httpHeaders: [{ name: Host, value: ops.example.invalid }] }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /health, port: clients, httpHeaders: [{ name: Host, value: delivery.example.invalid }] }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            # Let endpoints drop this pod before workerd stops accepting (no shell in the image).
+            preStop: { sleep: { seconds: 10 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ltds-ops-workers
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: ltds-ops-workers }
+---
+# One Service for all three Workers (they are one pod): cloudflared routes each hostname to its port. Three
+# Services selecting the same pods added nothing (Worker-to-Worker RPC is in-process, no one resolves them by
+# name) and pushed ltops-staging to 9 Services against its quota of 8; with one, the namespace needs 7.
+apiVersion: v1
+kind: Service
+metadata: { name: ltds-ops-workers }
+spec:
+  selector: { app.kubernetes.io/name: ltds-ops-workers }
+  ports:
+    - { name: ops, port: 8080, targetPort: ops } # ledgetop-ops
+    - { name: clients, port: 8081, targetPort: clients } # ledgetop-clients
+    - { name: sync, port: 8082, targetPort: sync } # ledgetop-ops-sync
