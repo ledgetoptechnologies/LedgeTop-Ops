@@ -79,21 +79,30 @@ test("pinClock is on by default and pins every request, reads too (rq_pin v4)", 
 
 // ---- Write outcome fence and member failover (production gates 1 and 2) ----
 // A fake 3-member rqlite: a shared table of outcome ids, and per-call scripted failures.
-type Script = (call: { url: string; stmts: any[][]; n: number }) => "drop-before" | "drop-after" | "refuse" | "no-leader" | "hang" | undefined;
+type Script = (call: { url: string; stmts: any[][]; n: number }) => "drop-before" | "drop-after" | "refuse" | "no-leader" | "hang" | "slow" | "stuck" | undefined;
+// /readyz answers 200 unless the script hangs or refuses that member (probes do not count as calls).
 function fakeCluster(script: Script) {
   const ids = new Map<string, number>(); // id -> fenced
   const applied: string[] = []; const calls: { url: string; kind: string }[] = [];
   let n = 0;
   const fetch = async (u: string | URL | Request, i?: RequestInit): Promise<Response> => {
-    const url = String(u), stmts = JSON.parse(String(i?.body)) as any[][];
+    const url = String(u);
+    if (url.endsWith("/readyz")) {
+      const w = script({ url, stmts: [], n: -1 });
+      if (w === "refuse") throw new TypeError("fetch failed");
+      if (w === "hang") return new Promise((_r, rej) => i!.signal!.addEventListener("abort", () => rej(i!.signal!.reason)));
+      return new Response("[+]leader ok", { status: 200 });
+    }
+    const stmts = JSON.parse(String(i?.body)) as any[][];
     const fence = stmts.find((st) => /^INSERT OR IGNORE INTO _cf_rq_write_outcome/.test(st[0]));
     const mark = stmts.find((st) => /^INSERT INTO _cf_rq_write_outcome/.test(st[0]));
     const kind = url.includes("/db/sql") ? "sql" : fence ? "fence" : mark ? "write" : "read";
     calls.push({ url: url.replace(/\/db.*/, ""), kind });
     const what = script({ url, stmts, n: n++ });
     if (what === "refuse") throw new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED") });
-    if (what === "hang") return new Promise((_r, rej) => i!.signal!.addEventListener("abort", () => rej(i!.signal!.reason)));
+    if (what === "hang" || what === "stuck") return new Promise((_r, rej) => i!.signal!.addEventListener("abort", () => rej(i!.signal!.reason)));
     if (what === "no-leader") return new Response(JSON.stringify({ error: "not leader" }), { status: 200 });
+    if (what === "slow") await new Promise((res) => setTimeout(res, 300));
     if (what === "drop-before") throw new TypeError("fetch failed", { cause: new Error("socket hang up") });
     if (fence) {
       if (!ids.has(fence[1])) ids.set(fence[1], 1);
@@ -170,5 +179,25 @@ test("a dead or leaderless member is skipped: reads and writes go to the next me
     const nl = fakeCluster(({ n }) => (n === 0 ? "no-leader" : undefined));
     await new RqliteD1Database({ url: urls, pinClock: false, fetch: nl.fetch }).prepare("INSERT INTO t VALUES (3)").run();
     assert.deepEqual(nl.calls.map((x) => x.kind), ["write", "fence", "write"]);
+  });
+});
+
+test("a slow write on a member that is still ready is waited for, not abandoned and fenced", async () => {
+  const c = fakeCluster(({ n }) => (n === 0 ? "slow" : undefined)); // 300 ms, three times the attempt timeout
+  const db = new RqliteD1Database({ url: urls, pinClock: false, attemptTimeoutMs: 100, fetch: c.fetch });
+  assert.equal((await db.prepare("INSERT INTO t VALUES (1)").run()).meta.changes, 1);
+  assert.deepEqual(c.calls.map((x) => x.kind), ["write"]);
+  assert.equal(c.applied.length, 1);
+});
+
+test("a request stuck on a member that still reports ready (a follower forwarding to a hung leader) is cut off at 2.5 x the attempt timeout", async () => {
+  await keep(async () => {
+    const c = fakeCluster(({ n }) => (n === 0 ? "stuck" : undefined)); // /readyz keeps answering 200
+    const db = new RqliteD1Database({ url: urls, pinClock: false, attemptTimeoutMs: 40, fetch: c.fetch });
+    const t0 = Date.now();
+    await db.prepare("INSERT INTO t VALUES (1)").run();
+    assert.ok(Date.now() - t0 < 600, `took ${Date.now() - t0} ms`);
+    assert.deepEqual(c.calls.map((x) => x.kind), ["write", "fence", "write"]);
+    assert.equal(c.applied.length, 1);
   });
 });

@@ -13,9 +13,9 @@ export interface RqliteD1Options {
   pinClock?: boolean;
   /** Overall time limit for one call, retries included, in ms (default 30000). */
   timeoutMs?: number;
-  /** Time limit for one HTTP attempt, in ms (default 2000, never more than timeoutMs). A member that does not answer
-   * in this time is given up on; a write sent to it is then fenced (README) before anything is retried. Raise it for
-   * calls that legitimately take longer (a large exec()), or they end as "applied but result lost". */
+  /** How long to wait for a member's answer before checking that the member is still ready, in ms (default 2000,
+   * never more than timeoutMs). A ready member is waited on (a slow request is kept); one that is not ready (hung, or
+   * a follower whose leader is gone) is given up on, and a write sent to it is fenced (README) before any retry. */
   attemptTimeoutMs?: number;
   fetch?: typeof fetch;
 }
@@ -145,7 +145,8 @@ const OUTCOME_KEEP_MS = 86_400_000; // a fence must be written within a day of i
 const hex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, "0")).join("");
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 // rqlite's own answers that mean "no leader here right now"; the request was not run, so it may go to another member.
-const NO_LEADER = /not leader|leader not found|no leader|leadership lost|election|shutdown|raft is not open/i;
+// Also a follower failing to forward to a leader that has gone (rqlite passes the Go dial/read error through).
+const NO_LEADER = /not leader|leader not found|no leader|leadership lost|election|shutdown|raft is not open|dial tcp|no such host|connection refused|connection reset|i\/o timeout|\bEOF\b/i;
 
 type Sent = { ok: true; status: number; text: string } | { ok: false; why: string };
 type Outcome = { results: RqResult[]; duration: number };
@@ -164,16 +165,38 @@ class Client {
     if (!this._urls.length) throw new Error("rqlite D1 adapter: no url");
     if (this._o.readConsistency !== "linearizable" && this._o.readConsistency !== "strong") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
   }
-  /** One HTTP POST to the current member, within `ms`; never throws. `at` is the member it went to. */
+  private get headers(): Record<string, string> { return this._o.authorization ? { authorization: this._o.authorization } : {}; }
+  /** Whether a member answers its readiness check (up, and it knows a leader) within a second. */
+  private async ready(url: string): Promise<boolean> {
+    try { const res = await this._o.fetch(`${url}/readyz`, { headers: this.headers, signal: AbortSignal.timeout(Math.min(1000, this._o.attemptTimeoutMs)) }); await res.text(); return res.ok; }
+    catch { return false; }
+  }
+  /** One HTTP POST to the current member, for at most `ms`; never throws. `at` is the member it went to. Each time
+   * attemptTimeoutMs passes without an answer, the member's readiness is checked: a slow but healthy member keeps
+   * the request (a slow write is not abandoned); a hung member, or a follower that has lost its leader, is given up.
+   * A ready member is waited on for at most 2.5 x attemptTimeoutMs: a follower still forwarding to a hung old leader
+   * reports ready once a new leader is elected, and only this limit ends that wait. */
   private async post(path: string, body: string, ms: number): Promise<Sent & { at: number }> {
-    const o = this._o, at = this._at;
+    const o = this._o, at = this._at, url = this._urls[at], ctl = new AbortController();
+    const stop = (why: string) => ctl.abort(Object.assign(new Error(why), { name: "TimeoutError" }));
+    const total = setTimeout(() => stop(`timed out after ${Math.max(1, ms)} ms`), Math.max(1, ms));
+    const sent: Promise<Sent> = (async () => {
+      try {
+        const res = await o.fetch(`${url}${path}`, { method: "POST", body, signal: ctl.signal, headers: { "content-type": "application/json", ...this.headers } });
+        return { ok: true, status: res.status, text: await res.text() };
+      } catch (e) { return { ok: false, why: ctl.signal.aborted ? String((ctl.signal.reason as Error)?.message) : e instanceof Error ? e.message : String(e) }; }
+    })();
+    const limit = Date.now() + 2.5 * o.attemptTimeoutMs;
     try {
-      const res = await o.fetch(`${this._urls[at]}${path}`, { method: "POST", body, signal: AbortSignal.timeout(Math.max(1, ms)),
-        headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) } });
-      return { ok: true, status: res.status, text: await res.text(), at };
-    } catch (e) {
-      return { ok: false, at, why: (e as Error)?.name === "TimeoutError" ? `timed out after ${Math.max(1, ms)} ms` : e instanceof Error ? e.message : String(e) };
-    }
+      for (;;) {
+        let tick: ReturnType<typeof setTimeout> | undefined;
+        const done = await Promise.race([sent, new Promise<null>((res) => { tick = setTimeout(() => res(null), o.attemptTimeoutMs); })]);
+        clearTimeout(tick);
+        if (done) return { ...done, at };
+        if (Date.now() >= limit) { stop(`no answer in ${2.5 * o.attemptTimeoutMs} ms`); return { ...(await sent), at }; }
+        if (!(await this.ready(url))) { stop(`timed out after ${o.attemptTimeoutMs} ms, member not ready`); return { ...(await sent), at }; }
+      }
+    } finally { clearTimeout(total); }
   }
   // Moves off a member that failed, unless a concurrent call already has: N calls failing on one dead member must not
   // step the shared pointer N times (and back onto it).
@@ -182,7 +205,7 @@ class Client {
   private async retrying(deadline: number, attempt: (ms: number) => Promise<Attempt>): Promise<Attempt> {
     for (let n = 0; ; n++) {
       const from = this._at;
-      const a = await attempt(Math.min(this._o.attemptTimeoutMs, deadline - Date.now()));
+      const a = await attempt(deadline - Date.now());
       if (!("retry" in a)) return a;
       this.rotate(from);
       // A full round of members failed: wait a little (an election takes about a second), never past the deadline.
@@ -284,7 +307,7 @@ class Client {
     for (;;) {
       // A read is resent freely; a write is sent once per fence, never twice blind.
       const from = this._at;
-      const a = writes ? await attempt(Math.min(o.attemptTimeoutMs, deadline - Date.now())) : await this.retrying(deadline, attempt);
+      const a = writes ? await attempt(deadline - Date.now()) : await this.retrying(deadline, attempt);
       if ("done" in a) return a.done;
       if ("fail" in a) throw a.fail;
       if (!writes) throw d1Error(a.readMsg);
