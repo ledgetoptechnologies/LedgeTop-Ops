@@ -25,7 +25,9 @@ $frameworks = @((Get-Content -LiteralPath (Join-Path $payload 'LedgeTop.Files.ru
 if ($frameworks.Count -ne 2 -or @($frameworks | Where-Object { $_.version -cne '10.0.13' }).Count -ne 0 -or
     (@($frameworks.name | Sort-Object) -join ',') -cne 'Microsoft.NETCore.App,Microsoft.WindowsDesktop.App') { throw 'Runtime notices require the reviewed self-contained .NET10.0.13 framework pair.' }
 $deps = Get-Content -LiteralPath (Join-Path $payload 'LedgeTop.Files.deps.json') -Raw | ConvertFrom-Json
-$runtimeLibraries = @($deps.libraries.PSObject.Properties.Name | Where-Object { $_.StartsWith('runtimepack.', [StringComparison]::Ordinal) } | Sort-Object)
+# The Windows SDK projection (sync root registration) ships Microsoft.Windows.SDK.NET.dll and WinRT.Runtime.dll. Its nupkg has
+# no notice file, only a license URL (https://aka.ms/WinSDKLicenseURL), so it adds no notice here; attribution stays incomplete.
+$runtimeLibraries = @($deps.libraries.PSObject.Properties.Name | Where-Object { $_.StartsWith('runtimepack.', [StringComparison]::Ordinal) -and $_ -cne 'runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.22621.57' } | Sort-Object)
 if (($runtimeLibraries -join ',') -cne 'runtimepack.Microsoft.NETCore.App.Runtime.win-x64/10.0.13,runtimepack.Microsoft.WindowsDesktop.App.Runtime.win-x64/10.0.13') { throw 'Runtime package references differ from reviewed notice inputs.' }
 $inputs = @(
   @{id='microsoft.netcore.app.runtime.win-x64';sha256='c66885d464697be75676b4d1fbca38b8806f3af01d65d27205b3f06add094444';files=@(

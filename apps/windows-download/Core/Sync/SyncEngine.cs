@@ -9,7 +9,8 @@ namespace LedgeTop.WindowsDownload.Sync;
 /// Keeps one registered sync root in step with files-sync. Windows asks for folder contents (FETCH_PLACEHOLDERS) and file
 /// bytes (FETCH_DATA) through callbacks; this answers them from the server. Deletes and renames reach the server before
 /// Windows completes them. New and changed local files upload once they have been closed and quiet for two seconds.
-/// Every 60 seconds each folder that is filled locally is compared with the server.
+/// Every 60 seconds each folder that is filled locally is compared with the server. Items kept on this device (Explorer's
+/// "Always keep on this device") are downloaded; a kept folder nobody used for the idle days is released once a day.
 /// </summary>
 public sealed class SyncEngine : IDisposable
 {
@@ -20,6 +21,8 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<long, CancellationTokenSource> fetches = new();
     private readonly SyncState state;
     private readonly string user;
+    private readonly int offlineIdleDays;
+    private readonly ConcurrentDictionary<string, byte> hydrating = new(StringComparer.OrdinalIgnoreCase);
     // Local paths waiting to be checked, with when; local changes this client is making itself (callbacks skip the server).
     private readonly ConcurrentDictionary<string, DateTime> due = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> own = new(StringComparer.OrdinalIgnoreCase);
@@ -30,10 +33,12 @@ public sealed class SyncEngine : IDisposable
 
     /// <param name="user">The signed-in person's name, used in conflict copy names.</param>
     /// <param name="status">A short line for the tray, and whether the person has to sign in again.</param>
-    public SyncEngine(FilesApi api, string root, string statePath, string user, Action<string, bool> status)
+    /// <param name="offlineIdleDays">A kept-offline folder with no activity for this many days is released.</param>
+    public SyncEngine(FilesApi api, string root, string statePath, string user, int offlineIdleDays, Action<string, bool> status)
     {
         this.api = api; this.root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         this.statePath = statePath; this.user = user; this.status = status;
+        this.offlineIdleDays = offlineIdleDays;
         state = SyncState.Load(statePath);
     }
 
@@ -72,21 +77,21 @@ public sealed class SyncEngine : IDisposable
             }
             if (now >= poll) {
                 poll = now.AddSeconds(60);
-                await Safely(() => PollAsync(token), "Checking for changes");
+                if (await Safely(() => PollAsync(token), "Checking for changes")) status("Up to date", false);
+                if (DateTimeOffset.UtcNow - state.LastExpiry >= TimeSpan.FromDays(1)) await Safely(() => ExpireAsync(token), "Releasing idle folders");
                 Save();
             }
         }
     }
 
-    private async Task Safely(Func<Task> action, string what)
+    private async Task<bool> Safely(Func<Task> action, string what)
     {
-        try { await action(); }
-        catch (Exception error) { Dbg(what + " failed " + error); Report(error, what); }
+        try { await action(); return true; }
+        catch (Exception error) { Report(error, what); return false; }
     }
 
     // No managed exception may cross back into cldapi.
-    private static Callback Guard(Action<nint, nint> handler) => (info, parameters) => { try { handler(info, parameters); } catch (Exception e) { Dbg("callback threw " + e); } };
-    internal static void Dbg(string text) { var f = Environment.GetEnvironmentVariable("LEDGETOP_SYNC_DEBUG_LOG"); if (f is not null) lock (typeof(SyncEngine)) File.AppendAllText(f, DateTime.Now.ToString("HH:mm:ss.fff ") + text + Environment.NewLine); }
+    private static Callback Guard(Action<nint, nint> handler) => (info, parameters) => { try { handler(info, parameters); } catch { } };
 
     private void Report(Exception error, string what)
     {
@@ -100,7 +105,6 @@ public sealed class SyncEngine : IDisposable
     private void OnFetchPlaceholders(nint info, nint parameters)
     {
         var callback = CallbackInfo.Read(info);
-        Dbg($"FETCH_PLACEHOLDERS {callback.Path} t={callback.Transfer} r={callback.Request}");
         _ = Task.Run(async () => {
             try {
                 var folder = Remote(callback.Path);
@@ -116,7 +120,6 @@ public sealed class SyncEngine : IDisposable
                 state.Populate(folder);
                 Save();
             } catch (Exception error) {
-                Dbg("fetch placeholders failed " + error);
                 TransferPlaceholders(callback, error is HttpRequestException ? NetworkUnavailable : Unsuccessful, "", []);
                 Report(error, "Opening a folder");
             }
@@ -128,7 +131,6 @@ public sealed class SyncEngine : IDisposable
         var callback = CallbackInfo.Read(info);
         long offset = Marshal.ReadInt64(parameters, 16), length = Marshal.ReadInt64(parameters, 24);
         if (length < 0) length = callback.FileSize - offset;
-        Dbg($"FETCH_DATA {callback.Path} {offset}+{length} of {callback.FileSize}");
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
         fetches[callback.Transfer] = cancel;
         _ = Task.Run(async () => {
@@ -148,7 +150,6 @@ public sealed class SyncEngine : IDisposable
                 }
                 OnDownloaded(callback.Path);
             } catch (Exception error) {
-                Dbg("fetch data failed " + error);
                 TransferData(callback, cancel.IsCancellationRequested ? Canceled : error is HttpRequestException ? NetworkUnavailable : Unsuccessful, 0, offset, length);
                 if (error is FilesApiException { Status: 412 }) status("A file changed on the server while it downloaded. Open it again.", false);
                 else Report(error, "A download");
@@ -244,13 +245,90 @@ public sealed class SyncEngine : IDisposable
         var folder = Directory.Exists(path);
         await work.WaitAsync(token);
         try {
-            if (folder && state.IsPopulated(remote)) { await RefreshAsync(remote, token); return; } // filled already: compare now
+            if (folder && state.IsPopulated(remote)) await RefreshAsync(remote, token); // filled already: compare now
             if (remote.Length == 0) return;
             var info = CloudFilesApi.Info(path);
-            if (folder) { if (info is null) await AdoptFolderAsync(path, remote, token); }
+            if (folder) {
+                if (info is null) await AdoptFolderAsync(path, remote, token);
+                else if (WantsOffline(path)) foreach (var child in Directory.EnumerateFileSystemEntries(path)) Touch(child, 0); // fills it, then each item
+            }
             else if (info is null || !info.InSync) await UploadAsync(path, remote, info, token);
+            else KeepAvailability(path);
         } catch (FileNotFoundException) { } catch (DirectoryNotFoundException) { }
         finally { work.Release(); }
+    }
+
+    /// <summary>Kept on this device: pinned itself, or inside a pinned folder and not set to "free up space".</summary>
+    private bool WantsOffline(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & Pinned) != 0) return true;
+        return (attributes & Unpinned) == 0 && SyncRules.PinnedOwner(SyncRules.Parent(Remote(path)), IsPinned) is not null;
+    }
+
+    private bool IsPinned(string remote)
+    {
+        try { return (File.GetAttributes(SyncRules.ToLocal(root, remote)) & Pinned) != 0; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>Downloads a kept-offline file that isn't here; frees the space of one set to "free up space". In-sync files only.</summary>
+    private void KeepAvailability(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        var here = (attributes & Dehydrated) == 0;
+        if (!here && WantsOffline(path) && hydrating.TryAdd(path, 0)) {
+            _ = Task.Run(() => {
+                try { Hydrate(path); } catch (IOException) { Touch(path, 60); }
+                finally { hydrating.TryRemove(path, out _); }
+            });
+        }
+        else if (here && (attributes & Unpinned) != 0) DehydrateFile(path);
+    }
+
+    private bool NeedsAvailabilityChange(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        var here = (attributes & Dehydrated) == 0;
+        return here ? (attributes & Unpinned) != 0 : WantsOffline(path);
+    }
+
+    /// <summary>Activity in a kept-offline folder (a download someone opened, an upload) keeps it on this device.</summary>
+    private void RecordActivity(string path)
+    {
+        try {
+            if (SyncRules.PinnedOwner(Remote(path), IsPinned) is { } owner) state.Touch(owner, DateTimeOffset.UtcNow);
+        } catch (IOException) { }
+    }
+
+    /// <summary>
+    /// Once a day: each top kept-offline folder idle for <see cref="offlineIdleDays"/> is unpinned and its in-sync files freed.
+    /// A file with local changes not yet uploaded is never freed. A folder seen for the first time starts its clock now.
+    /// </summary>
+    private async Task ExpireAsync(CancellationToken token)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var pinned = state.Populated().SelectMany(folder => Directory.Exists(SyncRules.ToLocal(root, folder))
+            ? Directory.EnumerateDirectories(SyncRules.ToLocal(root, folder)).Select(Remote).Append(folder) : [])
+            .Where(folder => folder.Length > 0 && IsPinned(folder));
+        var top = SyncRules.TopPinned(pinned);
+        await work.WaitAsync(token);
+        try {
+            foreach (var folder in top) {
+                if (state.LastActivity(folder) is not { } last) { state.Touch(folder, now); continue; }
+                if (!SyncRules.IdleExpired(last, now, offlineIdleDays)) continue;
+                var path = SyncRules.ToLocal(root, folder);
+                SetPinState(path, 0 /* UNSPECIFIED */, recurse: true);
+                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories)) {
+                    try { if ((File.GetAttributes(file) & Dehydrated) == 0 && CloudFilesApi.Info(file) is { InSync: true }) DehydrateFile(file); }
+                    catch (IOException) { } // open right now: stays until the next day
+                }
+                state.ForgetActivity(folder);
+                status($"\"{Path.GetFileName(path)}\" wasn't used for {offlineIdleDays} days, so it's no longer kept on this PC.", false);
+            }
+            foreach (var gone in state.ActivityFolders().Except(top, StringComparer.OrdinalIgnoreCase).ToList()) state.ForgetActivity(gone);
+            state.LastExpiry = now;
+        } finally { work.Release(); }
     }
 
     /// <summary>Makes a server folder, and its missing parents (a shared parent the person can only pass through stays a 404).</summary>
@@ -286,6 +364,7 @@ public sealed class SyncEngine : IDisposable
             if (etag.Length > 0) {
                 var identity = SyncRules.Identity(etag, remote);
                 if (info is null) Convert(file.SafeFileHandle, identity); else Update(file.SafeFileHandle, identity, MarkInSync);
+                RecordActivity(path);
                 status("Up to date", false);
                 return;
             }
@@ -380,8 +459,10 @@ public sealed class SyncEngine : IDisposable
                     case SyncAction.DeleteLocal: DeleteLocal(child, remote); break;
                     case SyncAction.ConflictCopy: await KeepConflictAsync(child, remote, placeholder: true, token); break;
                     case SyncAction.Upload: Touch(child, 0); break;
+                    case SyncAction.None when item is { Placeholder: true, InSync: true, Dir: false } && NeedsAvailabilityChange(child): Touch(child, 0); break;
+                    case SyncAction.None when item is { Placeholder: true, Dir: true } && !state.IsPopulated(remote) && WantsOffline(child): Touch(child, 0); break;
                 }
-            } catch (IOException error) { Dbg("refresh item failed " + error.Message); } // in use: the next refresh tries again
+            } catch (IOException) { } // in use: the next refresh tries again
         }
     }
 
@@ -409,7 +490,10 @@ public sealed class SyncEngine : IDisposable
         } finally { own.TryRemove(path, out _); }
     }
 
-    private void OnDownloaded(string path) { }
+    private void OnDownloaded(string path)
+    {
+        if (!hydrating.ContainsKey(path)) RecordActivity(path); // someone opened it; this client's own keep-offline downloads don't count
+    }
 
     /// <summary>
     /// Empties a registered sync root on this PC only: nothing is sent to the server. Windows can't remove placeholders
@@ -461,7 +545,13 @@ internal sealed class SyncState
     internal bool IsPopulated(string folder) { lock (sync) return populated.Contains(folder); }
 
     /// <summary>Drops a folder (and everything below it) after it was removed.</summary>
-    internal void Forget(string path) { lock (sync) populated.RemoveWhere(f => Under(f, path)); }
+    internal void Forget(string path)
+    {
+        lock (sync) {
+            populated.RemoveWhere(f => Under(f, path));
+            foreach (var key in activity.Keys.Where(f => Under(f, path)).ToList()) activity.Remove(key);
+        }
+    }
 
     internal void Rename(string from, string to)
     {
@@ -469,6 +559,7 @@ internal sealed class SyncState
             var moved = populated.Where(f => Under(f, from)).ToList();
             populated.ExceptWith(moved);
             populated.UnionWith(moved.Select(f => to + f[from.Length..]));
+            foreach (var key in activity.Keys.Where(f => Under(f, from)).ToList()) { activity[to + key[from.Length..]] = activity[key]; activity.Remove(key); }
         }
     }
 
@@ -476,7 +567,15 @@ internal sealed class SyncState
         folder.Length == 0 || path.Equals(folder, StringComparison.OrdinalIgnoreCase) || path.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase);
     internal List<string> Populated() { lock (sync) return populated.Order(StringComparer.OrdinalIgnoreCase).ToList(); }
 
-    private sealed record Document(List<string> Populated);
+    private Dictionary<string, DateTimeOffset> activity = new(StringComparer.OrdinalIgnoreCase);
+    internal DateTimeOffset LastExpiry { get { lock (sync) return lastExpiry; } set { lock (sync) lastExpiry = value; } }
+    private DateTimeOffset lastExpiry;
+    internal void Touch(string folder, DateTimeOffset when) { lock (sync) activity[folder] = when; }
+    internal DateTimeOffset? LastActivity(string folder) { lock (sync) return activity.TryGetValue(folder, out var when) ? when : null; }
+    internal void ForgetActivity(string folder) { lock (sync) activity.Remove(folder); }
+    internal List<string> ActivityFolders() { lock (sync) return activity.Keys.ToList(); }
+
+    private sealed record Document(List<string> Populated, Dictionary<string, DateTimeOffset>? Activity, DateTimeOffset LastExpiry);
 
     internal static SyncState Load(string path)
     {
@@ -484,6 +583,8 @@ internal sealed class SyncState
         try {
             var document = JsonSerializer.Deserialize<Document>(File.ReadAllBytes(path));
             if (document?.Populated is { } folders) state.populated = new(folders, StringComparer.OrdinalIgnoreCase);
+            if (document?.Activity is { } activity) state.activity = new(activity, StringComparer.OrdinalIgnoreCase);
+            state.lastExpiry = document?.LastExpiry ?? default;
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
         return state;
     }
@@ -491,7 +592,7 @@ internal sealed class SyncState
     internal void Save(string path)
     {
         byte[] bytes;
-        lock (sync) bytes = JsonSerializer.SerializeToUtf8Bytes(new Document(Populated()));
+        lock (sync) bytes = JsonSerializer.SerializeToUtf8Bytes(new Document(Populated(), new(activity), lastExpiry));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path + ".tmp", bytes);
         File.Move(path + ".tmp", path, overwrite: true);

@@ -27,9 +27,20 @@ public static class SyncRoot
         });
     }
 
-    /// <summary>Removes the registration (Windows converts what is left in the folder back to plain files).</summary>
+    /// <summary>
+    /// Removes the registration. Seen on Windows 11 26300: the first call after disconnecting removed the root but left its
+    /// shell entries (SyncRootManager key, navigation-pane CLSID); a second call removed those. So this repeats while either remains.
+    /// </summary>
     public static void Unregister(string id)
     {
-        if (StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(info => info.Id == id)) StorageProviderSyncRootManager.Unregister(id);
+        bool Remains() {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + id);
+            return key is not null || StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(info => info.Id == id);
+        }
+        for (var attempt = 0; Remains(); attempt++) {
+            if (attempt == 3) throw new IOException("The sync root is still registered.");
+            if (attempt > 0) Thread.Sleep(500);
+            StorageProviderSyncRootManager.Unregister(id);
+        }
     }
 }

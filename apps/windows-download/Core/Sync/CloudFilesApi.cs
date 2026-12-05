@@ -87,7 +87,7 @@ internal static class CloudFilesApi
         }
     }
 
-    private static int Execute(CallbackInfo callback, Operation type, int paramSize, Action<nint> fill, Action<nint>? after = null)
+    private static int Execute(CallbackInfo callback, Operation type, int paramSize, Action<nint> fill)
     {
         var info = new CloudOperationInfo { StructSize = 48, Type = (int)type, ConnectionKey = new() { Internal = callback.Connection },
             TransferKey = callback.Transfer, RequestKey = callback.Request };
@@ -96,9 +96,7 @@ internal static class CloudFilesApi
             for (var i = 0; i < 64; i += 8) Marshal.WriteInt64(parameters, i, 0);
             Marshal.WriteInt32(parameters, 0, paramSize);
             fill(parameters);
-            var result = CfExecute(ref info, parameters);
-            after?.Invoke(parameters);
-            return result;
+            return CfExecute(ref info, parameters);
         } finally { Marshal.FreeHGlobal(parameters); }
     }
 
@@ -111,14 +109,11 @@ internal static class CloudFilesApi
     internal static int TransferPlaceholders(CallbackInfo callback, int status, string parentRemote, IReadOnlyList<RemoteEntry> entries)
     {
         using var batch = new Batch(parentRemote, entries);
-        var processed = -1;
-        var hr = Execute(callback, Operation.TransferPlaceholders, 40, p => {
+        return Execute(callback, Operation.TransferPlaceholders, 40, p => {
             Marshal.WriteInt32(p, 8, 1); // DISABLE_ON_DEMAND_POPULATION
             Marshal.WriteInt32(p, 12, status); Marshal.WriteInt64(p, 16, entries.Count);
             Marshal.WriteIntPtr(p, 24, batch.Array); Marshal.WriteInt32(p, 32, entries.Count);
-        }, p => processed = Marshal.ReadInt32(p, 36));
-        SyncEngine.Dbg($"transfer placeholders hr=0x{hr:X8} processed={processed} results=" + string.Join(",", Enumerable.Range(0, entries.Count).Select(i => Marshal.ReadInt32(batch.Array + 88 * i + 72).ToString("X8"))));
-        return hr;
+        });
     }
 
     internal static int AckDelete(CallbackInfo callback, int status) =>

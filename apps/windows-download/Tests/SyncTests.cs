@@ -13,6 +13,7 @@ internal static class SyncTests {
         ("sync conflict names keep the extension and say who and when", ConflictNames),
         ("sync decisions per remote/local pair: create, update, upload, delete or keep a conflict copy", Decisions),
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
+        ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -150,6 +151,18 @@ internal static class SyncTests {
             Assert(converted is [var c] && c == copy + "|\"f-1\"", "The uploaded copy was not marked in sync with its new etag.");
             Assert(!File.Exists(original), "The original name was not left for the server version.");
         } finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static Task OfflineExpiry() {
+        Assert(SyncRules.TopPinned(["Clients/A", "Clients/A/Sub", "Jobs/X/Y", "jobs/x"]).SequenceEqual(["Clients/A", "jobs/x"]), "Top pinned folders wrong.");
+        var pinned = new HashSet<string>(["Clients/A", "Clients/A/Sub"]);
+        Assert(SyncRules.PinnedOwner("Clients/A/Sub/x.txt", pinned.Contains) == "Clients/A", "The topmost pinned folder doesn't own the activity.");
+        Assert(SyncRules.PinnedOwner("Clients/A", pinned.Contains) == "Clients/A", "A pinned folder doesn't own itself.");
+        Assert(SyncRules.PinnedOwner("Clients/B/x.txt", pinned.Contains) is null, "Unpinned path has an owner.");
+        var start = new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);
+        Assert(!SyncRules.IdleExpired(start, start.AddDays(14).AddMinutes(-1), 14), "Expired before the idle days.");
+        Assert(SyncRules.IdleExpired(start, start.AddDays(14), 14) && SyncRules.IdleExpired(start, start.AddDays(3), 2), "Didn't expire after the idle days.");
+        return Task.CompletedTask;
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, string json) =>
