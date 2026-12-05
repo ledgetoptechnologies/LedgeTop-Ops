@@ -28,7 +28,7 @@ QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "cpu_m": 6000, "mem_mi": 6144}
 C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
 A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
 RQLITE = {"rqlite-ops", "rqlite-delivery"}
-EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer"}  # pods of workloads never rendered here
+EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify"}  # pods of workloads never rendered here
 
 
 def cpu_m(v):

@@ -54,13 +54,13 @@ fresh; good; sed -i 's|value: 2 }|value: 4 }|' "$D/staging/kustomization.yaml"
 run "4 Workers replicas (pod quota): refused" 1 no
 
 # With E's real rqlite render (RQLITE_OVERLAY, pinned to E's commit): counted once, flows checked from both sides.
-E_REF=${E_REF:-3f05883f4}
+E_REF=${E_REF:-8375d2e7b}
 rq() { rm -rf "${T:?}/e"; mkdir -p "$T/e"; git -C "$SRC/../.." archive "$E_REF:k3s/d1-rqlite/manifests" | tar -x -C "$T/e" || { echo "FAIL: cannot read E @$E_REF"; exit 1; }; }
 E=$T/e
 fresh; good; rq; RQLITE_OVERLAY=$E/staging run "with E's rqlite @$E_REF: apply runs" 0 yes
 grep -q 'quota pods: rendered 9 + C/Job 2 = 11 of 12' "$T/out" && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" \
   && echo "ok:   ...rqlite pods and PVCs counted once (11/12 pods, 6/6 PVCs)" || { echo "FAIL: rqlite double counted"; grep quota "$T/out"; fail=1; }
-fresh; good; rq; sed -i '/name: ltds-ops-workers } } }]/,+1d' "$E/base/rqlite.yaml"
+fresh; good; rq; sed -i 's/values: \[ltds-ops-workers, rqlite-verify\]/values: [rqlite-verify]/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "E's policies refuse the Workers on 4001 (one-sided flow): refused" 1 no
 grep -q 'ltds-ops-workers -> StatefulSet/rqlite-ops :4001 is allowed on one side' "$T/out" && echo "ok:   ...names the one-sided flow" || { echo "FAIL: one-sided flow not named"; fail=1; }
 fresh; good; rq; sed -i 's|value: 2 }|value: 3 }|' "$D/staging/kustomization.yaml"

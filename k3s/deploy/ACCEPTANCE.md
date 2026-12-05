@@ -26,8 +26,9 @@ For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync
 python3 -I k3s/deploy/check-env-allowlist.py --secrets k3s/deploy/base/generated/$w.secrets <env-file>   # must say "secrets: ok"
 kubectl -n ltops-staging create secret generic $w-secrets --from-env-file=<env-file>
 ```
-Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS). E's rqlite (3f05883f4) runs without auth, so
-`ltds-rqlite-auth` is not created; the Workers' references to it are optional and stay unset.
+Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS) and `ltds-rqlite-auth` (keys `ops` and
+`delivery`: the `Basic …` header of user `app` in E's `rqlite-ops-auth` / `rqlite-delivery-auth` auth.json,
+which Hermes creates from the same synthetic passwords).
 
 ## 2. Dry run (local, then against the cluster)
 ```sh
@@ -41,7 +42,7 @@ Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
 ```sh
 kubectl -n ltops-staging wait --for=condition=Ready pod -l app.kubernetes.io/name=rqlite-ops --timeout=300s
 kubectl -n ltops-staging port-forward pod/rqlite-ops-0 4001:4001 &   # a Ready member, not the headless Service
-node k3s/deploy/seed-staff.mjs \
+RQLITE_AUTH_FILE=<file holding the ops "Basic …" header of user app> node k3s/deploy/seed-staff.mjs \
   --email tester@ltops-staging.test --sub <tester's synthetic sub>
 ```
 Expect `seed-staff: … bound to the synthetic subject`, exit 0.
@@ -84,7 +85,7 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 **DB read and write path (rqlite, clock pin on)**
 - [ ] Read: the tester's sign-in above found the seeded row on both pods.
 - [ ] Write: after a sign-in, `SELECT last_seen_at FROM staff_users WHERE email='tester@ltops-staging.test'`
-      shows the time of that sign-in. Query it through the step 3 port-forward. This
+      shows the time of that sign-in. Query it as rqlite user `probe` through the step 3 port-forward. This
       `last_seen_at` update is a pinned write made by the Workers.
 - [ ] Neither pod's log shows `rq_pin was not applied`, `write outcome unknown` or `rqlite unavailable`.
 
