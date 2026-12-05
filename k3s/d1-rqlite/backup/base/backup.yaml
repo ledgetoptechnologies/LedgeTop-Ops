@@ -33,7 +33,7 @@ spec:
           securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
           containers:
             - name: backup
-              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
+              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
               imagePullPolicy: IfNotPresent # the members' image: already on every node, busybox has all it needs
               command: [sh, /scripts/backup.sh]
               env:
@@ -82,7 +82,7 @@ spec:
           securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
           containers:
             - name: backup
-              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
+              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
               imagePullPolicy: IfNotPresent
               command: [sh, /scripts/backup.sh]
               env:

@@ -83,10 +83,14 @@ Local run (2026-12-05, L12 synthetic copies; `bash local-drill.sh <db> <file.sql
 | Result | ok, matches source | ok, matches source |
 
 Rerun at the 150m limit (delivery): backup 8.9 s, restore + verify 20.8 s, metrics files as above.
+Rerun on A's 571d3df9d image (current pin): ops and delivery both pass, restore + verify 18.5 s / 17.9 s.
+The drill waits for a leader, not `rq-ready.sh`: that script passes only after the first write (blocker
+for A, see ../manifests/README.md).
 The synthetic data is small; with real data, load and verify grow with size, cluster start does not.
 
 ## Real restore (not drilled against the cluster)
 
 Restore goes into an **empty** cluster: scale the StatefulSet to 0, delete its three PVCs, scale to 3, wait for
 ready, then run `restore-drill.py` against the three member URLs with the chosen backup. The Workers stay
-stopped until it exits 0.
+stopped until it exits 0. Until A fixes `rq-ready.sh`, an empty cluster never becomes ready: wait for a
+leader instead, and finish the load within the 5 min startup-probe window.

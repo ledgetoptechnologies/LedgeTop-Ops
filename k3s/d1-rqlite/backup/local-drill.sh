@@ -16,12 +16,13 @@ NAS=rqm-nas-drill
 work=$(mktemp -d)
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
-ready() {  # ready <svc>: all three members pass the readiness probe
+ready() {  # ready <base port>: all three members see a leader. Not rq-ready.sh: A's 571d3df9d version passes
+  # only after the first write, and a restore needs an empty cluster.
   for _ in $(seq 120); do
-    n=0; for i in 0 1 2; do docker exec "rqm-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1 && n=$((n + 1)); done
+    n=0; for i in 0 10 20; do curl -sf "localhost:$(($1 + i))/readyz" >/dev/null && n=$((n + 1)); done
     [ $n = 3 ] && return 0; sleep 1
   done
-  echo "$1 not ready" >&2; return 1
+  echo "cluster on $1 not ready" >&2; return 1
 }
 cleanup() {
   SVC=rqlite-drill bash "$pods" down; SVC=rqlite-$db PORT=4501 bash "$pods" down
@@ -29,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready rqlite-$db; step "source cluster up" "$t"
+t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready 4501; step "source cluster up" "$t"
 t=$(now)
 curl -sf -u "restore:$(SVC=rqlite-$db bash "$pods" secret restore-password)" -H 'Content-Type: application/octet-stream' \
   --data-binary "@$src" localhost:4501/db/load >/dev/null
@@ -47,7 +48,7 @@ docker run --rm -v $NAS:/nas --entrypoint tar "$IMG" -C /nas -cf - "$db" metrics
 cat "$work/metrics/$db-rqlite.prom" "$work/metrics/$db-rqlite-attempt.prom" | grep -v "^#"
 bk=$(ls "$work/$db"/*.sqlite.gz)
 
-t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready rqlite-drill; step "fresh cluster up" "$t"
+t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready 4401; step "fresh cluster up" "$t"
 t=$(now)
 RQLITE_USER=restore RQLITE_PASSWORD="$(SVC=rqlite-drill bash "$pods" secret restore-password)" \
   "$py" -I "$(cygpath -w "$here/restore-drill.py")" "$(cygpath -w "$bk")" localhost:4401,localhost:4411,localhost:4421 --source "$(cygpath -w "$src")"
