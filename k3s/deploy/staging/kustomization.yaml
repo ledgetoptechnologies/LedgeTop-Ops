@@ -9,8 +9,8 @@ resources: [../base] # no LimitRange here: the namespace has Hermes's; test Jobs
 components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh: tag = <B commit 12 hex>-c<C commit 9 hex>. Rebuild recipe: staging-images.md.
-  - { name: ltds-ops-workers, newTag: 39caf53be249-ceff22bff6 } # reproducible build of PR #901 @39caf53be (A per-member adapter @275b3b938, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
-  - { name: ltds-ops-standin, newTag: 39caf53be249-ceff22bff6 } # reproducible build of PR #901 @39caf53be (A per-member adapter @275b3b938, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
+  - { name: ltds-ops-workers, newTag: bd072e2f2074-ceff22bff6 } # reproducible build of PR #901 @bd072e2f2 (A adapter @277be62ff, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
+  - { name: ltds-ops-standin, newTag: bd072e2f2074-ceff22bff6 } # reproducible build of PR #901 @bd072e2f2 (A adapter @277be62ff, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
 configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge

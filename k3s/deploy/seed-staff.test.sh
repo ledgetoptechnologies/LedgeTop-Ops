@@ -2,7 +2,7 @@
 # seed-staff.mjs against one local rq_pin v4 member holding the migrated ops schema (Docker; no cluster).
 #   bash k3s/deploy/seed-staff.test.sh [<workers/standin tag>] [<rqlite image>]
 set -uo pipefail
-TAG=${1:-39caf53be249-ceff22bff6} RQ=${2:-ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e} PORT=48101
+TAG=${1:-bd072e2f2074-ceff22bff6} RQ=${2:-ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e} PORT=48101
 SEED=$(cd "$(dirname "$0")" && pwd)/seed-staff.mjs
 name=ltds-seed-staff-test-$$
 trap 'docker rm -f "$name" >/dev/null 2>&1' EXIT
