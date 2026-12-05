@@ -3,7 +3,9 @@
 // (a given file), staging/rq-ready.sh, and the truth: the member's db_applied_index has reached the leader's commit
 // index at the restart, i.e. the backlog is replayed. PASS: rq-ready.sh is never ready before that.
 // WRITE=1 keeps writing during the restart (then the target moves; readiness must still arrive).
-//   [WRITE=1] node k3s/d1-rqlite/scripts/ready-replay.mjs <compose-project> <base-port> [old-rq-ready.sh]
+// WRITES=n fills with n single-row writes instead (n log entries). FRESH=1, on a cluster that has never been written:
+// every member must be ready with zero writes (its log holds only config/no-op entries), then the drill runs.
+//   [FRESH=1] [WRITES=200] [WRITE=1] node k3s/d1-rqlite/scripts/ready-replay.mjs <compose-project> <base-port> [old-rq-ready.sh]
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -22,10 +24,17 @@ let leader = -1;
 for (let i = 0; i < 3; i++) try { if ((await status(urls[i])).store?.raft?.state === "Leader") leader = i; } catch {}
 if (leader < 0) { console.error("no leader"); process.exit(2); }
 const L = urls[leader], f = (leader + 1) % 3;
+if (process.env.FRESH === "1") {
+  const fresh = await Promise.all(urls.map(async (u, i) => ({ member: container(i), dbApplied: (await status(u)).store.db_applied_index, ready: ready(newScript, container(i)) })));
+  console.log(JSON.stringify({ freshCluster: fresh }));
+  if (fresh.some((m) => m.dbApplied !== 0)) { console.error("not a fresh cluster"); process.exit(2); }
+  if (!fresh.every((m) => m.ready)) process.exit(1);
+}
 await req(L, [["DROP TABLE IF EXISTS replay"], ["CREATE TABLE replay(id INTEGER PRIMARY KEY, b BLOB)"]]);
 // ~60k rows of 512 random bytes as 600 log entries: a log that takes the restarted member a while to apply.
 const fill = async (n) => { for (let k = 0; k < n; k++) await req(L, Array.from({ length: 100 }, () => ["INSERT INTO replay(b) VALUES (randomblob(512))"])); };
-await fill(600);
+if (process.env.WRITES) for (let k = 0; k < Number(process.env.WRITES); k++) await req(L, [["INSERT INTO replay(b) VALUES (randomblob(512))"]]);
+else await fill(600);
 let writing = process.env.WRITE === "1";
 const writer = (async () => { while (writing) { await fill(1); await new Promise((r) => setTimeout(r, 50)); } })();
 
