@@ -38,7 +38,7 @@ PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --d
 ```
 Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
 If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml>
-FILES_SYNC_TAG=872a31e88663` to both. B checks it but does not apply it. Until E's rqlite-ops policy admits
+FILES_SYNC_TAG=f082fdadd3b3` to both. B checks it but does not apply it. Until E's rqlite-ops policy admits
 `files-sync` and Hermes raises the quota (it needs 6100m CPU and 7 PVCs), that dry run is refused.
 
 ## 3. Seed the staff tester (gate 3)
