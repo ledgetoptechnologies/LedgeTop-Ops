@@ -10,7 +10,8 @@
 # with peers); stale, future-dated, unreadable, unknown and missing data have their own alerts; every expected
 # member and node has its own rule, so none goes quiet. Writer probe values: 1 = HTTP 200, 0 = another HTTP
 # status or pod not Running, -1 = UNKNOWN (no complete HTTP response). Whole-service alerts count only fresh,
-# known results and say how many they saw; they never claim more than was observed.
+# known results, count each member or pod once however many writers report it (a member seen on two nodes
+# during a move is one member), and say how many they saw; they never claim more than was observed.
 groups:
   - name: ltops-k3s-writer
     rules:
@@ -74,12 +75,12 @@ groups:
     rules:
       - alert: RqliteClusterNotReady
         expr: >
-          count by (cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          count by (cluster) (max by (cluster, member) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh))
           unless on(cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 1m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.cluster }}: {{ $value }} member(s) with a fresh result fail /readyz (leader contact or store) and none passes: writes probably fail. Members without a fresh result are not counted"
+          summary: "{{ $labels.cluster }}: {{ $value }} distinct member(s) fail /readyz (leader contact or store) on a fresh result and no fresh result passes. Members without a fresh result are not counted; writes fail only if 2 of the 3 are not ready"
       - alert: RqliteMemberUnresponsive
         expr: ltops_rqlite_readyz_noleader_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 2m
@@ -87,8 +88,11 @@ groups:
         annotations:
           summary: "{{ $labels.member }} on {{ $labels.host }}: pod not Running or /readyz?noleader not 200: the member does not serve ({{ $labels.cluster }} quorum is 2 of 3)"
       - alert: RqliteMemberNotReady
+        # Left: members failing on every fresh observation of them (a member with any passing fresh observation is
+        # not claimed failing). Right: members passing. So the passing peer is always a different member.
         expr: >
-          (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          (max by (cluster, member, host) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+            unless on(cluster, member) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh))
           and on(cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 2m
         labels: { severity: warning }
@@ -113,12 +117,12 @@ groups:
       # Workers: one workerd process serves Ops, Clients and Sync; Ops and Clients /health are probed per pod.
       - alert: WorkerUnhealthy
         expr: >
-          count by (worker) (ltops_worker_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          count by (worker) (max by (worker, pod) (ltops_worker_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh))
           unless on(worker) (ltops_worker_health_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 2m
         labels: { severity: critical }
         annotations:
-          summary: "Worker {{ $labels.worker }}: /health fails on all {{ $value }} pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted"
+          summary: "Worker {{ $labels.worker }}: /health fails on {{ $value }} distinct pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted"
       - alert: WorkerPodUnhealthy
         expr: ltops_worker_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 5m
@@ -129,12 +133,12 @@ groups:
       - { alert: WorkerHealthUnobserved, expr: 'absent(ltops_worker_health_ok{job="k3s-nodes",worker="clients"} >= 0 and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, worker: clients }, annotations: { summary: "Worker clients: no fresh, known /health result from any watched node: its state is UNKNOWN" } }
       - alert: RendererUnhealthy
         expr: >
-          count(ltops_renderer_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          count(max by (pod) (ltops_renderer_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh))
           unless on() (ltops_renderer_health_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "Thumbnail renderer: /healthz fails on all {{ $value }} pod(s) with a fresh result and none passes: new thumbnails wait in the queue"
+          summary: "Thumbnail renderer: /healthz fails on {{ $value }} distinct pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted; the effect on the thumbnail queue is not measured"
       - { alert: RendererHealthUnobserved, expr: 'absent(ltops_renderer_health_ok{job="k3s-nodes"} >= 0 and on(instance) ltops_k3s:fresh)', for: 10m, labels: { severity: warning }, annotations: { summary: "Thumbnail renderer: no fresh, known /healthz result from any watched node: its state is UNKNOWN" } }
 
       - alert: KubeStateMetricsDown

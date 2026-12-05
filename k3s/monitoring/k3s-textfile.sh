@@ -116,13 +116,23 @@ then ok=1; else ok=0; fi
 m "ltops_k3s_read_ok{source=\"longhorn\"} $ok"
 
 # ---- K3s certificate expiry, subdirectories included (server/tls/etcd) ----
+# Every root in LTOPS_CERT_DIRS is required: a missing root or a failed find (e.g. an unreadable subtree)
+# makes the read partial (certs 0) while the certificates that were found are still reported. A node without
+# one of the default roots (an agent-only node has no server/tls) must set LTOPS_CERT_DIRS in its unit.
 certs=1 n=0
-while IFS= read -r f; do
+list=$(mktemp) || exit 1
+trap 'rm -f "$tmp" "$list"' EXIT
+for d in $CERT_DIRS; do
+  if [ -d "$d" ]; then find "$d" -type f -name '*.crt' -print0 >> "$list" 2>/dev/null || certs=0; else certs=0; fi
+done
+# Prometheus label value escaping: backslash, double quote, newline
+esc() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "${s//$'\n'/\\n}"; }
+while IFS= read -r -d '' f; do # NUL-separated: any legal file name stays one path
   n=$((n + 1))
   if out=$($OPENSSL x509 -noout -enddate -in "$f" 2>/dev/null) && [[ $out == notAfter=* ]] \
     && t=$(date -u -d "${out#notAfter=}" +%s 2>/dev/null) && [[ $t =~ ^[0-9]+$ ]]
-  then m "ltops_cert_not_after_timestamp_seconds{path=\"$f\"} $t"; else certs=0; fi
-done < <(for d in $CERT_DIRS; do [ -d "$d" ] && find "$d" -type f -name '*.crt' 2>/dev/null; done | sort)
+  then m "ltops_cert_not_after_timestamp_seconds{path=\"$(esc "$f")\"} $t"; else certs=0; fi
+done < "$list"
 [ $n -gt 0 ] || certs=0 # no certificate found is not "all fine"
 m "ltops_k3s_read_ok{source=\"certs\"} $certs"
 

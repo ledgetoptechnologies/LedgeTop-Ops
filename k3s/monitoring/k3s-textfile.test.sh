@@ -43,6 +43,7 @@ chmod +x "$t/bin/"*
 
 run() { # $1 = case name
   case_=$1; : > "$t/calls"; rm -f "$t/out.prom"
+  PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" \
   KUBECTL="$t/bin/kubectl" CURL="$t/bin/curl" OPENSSL="$t/bin/openssl" FIX="$t/f" CALLS="$t/calls" \
     LTOPS_NODE=prod1 LTOPS_TEXTFILE="$t/out.prom" LTOPS_CERT_DIRS="$t/tls $t/agent" bash "$here/k3s-textfile.sh" \
     || bad "writer exited non-zero"
@@ -165,6 +166,44 @@ reset; rm -f "$t/f/codes"
 run all-reads-fail
 for s in pods kubelet longhorn certs; do check "ltops_k3s_read_ok{source=\"$s\"} 0"; done
 absent ltops_rqlite_; no_call curl
+
+# 7. Hermes 7c31 repros: certificate coverage. A missing configured root, or a find that fails part-way,
+#    keeps the certificates found but makes the read partial (certs 0), never complete.
+reset; : > "$t/f/pods"; : > "$t/tls/serving.crt"; rmdir "$t/agent"
+run cert-root-missing
+check "ltops_cert_not_after_timestamp_seconds{path=\"$t/tls/serving.crt\"} 1798859045"
+check 'ltops_k3s_read_ok{source="certs"} 0'
+mkdir -p "$t/agent" "$t/findbin"
+cat > "$t/findbin/find" <<EOF
+#!/usr/bin/env bash
+# fails on the tls root after printing what it found (an unreadable subtree), passes elsewhere
+/usr/bin/find "\$@"; rc=\$?; [ "\$1" = "$t/tls" ] && exit 1; exit \$rc
+EOF
+chmod +x "$t/findbin/find"
+EXTRA_PATH="$t/findbin" run cert-find-fails
+check "ltops_cert_not_after_timestamp_seconds{path=\"$t/tls/serving.crt\"} 1798859045"
+check 'ltops_k3s_read_ok{source="certs"} 0'
+
+# 8. Hermes 7c31 repro: certificate paths with a double quote, a backslash and a newline (legal on Linux).
+#    Each stays one path and its label value is escaped, so the exposition stays valid. (A fake find emits the
+#    names, NUL-separated: this test also runs on filesystems that cannot hold them.)
+cat > "$t/findbin/find" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = "$t/agent" ] && printf '%s\0' "$t/agent/a\"b.crt" "$t/agent/a\\\\b.crt" "$t/agent/a
+b.crt"
+[ "\$1" = "$t/tls" ] && printf '%s\0' "$t/tls/serving.crt"
+exit 0
+EOF
+EXTRA_PATH="$t/findbin" run cert-special-names
+check "ltops_cert_not_after_timestamp_seconds{path=\"$t/agent/a\\\"b.crt\"} 1798859045"
+check "ltops_cert_not_after_timestamp_seconds{path=\"$t/agent/a\\\\b.crt\"} 1798859045"
+check "ltops_cert_not_after_timestamp_seconds{path=\"$t/agent/a\\nb.crt\"} 1798859045"
+check 'ltops_k3s_read_ok{source="certs"} 1'
+[ "$(grep -c '^ltops_cert_not_after_timestamp_seconds' "$t/out.prom")" = 4 ] && ok || bad "expected 4 cert lines"
+# every cert label value is a well-formed quoted string (only \\ \" \n escapes)
+grep '^ltops_cert_not_after_timestamp_seconds' "$t/out.prom" | grep -v -E '^ltops_cert_not_after_timestamp_seconds\{path="([^"\\]|\\[\\"n])*"\} [0-9]+$' \
+  && bad "badly escaped cert label above" || ok
+[ "$(grep -c '^openssl ' "$t/calls")" = 4 ] && ok || bad "openssl must see 4 whole paths"
 
 echo "pass $pass, $([ $fail = 0 ] && echo ok || echo FAILED)"
 exit $fail
