@@ -1,19 +1,19 @@
 # files-sync on k3s staging (ltops-staging). One replica: etag checks use a process lock (see store.py).
-# The ConfigMap `files-sync-config` holds files-sync.json (issuer, audience, rqliteUrl, ownerStaffIds, and
-# "jwksFile": "/issuer/jwks" because staging has no reachable JWKS URL).
-# Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit. rqlite: a read-only user on
-# rqlite-ops and this pod's label in E's rqlite NetworkPolicy (port 4001).
+# The ConfigMap `files-sync-config` holds files-sync.json: issuer https://ltops-staging-synthetic.cloudflareaccess.com,
+# audience ltops-staging-files-aud, "jwksFile": "/issuer/jwks" (no reachable JWKS URL on staging), rqliteUrl,
+# ownerStaffIds. Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit, +1 PVC. rqlite: a
+# read-only user on rqlite-ops, and app.kubernetes.io/name=files-sync in E's rqlite-ops ingress policy (4001).
 # The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
 # dataset; on staging a test PVC, in production the NAS mount (wiring out of scope here).
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: files-sync, namespace: ltops-staging, labels: {app: files-sync}}
+metadata: {name: files-sync, namespace: ltops-staging, labels: {app.kubernetes.io/name: files-sync}}
 spec:
   replicas: 1
   strategy: {type: Recreate}
-  selector: {matchLabels: {app: files-sync}}
+  selector: {matchLabels: {app.kubernetes.io/name: files-sync}}
   template:
-    metadata: {labels: {app: files-sync}}
+    metadata: {labels: {app.kubernetes.io/name: files-sync}}
     spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
@@ -37,4 +37,25 @@ spec:
 apiVersion: v1
 kind: Service
 metadata: {name: files-sync, namespace: ltops-staging}
-spec: {selector: {app: files-sync}, ports: [{port: 8080, targetPort: 8080}]}
+spec: {selector: {app.kubernetes.io/name: files-sync}, ports: [{port: 8080, targetPort: 8080}]}
+---
+# Ingress only from cloudflared (and kubelet probes); egress only to rqlite-ops:4001 and kube-dns:53.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: files-sync, namespace: ltops-staging}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: files-sync}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app.kubernetes.io/name: cloudflared}}}]
+      ports: [{protocol: TCP, port: 8080}]
+  egress:
+    - to: [{podSelector: {matchLabels: {app.kubernetes.io/name: rqlite-ops}}}]
+      ports: [{protocol: TCP, port: 4001}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: files-sync-test-data, namespace: ltops-staging}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
