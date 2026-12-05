@@ -62,11 +62,17 @@ Before that, the "missing/unobserved" alerts fire, correctly.
 The NAS Prometheus has **no Alertmanager** and loaded **no rules** (`/api/v1/alertmanagers` and
 `/api/v1/rules` were both empty on 2026-12-05).
 
-**Decided (lead, 2026-12-05):** the Hub reads `ALERTS{alertstate="firing"}` from this Prometheus. It already
-reads this Prometheus for Machine health. It raises one Needs Me item per alert, de-duplicated by alert name
-and labels, and closes the item when the alert clears. Each item links to this runbook entry. Beau already
-gets Needs Me as opt-in browser alerts. No new service, and no e-mailer inside the cluster it watches.
-- That Hub feature is the Hub owner's task (engineering-hub). Until it ships, alerts show only on Prometheus's
+**Decided (lead, 2026-12-05):** the Hub reads this Prometheus's `/api/v1/alerts` endpoint, read-only and
+bounded like its Machine health reads (timeout, byte cap, alert-count cap). That endpoint gives each alert's
+labels, state and `summary` annotation. The `ALERTS` series has no annotations, so it is not the source. The Hub
+raises one Needs Me item per firing alert, de-duplicated by alert name and labels, with the summary (escaped)
+and a link to this runbook entry. Beau already gets Needs Me as opt-in browser alerts. No new service, and no
+e-mailer inside the cluster it watches.
+- An item closes only after a **successful, complete** read that no longer contains the alert.
+- A failed, timed-out, truncated, capped or unparseable read is **unknown**. It closes nothing. It raises one
+  "alerts unknown" item instead, so a Prometheus that can't be read never looks like "all clear".
+- That Hub feature is the Hub owner's task (engineering-hub d846d028). It waits for Beau's Hub decision
+  c92a731f. Until it ships, alerts show only on Prometheus's
   `/alerts` page.
 - Runbook link: `k3s/monitoring/README.md#alerts-what-each-means-and-the-first-fix`. Each alert is listed there
   by its exact name.
