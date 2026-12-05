@@ -379,6 +379,8 @@ remote reads whose cost grows mainly with table count and `wrangler` calls (see 
 - Production row counts differ from staging; 0.5's production dry run sizes the live checks before the
   window is booked.
 
+R9 below runs the DBs side by side, with faster live checks.
+
 ### Roll back
 
 | Step | ops | delivery | Kind |
@@ -401,6 +403,66 @@ B's copy and verify run one DB after the other. Run side by side, they would tak
 
 Local synthetic run L13 at 925e14052 on the same day: 2,442 s. It is no faster than R7 although it holds
 far fewer rows (487 / 185). The live checks' cost there is per `wrangler` call and per table, not per row.
+
+### R9 (2026-12-05): parallel reads, both DBs side by side. Supersedes R7's step 2 and totals
+
+R7's live checks were about 90 sequential `wrangler d1 execute` calls each, at 4–5 s a call whatever the
+call reads (R7: ops 18.8 MB at 4.7 s a call, delivery 1.3 MB at 5.0 s a call). So the time follows the call
+count, not the rows. Code 42ca15d46 changed three things:
+- `d1-rowids` and `d1-counts` run their batches 8 at a time (`--jobs`, 1–16, default 8; `--local` always
+  runs 1, because local D1 gives SQLITE_BUSY under concurrent processes).
+- `d1-rowids` reads the live rowids **inside the gap**, against the copy built from export A. D1 is frozen,
+  and export B must equal A (the tripwire), so those rowids hold for B too.
+- ops and delivery run side by side, in two shells. Rollback B's copies can also run side by side remotely.
+
+R9 used the same source as R7 (real staging D1s, read only; same sizes, row counts and export hashes) and
+`GAP=300`. All gates passed: exports equal, every voter matched, the reconcile list showed only the
+simulated K3s write, and the rollback compare showed no differences.
+
+| Step 2 (R9, measured) | ops | delivery |
+|---|---|---|
+| `d1-export` A + `build` | 8.5 + 2.4 s | 5.3 + 0.3 s |
+| `d1-rowids` (live, in the gap) | 36.3 s (R7: 341.5) | 20.4 s (R7: 180.9) |
+| rest of the gap | to 300 s from export A | to 300 s from export A |
+| `d1-export` B + `build` + `compare` + `build --rowids` | 8.0 + 1.8 + 0.0 + 2.5 s | 6.1 + 0.3 + 0.0 + 0.3 s |
+| `d1-counts` (live readback) | 33.8 s (R7: 425.7) | 18.0 s (R7: 241.3) |
+| `rqlite-load` + `rqlite-verify` | 7.0 + 16.8 s | 6.4 + 15.1 s |
+| **Step 2, wall clock** | **373 s** | **349 s** |
+
+**Step 2 for both DBs: about 6.2 min with a 5 min gap** (R7: 32 min). It is the gap plus about 73 s.
+- The gap is a tripwire, not the proof. The proof is the fence evidence (1.3–1.5, the second-operator
+  check) plus the live readback after export B. A 2 min gap gives step 2 ≈ **3.2 min**. **Hermes decides**
+  the gap; this runbook proposes at least 120 s.
+- Rollback B, R9, local D1 (so one call at a time, DBs in turn): ops 246 s, of which `d1-rowids` 190.6 s.
+  Remote it runs at `--jobs 8`; the remote import drill (2026-12-04) took 22 s / 16.5 s. Expect about
+  1–2 min per DB remote, not measured.
+- One local-only flake: delivery's rollback `d1-rowids` failed once on local D1 (empty wrangler error). The
+  rerun passed (97.06 s, nothing renumbered) and the compare showed no differences. The script now stops
+  that DB at the first failed step.
+
+**Production size, estimated.** The Hub task gives production D1 about 36 MiB, about 1.8× staging's 20 MB
+for both DBs. Production row counts are not known here, and production was not read.
+- The live checks cost per call, not per MB, and the call count follows table count and row width. The
+  schema, and so the table count, is the same, so expect about the same calls: + 0–50 %.
+- Export: about 9 s plus 0.3 s per MB, so about +5 s.
+- Step 2 in production: **about 7 min with a 5 min gap, about 4–5 min with a 2 min gap**. The 0.5
+  production dry run (read only, its own go) measures it before the window is booked.
+
+**Expected forward downtime, revised (estimates except step 2):**
+
+| Part | As written (1.2 after the decision) | With two operator changes |
+|---|---|---|
+| Cron deploy 1.2 + propagation | inside the freeze, 15 min | done ≥ 15 min **before** the first 503 |
+| 10 hostnames → 503 (1.3) | 10 | **2**: scripted switch (not written yet; Cloudflare token is Beau's) |
+| Queue drain, consumers off (1.4) | 5 | 3 |
+| Fence record, second operator (1.5) | 5–15 | 5 |
+| Step 2, both DBs side by side | 6–7 (gap 5 min) | 3–6 (gap 2–5 min, Hermes) |
+| Smoke 3.1 | 10 | 5 |
+| 10 hostnames → K3s (3.2) | 10 | **2**: same script |
+| **Total** | **≈ 47–56 min** | **≈ 20–25 min** |
+
+**Under 30 min needs both changes:** the cron deploy before the downtime starts, and a scripted, checked
+hostname switch both ways. Without them, plan for about 1 h and book a 2 h window.
 
 ## 1. Freeze (T+0)
 
@@ -432,7 +494,9 @@ far fewer rows (487 / 185). The live checks' cost there is per `wrangler` call a
 ## 2. Copy and verify (per DB: `ops` → `ltds-ops`, `delivery` → `client-data`)
 
 Run it as a script, never by pasting lines: `set -euo pipefail` stops at the first
-failed gate.
+failed gate. Run the same script for delivery (`client-data`, its id, config, voters and
+cluster) **at the same time in a second shell**, after the shared fence record exists. Each
+shell stops only its own DB. Any failure in either → Rollback A for both.
 
 ```bash
 set -euo pipefail
@@ -444,14 +508,16 @@ D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
 V=ops-1,ops-2,ops-3                                                          # intended voters
 RUN=(--run-id <run> --fence fence.json)                                      # this run's fence record
 [ -f cron-not-before.txt ] || date -u +%FT%TZ > cron-not-before.txt          # notBefore: first DB's export A
+GAP=300                                     # tripwire gap, seconds: Hermes sets it (>= 120 proposed)
+t0=$(date +%s)
 $P d1-export "${D1[@]}" --out ops-a.sql
-sleep 300
-$P d1-export "${D1[@]}" --out ops-b.sql
 $P build ops-a.sql ops-a.sqlite
+$P d1-rowids "${D1[@]}" --copy ops-a.sqlite --out ops-rowids.json     # live, 8 calls at a time (--jobs)
+sleep $(( GAP - ($(date +%s) - t0) > 0 ? GAP - ($(date +%s) - t0) : 0 ))   # rest of the gap
+$P d1-export "${D1[@]}" --out ops-b.sql
 $P build ops-b.sql ops-b.sqlite
-$P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire
-wrangler d1 time-travel info ltds-ops                                        # record bookmark NOW
-$P d1-rowids "${D1[@]}" --copy ops-b.sqlite --out ops-rowids.json
+$P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire: A must equal B,
+wrangler d1 time-travel info ltds-ops                                        # so A's rowids hold for B; bookmark NOW
 $P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
 $P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
 $P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001 --voters $V "${RUN[@]}"  # fresh cluster only
@@ -599,8 +665,9 @@ There is nothing to reconcile.
 
 ```bash
 WRANGLER="node <path>/wrangler.js" k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>
-# Real staging data, read only (R7). The config names ltds-ops-staging and client-data-staging:
+# Real staging data, read only (R7, R9). The config names ltds-ops-staging and client-data-staging:
 SOURCE=remote STAGING_CFG=apps/operations/wrangler.staging.json WRANGLER=... rehearse.sh <workdir> <run-id>
+# GAP=<seconds> sets the freeze-check gap (default 300)
 python -I k3s/cutover/test_cutover.py   # edge cases, plus D1 commands against fake_wrangler.py
 ```
 
@@ -614,14 +681,15 @@ The script never touches remote D1. It:
 
    The default `BASE` is 4201; stream A uses 4001–4021. The script removes only its own
    run's projects, when it exits.
-3. Runs step 2 for both DBs.
+3. Runs step 2 for both DBs side by side, as above.
 4. Writes one simulated K3s row.
-5. Runs Rollback B steps 2 and 4 into fresh local D1s.
+5. Runs Rollback B steps 2 and 4 into fresh local D1s, one DB after the other (local D1
+   locks under concurrent processes).
 
 It refuses a run id whose workdir already exists. With `SOURCE=remote` it reads the
 staging D1s and writes nothing to them: no migrations, no row deletion, rollback into local
 D1 only. cutover.py refuses a database without "staging" in its name or with a production id.
-R5/R6, R7 and the remote drill used real staging data; the lead allowed read-only exports for R7.
+R5/R6, R7, R9 and the remote drill used real staging data; the lead allowed read-only exports for R7 and R9.
 
 ## Not covered here
 
