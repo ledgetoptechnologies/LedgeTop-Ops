@@ -1,0 +1,10 @@
+# ltops-staging backups. Apply after ../../manifests/staging. The NAS export is not decided yet (lead): until the
+# patch below names a real server and export, the pods cannot mount it and every run fails, so nothing is written.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging
+resources: [../base]
+patches:
+  - target: { kind: CronJob }
+    patch: |-
+      - { op: replace, path: /spec/jobTemplate/spec/template/spec/volumes/1/nfs, value: { server: nas.invalid, path: /REPLACE_WITH_NAS_EXPORT/ltops-staging } }
