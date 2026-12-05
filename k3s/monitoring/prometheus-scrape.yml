@@ -17,6 +17,16 @@ scrape_configs:
       - targets: [192.168.70.20:30880, 192.168.70.21:30880, 192.168.70.22:30880]
         labels: { env: testing, role: k3s }
 
+  # Backup success files from E's CronJobs (PR #905): node-exporter on the NAS itself, run with
+  # --collector.textfile.directory=<backup export>/metrics. That is a NAS host change (Beau's list); the NAS
+  # runs no node-exporter today.
+  - job_name: nas-backups
+    scrape_interval: 1m
+    scrape_timeout: 10s
+    static_configs:
+      - targets: [192.168.50.80:9100]
+        labels: { env: production, host: nas, role: backups }
+
   # cloudflared connectors (Hermes, task D). Each connector must run with `--metrics 0.0.0.0:2000` (its
   # default port is picked from 20241-20245, so it has to be set) and be published on NodePort 30820 with
   # externalTrafficPolicy: Local, so each node answers with its own connector only. A node without a

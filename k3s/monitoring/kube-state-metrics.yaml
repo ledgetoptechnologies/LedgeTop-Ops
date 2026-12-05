@@ -1,14 +1,14 @@
 # kube-state-metrics for the NAS Prometheus (job kube-state-metrics). Not present on the cluster before this
 # (the NAS Prometheus had no such target on 2026-12-05). Own namespace, so the ltops-staging quota (pods 11/12)
 # is untouched.
-# - Reads only pods, nodes, deployments and statefulsets (list/watch), cluster-wide.
+# - Reads only pods, nodes, deployments, statefulsets and cronjobs (list/watch), cluster-wide.
 # - Exposed on NodePort 30880 on every node. With the default externalTrafficPolicy each node forwards to
 #   the one pod, so the NAS scrapes all three node IPs and still gets data while any node is up. The rules
 #   therefore take max without(instance) over the three copies.
 # - No NetworkPolicy: NodePort traffic is SNATed to a node address, so a policy could not single out the NAS.
 #   The metrics hold object names, labels and states, no Secret or ConfigMap data. Restrict 30880 to the NAS
 #   (192.168.50.80) in the host firewall when the management allowlist is done.
-# - Image: pin by digest before applying, and import it with `k3s ctr images import` like the other images.
+# - Image: pinned by digest below; import it with `k3s ctr images import` like the other images.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -31,6 +31,9 @@ rules:
     verbs: [list, watch]
   - apiGroups: [apps]
     resources: [deployments, statefulsets]
+    verbs: [list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs]
     verbs: [list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -57,11 +60,13 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: kube-state-metrics
-          # v2.20.0 (latest release, 2026-08-16). Replace the digest with the one imported on the nodes.
-          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0@sha256:REPLACE_WITH_PINNED_IMAGE_DIGEST
+          # v2.20.0 (latest release, 2026-08-16), the linux/amd64 manifest, read from the registry on 2026-12-05
+          # without a pull. Multi-arch index: sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b.
+          # Import this amd64 image on each node (`k3s ctr images import`); the node must report this digest.
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0@sha256:01171220c7c059afc85034ffe687bfe7249e41c0cc46fbe9a5128503ceee3016
           imagePullPolicy: IfNotPresent
           args:
-            - --resources=pods,nodes,deployments,statefulsets
+            - --resources=pods,nodes,deployments,statefulsets,cronjobs
             - --port=8080
             - --telemetry-port=8081
           ports: [{ name: http-metrics, containerPort: 8080 }, { name: telemetry, containerPort: 8081 }]

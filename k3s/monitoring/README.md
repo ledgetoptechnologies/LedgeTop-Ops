@@ -17,7 +17,8 @@ PrometheusRule CRD and no second Prometheus.
 | Pods, restarts, crash loops, Deployments, nodes | `kube-state-metrics.yaml` → job `kube-state-metrics` | Not present before (no such target on 2026-12-05). |
 | Node disks (Beau's 80% budget) | node-exporter, job `k3s-nodes` (already scraped) | |
 | Tunnel and Worker 5xx | cloudflared `--metrics`, job `cloudflared` (Hermes's connectors) | |
-| Backups | E's metric, `ltops_backup_last_success_timestamp_seconds{backup=…}` (proposed, waiting for E) | |
+| Backups | E's metric `ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"\|"delivery-rqlite"}` (agreed, E's PR #905), job `nas-backups` | Each run writes `<NAS export>/metrics/<name>.prom` only after a verified success. A node-exporter textfile collector on the NAS reads it (a NAS host change, on Beau's list). |
+| Backups, second view | kube-state-metrics `kube_cronjob_status_last_successful_time` for `rqlite-ops-backup` / `rqlite-delivery-backup` | Works before the NAS collector exists. |
 
 The writer runs on each node every 30 s and reports only what runs on that node, so each series appears
 once. It probes pods the same way kubelet's own probes reach them, from the node. **Check at install** that a
@@ -57,20 +58,28 @@ Before that, the "missing/unobserved" alerts fire, correctly.
    - Check `/targets`: kube-state-metrics shows 3 up; cloudflared is up on the nodes that run a connector.
    - Check `/alerts`: only real problems fire.
 
-## Routing to Beau: **open decision**
+## Routing to Beau
 The NAS Prometheus has **no Alertmanager** and loaded **no rules** (`/api/v1/alertmanagers` and
-`/api/v1/rules` were both empty on 2026-12-05). So today an alert is visible only on Prometheus's `/alerts`
-page, and nothing reaches Beau. Existing channels that reach Beau:
-- the Hub's Needs Me items, with opt-in browser alerts (task `6599ed71`);
-- the Ops admin e-mail, `sendAdminAlert` through Cloudflare Email.
+`/api/v1/rules` were both empty on 2026-12-05).
 
-The Hub already reads this Prometheus for Machine health.
+**Decided (lead, 2026-12-05):** the Hub reads `ALERTS{alertstate="firing"}` from this Prometheus. It already
+reads this Prometheus for Machine health. It raises one Needs Me item per alert, de-duplicated by alert name
+and labels, and closes the item when the alert clears. Each item links to this runbook entry. Beau already
+gets Needs Me as opt-in browser alerts. No new service, and no e-mailer inside the cluster it watches.
+- That Hub feature is the Hub owner's task (engineering-hub). Until it ships, alerts show only on Prometheus's
+  `/alerts` page.
+- Runbook link: `k3s/monitoring/README.md#alerts-what-each-means-and-the-first-fix`. Each alert is listed there
+  by its exact name.
 
-**Proposal (no new service):** the Hub also reads `ALERTS{alertstate="firing"}` from the same Prometheus and
-raises one Needs Me item per firing alert. That is a Hub change for the Hub's owner, and it needs Beau's OK.
-- The alternative, an Ops cron that e-mails, runs inside the cluster it watches, so it would go quiet exactly
-  when K3s is down.
-- Until one of these is chosen, someone has to look at `/alerts`.
+## Known gaps
+- **Worker 5xx is whole-tunnel.** cloudflared counts responses by status code only, with no hostname or
+  Worker label. `WorkerUnhealthy` and the Workers logs say which Worker.
+- **Sync's `/health` is not probed**, because it needs Access. Sync runs in the same workerd process as Ops and
+  Clients, so their health covers its process, not its Access-gated route.
+- **promtool has not been run.** It is blocked pending Beau. The unit tests are committed and run at install.
+- **Backups through the NAS collector** need node-exporter's textfile collector on the NAS (a NAS host change).
+  Until then `BackupMetricAbsent` fires, and `BackupCronJobNotSucceeding` is the working view.
+- **Detached Longhorn volumes** are not reported: a volume with no owner node does not grow.
 
 ## Alerts: what each means and the first fix
 Severity `critical`: act now. `warning`: act today.
@@ -136,17 +145,18 @@ Severity `critical`: act now. `warning`: act today.
   - **First fix:** restart k3s on that node, one node at a time (`systemctl restart k3s`), then confirm the new date.
   - Cloudflare's edge certificates are Cloudflare-managed and not watched here.
 
-**Backups:**
+**Backups** (`ops-rqlite`, `delivery-rqlite`; every 6 h, so 26 h is three missed runs):
 - `BackupMissing`: no verified success in 26 h for that `backup`.
-  - **First fix:** E's backup job logs and the NAS target, `/mnt/k3s-backup`.
-- `BackupMetricsAbsent`: the backup metric is not in Prometheus at all.
+  - **First fix:** `kubectl -n ltops-staging get jobs` for the backup CronJob's last runs and their logs, then the NAS export (free space, mount).
+- `BackupMetricAbsent` (one per backup): no success metric at all. Either the backup never succeeded, or the NAS textfile collector is not scraped (job `nas-backups`, `up`).
+- `BackupCronJobNotSucceeding`: the CronJob's last successful Job is over 26 h old. This is the cluster's view, independent of the NAS collector. **First fix:** as for `BackupMissing`.
 
 ## Checks run
 - `bash k3s/monitoring/k3s-textfile.test.sh`: 27 checks.
   - Healthy members, a member without a leader, a pending member, Ops healthy and Clients 503, renderer, kubelet volume pass-through, Longhorn ownership, certs.
   - Every read failing, which shows UNKNOWN, not healthy.
   - Well-formed exposition lines.
-- `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 41 expressions parse on the NAS Prometheus (GET only).
+- `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 43 expressions parse on the NAS Prometheus (GET only).
   - The negative control, a `rate()` of an instant vector, is rejected.
   - With the threshold lowered to 20%, `NodeDiskUsageHigh` selects prod1–3 `/` (21.8–23.9% used).
 - **Not run:** `promtool test rules` (no promtool here) and anything on the cluster or the NAS config.

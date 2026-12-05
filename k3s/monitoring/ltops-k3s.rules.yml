@@ -219,8 +219,9 @@ groups:
         annotations:
           summary: "{{ $labels.host }}: {{ $labels.path }} expires in {{ $value | humanizeDuration }}"
 
-  # Metric agreed with stream E (backups); names below are the proposal until E confirms. Written on a
-  # verified success only, so an old value means no recent good backup.
+  # Metric agreed with stream E (PR #905): written by each backup run only after a verified success (gzip -t,
+  # SQLite header, sha256, rename, retention) to <NAS export>/metrics/<name>.prom, read by a node-exporter
+  # textfile collector on the NAS. Backups ops-rqlite and delivery-rqlite run every 6 h; 26 h = three missed runs.
   - name: ltops-backups
     rules:
       - alert: BackupMissing
@@ -229,9 +230,15 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "Backup {{ $labels.backup }}: last verified success {{ $value | humanizeDuration }} ago (over 26 h)"
-      - alert: BackupMetricsAbsent
-        expr: absent(ltops_backup_last_success_timestamp_seconds)
-        for: 30m
+      # one rule per expected backup: a backup that never wrote its file has no series at all
+      - { alert: BackupMetricAbsent, expr: 'absent(ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"})', for: 30m, labels: { severity: critical, backup: ops-rqlite }, annotations: { summary: "Backup ops-rqlite: no success metric in Prometheus (never succeeded, or the NAS textfile collector is not scraped): not watched" } }
+      - { alert: BackupMetricAbsent, expr: 'absent(ltops_backup_last_success_timestamp_seconds{backup="delivery-rqlite"})', for: 30m, labels: { severity: critical, backup: delivery-rqlite }, annotations: { summary: "Backup delivery-rqlite: no success metric in Prometheus (never succeeded, or the NAS textfile collector is not scraped): not watched" } }
+      # Second view from the cluster, independent of the NAS collector: the CronJob's last successful Job.
+      - alert: BackupCronJobNotSucceeding
+        expr: >
+          time() - max without(instance) (kube_cronjob_status_last_successful_time{job="kube-state-metrics",namespace="ltops-staging",cronjob=~"rqlite-(ops|delivery)-backup"})
+          > 26 * 3600
+        for: 5m
         labels: { severity: critical }
         annotations:
-          summary: "No backup success metric in Prometheus: backups are not being watched"
+          summary: "CronJob {{ $labels.cronjob }}: last successful run {{ $value | humanizeDuration }} ago (over 26 h)"
