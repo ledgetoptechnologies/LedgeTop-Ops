@@ -3,7 +3,7 @@
 # audience ltops-staging-files-aud, "jwksFile": "/issuer/jwks" (no reachable JWKS URL on staging), rqliteUrl,
 # ownerStaffIds. Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit, +1 PVC. rqlite: a
 # read-only user on rqlite-ops, and app.kubernetes.io/name=files-sync in E's rqlite-ops ingress policy (4001).
-# The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
+# The runbook creates files-sync-config and files-sync-rqlite (not in this file). The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
 # dataset; on staging a test PVC, in production the NAS mount (wiring out of scope here).
 apiVersion: apps/v1
 kind: Deployment
@@ -15,6 +15,8 @@ spec:
   template:
     metadata: {labels: {app.kubernetes.io/name: files-sync}}
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: files-sync
@@ -22,6 +24,7 @@ spec:
           imagePullPolicy: Never
           ports: [{containerPort: 8080}]
           readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 20, failureThreshold: 3}
           resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 250m, memory: 256Mi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:
