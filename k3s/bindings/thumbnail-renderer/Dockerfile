@@ -1,4 +1,6 @@
-# Build with: sh k3s/bindings/thumbnail-renderer/build.sh <out-dir> [<commit>] (OCI tarball; same commit, same digests).
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# Build with: bash k3s/bindings/thumbnail-renderer/build.sh <out-dir> [<commit>] (OCI tarball; same commit, same
+# digests on any host). The frontend is pinned above: its version shapes the config history and layers.
 # Same base and packages as apps/operations/containers/thumbnail-renderer, plus an HTTP server in
 # place of the Cloudflare Container exec() calls. The base is pinned by digest and apt reads a dated
 # snapshot.debian.org, so a rebuild installs the same package versions.
@@ -19,11 +21,13 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
     ffmpeg \
     tini \
   && useradd --system --uid 10001 --create-home --home-dir /home/renderer renderer \
+  && install -d -m 0755 -o root -g root /app \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log \
     /var/cache/ldconfig/aux-cache /var/lib/dpkg/*-old /var/cache/debconf/*-old
 
 WORKDIR /app
-# --chmod fixes the layer's file modes, whatever umask the build context was extracted with.
+# Every final mode is set here (/app 0755 above, files 0555): context modes differ by client (a Windows
+# client sends none), so none may reach a layer.
 COPY --chown=root:root --chmod=0555 apps/operations/containers/thumbnail-renderer/render-thumbnail.mjs /app/render-thumbnail.mjs
 COPY --chown=root:root --chmod=0555 k3s/bindings/thumbnail-renderer/server.mjs /app/server.mjs
 
