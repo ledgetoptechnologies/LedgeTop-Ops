@@ -1,12 +1,26 @@
 # Field restriction for the clock-cordon service account (Hub decision dbf5847a). RBAC cannot limit which fields a
-# patch changes; this admission policy does. Requests from that account on nodes are allowed only if they cordon:
-# spec.unschedulable goes from unset/false to true, the only annotation added or changed is ltops.io/clock-cordon, and
-# labels, taints and every other annotation stay as they were. It cannot uncordon or touch any other field.
-# Needs ValidatingAdmissionPolicy (GA in Kubernetes 1.30). Not exercised on a real API server here: before relying on
-# it, apply it and check it with a server-side dry run as the service account, for example
-#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"}}}'   # allowed
-#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"metadata":{"labels":{"x":"y"}}}'                                                   # denied
-#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":false}}'                                                  # denied
+# patch changes; this admission policy does. A request from that account on a node is allowed only if it is an update
+# of the node object itself (no subresource, create or delete) that:
+#   - cordons: spec.unschedulable goes from unset/false to true;
+#   - sets its marker: annotation ltops.io/clock-cordon is exactly "true" afterwards;
+#   - changes nothing else. Every other v1 Node field is compared and must be unchanged: all other annotations (none
+#     added, removed or changed), labels, finalizers, ownerReferences, deletion fields, name, uid, creationTimestamp,
+#     spec.podCIDR, podCIDRs, providerID, taints, configSource, externalID, and status. (resourceVersion and
+#     managedFields are set by the API server on every write.) A field Kubernetes adds to Node later is not covered
+#     until it is added here.
+# Needs ValidatingAdmissionPolicy with CEL optionals and variables (Kubernetes 1.30+). NOT exercised on a real API
+# server here. Before enabling the CronJob, apply this and run these server-side dry runs as the service account:
+#   A=--as=system:serviceaccount:ltops-clock:clock-cordon
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"}}}'                                 # allowed
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true}}'                                                                                           # denied: no marker
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"yes"}}}'                                # denied: marker not "true"
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"},"finalizers":["x/y"]}}'         # denied: finalizers
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"},"labels":{"x":"y"}}}'           # denied: labels
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true,"taints":[{"key":"x","effect":"NoSchedule"}]},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"}}}'  # denied: taints
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true","other":"z"}}}'                  # denied: other annotation
+#   kubectl $A patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":false}}'                                                                                          # denied: uncordon
+#   kubectl $A patch node prod1 --dry-run=server --subresource=status --type=merge -p '{"status":{}}'                                                                                        # denied (and RBAC: no nodes/status)
+# Keep each output with the evidence for review.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata: { name: ltops-clock-cordon-only }
@@ -14,27 +28,50 @@ spec:
   failurePolicy: Fail
   matchConstraints:
     resourceRules:
-      - { apiGroups: [""], apiVersions: [v1], operations: [UPDATE, CREATE, DELETE], resources: ["nodes", "nodes/*"] }
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE, DELETE, CONNECT], resources: ["nodes", "nodes/*"] }
   matchConditions:
     - name: clock-cordon-account
       expression: request.userInfo.username == "system:serviceaccount:ltops-clock:clock-cordon"
+  variables:
+    - name: marker
+      expression: '"ltops.io/clock-cordon"'
+    - name: newAnn
+      expression: 'object.metadata.?annotations.orValue({})'
+    - name: oldAnn
+      expression: 'oldObject.metadata.?annotations.orValue({})'
   validations:
     - expression: request.operation == "UPDATE" && request.subResource == ""
       message: clock-cordon may only update a node object, nothing else
     - expression: >
-        !(has(oldObject.spec.unschedulable) && oldObject.spec.unschedulable) &&
-        has(object.spec.unschedulable) && object.spec.unschedulable
+        !oldObject.spec.?unschedulable.orValue(false) && object.spec.?unschedulable.orValue(false)
       message: clock-cordon may only cordon a schedulable node
+    - expression: variables.marker in variables.newAnn && variables.newAnn[variables.marker] == "true"
+      message: clock-cordon must set its ltops.io/clock-cordon annotation to "true"
     - expression: >
-        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
-        (has(object.spec.taints) ? object.spec.taints : []) == (has(oldObject.spec.taints) ? oldObject.spec.taints : [])
-      message: clock-cordon may not change labels or taints
+        variables.newAnn.all(k, k == variables.marker || (k in variables.oldAnn && variables.oldAnn[k] == variables.newAnn[k])) &&
+        variables.oldAnn.all(k, k == variables.marker || k in variables.newAnn)
+      message: clock-cordon may not add, remove or change any other annotation
     - expression: >
-        (has(object.metadata.annotations) ? object.metadata.annotations : {}).all(k, k == "ltops.io/clock-cordon" ||
-          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])) &&
-        (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}).all(k,
-          has(object.metadata.annotations) && k in object.metadata.annotations)
-      message: clock-cordon may only add its own ltops.io/clock-cordon annotation
+        object.metadata.name == oldObject.metadata.name &&
+        object.metadata.?uid == oldObject.metadata.?uid &&
+        object.metadata.?generateName == oldObject.metadata.?generateName &&
+        object.metadata.?creationTimestamp == oldObject.metadata.?creationTimestamp &&
+        object.metadata.?deletionTimestamp == oldObject.metadata.?deletionTimestamp &&
+        object.metadata.?deletionGracePeriodSeconds == oldObject.metadata.?deletionGracePeriodSeconds &&
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences
+      message: clock-cordon may not change node metadata other than its own annotation
+    - expression: >
+        object.spec.?podCIDR == oldObject.spec.?podCIDR &&
+        object.spec.?podCIDRs == oldObject.spec.?podCIDRs &&
+        object.spec.?providerID == oldObject.spec.?providerID &&
+        object.spec.?taints == oldObject.spec.?taints &&
+        object.spec.?configSource == oldObject.spec.?configSource &&
+        object.spec.?externalID == oldObject.spec.?externalID
+      message: clock-cordon may not change any node spec field other than unschedulable
+    - expression: object.?status == oldObject.?status
+      message: clock-cordon may not change node status
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

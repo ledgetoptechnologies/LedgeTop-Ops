@@ -2,16 +2,22 @@
 // CORDON ONLY. It never uncordons: a person does that (README, "Uncordon"). It only ever looks at the nodes named in
 // CLOCK_NODES (prod1-3), reads their ltops_clock_* observations from the existing NAS Prometheus, and cordons a node
 // on evidence that its clock is bad (Hub dbf5847a: within 5 ms of the time source):
-//   - "source offset": a fresh file's measured offset to chrony's selected source is over 5 ms;
-//   - "unsynchronised": a fresh file says ltops_clock_synced 0;
-//   - "stale": the node's file is over 120 s old while at least one other listed node's file is fresh in the same
-//     answer (so the observation pipeline works and this node's writer or chrony is what stopped).
+//   - "source offset": a fresh, readable file's measured offset to chrony's selected source is over 5 ms;
+//   - "unsynchronised": a fresh file in which chrony WAS read (ltops_clock_read_ok 1) says ltops_clock_synced 0;
+//   - "stale": the node's file is over 120 s old while at least one other listed node is fully known in the same
+//     answer (fresh, readable, complete), so the observation pipeline works and this node's writer has stopped.
+// Evidence must be exact and unambiguous: only series with job="k3s-nodes" and instance="<node ip>:9100" count; each
+// primary series (read_ok, synced, source_offset_seconds, updated_timestamp_seconds) must appear once per node with
+// a finite numeric value. A duplicate (any extra label set), a null, empty or non-finite value makes that node UNKNOWN.
+// UNKNOWN is never healthy and never a reason to cordon: a Prometheus error, timeout or non-success answer, a missing
+// node, a future timestamp, a failed chrony read, a missing or malformed value, or no fully known node to witness a
+// stale one. In particular, if every listed node is stale or unknown, nothing is cordoned: that is a pipeline failure,
+// not three bad clocks. Unknown is logged and the job exits 1 (a failed Job is visible; the alerts in
+// ltops-clock.rules.yml cover the same cases per node).
 // The node-to-node pair bound (|offset| + error <= 10 ms) is a diagnostic here (logged; it has its own alert); it
-// never cordons. Anything it cannot read is UNKNOWN, never healthy and never a reason to cordon: a Prometheus error,
-// timeout or non-success answer, a missing node, a future timestamp, a non-finite value, or every listed node stale
-// at once (a pipeline failure, not three bad clocks). Unknown is logged and the job exits 1 (a failed Job is visible;
-// the alerts in ltops-clock.rules.yml cover the same cases per node).
-// Each cordon is a GET by name, then a merge patch carrying that GET's resourceVersion: if the node changed in between
+// never cordons.
+// Each cordon is a GET by name, then a merge patch carrying that GET's resourceVersion (no usable resourceVersion: no
+// patch): if the node changed in between
 // (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written. A node
 // that is already unschedulable is never patched. Every call has a deadline; one node's failure does not stop the others.
 // A cordon only stops NEW pods being scheduled on the node: it does not drain or evict, so pods already there keep
@@ -29,21 +35,31 @@ export const parseNodes = (s) => s.split(",").map((e) => e.trim()).filter(Boolea
   return { name, ip };
 });
 
-/** Prometheus vector → { "<ip>": { synced, updated, peers: { "<ip>": { up, offset, error, age } } } } (job k3s-nodes only). */
-export function observations(result) {
-  const obs = {};
-  for (const { metric, value } of result) {
-    if (metric.job !== "k3s-nodes") continue;
-    const ip = String(metric.instance ?? "").replace(/:\d+$/, ""), v = Number(value?.[1]);
-    const o = (obs[ip] ??= { peers: {} });
+const PRIMARY = { read_ok: "readOk", synced: "synced", source_offset_seconds: "source", updated_timestamp_seconds: "updated" };
+const PEER = { peer_up: "up", peer_offset_seconds: "offset", peer_error_seconds: "error", peer_age_seconds: "age" };
+const finite = (v) => typeof v === "string" && /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(v) ? Number(v) : undefined;
+
+/** Prometheus vector → { "<ip>": { readOk, synced, source, updated, malformed: [keys], peers: { "<ip>": { up, offset, error, age } } } }
+ * for the listed nodes only, from job="k3s-nodes", instance="<ip>:9100" exactly. Duplicates and non-finite values
+ * leave the key out and record it in malformed. */
+export function observations(result, nodes) {
+  const byInstance = new Map(nodes.map(({ ip }) => [`${ip}:9100`, ip]));
+  const obs = {}, seen = new Set();
+  for (const { metric = {}, value } of result) {
+    const ip = byInstance.get(metric.instance);
+    if (metric.job !== "k3s-nodes" || !ip) continue;
     const name = String(metric.__name__).replace(/^ltops_clock_/, "");
-    if (name === "synced") o.synced = v;
-    else if (name === "source_offset_seconds") o.source = v;
-    else if (name === "updated_timestamp_seconds") o.updated = v;
-    else if (name.startsWith("peer_") && metric.peer) {
-      const p = (o.peers[metric.peer] ??= {});
-      const k = { peer_up: "up", peer_offset_seconds: "offset", peer_error_seconds: "error", peer_age_seconds: "age" }[name];
-      if (k) p[k] = v;
+    const o = (obs[ip] ??= { peers: {}, malformed: [] });
+    const v = Array.isArray(value) && value.length === 2 ? finite(value[1]) : undefined;
+    if (PRIMARY[name]) {
+      const k = PRIMARY[name];
+      if (seen.has(`${ip} ${k}`) || v === undefined) { delete o[k]; o.malformed.push(k); }
+      else o[k] = v;
+      seen.add(`${ip} ${k}`);
+    } else if (PEER[name] && metric.peer) { // diagnostic: a duplicate or bad value makes that peer reading unusable
+      const p = (o.peers[metric.peer] ??= {}), k = PEER[name], id = `${ip} ${metric.peer} ${k}`;
+      p[k] = seen.has(id) || v === undefined ? NaN : v;
+      seen.add(id);
     }
   }
   return obs;
@@ -51,27 +67,35 @@ export function observations(result) {
 
 /** For each expected node: { state: "ok" | "bad" | "unknown", why }. */
 export function classify(obs, nodes, nowSeconds, bound = SOURCE_BOUND, pairBound = PAIR_BOUND) {
-  const fileState = (ip) => { // "fresh" or why the file cannot be trusted
+  const fileState = (ip) => { // "known", "stale", or why the node is unknown
     const o = obs[ip];
     if (!o) return "missing";
-    if (!Number.isFinite(o.updated) || !Number.isFinite(o.synced) || (o.synced !== 0 && o.synced !== 1)) return "incomplete";
+    if (o.malformed.length) return `duplicate or malformed ${[...new Set(o.malformed)].join(",")}`;
+    if (o.updated === undefined) return "no writer timestamp";
     if (o.updated - nowSeconds > FUTURE_SECONDS) return "future timestamp";
     if (nowSeconds - o.updated > STALE_SECONDS) return "stale";
-    return "fresh";
+    if (o.readOk === undefined) return "no read status";
+    if (o.readOk !== 1) return "chrony read failed";
+    if (o.synced !== 0 && o.synced !== 1) return "synced missing";
+    if (o.synced === 1 && o.source === undefined) return "source offset missing";
+    return "known";
   };
   const states = Object.fromEntries(nodes.map(({ ip }) => [ip, fileState(ip)]));
   const fresh = (m) => m && m.up === 1 && Number.isFinite(m.offset) && Number.isFinite(m.error) && m.error >= 0
     && Number.isFinite(m.age) && m.age >= 0 && m.age <= PEER_MAX_AGE;
-  const overPairs = (ip) => nodes.filter((n) => n.ip !== ip && [states[ip] === "fresh" && obs[ip].peers[n.ip],
-    states[n.ip] === "fresh" && obs[n.ip].peers[ip]].filter(fresh).some((m) => Math.abs(m.offset) + m.error > pairBound)).map((n) => n.name);
+  const overPairs = (ip) => nodes.filter((n) => n.ip !== ip && [states[ip] === "known" && obs[ip].peers[n.ip],
+    states[n.ip] === "known" && obs[n.ip].peers[ip]].filter(fresh).some((m) => Math.abs(m.offset) + m.error > pairBound)).map((n) => n.name);
+  const witness = (ip) => nodes.some((n) => n.ip !== ip && states[n.ip] === "known");
   const out = {};
   for (const { name, ip } of nodes) {
     const st = states[ip];
-    if (st === "stale" && nodes.some((n) => n.ip !== ip && states[n.ip] === "fresh")) { out[name] = { state: "bad", why: "stale" }; continue; }
-    if (st !== "fresh") { out[name] = { state: "unknown", why: st === "stale" ? "stale (every listed node stale)" : st }; continue; }
+    if (st === "stale") {
+      out[name] = witness(ip) ? { state: "bad", why: "stale" } : { state: "unknown", why: "stale (no other node fully known: no cordon)" };
+      continue;
+    }
+    if (st !== "known") { out[name] = { state: "unknown", why: st }; continue; }
     const o = obs[ip], diag = overPairs(ip).length ? `; diagnostic: pair bound over vs ${overPairs(ip).join(",")}` : "";
     if (o.synced === 0) { out[name] = { state: "bad", why: `unsynchronised${diag}` }; continue; }
-    if (!Number.isFinite(o.source)) { out[name] = { state: "unknown", why: `source offset missing${diag}` }; continue; }
     if (Math.abs(o.source) > bound) { out[name] = { state: "bad", why: `source offset ${o.source}${diag}` }; continue; }
     out[name] = { state: "ok", why: `ok source offset ${o.source}${diag}` };
   }
@@ -88,7 +112,7 @@ export async function run({ fetch = globalThis.fetch, prometheus, api, headers, 
     const body = await r.json().catch(() => null);
     if (!r.ok || body?.status !== "success" || body.data?.resultType !== "vector" || !Array.isArray(body.data.result))
       throw new Error(`HTTP ${r.status} ${body?.status ?? "unparsable"} ${body?.error ?? ""}`);
-    obs = observations(body.data.result);
+    obs = observations(body.data.result, nodes);
   } catch (e) {
     log(`clock UNKNOWN all nodes: prometheus: ${e.message}; no action`);
     return 1;
@@ -106,7 +130,9 @@ export async function run({ fetch = globalThis.fetch, prometheus, api, headers, 
       const nodeIp = n.status?.addresses?.find((a) => a.type === "InternalIP")?.address;
       if (n.metadata?.name !== name || nodeIp !== ip) throw new Error(`identity: node ${n.metadata?.name} has InternalIP ${nodeIp}, expected ${ip}`);
       if (n.spec?.unschedulable) { log(`clock ${name} ${ip}: ${v.why}; already unschedulable, action=none`); continue; }
-      const patch = { metadata: { resourceVersion: n.metadata.resourceVersion, annotations: { [ANNOTATION]: "true" } }, spec: { unschedulable: true } };
+      const rv = n.metadata?.resourceVersion;
+      if (typeof rv !== "string" || !rv) throw new Error("get: no resourceVersion; refusing an unguarded patch");
+      const patch = { metadata: { resourceVersion: rv, annotations: { [ANNOTATION]: "true" } }, spec: { unschedulable: true } };
       const p = await call(`${api}/api/v1/nodes/${name}`, { method: "PATCH", body: JSON.stringify(patch),
         headers: { ...headers, "content-type": "application/merge-patch+json" } });
       if (!p.ok) throw new Error(`patch: HTTP ${p.status}${p.status === 409 ? " (node changed since read; retried next run)" : ""}`);

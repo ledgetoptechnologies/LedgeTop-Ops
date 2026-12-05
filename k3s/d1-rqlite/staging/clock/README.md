@@ -2,7 +2,9 @@
 
 **Hub decision dbf5847a** (Beau): chrony, an alert, a pre-deploy check, and auto-cordon, with each node **within 5 ms of the time source**. Why: rq_pin v4 pins each request to its worker's clock, so different worker pods run on different clocks (go/no-go v3, "cross-caller skew").
 
-**Primary gate (check, alert and cordon): chrony's measured offset to its selected source, `|offset| <= 5 ms`**, plus synchronised and fresh. The metric is `ltops_clock_source_offset_seconds`: the "last sample" offset (adjusted) of the source chrony has selected (`*` in `chronyc sources`). No selected source, or no offset, is unhealthy.
+**Primary gate (check, alert and cordon): chrony's measured offset to its selected source, `|offset| <= 5 ms`**, plus synchronised and fresh. The metric is `ltops_clock_source_offset_seconds`: the "last sample" offset (adjusted) of the source chrony has selected (`*` in `chronyc sources`). It is published only if exactly one source is selected, it is reachable (reach not 0), its last sample is at most 1200 s old, and it is the source `chronyc tracking` names; otherwise chrony is reported unsynchronised.
+
+**Reading chrony is kept apart from what chrony says.** `ltops_clock_read_ok 1` means both `chronyc tracking` and `chronyc sources` succeeded and parsed; only then are `synced` and the offsets published, and `synced 0` is an observed fault (a real cordon). `read_ok 0` (or no read status) is **UNKNOWN**: it fails the deploy check and alerts, but is never treated as unsynchronised and never cordons.
 
 **Additional diagnostic: node-to-node skew `|offset| + error <= 10 ms`** per measured pair. It has its own alert and is printed by the check, but it never blocks a deploy and never cordons.
 
@@ -27,38 +29,49 @@
 ## Alerts (`ltops-clock.rules.yml`)
 | Alert | When |
 |---|---|
-| `NodeClockSourceOffsetOverBound` | **primary:** the measured offset to chrony's selected source is over 5 ms |
-| `NodeClockSourceOffsetUnknown` | a node reports but has no measured source offset, so the 5 ms gate cannot be checked |
-| `NodeClockUnsynchronised` | `synced 0`: chronyc failed, leap not `Normal`, no selected source, reference older than 1200 s, or upstream error (root delay/2 + root dispersion) over 0.1 s |
-| `NodeClockMetricsStale` | a node's metrics file is over 2 min old, or its timestamp is from the future |
-| `NodePairSkewOverBound` | diagnostic (warning): a fresh pair measurement has `\|offset\| + error` > 10 ms |
-| `NodePairSkewUnmeasured` | a node has no fresh measurement of a peer, so skew is not being watched |
-| `NodeClockMetricsAbsent` | one rule per node (prod1, prod2, prod3): that node has no `ltops_clock_synced` in Prometheus |
+Fresh means a writer timestamp at most 120 s old and at most 5 s in the future, the same limits as the check and the cordon job. Clock-state alerts fire only on fresh data; non-fresh, unreadable and missing data have their own alerts.
+
+| Alert | When |
+|---|---|
+| `NodeClockSourceOffsetOverBound` | **primary:** fresh data, measured offset to chrony's selected source over 5 ms |
+| `NodeClockUnsynchronised` | fresh data, chrony read OK and reporting `synced 0`: leap not `Normal`, reference older than 1200 s, upstream error (root delay/2 + root dispersion) over 0.1 s, or no single reachable, fresh selected source that tracking agrees on |
+| `NodeClockReadFailed` | fresh data, `read_ok` not 1: chronyc could not be read; state UNKNOWN |
+| `NodeClockStatusIncomplete` | fresh data with no read status, read OK but no `synced`, or synced but no source offset |
+| `NodeClockDuplicateSeries` | a primary series (`read_ok`, `synced`, `source_offset_seconds`, `updated_timestamp_seconds`) has more than one series for a node |
+| `NodeClockMetricsStale` | writer timestamp over 120 s old |
+| `NodeClockTimestampFuture` | writer timestamp over 5 s in the future |
+| `NodeClockWriterAbsent` | one rule per node (prod1, prod2, prod3): no writer timestamp for that node's `<ip>:9100`, even if other series remain |
 | `NodeExporterDown` | one rule per node: `up` is 0 or absent for that node's exporter |
+| `NodePairSkewOverBound` | diagnostic (warning), fresh data: a fresh pair measurement has `\|offset\| + error` > 10 ms |
+| `NodePairSkewUnmeasured` | diagnostic (warning), fresh data: no fresh measurement of a peer |
 
 ## Auto-cordon: what it does, and does not do
 **A cordon only stops new pods being scheduled on the node.** It does **not** drain or evict anything. Pods already on the node, including worker pods and rqlite members, **keep running on the skewed clock** until someone moves them or the clock recovers. The alert is what tells a person to act. Nothing here drains or evicts, and adding that needs the lead's OK.
 
 **Cordon only.** The job never uncordons, not even its own cordon. A person decides when a node is back (below).
 
-It looks only at the nodes in `CLOCK_NODES` (prod1=.20, prod2=.21, prod3=.22) and **cordons** a node, marking it `ltops.io/clock-cordon=true`, when:
-- **source offset:** a fresh file's measured offset to the selected source is over 5 ms;
-- **unsynchronised:** a fresh file says `ltops_clock_synced 0`;
-- **stale:** the node's file is over 120 s old **while at least one other listed node's file is fresh** in the same Prometheus answer, so the pipeline works and that node's writer or chrony has stopped.
+It looks only at the nodes in `CLOCK_NODES` (prod1=.20, prod2=.21, prod3=.22), and only at series with `job="k3s-nodes"` and `instance="<node ip>:9100"` exactly. Each primary series must appear once per node with a finite number; a duplicate (in any order, even with an equal value), a null, empty, `NaN` or `Inf` value makes that node UNKNOWN.
+
+A node is **known** when its writer timestamp is fresh, `read_ok` is 1, `synced` is 0 or 1, and (if synced) its source offset is present. The job **cordons** a node, marking it `ltops.io/clock-cordon=true`, when:
+- **source offset:** a known node's offset to its selected source is over 5 ms;
+- **unsynchronised:** a known node says `synced 0` (chrony was read and reports the fault);
+- **stale:** the node's timestamp is over 120 s old **and at least one other listed node is known** in the same Prometheus answer. A fresh timestamp alone is not a witness: a node that is fresh but unreadable, incomplete or malformed does not count.
+
+**Policy: all stale or unknown means cordon nothing.** If no listed node is known (all stale, all unreadable, all missing, Prometheus down, or any mix), the job cordons nothing, logs every node `UNKNOWN`, and exits 1; the alerts above carry it. Three bad clocks at once are far less likely than a broken observation pipeline, and cordoning every node would stop all scheduling on a guess. This is a proposed operational policy for Hermes to review as such (test: `POLICY all stale/unknown`).
 
 It does nothing, and says so, in these cases:
-- **Unknown:** Prometheus unreachable, timing out, a non-2xx or non-`success` answer; a node missing from the answer; a future (> 5 s) timestamp; a non-finite or missing value (including no source offset); every listed node stale at once (a pipeline failure, not three bad clocks: no mass cordon). The node is logged `UNKNOWN`, nothing is patched, and the Job **exits 1** (a failed Job). Unknown is never treated as healthy, and never as a reason to cordon. The per-node alerts cover the same cases.
+- **Unknown:** Prometheus unreachable, timing out, a non-2xx or non-`success` answer; a node missing from the answer (including data only on another port or job); a future (> 5 s) timestamp; a failed chrony read; a missing, duplicate or malformed value; a stale node with no known witness. The node is logged `UNKNOWN`, nothing is patched, and the Job **exits 1** (a failed Job). Unknown is never treated as healthy, and never as a reason to cordon.
 - **Pair bound over 10 ms:** diagnostic only; logged on the node's line and alerted, never a cordon.
 - **Already unschedulable:** a node cordoned by anyone, for any reason, is never patched; its annotations are not touched.
 
-**How a cordon is written:** a GET of that node by name, a check that its `InternalIP` is the expected address, then a merge patch carrying the GET's `resourceVersion`. If the node changed in between (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written; the next run reads again. Every API and Prometheus call has an 8 s deadline. A failure on one node is logged and the job goes on to the next, then exits 1. `concurrencyPolicy: Forbid` with a 50 s `activeDeadlineSeconds` keeps it to one run at a time.
+**How a cordon is written:** a GET of that node by name, a check that its `InternalIP` is the expected address, then a merge patch carrying the GET's `resourceVersion`. If the GET has no usable `resourceVersion`, nothing is sent. If the node changed in between (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written; the next run reads again. Every API and Prometheus call has an 8 s deadline. A failure on one node is logged and the job goes on to the next, then exits 1. `concurrencyPolicy: Forbid` with a 50 s `activeDeadlineSeconds` keeps it to one run at a time.
 
 **Uncordon (a person):** check the node's clock (`chronyc -n tracking`, `chronyc -n sources`, `check-clock.sh`), then
 `kubectl uncordon <node> && kubectl annotate node <node> ltops.io/clock-cordon-`.
 
 **Egress:** only the API server (192.168.70.20–22:6443) and a read-only query to the NAS Prometheus (192.168.50.80:30104).
 
-**Least privilege:** RBAC grants `get` and `patch` on `prod1`, `prod2` and `prod3` by name only: no `list`, no other node, no pods, no eviction. RBAC cannot restrict fields, so `clock-cordon-policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+) denies any request from the job's account unless it changes `spec.unschedulable` from false to true and adds only its own annotation. That policy has **not** been exercised on a real API server; the file lists the server-side dry runs to check it with.
+**Least privilege:** RBAC grants `get` and `patch` on `prod1`, `prod2` and `prod3` by name only: no `list`, no other node, no pods, no eviction. RBAC cannot restrict fields, so `clock-cordon-policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+) denies any request from the job's account unless it is an update of the node object that changes `spec.unschedulable` from false to true, sets `ltops.io/clock-cordon` to exactly `"true"`, and leaves every other v1 Node field unchanged (all other annotations, labels, finalizers, owner references, deletion fields, the other spec fields, and status). That policy has **not** been exercised on a real API server; the file lists nine server-side dry runs (one allowed, eight denied, including a cordon bundled with a finalizer, label, taint or other annotation) to run, and keep, **before** the CronJob is applied.
 
 ## Install note (Hermes)
 Passive only: do not install, replace, restart or stop chrony; do not step the clock; no `makestep`, no `chronyc makestep`, no `burst` on the NTS sources. The existing Ubuntu NTS sources stay as they are.
@@ -82,7 +95,7 @@ Passive only: do not install, replace, restart or stop chrony; do not step the c
 5. **Deploys:** the deploy runs through the gate, for example `sh k3s/d1-rqlite/staging/clock/deploy-gate.sh -- kubectl apply -k k3s/deploy/staging`. The gate reads each node's file with `ssh <node> cat …` (`CLOCK_GATE_READ` overrides the reader) and does not run the deploy if any node is unreadable or fails. **The staging deploy procedure (`k3s/deploy/README.md` step 5, on the workerd-runtime branch) has to call this instead of a bare `kubectl apply`**; that file is not on this branch.
 
 ## Tests (no clock is stepped, chrony is not touched)
-- `node --test k3s/d1-rqlite/staging/clock/clock.test.mjs`: the textfile writer on fake `chronyc` output (including a failed chronyc with well-formed output, an old or future reference, high upstream error); the pre-deploy check and the deploy gate on sample files; and the cordon job against a fake Prometheus and Kubernetes API, covering the clock9e9 review cases (stale, future, missing, offline, HTTP 503, unknown values, extra nodes, a person's cordon, a lost race, get/patch denied, a patch transport error, a hung call).
+- `node --test k3s/d1-rqlite/staging/clock/clock.test.mjs` (20 tests): the textfile writer on fake `chronyc` output (healthy; observed faults such as an old reference, high upstream error, an unreachable or aged selected source, a source tracking does not name; read failures); the pre-deploy check and the deploy gate on sample files; and the cordon job against a fake Prometheus and Kubernetes API. It includes the safe form of every repro in Hermes's clock9e9 and clock3c5 reviews (positive controls, stale outcomes and the all-unknown policy, exporter port and duplicates, null and non-finite values, missing resourceVersion, writer read failure end to end), plus offline, HTTP 503, a person's cordon, a lost race, get/patch denied, a patch transport error and a hung call.
 - `promtool test rules ltops-clock.rules.test.yml`: every alert fires on injected series. promtool was not available where this was written; run it on the NAS.
 
 ## Evidence to keep for independent review
