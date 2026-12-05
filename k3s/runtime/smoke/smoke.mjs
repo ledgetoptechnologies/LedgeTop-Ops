@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TAG = process.argv[2];
 const D1 = process.argv.includes("--d1") ? process.argv[process.argv.indexOf("--d1") + 1] : "standin";
-// --rqlite-image <ref> runs the members on stream A's rq_pin v3 image with pinClock on (the staging pair).
+// --rqlite-image <ref> runs the members on stream A's rq_pin image (v4: reads pinned too) with pinClock on (the staging pair).
 const RQ_IMAGE = process.argv.includes("--rqlite-image") ? process.argv[process.argv.indexOf("--rqlite-image") + 1] : "";
 if (!TAG || !["standin", "rqlite"].includes(D1) || (RQ_IMAGE && D1 !== "rqlite")) { console.error("usage: smoke.mjs <image-tag> [--d1 standin|rqlite [--rqlite-image <ref>]] [--keep]"); process.exit(2); }
 const KEEP = process.argv.includes("--keep");

@@ -12,7 +12,7 @@ x-workers: &workers
 # Profile "rqlite" (smoke.mjs --d1 rqlite): one 3-node cluster per database, as stream A specifies.
 # All members of a cluster share a network alias, standing in for the K8s Service in front of them.
 x-rqlite: &rqlite
-  # smoke.mjs --rqlite-image sets RQLITE_IMAGE to stream A's rq_pin v3 image (and turns pinClock on).
+  # smoke.mjs --rqlite-image sets RQLITE_IMAGE to stream A's rq_pin v4 image (and turns pinClock on).
   image: ${RQLITE_IMAGE:-rqlite/rqlite:10.8.1@sha256:3d01df3178c110c64e714293e9b44758530aa5a6d7a72a2e690d8fdc912caf0c}
   profiles: [rqlite]
   tmpfs: ["/rqlite/file:mode=1777,exec"] # exec: rqlite loads rq_pin from data/extensions (stream A)
