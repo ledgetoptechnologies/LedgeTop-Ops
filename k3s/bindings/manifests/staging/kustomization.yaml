@@ -5,10 +5,10 @@ namespace: ltops-staging
 resources: [../base]
 replicas:
   - { name: thumbnail-renderer, count: 1 }
-# Renderer image built reproducibly by thumbnail-renderer/build.sh at commit a3dbd2a8e892 (OCI tarball
-# sha256 5c68197968c69f2e75bd94fc5227bba8021da0df42716f32e83d8e36510b7c76, imported with
+# Renderer image built reproducibly by thumbnail-renderer/build.sh at commit 770c20526150 (OCI tarball
+# sha256 003d99525bc306b49c8c6d681cb61b305d0e1bdfe2d3a318bb2620dba79f24d2, imported with
 # `k3s ctr images import`). Pinned by manifest digest, so the node never pulls from a registry.
 images:
   - name: REPLACE_WITH_PINNED_IMAGE_DIGEST
     newName: docker.io/ltops-staging/thumbnail-renderer
-    digest: sha256:ad4b62e63ddadc798fe61843a6dd1d8c778fab5ea5e00871bdc6a9c71f1d213b
+    digest: sha256:ac337012002344570b4055da18fb3442475b23e9578aadf39cd63602d84cc7ab
