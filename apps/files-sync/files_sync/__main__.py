@@ -3,6 +3,7 @@
 Config (no secrets inline): {"listen": "0.0.0.0:8080", "dataRoot": "/data", "issuer": "https://<team>.cloudflareaccess.com",
 "audience": "<Access AUD>", "jwksUrl": "<issuer>/cdn-cgi/access/certs", "rqliteUrl": "http://rqlite-ops:4001",
 "rqliteAuthFile": "/secrets/rqlite-auth", "ownerStaffIds": ["<Beau's staff id>"]}
+Isolated staging, which has no reachable JWKS URL: "jwksFile": "/issuer/jwks" instead of "jwksUrl".
 """
 import argparse
 import json
@@ -12,6 +13,13 @@ from .auth import Jwks, StaffDirectory
 from .grants import Grants
 from .server import App, serve
 from .store import RESERVED, Store
+
+
+def jwks(config):
+    if config.get("jwksFile"):
+        path = config["jwksFile"]
+        return Jwks(path, fetch=lambda _: open(path, "rb").read())
+    return Jwks(config["jwksUrl"])
 
 
 def main():
@@ -25,7 +33,7 @@ def main():
     if config.get("rqliteAuthFile"):
         authorization = open(config["rqliteAuthFile"], encoding="utf-8").read().strip()
     app = App(Store(config["dataRoot"]), Grants(os.path.join(config["dataRoot"], RESERVED, "grants.json"), owners),
-              StaffDirectory(config["rqliteUrl"], authorization), Jwks(config["jwksUrl"]), config["issuer"], config["audience"])
+              StaffDirectory(config["rqliteUrl"], authorization), jwks(config), config["issuer"], config["audience"])
     host, port = config.get("listen", "0.0.0.0:8080").rsplit(":", 1)
     serve(app, host, int(port))
 

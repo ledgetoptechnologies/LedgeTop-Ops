@@ -78,7 +78,7 @@ class StoreTests(unittest.TestCase):
         self.root = self.dir.name
         os.makedirs(os.path.join(self.root, "Clients", "A"))
         os.makedirs(os.path.join(self.root, ".ledgetop"))
-        for name in ("photo.jpg", "Thumbs.db", "old.bak", "x.dop"):
+        for name in ("photo.jpg", "Thumbs.db", ".DS_Store", "old.bak"):
             with open(os.path.join(self.root, "Clients", "A", name), "wb") as f:
                 f.write(b"12345")
         os.symlink("/etc", os.path.join(self.root, "Clients", "link"))
@@ -90,7 +90,7 @@ class StoreTests(unittest.TestCase):
     def test_list_hides_junk_reserved_and_links(self):
         self.assertEqual([e["name"] for e in self.store.list(())], ["Clients"])
         self.assertEqual([e["name"] for e in self.store.list(("Clients",))], ["A"])
-        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["photo.jpg"])
+        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["old.bak", "photo.jpg"])
 
     def test_paths(self):
         for bad in ("..", "a/../b", "a//b", "/a", "a\\b", "a:b", "a\x00", "a ", "a."):
@@ -123,7 +123,7 @@ class StoreTests(unittest.TestCase):
         handle, _ = self.store.open_read(path)
         with handle:
             self.assertEqual(handle.read(), b"new")
-        self.assertEqual([e["name"] for e in self.store.list(path[:-1])], ["photo.jpg"])  # no temp left behind
+        self.assertEqual([e["name"] for e in self.store.list(path[:-1])], ["old.bak", "photo.jpg"])  # no temp left behind
 
     def test_create_move_delete(self):
         self.store.mkdir(("Clients", "A", "Edited"))
@@ -135,7 +135,7 @@ class StoreTests(unittest.TestCase):
             self.store.delete(("Clients", "A", "b.jpg"), '"0-0"')
         self.store.delete(("Clients", "A", "b.jpg"), self.store.info(("Clients", "A", "b.jpg"))["etag"])
         self.store.delete(("Clients", "A", "Edited"))
-        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["photo.jpg"])
+        self.assertEqual([e["name"] for e in self.store.list(("Clients", "A"))], ["old.bak", "photo.jpg"])
         with self.assertRaises(StoreError):
             self.store.move(("Clients", "A"), ("Clients", "A", "inside"))
 

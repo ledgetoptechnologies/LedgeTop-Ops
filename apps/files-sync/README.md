@@ -11,8 +11,8 @@ gives staff the folders Beau grants them. Standard library only.
 - **API:** `GET /v1/me`, `GET /v1/list?path=`, `GET|HEAD /v1/file?path=` (Range), `PUT /v1/file?path=` with
   `If-Match: <etag>` or `If-None-Match: *`, `DELETE /v1/file?path=` (files need `If-Match`), `POST /v1/mkdir?path=`,
   `POST /v1/move?path=&to=` (never overwrites). A stale etag returns 412. Paths use `/`.
-- **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore`, `.noarchive`, `*.bak`, `*.dop` and
-  upload temp files. The R2 push is separate and unchanged.
+- **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore` and upload temp files. Granted staff
+  see everything else, Dump, Raw, Map, Proxy and Archive included; the R2 exclude list is for the client view only.
 
 Config: see `files_sync/__main__.py`. Staging manifest: `deploy/staging.yaml`.
 

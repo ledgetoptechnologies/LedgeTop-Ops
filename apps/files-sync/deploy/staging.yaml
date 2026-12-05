@@ -1,5 +1,8 @@
 # files-sync on k3s staging (ltops-staging). One replica: etag checks use a process lock (see store.py).
-# The ConfigMap `files-sync-config` holds files-sync.json (issuer, audience, jwksUrl, rqliteUrl, ownerStaffIds).
+# The ConfigMap `files-sync-config` holds files-sync.json (issuer, audience, rqliteUrl, ownerStaffIds, and
+# "jwksFile": "/issuer/jwks" because staging has no reachable JWKS URL).
+# Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit. rqlite: a read-only user on
+# rqlite-ops and this pod's label in E's rqlite NetworkPolicy (port 4001).
 # The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
 # dataset; on staging a test PVC, in production the NAS mount (wiring out of scope here).
 apiVersion: apps/v1
@@ -18,15 +21,17 @@ spec:
           image: files-sync:dev  # set by the staging overlay
           ports: [{containerPort: 8080}]
           readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
-          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 250m, memory: 256Mi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
             - {name: rqlite, mountPath: /secrets, readOnly: true}
+            - {name: issuer, mountPath: /issuer, readOnly: true}
             - {name: data, mountPath: /data}
       volumes:
         - {name: config, configMap: {name: files-sync-config}}
         - {name: rqlite, secret: {secretName: files-sync-rqlite, items: [{key: auth, path: rqlite-auth}]}}
+        - {name: issuer, secret: {secretName: ltds-synthetic-issuer, items: [{key: jwks, path: jwks}]}}
         - {name: data, persistentVolumeClaim: {claimName: files-sync-test-data}}
 ---
 apiVersion: v1

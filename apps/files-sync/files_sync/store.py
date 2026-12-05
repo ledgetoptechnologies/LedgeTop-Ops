@@ -15,8 +15,8 @@ import uuid
 
 RESERVED = ".ledgetop"  # grants and service state at the dataset root
 TEMP_PREFIX = ".~ltsync-"
-# Beau's R2 exclude list, junk-file part only. Folder rules (Dump, Map, Proxy, Archive) are R2-only.
-JUNK = ("thumbs.db", ".ds_store", ".stfolder", ".stignore", ".noarchive", "*.bak", "*.dop", TEMP_PREFIX.lower() + "*")
+# OS and sync-tool junk only. Beau's R2 exclude list (Dump, Map, Proxy, Archive, *.bak...) is for the client R2 view.
+JUNK = ("thumbs.db", ".ds_store", ".stfolder", ".stignore", TEMP_PREFIX.lower() + "*")
 CHUNK = 1024 * 1024
 
 
