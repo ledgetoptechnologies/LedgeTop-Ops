@@ -1,6 +1,7 @@
 #!/bin/sh
 # One rqlite backup: a consistent SQLite copy (GET /db/backup, served by the leader) -> gzip -> sha256 ->
-# $DEST/$DB/, then retention, then the last-success metric. Runs in the CronJob (busybox in A's rqlite image).
+# $DEST/$DB/, then retention, then the metrics in $DEST/metrics/ (a node-exporter textfile directory).
+# Runs in the CronJob (busybox in A's rqlite image).
 #   DB=ops MEMBERS="http://rqlite-ops-0.rqlite-ops:4001 ..." RQ_USER=backup RQ_PASSWORD=... DEST=/nas sh backup.sh
 # Files: <UTC stamp>.<ISO week>.sqlite.gz and .sha256 (sha256sum -c format). Retention keeps the newest backup of
 # each of the KEEP_DAYS (7) newest days and of each of the KEEP_WEEKS (4) newest ISO weeks; nothing else.
@@ -12,6 +13,11 @@ dir=${DEST:?DEST}/$db
 keep_days=${KEEP_DAYS:-7}
 keep_weeks=${KEEP_WEEKS:-4}
 log() { echo "{\"db\":\"$db\",$1}"; }
+metric_dir=$DEST/metrics
+backup="$db-rqlite"  # C's label value: ops-rqlite, delivery-rqlite
+metric() {  # metric <file> <text>: atomic within the directory, as the textfile collector needs
+  printf '%s\n' "$2" > "$metric_dir/.partial-$1" && mv "$metric_dir/.partial-$1" "$metric_dir/$1"
+}
 
 prune() {
   # Newest first. Field 1 is the day (YYYY-MM-DD), field 2 the ISO week. Names that do not match are left alone.
@@ -27,10 +33,13 @@ prune() {
     done
 }
 
-mkdir -p "$dir"
+mkdir -p "$dir" "$metric_dir"
 if [ "${PRUNE_ONLY:-}" = 1 ]; then prune; exit 0; fi
 
 start=$(date -u +%s)
+metric "$backup-attempt.prom" "# HELP ltops_backup_last_attempt_timestamp_seconds Unix time the last backup run started.
+# TYPE ltops_backup_last_attempt_timestamp_seconds gauge
+ltops_backup_last_attempt_timestamp_seconds{backup=\"$backup\"} $start"
 name="$(date -u -d "@$start" +%Y-%m-%dT%H%MZ).$(date -u -d "@$start" +%G-W%V).sqlite.gz"
 tmp="$dir/.partial-$name"
 trap 'rm -f "$tmp"' EXIT
@@ -51,14 +60,11 @@ mv "$tmp" "$dir/$name"
 printf '%s  %s\n' "$sha" "$name" > "$dir/.partial-$name.sha256" && mv "$dir/.partial-$name.sha256" "$dir/$name.sha256"
 prune
 end=$(date -u +%s)
-# For C's alert, besides kube-state-metrics' kube_cronjob_status_last_successful_time.
-cat > "$dir/.partial-metrics" <<EOF
-# HELP ltops_rqlite_backup_last_success_timestamp_seconds Unix time of the last backup that reached the NAS.
-# TYPE ltops_rqlite_backup_last_success_timestamp_seconds gauge
-ltops_rqlite_backup_last_success_timestamp_seconds{db="$db"} $end
-# HELP ltops_rqlite_backup_last_size_bytes Uncompressed size of that backup.
-# TYPE ltops_rqlite_backup_last_size_bytes gauge
-ltops_rqlite_backup_last_size_bytes{db="$db"} $raw
-EOF
-mv "$dir/.partial-metrics" "$dir/last-success.prom"
+# For C's alert (written only here, after a verified copy): an old value means no recent success.
+metric "$backup.prom" "# HELP ltops_backup_last_success_timestamp_seconds Unix time of the last verified backup on the NAS.
+# TYPE ltops_backup_last_success_timestamp_seconds gauge
+ltops_backup_last_success_timestamp_seconds{backup=\"$backup\"} $end
+# HELP ltops_backup_last_size_bytes Uncompressed size of that backup.
+# TYPE ltops_backup_last_size_bytes gauge
+ltops_backup_last_size_bytes{backup=\"$backup\"} $raw"
 log "\"ok\":true,\"file\":\"$name\",\"sha256\":\"$sha\",\"bytes\":$raw,\"member\":\"$ok\",\"seconds\":$((end - start))"

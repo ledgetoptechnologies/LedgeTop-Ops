@@ -1,11 +1,11 @@
 # rqlite backups: one CronJob per cluster, every 6 h, staggered so the two never run together.
 # Each run: consistent backup from the leader (GET /db/backup as user `backup`, perm `backup`) -> gzip -> sha256
-# -> NAS, retention 7 daily + 4 weekly (backup.sh), then last-success.prom beside the backups.
-# Alert on kube-state-metrics' kube_cronjob_status_last_successful_time{cronjob="rqlite-<db>-backup"}: a Job
-# succeeds only after the copy, the checksum and the retention.
+# -> NAS, retention 7 daily + 4 weekly (backup.sh), then the metrics in <export>/metrics/.
+# Alert on ltops_backup_last_success_timestamp_seconds{backup="<db>-rqlite"} (NAS textfile) or kube-state-metrics'
+# kube_cronjob_status_last_successful_time: a Job succeeds only after the copy, the checksum and the retention.
 #
-# Quota: a backup pod is a Job pod (limits 200m / 128Mi, requests 50m / 64Mi), the one Job slot B's quota math
-# keeps. It streams straight to the NAS: no emptyDir, no PVC. The NAS is an NFS volume, mounted by the node,
+# Quota: a backup pod is a Job pod (limits 150m / 128Mi, requests 50m / 64Mi) with its own slot: pod quota 13.
+# It streams straight to the NAS: no emptyDir, no PVC. The NAS is an NFS volume, mounted by the node,
 # so no pod egress to it is needed. NAS server and export are placeholders: set them in the overlay.
 apiVersion: batch/v1
 kind: CronJob
@@ -45,7 +45,7 @@ spec:
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
               resources:
                 requests: { cpu: 50m, memory: 64Mi }
-                limits: { cpu: 200m, memory: 128Mi }
+                limits: { cpu: 150m, memory: 128Mi }  # the last 150m of the 6-CPU limit quota
               volumeMounts:
                 - { name: scripts, mountPath: /scripts, readOnly: true }
                 - { name: nas, mountPath: /nas }
@@ -94,7 +94,7 @@ spec:
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
               resources:
                 requests: { cpu: 50m, memory: 64Mi }
-                limits: { cpu: 200m, memory: 128Mi }
+                limits: { cpu: 150m, memory: 128Mi }  # the last 150m of the 6-CPU limit quota
               volumeMounts:
                 - { name: scripts, mountPath: /scripts, readOnly: true }
                 - { name: nas, mountPath: /nas }

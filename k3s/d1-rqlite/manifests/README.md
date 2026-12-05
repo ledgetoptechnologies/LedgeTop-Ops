@@ -29,10 +29,15 @@ go, after Hermes's clock gate.
     startup allows 5 min
   - liveness: `/readyz?noleader`
 - **Auth:** Secret `rqlite-ops-auth` / `rqlite-delivery-auth`, created by Hermes with synthetic values
-  before the apply. It has two keys:
+  before the apply. It has four keys:
   - `auth.json` is rqlite's auth file: `app` (query, execute), `peer` (join, status, nodes, ready),
-    `probe` (query, ready), `operator` (query, execute, nodes, status, ready, remove), and `*` (ready only).
+    `probe` (query, ready), `operator` (query, execute, nodes, status, ready, remove), `backup` (backup,
+    ready), `restore` (load, backup, query, nodes, status, ready), and `*` (ready only).
   - `probe-password` is the probe user's password.
+  - `backup-password` is the backup user's, read by the backup CronJobs (`../backup`).
+  - `restore-password` is the restore user's, for a restore or its drill only; no workload mounts it.
+  - B's Workers read user `app` from their own Secret `ltds-rqlite-auth` (keys `ops`, `delivery`: the Basic
+    header), made from the same synthetic passwords.
 - **Quota:** each member has limits 400m / 448Mi, requests 100m / 192Mi and `GOMEMLIMIT=320MiB`, plus a
   1 GiB Longhorn PVC.
   - The PVC must not be mounted `noexec`: rqlite copies rq_pin into the data dir.
