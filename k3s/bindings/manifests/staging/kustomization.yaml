@@ -1,0 +1,14 @@
+# ltops-staging: one renderer pod, so the namespace quota (12 pods, 6 GiB) leaves rqlite its memory.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging
+resources: [../base]
+replicas:
+  - { name: thumbnail-renderer, count: 1 }
+# Renderer image built reproducibly by thumbnail-renderer/build.sh at commit 7a51a77a175d (OCI tarball
+# sha256 bacd41bd317dab5986297df3e1e65e3c72499088be9780edb490db8464001997, imported with
+# `k3s ctr images import`). Pinned by manifest digest, so the node never pulls from a registry.
+images:
+  - name: REPLACE_WITH_PINNED_IMAGE_DIGEST
+    newName: docker.io/ltops-staging/thumbnail-renderer
+    digest: sha256:448d240ba4019b3af52dde528fefe924380e486fff4d9c98ad714688d8fbbe5c

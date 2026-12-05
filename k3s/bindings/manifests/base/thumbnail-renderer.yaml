@@ -1,0 +1,73 @@
+# Renderer base (production values: 2 replicas). No namespace here: overlays set it
+# (staging/ sets ltops-staging and 1 replica). Labels follow stream B (PR #901):
+# Workers pods carry app.kubernetes.io/name: ltds-ops-workers. The image digest
+# is filled in by the cutover tooling. No credential: the NetworkPolicies below
+# are the only access control, so they must stay applied with the Deployment.
+# Replaces the Cloudflare Container (max_instances 4, enableInternet=false).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: thumbnail-renderer
+  labels: { app.kubernetes.io/name: ltds-thumbnail-renderer, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ltds-thumbnail-renderer, app.kubernetes.io/part-of: ltds-ops }
+    spec:
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: renderer
+          image: REPLACE_WITH_PINNED_IMAGE_DIGEST
+          ports: [{ containerPort: 8080, name: http }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi } # ltops-staging quota: every pod needs CPU and memory limits
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 30, failureThreshold: 3 }
+          volumeMounts:
+            - { name: scratch, mountPath: /tmp/ltds-renderer }
+      volumes:
+        - name: scratch
+          emptyDir: { sizeLimit: 2Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: thumbnail-renderer
+spec:
+  selector: { app.kubernetes.io/name: ltds-thumbnail-renderer }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+# Only the Workers pods may call the renderer, and the renderer may call
+# nothing (Cloudflare ran it with enableInternet=false). K3s enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: thumbnail-renderer
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]
+      ports: [{ port: 8080 }]
+  egress: []
+---
+# B's Workers egress allows DNS, the stand-in, rqlite and public 443 only. This adds the one
+# private flow the renderer needs (policies are additive). The Workers must reach it through an
+# explicit internal binding (see src/thumbnail-renderer.ts), not workerd's public-only globalOutbound.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ltds-ops-workers-to-renderer
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-thumbnail-renderer } } }]
+      ports: [{ port: 8080 }]
