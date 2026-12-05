@@ -1,19 +1,25 @@
-// Offline self-check on injected observations (fake chronyc, sample metric files and Prometheus results); no host
-// clock is stepped and chrony is not touched:  node --test k3s/d1-rqlite/staging/clock/clock.test.mjs
+// Offline self-check on injected observations (fake chronyc/ssh, sample metric files, a fake Prometheus and Kubernetes
+// API via an injected fetch); no host clock is stepped, chrony is not touched, nothing leaves this process:
+//   node --test k3s/d1-rqlite/staging/clock/clock.test.mjs
+// Covers Hermes's clock9e9 probe scenarios in their safe form (stale, future, missing, offline, badHttp,
+// unknownOffset, unsyncExtra, takeover, race, listDenied, patchDenied, patchReject, oldReference, nonzero producer).
 // The alert rules have their own promtool test: ltops-clock.rules.test.yml.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observations, badNodes, decide } from "./clock-cordon.mjs";
+import { observations, classify, run, parseNodes, DEFAULT_NODES, ANNOTATION } from "./clock-cordon.mjs";
 
 const here = (f) => fileURLToPath(new URL(f, import.meta.url));
-const tracking = (offset, leap = "Normal") =>
-  `B9C6E0F3,185.125.190.56,3,1796440000.1,${offset},0.000020,0.000300,-1.200,0.000,0.012,0.081,0.0025,64.2,${leap}`;
+const nowS = () => Math.floor(Date.now() / 1000);
+// chronyc -c tracking: f4 ref time, f5 offset, f11 root delay, f12 root dispersion, f14 leap
+const tracking = ({ offset = "0.000231", leap = "Normal", refAge = 30, delay = "0.081", disp = "0.0025" } = {}) =>
+  `B9C6E0F3,185.125.190.56,3,${nowS() - refAge}.1,${offset},0.000020,0.000300,-1.200,0.000,0.012,${delay},${disp},64.2,${leap}`;
 const source = (ip, offset, error, reach = "377", age = "21") => `^,-,${ip},4,6,${reach},${age},${offset},${offset},${error}`;
+const say = (lines, code = 0) => `printf '%s\\n' ${lines.map((l) => `'${l}'`).join(" ")}; exit ${code}`;
 
 /** Runs clock-textfile.sh as node .20 with the given chronyc answers; returns the written file. */
 function writeTextfile(trackingOut, sourcesOut) {
@@ -26,20 +32,29 @@ function writeTextfile(trackingOut, sourcesOut) {
   assert.deepEqual(readdirSync(dir).sort(), ["bin", "ltops_clock.prom"], "no temp file left behind");
   return readFileSync(join(dir, "ltops_clock.prom"), "utf8");
 }
-const say = (lines) => `printf '%s\\n' ${lines.map((l) => `'${l}'`).join(" ")}`;
+const peers = say([source("185.125.190.56", "0.000100", "0.045"), source("192.168.70.21", "-0.000412", "0.000310"), source("192.168.70.22", "0.0", "0.0", "0")]);
 
 test("textfile writer: chrony tracking and per-peer measurements, own address skipped, unreachable peer = up 0", () => {
-  const f = writeTextfile(say([tracking("0.000231")]),
-    say([source("185.125.190.56", "0.000100", "0.045"), source("192.168.70.21", "-0.000412", "0.000310"), source("192.168.70.22", "0.0", "0.0", "0")]));
-  assert.match(f, /^ltops_clock_synced 1\nltops_clock_offset_seconds 0.000231\n/);
+  const f = writeTextfile(say([tracking()]), peers);
+  assert.match(f, /^ltops_clock_synced 1\nltops_clock_offset_seconds 0.000231\nltops_clock_reference_age_seconds 3[01]\nltops_clock_upstream_error_seconds 0.043000\n/);
   assert.match(f, /\nltops_clock_peer_up\{peer="192.168.70.21"\} 1\nltops_clock_peer_offset_seconds\{peer="192.168.70.21"\} -0.000412\nltops_clock_peer_error_seconds\{peer="192.168.70.21"\} 0.000310\nltops_clock_peer_age_seconds\{peer="192.168.70.21"\} 21\n/);
   assert.match(f, /\nltops_clock_peer_up\{peer="192.168.70.22"\} 0\nltops_clock_updated_timestamp_seconds \d+\n$/);
   assert.doesNotMatch(f, /192\.168\.70\.20"|185\.125/);
 });
 
-test("textfile writer: chronyd down gives synced 0 and every peer up 0", () => {
-  const f = writeTextfile("echo '506 Cannot talk to daemon'; exit 1", "echo '506 Cannot talk to daemon'; exit 1");
-  assert.match(f, /^ltops_clock_synced 0\nltops_clock_peer_up\{peer="192.168.70.21"\} 0\nltops_clock_peer_up\{peer="192.168.70.22"\} 0\nltops_clock_updated_timestamp_seconds \d+\n$/);
+test("textfile writer: unhealthy unless chronyc succeeded with a fresh reference, low upstream error and Normal leap", () => {
+  const synced = (t) => writeTextfile(t, peers).match(/^ltops_clock_synced (\d)$/m)[1];
+  assert.equal(synced("echo '506 Cannot talk to daemon'; exit 1"), "0", "chronyd down");
+  assert.equal(synced(say([tracking()], 1)), "0", "nonzero chronyc exit with well-formed CSV (Hermes oldReferenceNonzeroProducer)");
+  assert.equal(synced(say([tracking({ refAge: 1300 })])), "0", "reference older than 1200 s");
+  assert.equal(synced(say([tracking({ refAge: -600 })])), "0", "reference time in the future");
+  assert.equal(synced(say([tracking({ disp: "0.2" })])), "0", "upstream error 0.24 s over 0.1 s");
+  assert.equal(synced(say([tracking({ leap: "Not synchronised" })])), "0");
+  assert.equal(synced(say([tracking({ offset: "nan" })])), "0", "unparsable offset");
+  assert.equal(synced(say(["garbage"])), "0");
+  const down = writeTextfile("exit 1", "exit 1");
+  assert.match(down, /^ltops_clock_synced 0\nltops_clock_peer_up\{peer="192.168.70.21"\} 0\nltops_clock_peer_up\{peer="192.168.70.22"\} 0\nltops_clock_updated_timestamp_seconds \d+\n$/);
+  assert.match(writeTextfile(say([tracking({ refAge: 1300 })]), peers), /\nltops_clock_reference_age_seconds 130[01]\n/, "the reason stays visible");
 });
 
 /** Runs check-clock.sh on a metrics file at a fixed "now". */
@@ -47,62 +62,218 @@ function check(prom, ...args) {
   try { return { code: 0, out: execFileSync("sh", [here("./check-clock.sh"), "prod1", ...args], { input: prom, env: { ...process.env, CHECK_NOW: "1796440030" } }).toString() }; }
   catch (e) { return { code: e.status, out: e.stdout.toString() }; }
 }
-const prom = ({ synced = 1, updated = 1796440000, peers }) => [`ltops_clock_synced ${synced}`,
+const prom = ({ synced = 1, updated = 1796440000, peers }) => [...(synced === null ? [] : [`ltops_clock_synced ${synced}`]),
   ...Object.entries(peers).flatMap(([p, m]) => m ? [`ltops_clock_peer_up{peer="${p}"} 1`, `ltops_clock_peer_offset_seconds{peer="${p}"} ${m[0]}`,
     `ltops_clock_peer_error_seconds{peer="${p}"} ${m[1]}`, `ltops_clock_peer_age_seconds{peer="${p}"} ${m[2] ?? 20}`] : [`ltops_clock_peer_up{peer="${p}"} 0`]),
   `ltops_clock_updated_timestamp_seconds ${updated}`].join("\n") + "\n";
+const okPeers = { "192.168.70.21": ["-0.000412", "0.000310"], "192.168.70.22": ["0.0021", "0.0004"] };
 
-test("pre-deploy check: passes within 10 ms node-to-node; fails over, unsynchronised, stale or unmeasured", () => {
-  const ok = { "192.168.70.21": ["-0.000412", "0.000310"], "192.168.70.22": ["0.0021", "0.0004"] };
-  assert.equal(check(prom({ peers: ok })).code, 0);
-  assert.equal(check(prom({ peers: { ...ok, "192.168.70.22": ["0.0097", "0.0002"] } })).code, 0); // 9.9 ms
-  const over = check(prom({ peers: { ...ok, "192.168.70.22": ["-0.0098", "0.0004"] } })); // 10.2 ms
+test("pre-deploy check: passes within 10 ms; fails over, unsynchronised, unknown, stale, future or unmeasured", () => {
+  assert.equal(check(prom({ peers: okPeers })).code, 0);
+  assert.equal(check(prom({ peers: { ...okPeers, "192.168.70.22": ["0.0097", "0.0002"] } })).code, 0); // 9.9 ms
+  const over = check(prom({ peers: { ...okPeers, "192.168.70.22": ["-0.0098", "0.0004"] } })); // 10.2 ms
   assert.equal(over.code, 1);
   assert.match(over.out, /^clock prod1 FAIL skew:192.168.70.22$/m);
-  assert.equal(check(prom({ synced: 0, peers: ok })).code, 1);
-  assert.match(check(prom({ updated: 1796439900, peers: ok })).out, /FAIL stale/);
-  assert.match(check(prom({ peers: { ...ok, "192.168.70.22": null } })).out, /FAIL peers:1\/2/);
-  assert.match(check(prom({ peers: { ...ok, "192.168.70.22": ["0.001", "0.0003", "301"] } })).out, /FAIL peers:1\/2/);
+  assert.equal(check(prom({ synced: 0, peers: okPeers })).code, 1);
+  assert.match(check(prom({ synced: null, peers: okPeers })).out, /FAIL unsynchronised/, "missing synced is unknown, not healthy");
+  assert.match(check(prom({ updated: 1796439900, peers: okPeers })).out, /FAIL stale/);
+  assert.match(check(prom({ updated: 1796443630, peers: okPeers })).out, /FAIL future/, "one hour in the future");
+  assert.match(check(prom({ peers: { ...okPeers, "192.168.70.22": null } })).out, /FAIL peers:1\/2/);
+  assert.match(check(prom({ peers: { ...okPeers, "192.168.70.22": ["0.001", "0.0003", "301"] } })).out, /FAIL peers:1\/2/);
+  assert.match(check(prom({ peers: { ...okPeers, "192.168.70.22": ["0.001", "0.0003", "-5"] } })).out, /FAIL peers:1\/2/);
+  assert.match(check(prom({ peers: { ...okPeers, "192.168.70.22": ["NaN", "0.0003"] } })).out, /FAIL peers:1\/2/, "unknown offset");
   assert.equal(check("").code, 1);
-  assert.equal(check(prom({ peers: { ...ok, "192.168.70.22": ["0.0062", "0.0003"] } }), "2", "0.005").code, 1, "bound is a parameter");
+  assert.equal(check(prom({ peers: { ...okPeers, "192.168.70.22": ["0.0062", "0.0003"] } }), "2", "0.005").code, 1, "bound is a parameter");
 });
 
-// Prometheus vector for three nodes; skew[a][b] = a's measured offset to b.
-function vector({ synced = {}, updated = {}, skew }) {
-  const ips = ["192.168.70.20", "192.168.70.21", "192.168.70.22"], out = [];
-  const s = (name, ip, v, peer) => out.push({ metric: { __name__: `ltops_clock_${name}`, job: "k3s-nodes", instance: `${ip}:9100`, ...(peer && { peer }) }, value: [0, String(v)] });
+test("deploy gate: runs the deploy only if every node's file is readable and passes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-"));
+  const files = { prod1: prom({ updated: nowS(), peers: okPeers }), prod2: prom({ updated: nowS(), peers: okPeers }), prod3: prom({ updated: nowS(), peers: okPeers }) };
+  const gate = (over) => {
+    for (const [n, body] of Object.entries({ ...files, ...over })) writeFileSync(join(dir, n), body ?? "");
+    // fake reader in place of ssh: "<reader> <node> cat <file>"; a node named "down" fails like an unreachable host
+    writeFileSync(join(dir, "read.sh"), `#!/bin/sh\n[ -s "${dir.replace(/\\/g, "/")}/$1" ] || [ "$1" != down ] || exit 255\ncat "${dir.replace(/\\/g, "/")}/$1"\n`, { mode: 0o755 });
+    return spawnSync("sh", [here("./deploy-gate.sh"), "--", "sh", "-c", `echo DEPLOYED > "${dir.replace(/\\/g, "/")}/deployed"`],
+      { env: { ...process.env, CLOCK_GATE_READ: `sh ${dir.replace(/\\/g, "/")}/read.sh`, CLOCK_GATE_NODES: over?.nodes ?? "prod1 prod2 prod3" }, encoding: "utf8" });
+  };
+  const deployed = () => { try { return readFileSync(join(dir, "deployed"), "utf8").trim(); } catch { return null; } };
+  let r = gate({ prod2: prom({ synced: 0, updated: nowS(), peers: okPeers }) });
+  assert.equal(r.status, 1); assert.equal(deployed(), null, "one bad node blocks the deploy");
+  r = gate({ nodes: "prod1 down prod3" });
+  assert.equal(r.status, 1); assert.match(r.stdout, /clock down FAIL unreadable/); assert.equal(deployed(), null);
+  r = gate({ prod3: "" });
+  assert.equal(r.status, 1); assert.match(r.stdout, /clock prod3 FAIL empty/); assert.equal(deployed(), null);
+  r = gate({});
+  assert.equal(r.status, 0, r.stderr); assert.equal(deployed(), "DEPLOYED");
+  assert.equal(spawnSync("sh", [here("./deploy-gate.sh")]).status, 2, "no deploy command: refuses");
+});
+
+// ---- cordon controller: fake Prometheus + Kubernetes API through an injected fetch ----
+const NODES = parseNodes(DEFAULT_NODES), NOW = 1796440030;
+const IPS = { prod1: "192.168.70.20", prod2: "192.168.70.21", prod3: "192.168.70.22" };
+/** Prometheus vector; skew[a][b] = a's measured offset to b (seconds). Extra nodes allowed. */
+function vector({ synced = {}, updated = {}, skew = {}, ips = Object.values(IPS), drop = [] }) {
+  const out = [];
+  const s = (name, ip, v, peer) => out.push({ metric: { __name__: `ltops_clock_${name}`, job: "k3s-nodes", instance: `${ip}:9100`, ...(peer && { peer }) }, value: [NOW, String(v)] });
   for (const ip of ips) {
-    s("synced", ip, synced[ip] ?? 1); s("updated_timestamp_seconds", ip, updated[ip] ?? 1796440000);
+    if (drop.includes(ip)) continue;
+    s("synced", ip, synced[ip] ?? 1); s("updated_timestamp_seconds", ip, updated[ip] ?? NOW - 30);
     for (const p of ips) if (p !== ip) {
       const o = skew[ip]?.[p];
-      if (o === undefined) { s("peer_up", ip, 0, p); continue; }
+      if (o === undefined) { s("peer_up", ip, 1, p); s("peer_offset_seconds", ip, 0.0004, p); s("peer_error_seconds", ip, 0.0003, p); s("peer_age_seconds", ip, 20, p); continue; }
+      if (o === null) { s("peer_up", ip, 0, p); continue; }
       s("peer_up", ip, 1, p); s("peer_offset_seconds", ip, o, p); s("peer_error_seconds", ip, 0.0003, p); s("peer_age_seconds", ip, 20, p);
     }
   }
   return out;
 }
-const now = 1796440030;
+const ok = (v) => new Response(JSON.stringify({ status: "success", data: { resultType: "vector", result: v } }), { status: 200 });
 
-test("cordon: only the node over the bound against both others; none when one pair alone is bad", () => {
-  const outlier = { "192.168.70.20": { "192.168.70.21": 0.012, "192.168.70.22": 0.0125 },
-    "192.168.70.21": { "192.168.70.20": -0.012, "192.168.70.22": 0.0005 }, "192.168.70.22": { "192.168.70.20": -0.0125, "192.168.70.21": -0.0005 } };
-  assert.deepEqual(badNodes(observations(vector({ skew: outlier })), now), { "192.168.70.20": "skew outlier" });
-  const onePair = { "192.168.70.20": { "192.168.70.21": 0.011, "192.168.70.22": 0.002 },
-    "192.168.70.21": { "192.168.70.20": -0.011, "192.168.70.22": -0.009 }, "192.168.70.22": { "192.168.70.20": -0.002, "192.168.70.21": 0.009 } };
-  assert.deepEqual(badNodes(observations(vector({ skew: onePair })), now), {}, "20-21 over (11.3 ms) alone does not say which clock is wrong");
-  const ambiguous = { "192.168.70.20": { "192.168.70.21": 0.011 }, "192.168.70.21": { "192.168.70.20": -0.011 } }; // 22 unmeasured
-  assert.deepEqual(badNodes(observations(vector({ skew: ambiguous })), now), {}, "an unmeasured pair never convicts a node");
-  // Measured from one side only still counts.
-  const oneSided = { "192.168.70.21": { "192.168.70.20": -0.012 }, "192.168.70.22": { "192.168.70.20": -0.0125 } };
-  assert.deepEqual(badNodes(observations(vector({ skew: oneSided })), now), { "192.168.70.20": "skew outlier" });
+/** Fake cluster: nodes by name, each { unschedulable, rv, ip, annotations }. Records every call. */
+function cluster({ prom, nodes = {}, onGet, onPatch } = {}) {
+  const state = Object.fromEntries(Object.entries(IPS).map(([n, ip]) => [n, { unschedulable: false, rv: "100", ip, annotations: {}, ...nodes[n] }]));
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    assert.ok(init.signal instanceof AbortSignal, `deadline on ${url}`);
+    const u = new URL(url), method = init.method ?? "GET";
+    calls.push(`${method} ${u.host}${u.pathname}`);
+    if (u.host === "prom.invalid") return typeof prom === "function" ? prom(init) : ok(prom);
+    const name = u.pathname.match(/^\/api\/v1\/nodes\/([^/]+)$/)?.[1];
+    assert.ok(name, `only node-by-name calls: ${url}`);
+    const n = state[name];
+    if (method === "GET") {
+      if (onGet) { const r = await onGet(name, n); if (r) return r; }
+      if (!n) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify({ metadata: { name, resourceVersion: n.rv, annotations: n.annotations },
+        spec: n.unschedulable ? { unschedulable: true } : {}, status: { addresses: [{ type: "InternalIP", address: n.ip }] } }));
+    }
+    assert.equal(method, "PATCH");
+    assert.equal(init.headers["content-type"], "application/merge-patch+json");
+    const body = JSON.parse(init.body);
+    assert.deepEqual(Object.keys(body).sort(), ["metadata", "spec"]);
+    assert.deepEqual(body.spec, { unschedulable: true }, "cordon only");
+    assert.deepEqual(body.metadata.annotations, { [ANNOTATION]: "true" });
+    if (onPatch) { const r = await onPatch(name, n, body); if (r) return r; }
+    if (body.metadata.resourceVersion !== n.rv) return new Response('{"reason":"Conflict"}', { status: 409 });
+    Object.assign(n, { unschedulable: true, rv: String(Number(n.rv) + 1), annotations: { ...n.annotations, ...body.metadata.annotations } });
+    return new Response("{}");
+  };
+  return { state, calls, fetch };
+}
+async function go(c, nodes = NODES) {
+  const lines = [];
+  const code = await run({ fetch: c.fetch, prometheus: "http://prom.invalid", api: "https://kube.invalid", headers: {}, nodes, now: () => NOW, log: (l) => lines.push(l) });
+  return { code, log: lines.join("\n") };
+}
+const outlier20 = { "192.168.70.20": { "192.168.70.21": 0.012, "192.168.70.22": 0.0125 },
+  "192.168.70.21": { "192.168.70.20": -0.012 }, "192.168.70.22": { "192.168.70.20": -0.0125 } };
+const patched = (c) => c.calls.filter((x) => x.startsWith("PATCH")).map((x) => x.split("/").pop());
+
+test("cordon: the outlier only, with a resourceVersion-guarded patch; healthy run exits 0 with no writes", async () => {
+  let c = cluster({ prom: vector({}) });
+  assert.deepEqual(await go(c).then((r) => r.code), 0);
+  assert.deepEqual(c.calls, ["GET prom.invalid/api/v1/query"], "nothing touched when healthy");
+  c = cluster({ prom: vector({ skew: outlier20 }) });
+  const r = await go(c);
+  assert.equal(r.code, 0, r.log);
+  assert.deepEqual(patched(c), ["prod1"]);
+  assert.equal(c.state.prod1.unschedulable, true);
+  assert.equal(c.state.prod1.annotations[ANNOTATION], "true");
+  const onePair = { "192.168.70.20": { "192.168.70.21": 0.011 }, "192.168.70.21": { "192.168.70.20": -0.011 } };
+  c = cluster({ prom: vector({ skew: onePair }) });
+  assert.equal((await go(c)).code, 0); assert.deepEqual(patched(c), [], "one bad pair alone does not say which clock is wrong");
+  c = cluster({ prom: vector({ synced: { "192.168.70.22": 0 } }) });
+  assert.equal((await go(c)).code, 0); assert.deepEqual(patched(c), ["prod3"], "fresh synced 0 is positive evidence");
 });
 
-test("cordon: unsynchronised or stale nodes are bad; decide() never touches a person's cordon or an unobserved node", () => {
-  const obs = observations(vector({ synced: { "192.168.70.21": 0 }, updated: { "192.168.70.22": now - 121 }, skew: {} }));
-  assert.deepEqual(badNodes(obs, now), { "192.168.70.21": "unsynchronised", "192.168.70.22": "stale" });
-  assert.equal(decide({ unschedulable: false, ours: false, known: true, reason: "stale" }), "cordon");
-  assert.equal(decide({ unschedulable: true, ours: true, known: true, reason: "stale" }), null);
-  assert.equal(decide({ unschedulable: true, ours: true, known: true, reason: undefined }), "uncordon");
-  assert.equal(decide({ unschedulable: true, ours: false, known: true, reason: undefined }), null, "a person's cordon is left alone");
-  assert.equal(decide({ unschedulable: false, ours: false, known: false, reason: undefined }), null, "no observations: no action");
+test("cordon: unknown is visible (exit 1), never healthy and never a cordon (stale, future, missing, unknownOffset)", async () => {
+  for (const [label, v, why] of [
+    ["stale", vector({ updated: { "192.168.70.21": NOW - 121 }, skew: outlier20 }), /prod2 192.168.70.21: UNKNOWN stale/],
+    ["future", vector({ updated: { "192.168.70.21": NOW + 3600 }, skew: outlier20 }), /prod2 192.168.70.21: UNKNOWN future timestamp/],
+    ["missing", vector({ drop: ["192.168.70.21"], skew: outlier20 }), /prod2 192.168.70.21: UNKNOWN missing/],
+    ["unknownSynced", vector({ synced: { "192.168.70.21": "NaN" }, skew: outlier20 }), /prod2 192.168.70.21: UNKNOWN incomplete/],
+  ]) {
+    const c = cluster({ prom: v }), r = await go(c);
+    assert.equal(r.code, 1, label); assert.match(r.log, why, label);
+    assert.deepEqual(patched(c), ["prod1"], `${label}: the known outlier is still cordoned, the unknown node is not`);
+  }
+  // Unknown offsets never convict: prod1's pair readings are NaN, so it is not an outlier.
+  const nanSkew = { "192.168.70.20": { "192.168.70.21": "NaN", "192.168.70.22": "NaN" }, "192.168.70.21": { "192.168.70.20": null }, "192.168.70.22": { "192.168.70.20": null } };
+  const c = cluster({ prom: vector({ skew: nanSkew }) }), r = await go(c);
+  assert.deepEqual(patched(c), []); assert.match(r.log, /prod1 .*ok \(a pair is unmeasured\)/);
+});
+
+test("cordon: Prometheus offline, 503 or non-success answer: no action at all, exit 1 (offline, badHttp)", async () => {
+  for (const prom of [
+    () => { throw new TypeError("fetch failed"); },
+    () => new Response(JSON.stringify({ status: "success", data: { resultType: "vector", result: vector({ skew: outlier20 }) } }), { status: 503 }),
+    () => new Response(JSON.stringify({ status: "error", error: "query timed out" }), { status: 200 }),
+    () => new Response("<html>bad gateway</html>", { status: 200 }),
+    () => new Response(JSON.stringify({ status: "success", data: { resultType: "matrix", result: [] } })),
+  ]) {
+    const c = cluster({ prom }), r = await go(c);
+    assert.equal(r.code, 1); assert.match(r.log, /UNKNOWN all nodes: prometheus/); assert.deepEqual(c.calls, ["GET prom.invalid/api/v1/query"]);
+  }
+});
+
+test("cordon: deadlines on every call; a hung API call is aborted and the other nodes still run", async () => {
+  const hang = (init) => new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(init.signal.reason)));
+  const all = { "192.168.70.20": 0 , "192.168.70.21": 0, "192.168.70.22": 0 };
+  const c = cluster({ prom: vector({ synced: all }) });
+  const f = c.fetch;
+  c.fetch = (url, init = {}) => url.endsWith("/nodes/prod1") && !init.method ? (f(url, init), hang(init)) : f(url, init);
+  const t = Date.now(), r = await go(c);
+  assert.ok(Date.now() - t < 9500, "bounded by the 8 s deadline");
+  assert.equal(r.code, 1); assert.match(r.log, /prod1 .*cordon FAILED: .*(timeout|abort)/i);
+  assert.deepEqual(patched(c), ["prod2", "prod3"]);
+});
+
+test("cordon: never claims a human cordon, never touches unlisted nodes, loses races safely (takeover, unsyncExtra, race)", async () => {
+  // takeover: prod1 already cordoned by a person -> no patch, annotation not added
+  let c = cluster({ prom: vector({ skew: outlier20 }), nodes: { prod1: { unschedulable: true, annotations: { "ops/maintenance": "beau" } } } });
+  let r = await go(c);
+  assert.equal(r.code, 0); assert.deepEqual(patched(c), []); assert.equal(c.state.prod1.annotations[ANNOTATION], undefined);
+  assert.match(r.log, /already unschedulable, action=none/);
+  // unsyncExtra: a fourth node reporting to Prometheus is ignored entirely; only prod1-3 are ever requested
+  c = cluster({ prom: vector({ ips: [...Object.values(IPS), "192.168.70.23"], synced: { "192.168.70.23": 0 } }) });
+  r = await go(c);
+  assert.equal(r.code, 0); assert.deepEqual(c.calls, ["GET prom.invalid/api/v1/query"]);
+  // race: a person cordons (and the resourceVersion moves) between our GET and PATCH -> 409, nothing written by us
+  c = cluster({ prom: vector({ skew: outlier20 }), onPatch: (name, n) => { Object.assign(n, { unschedulable: true, rv: "777", annotations: { "ops/maintenance": "beau" } }); } });
+  r = await go(c);
+  assert.equal(r.code, 1); assert.match(r.log, /prod1 .*cordon FAILED: patch: HTTP 409 \(node changed since read/);
+  assert.deepEqual(c.state.prod1.annotations, { "ops/maintenance": "beau" }, "the person's state stands");
+  // identity: a node named prod1 whose InternalIP is not .20 is not patched
+  c = cluster({ prom: vector({ skew: outlier20 }), nodes: { prod1: { ip: "192.168.70.99" } } });
+  r = await go(c);
+  assert.equal(r.code, 1); assert.deepEqual(patched(c), []); assert.match(r.log, /identity/);
+});
+
+test("cordon: get denied, patch denied or patch transport error on one node do not skip the others (listDenied, patchDenied, patchReject)", async () => {
+  const bad3 = { "192.168.70.20": 0, "192.168.70.21": 0, "192.168.70.22": 0 };
+  for (const [label, opts, failLine] of [
+    ["getDenied", { onGet: (name) => name === "prod1" && new Response('{"reason":"Forbidden"}', { status: 403 }) }, /prod1 .*cordon FAILED: get: HTTP 403/],
+    ["patchDenied", { onPatch: (name) => name === "prod1" && new Response('{"reason":"Forbidden"}', { status: 403 }) }, /prod1 .*cordon FAILED: patch: HTTP 403/],
+    ["patchReject", { onPatch: (name) => { if (name === "prod1") throw new TypeError("fetch failed"); } }, /prod1 .*cordon FAILED: fetch failed/],
+  ]) {
+    const c = cluster({ prom: vector({ synced: bad3 }), ...opts }), r = await go(c);
+    assert.equal(r.code, 1, label); assert.match(r.log, failLine, label);
+    assert.deepEqual(patched(c).filter((n) => n !== "prod1"), ["prod2", "prod3"], `${label}: later nodes still handled`);
+    assert.equal(c.state.prod2.unschedulable && c.state.prod3.unschedulable, true, label);
+  }
+});
+
+test("cordon: never uncordons, including its own cordon once the clock recovers", async () => {
+  const c = cluster({ prom: vector({}), nodes: { prod1: { unschedulable: true, annotations: { [ANNOTATION]: "true" } } } });
+  const r = await go(c);
+  assert.equal(r.code, 0); assert.deepEqual(c.calls, ["GET prom.invalid/api/v1/query"]);
+  assert.equal(c.state.prod1.unschedulable, true);
+});
+
+test("classify and parseNodes: unit checks", () => {
+  const obs = observations(vector({ synced: { "192.168.70.21": 0 }, updated: { "192.168.70.22": NOW - 121 } }));
+  assert.deepEqual(classify(obs, NODES, NOW), { prod1: { state: "ok", why: "ok" },
+    prod2: { state: "bad", why: "unsynchronised" }, prod3: { state: "unknown", why: "stale" } });
+  assert.throws(() => parseNodes("prod1=not-an-ip"), /CLOCK_NODES/);
+  assert.deepEqual(observations([{ metric: { __name__: "ltops_clock_synced", job: "other", instance: "192.168.70.20:9100" }, value: [0, "1"] }]), {}, "other jobs ignored");
 });

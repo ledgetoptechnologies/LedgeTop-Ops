@@ -4,6 +4,9 @@ evaluation_interval: 30s
 tests:
   - interval: 30s
     input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x10' }
       # .20 is 12 ms ahead of .21 and .22 (bound used 12.3 ms); .21 and .22 agree.
       - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
       - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
@@ -28,12 +31,12 @@ tests:
         alertname: NodeClockUnsynchronised
         exp_alerts:
           - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
-            exp_annotations: { summary: "192.168.70.22:9100: chrony not synchronised (or chronyd down)" }
+            exp_annotations: { summary: "192.168.70.22:9100: chrony not synchronised (chronyc failed, leap not Normal, old reference or high upstream error)" }
       - eval_time: 4m
         alertname: NodeClockMetricsStale
         exp_alerts:
           - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
-            exp_annotations: { summary: "192.168.70.22:9100: clock observations not written for over 2 min" }
+            exp_annotations: { summary: "192.168.70.22:9100: clock observations over 2 min old (or from the future)" }
       - eval_time: 6m
         alertname: NodePairSkewUnmeasured
         exp_alerts:
@@ -42,3 +45,32 @@ tests:
       - eval_time: 3m
         alertname: NodeClockMetricsAbsent
         exp_alerts: []
+      - eval_time: 3m
+        alertname: NodeExporterDown
+        exp_alerts: []
+  # Only prod3 is missing (two nodes report): the per-node rules name exactly that node.
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0x10' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0+30x10' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '3600x10' }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodeClockMetricsAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100", job: k3s-nodes }
+            exp_annotations: { summary: "prod3 (192.168.70.22): no clock observations in Prometheus (writer, textfile collector or scrape missing): the clock bound is not being watched" }
+      - eval_time: 3m
+        alertname: NodeExporterDown
+        exp_alerts:
+          - exp_labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100", job: k3s-nodes }
+            exp_annotations: { summary: "prod3 (192.168.70.22): node-exporter not scraped: the clock bound is not being watched" }
+      - eval_time: 3m
+        alertname: NodeClockMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: clock observations over 2 min old (or from the future)" }

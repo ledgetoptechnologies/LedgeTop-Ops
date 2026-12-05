@@ -16,59 +16,68 @@
 | `ltops-peers.conf` | chrony drop-in: each node also measures the other two (`noselect`, never used to set the clock) and answers them (`allow`). The existing chrony, its config and its Ubuntu NTS sources stay unchanged. |
 | `clock-textfile.sh`, `.service`, `.timer` | every 30 s, writes chrony's tracking and per-peer measurements as `ltops_clock_*` metrics for node-exporter's textfile collector |
 | `check-clock.sh` | pre-deploy check of one node's metrics file; any non-zero exit blocks the deploy |
+| `deploy-gate.sh` | the deploy entrypoint: reads every node's file over ssh, runs `check-clock.sh` on each, and only then `exec`s the deploy command it wraps |
 | `ltops-clock.rules.yml`, `ltops-clock.rules.test.yml` | plain Prometheus rule file for the NAS Prometheus (job `k3s-nodes`), and its promtool unit test on injected series |
-| `clock-cordon.mjs`, `clock-cordon.yaml` | auto-cordon CronJob (every minute): reads the NAS Prometheus, cordons or uncordons through the API |
-| `clock.test.mjs` | offline self-check on injected observations: fake `chronyc`, sample metric files, sample Prometheus results |
+| `clock-cordon.mjs`, `clock-cordon.yaml` | auto-cordon CronJob (every minute): reads the NAS Prometheus, cordons prod1-3 only, never uncordons |
+| `clock-cordon-policy.yaml` | admission policy: the job's account may only cordon (no other field, no uncordon) |
+| `clock.test.mjs` | offline self-check on injected observations: fake `chronyc` and ssh, sample metric files, a fake Prometheus and Kubernetes API |
 
 ## Alerts (`ltops-clock.rules.yml`)
 | Alert | When |
 |---|---|
-| `NodeClockUnsynchronised` | chrony is not tracking `Normal`, or chronyd is down |
-| `NodeClockMetricsStale` | a node's metrics file was not written for over 2 min |
+| `NodeClockUnsynchronised` | `synced 0`: chronyc failed, leap not `Normal`, reference older than 1200 s, or upstream error (root delay/2 + root dispersion) over 0.1 s |
+| `NodeClockMetricsStale` | a node's metrics file is over 2 min old, or its timestamp is from the future |
 | `NodePairSkewOverBound` | a fresh pair measurement has `\|offset\| + error` > 10 ms |
 | `NodePairSkewUnmeasured` | a node has no fresh measurement of a peer, so skew is not being watched |
-| `NodeClockMetricsAbsent` | fewer than 3 nodes report |
+| `NodeClockMetricsAbsent` | one rule per node (prod1, prod2, prod3): that node has no `ltops_clock_synced` in Prometheus |
+| `NodeExporterDown` | one rule per node: `up` is 0 or absent for that node's exporter |
 
 ## Auto-cordon: what it does, and does not do
 **A cordon only stops new pods being scheduled on the node.** It does **not** drain or evict anything. Pods already on the node, including worker pods and rqlite members, **keep running on the skewed clock** until someone moves them or the clock recovers. The alert is what tells a person to act. Nothing here drains or evicts, and adding that needs the lead's OK.
 
-The job **cordons** a node, marking it `ltops.io/clock-cordon=true`, when the node:
-- is unsynchronised;
-- has stale observations;
-- or is the **outlier**: over the bound against *both* other nodes, with each pair freshly measured from at least one side.
+**Cordon only.** The job never uncordons, not even its own cordon. A person decides when a node is back (below).
 
-It does not cordon in these cases:
-- **One bad pair alone:** that does not say which clock is wrong, so it does not cordon (the alert still fires).
-- **Uncordon:** it uncordons only nodes it marked itself, once they are fine again. A node cordoned by a person is never touched.
-- **No floor:** if every node is unsynchronised or stale, every node is cordoned and nothing new can schedule. That is deliberate: the alternative is scheduling onto a clock known to be bad.
+It looks only at the nodes in `CLOCK_NODES` (prod1=.20, prod2=.21, prod3=.22) and **cordons** a node, marking it `ltops.io/clock-cordon=true`, only on fresh, positive evidence:
+- **unsynchronised:** a fresh file says `ltops_clock_synced 0`;
+- **skew outlier:** over the bound against *both* other nodes, each pair freshly measured from at least one fresh side.
 
-**Egress:** only the API server (192.168.70.20–22:6443) and a read-only query to the NAS Prometheus (192.168.50.80:30104). It needs the observations from somewhere, and that is the one existing store.
+It does nothing, and says so, in these cases:
+- **Unknown:** Prometheus unreachable, timing out, a non-2xx or non-`success` answer; a node missing from the answer; a stale (> 120 s) or future (> 5 s) timestamp; a non-finite value. The node is logged `UNKNOWN`, nothing is patched, and the Job **exits 1** (a failed Job). Unknown is never treated as healthy, and never as a reason to cordon. The per-node alerts cover the same cases.
+- **One bad pair alone:** that does not say which clock is wrong (the alert still fires).
+- **Already unschedulable:** a node cordoned by anyone, for any reason, is never patched; its annotations are not touched.
 
-**RBAC:** nodes get/list/patch, nothing else.
+**How a cordon is written:** a GET of that node by name, a check that its `InternalIP` is the expected address, then a merge patch carrying the GET's `resourceVersion`. If the node changed in between (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written; the next run reads again. Every API and Prometheus call has an 8 s deadline. A failure on one node is logged and the job goes on to the next, then exits 1. `concurrencyPolicy: Forbid` with a 50 s `activeDeadlineSeconds` keeps it to one run at a time.
+
+**Uncordon (a person):** check the node's clock (`chronyc -n tracking`, `check-clock.sh`), then
+`kubectl uncordon <node> && kubectl annotate node <node> ltops.io/clock-cordon-`.
+
+**Egress:** only the API server (192.168.70.20–22:6443) and a read-only query to the NAS Prometheus (192.168.50.80:30104).
+
+**Least privilege:** RBAC grants `get` and `patch` on `prod1`, `prod2` and `prod3` by name only: no `list`, no other node, no pods, no eviction. RBAC cannot restrict fields, so `clock-cordon-policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+) denies any request from the job's account unless it changes `spec.unschedulable` from false to true and adds only its own annotation. That policy has **not** been exercised on a real API server; the file lists the server-side dry runs to check it with.
 
 ## Install note (Hermes)
-Do not install or replace chrony, and do not step any clock.
-1. **Each node:**
+Passive only: do not install, replace, restart or stop chrony; do not step the clock; no `makestep`, no `chronyc makestep`, no `burst` on the NTS sources. The existing Ubuntu NTS sources stay as they are.
+1. **Each node: peers, at runtime, no restart.**
    - Check that `/etc/chrony/chrony.conf` has `confdir /etc/chrony/conf.d` (Ubuntu's default does).
-   - Install `ltops-peers.conf` there **without this node's own `server` line**, for example `grep -v "^server $SELF_IP " ltops-peers.conf > /etc/chrony/conf.d/ltops-peers.conf`.
-   - Run `systemctl restart chrony`. A confdir file and `allow` are read only at start. The restart does not step the clock: Ubuntu's `makestep 1 3` steps only an offset over 1 s.
+   - For each of the *other two* nodes: `chronyc add server <ip> iburst noselect minpoll 4 maxpoll 6` and `chronyc allow <ip>`. `noselect` means chrony measures these sources but never uses them to set the clock.
+   - For persistence across a future chronyd start, install `ltops-peers.conf` **without this node's own `server` line**, for example `grep -v "^server $SELF_IP " ltops-peers.conf > /etc/chrony/conf.d/ltops-peers.conf`. Do not restart chrony to load it: the runtime commands above already applied it.
    - UDP 123 must be open between the three nodes.
-   - Within about a minute, `chronyc -n sources` should list the other two nodes, with reach above 0.
+   - **Verify passively** within about a minute: `chronyc -n sources` lists the other two nodes with reach above 0. If a node's peers stay at reach 0 because chronyd did not open its NTP server port at runtime (`ss -ulpn | grep ':123 '`), **stop and report**: loading it would need a chrony restart, which is a host change for Beau to decide.
 2. **Each node:**
    - Install `clock-textfile.sh` to `/usr/local/lib/ltops-clock/`, and both units to `/etc/systemd/system/`.
    - Create `/var/lib/node_exporter/textfile_collector`, then `systemctl enable --now clock-textfile.timer`.
    - node-exporter must run with `--collector.textfile.directory=/var/lib/node_exporter/textfile_collector`; add the flag if it is missing.
 3. **NAS Prometheus:**
-   - Add `ltops-clock.rules.yml` to `rule_files`.
+   - Add `ltops-clock.rules.yml` to `rule_files` (a plain rule file; no PrometheusRule CRD, no second stack).
    - Run `promtool check rules ltops-clock.rules.yml` and `promtool test rules ltops-clock.rules.test.yml`, then reload.
-   - Check that `ltops_clock_peer_offset_seconds{job="k3s-nodes"}` shows 6 series.
+   - Check that `ltops_clock_peer_offset_seconds{job="k3s-nodes"}` shows 6 series, and that no `NodeClockMetricsAbsent`/`NodeExporterDown` alert is pending.
 4. **Cluster:**
-   - `kubectl apply -f clock-cordon.yaml`, then `kubectl -n ltops-clock create configmap clock-cordon --from-file=clock-cordon.mjs`.
-   - The first job log should show every node `ok … action=none`.
-5. **Before each deploy:** `ssh <node> cat /var/lib/node_exporter/textfile_collector/ltops_clock.prom | sh check-clock.sh <node>` for all three nodes. Any non-zero exit blocks the deploy.
+   - `kubectl apply -f clock-cordon-policy.yaml`, run its dry-run checks, then `kubectl apply -f clock-cordon.yaml` and `kubectl -n ltops-clock create configmap clock-cordon --from-file=clock-cordon.mjs`.
+   - The first job log should show every node `ok … action=none`, and the Job should succeed.
+5. **Deploys:** the deploy runs through the gate, for example `sh k3s/d1-rqlite/staging/clock/deploy-gate.sh -- kubectl apply -k k3s/deploy/staging`. The gate reads each node's file with `ssh <node> cat …` (`CLOCK_GATE_READ` overrides the reader) and does not run the deploy if any node is unreadable or fails. **The staging deploy procedure (`k3s/deploy/README.md` step 5, on the workerd-runtime branch) has to call this instead of a bare `kubectl apply`**; that file is not on this branch.
 
 ## Tests (no clock is stepped, chrony is not touched)
-- `node --test k3s/d1-rqlite/staging/clock/clock.test.mjs`: the textfile writer on fake `chronyc` output, the pre-deploy check on sample metric files, and the cordon decision on sample Prometheus results.
+- `node --test k3s/d1-rqlite/staging/clock/clock.test.mjs`: the textfile writer on fake `chronyc` output (including a failed chronyc with well-formed output, an old or future reference, high upstream error); the pre-deploy check and the deploy gate on sample files; and the cordon job against a fake Prometheus and Kubernetes API, covering the clock9e9 review cases (stale, future, missing, offline, HTTP 503, unknown values, extra nodes, a person's cordon, a lost race, get/patch denied, a patch transport error, a hung call).
 - `promtool test rules ltops-clock.rules.test.yml`: every alert fires on injected series. promtool was not available where this was written; run it on the NAS.
 
 ## Evidence to keep for independent review
@@ -76,4 +85,5 @@ Do not install or replace chrony, and do not step any clock.
 - per node: the installed drop-in, plus `chronyc -n -c tracking` and `chronyc -n -c sources` before and after;
 - each node's `ltops_clock.prom` and the `check-clock.sh` outputs;
 - the promtool outputs;
+- the admission-policy dry-run outputs;
 - the first CronJob logs.

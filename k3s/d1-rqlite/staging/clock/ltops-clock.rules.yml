@@ -9,13 +9,13 @@ groups:
         for: 1m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.instance }}: chrony not synchronised (or chronyd down)"
+          summary: "{{ $labels.instance }}: chrony not synchronised (chronyc failed, leap not Normal, old reference or high upstream error)"
       - alert: NodeClockMetricsStale
-        expr: time() - ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} > 120
+        expr: abs(time() - ltops_clock_updated_timestamp_seconds{job="k3s-nodes"}) > 120
         for: 1m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.instance }}: clock observations not written for over 2 min"
+          summary: "{{ $labels.instance }}: clock observations over 2 min old (or from the future)"
       # Node-to-node skew bound: |offset| + chrony's error estimate, per measured pair, must stay <= 10 ms.
       - alert: NodePairSkewOverBound
         expr: >
@@ -33,9 +33,40 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} has no fresh clock measurement of {{ $labels.peer }}: node-to-node skew is not being watched"
+      # One rule per expected node: a global absent() or count() would not name (or would miss) one missing node.
       - alert: NodeClockMetricsAbsent
-        expr: count(ltops_clock_synced{job="k3s-nodes"}) < 3 or absent(ltops_clock_synced{job="k3s-nodes"})
-        for: 5m
-        labels: { severity: warning }
+        expr: absent(ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod1, instance: "192.168.70.20:9100" }
         annotations:
-          summary: "Clock observations missing for some staging nodes: the clock bound is not being watched"
+          summary: "prod1 (192.168.70.20): no clock observations in Prometheus (writer, textfile collector or scrape missing): the clock bound is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.20:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.20:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod1, instance: "192.168.70.20:9100" }
+        annotations:
+          summary: "prod1 (192.168.70.20): node-exporter not scraped: the clock bound is not being watched"
+      - alert: NodeClockMetricsAbsent
+        expr: absent(ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod2, instance: "192.168.70.21:9100" }
+        annotations:
+          summary: "prod2 (192.168.70.21): no clock observations in Prometheus (writer, textfile collector or scrape missing): the clock bound is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.21:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.21:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod2, instance: "192.168.70.21:9100" }
+        annotations:
+          summary: "prod2 (192.168.70.21): node-exporter not scraped: the clock bound is not being watched"
+      - alert: NodeClockMetricsAbsent
+        expr: absent(ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100" }
+        annotations:
+          summary: "prod3 (192.168.70.22): no clock observations in Prometheus (writer, textfile collector or scrape missing): the clock bound is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.22:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.22:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100" }
+        annotations:
+          summary: "prod3 (192.168.70.22): node-exporter not scraped: the clock bound is not being watched"

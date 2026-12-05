@@ -1,0 +1,44 @@
+# Field restriction for the clock-cordon service account (Hub decision dbf5847a). RBAC cannot limit which fields a
+# patch changes; this admission policy does. Requests from that account on nodes are allowed only if they cordon:
+# spec.unschedulable goes from unset/false to true, the only annotation added or changed is ltops.io/clock-cordon, and
+# labels, taints and every other annotation stay as they were. It cannot uncordon or touch any other field.
+# Needs ValidatingAdmissionPolicy (GA in Kubernetes 1.30). Not exercised on a real API server here: before relying on
+# it, apply it and check it with a server-side dry run as the service account, for example
+#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":true},"metadata":{"annotations":{"ltops.io/clock-cordon":"true"}}}'   # allowed
+#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"metadata":{"labels":{"x":"y"}}}'                                                   # denied
+#   kubectl --as=system:serviceaccount:ltops-clock:clock-cordon patch node prod1 --dry-run=server --type=merge -p '{"spec":{"unschedulable":false}}'                                                  # denied
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: ltops-clock-cordon-only }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [UPDATE, CREATE, DELETE], resources: ["nodes", "nodes/*"] }
+  matchConditions:
+    - name: clock-cordon-account
+      expression: request.userInfo.username == "system:serviceaccount:ltops-clock:clock-cordon"
+  validations:
+    - expression: request.operation == "UPDATE" && request.subResource == ""
+      message: clock-cordon may only update a node object, nothing else
+    - expression: >
+        !(has(oldObject.spec.unschedulable) && oldObject.spec.unschedulable) &&
+        has(object.spec.unschedulable) && object.spec.unschedulable
+      message: clock-cordon may only cordon a schedulable node
+    - expression: >
+        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.spec.taints) ? object.spec.taints : []) == (has(oldObject.spec.taints) ? oldObject.spec.taints : [])
+      message: clock-cordon may not change labels or taints
+    - expression: >
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}).all(k, k == "ltops.io/clock-cordon" ||
+          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])) &&
+        (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}).all(k,
+          has(object.metadata.annotations) && k in object.metadata.annotations)
+      message: clock-cordon may only add its own ltops.io/clock-cordon annotation
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: ltops-clock-cordon-only }
+spec:
+  policyName: ltops-clock-cordon-only
+  validationActions: [Deny]

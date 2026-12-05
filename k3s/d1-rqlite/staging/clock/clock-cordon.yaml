@@ -1,5 +1,7 @@
 # Auto-cordon CronJob for the clock bound (Hub decision dbf5847a). Its own namespace, outside ltops-staging, because it
-# needs cluster-scoped node access. It may only read, cordon and uncordon nodes (patch); it cannot drain or evict pods.
+# needs cluster-scoped node access. RBAC: get and patch on prod1, prod2 and prod3 by name only (no list, no other node,
+# no pods, no eviction). clock-cordon-policy.yaml further limits its patches to cordoning (spec.unschedulable false ->
+# true plus the ltops.io/clock-cordon annotation). It never uncordons, drains or evicts.
 # Create the ConfigMap from the script first:
 #   kubectl -n ltops-clock create configmap clock-cordon --from-file=clock-cordon.mjs
 apiVersion: v1
@@ -19,7 +21,8 @@ metadata: { name: ltops-clock-cordon }
 rules:
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [get, list, patch]
+    resourceNames: [prod1, prod2, prod3] # keep in step with CLOCK_NODES below
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -32,7 +35,8 @@ kind: CronJob
 metadata: { name: clock-cordon, namespace: ltops-clock }
 spec:
   schedule: "* * * * *"
-  concurrencyPolicy: Forbid
+  concurrencyPolicy: Forbid # with activeDeadlineSeconds < 60: at most one run at a time
+  startingDeadlineSeconds: 30
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
@@ -55,6 +59,7 @@ spec:
               image: node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c
               command: [node, /clock/clock-cordon.mjs]
               env:
+                - { name: CLOCK_NODES, value: "prod1=192.168.70.20,prod2=192.168.70.21,prod3=192.168.70.22" }
                 - { name: PROMETHEUS_URL, value: "http://192.168.50.80:30104" } # existing NAS Prometheus, job k3s-nodes
                 - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
               resources:
