@@ -7,7 +7,9 @@ namespace LedgeTop.WindowsDownload.Sync;
 
 /// <summary>
 /// Keeps one registered sync root in step with files-sync. Windows asks for folder contents (FETCH_PLACEHOLDERS) and file
-/// bytes (FETCH_DATA) through callbacks; this answers them from the server.
+/// bytes (FETCH_DATA) through callbacks; this answers them from the server. Deletes and renames reach the server before
+/// Windows completes them. New and changed local files upload once they have been closed and quiet for two seconds.
+/// Every 60 seconds each folder that is filled locally is compared with the server.
 /// </summary>
 public sealed class SyncEngine : IDisposable
 {
@@ -17,13 +19,21 @@ public sealed class SyncEngine : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly ConcurrentDictionary<long, CancellationTokenSource> fetches = new();
     private readonly SyncState state;
+    private readonly string user;
+    // Local paths waiting to be checked, with when; local changes this client is making itself (callbacks skip the server).
+    private readonly ConcurrentDictionary<string, DateTime> due = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> own = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim work = new(1, 1);
     private Connection? connection;
+    private FileSystemWatcher? watcher;
+    private Task? loop;
 
+    /// <param name="user">The signed-in person's name, used in conflict copy names.</param>
     /// <param name="status">A short line for the tray, and whether the person has to sign in again.</param>
-    public SyncEngine(FilesApi api, string root, string statePath, Action<string, bool> status)
+    public SyncEngine(FilesApi api, string root, string statePath, string user, Action<string, bool> status)
     {
         this.api = api; this.root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        this.statePath = statePath; this.status = status;
+        this.statePath = statePath; this.user = user; this.status = status;
         state = SyncState.Load(statePath);
     }
 
@@ -34,6 +44,44 @@ public sealed class SyncEngine : IDisposable
             (CallbackType.CancelFetchData, Guard(OnCancelFetchData)), (CallbackType.NotifyDelete, Guard(OnNotifyDelete)),
             (CallbackType.NotifyRename, Guard(OnNotifyRename)),
         ]);
+        watcher = new FileSystemWatcher(root) { IncludeSubdirectories = true, InternalBufferSize = 64 * 1024,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes };
+        watcher.Created += (_, e) => Touch(e.FullPath);
+        watcher.Changed += (_, e) => Touch(e.FullPath);
+        watcher.Renamed += (_, e) => Touch(e.FullPath);
+        watcher.Error += (_, _) => state.Populated().ForEach(folder => Touch(SyncRules.ToLocal(root, folder))); // missed events: recheck
+        watcher.EnableRaisingEvents = true;
+        loop = Task.Run(() => RunAsync(stop.Token));
+    }
+
+    /// <summary>Checks a local path once nothing has touched it for <paramref name="seconds"/>.</summary>
+    private void Touch(string path, double seconds = 2) => due[path] = DateTime.UtcNow.AddSeconds(seconds);
+
+    private bool IsOwn(string path) =>
+        own.Keys.Any(mine => path.Equals(mine, StringComparison.OrdinalIgnoreCase) || path.StartsWith(mine + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+
+    private async Task RunAsync(CancellationToken token)
+    {
+        var poll = DateTime.UtcNow.AddSeconds(5);
+        while (!token.IsCancellationRequested) {
+            try { await Task.Delay(500, token); } catch (OperationCanceledException) { return; }
+            var now = DateTime.UtcNow;
+            foreach (var path in due.Where(item => item.Value <= now).Select(item => item.Key).ToList()) {
+                if (due.TryGetValue(path, out var when) && when <= now) due.TryRemove(path, out _);
+                await Safely(() => ReconcileAsync(path, token), "A change");
+            }
+            if (now >= poll) {
+                poll = now.AddSeconds(60);
+                await Safely(() => PollAsync(token), "Checking for changes");
+                Save();
+            }
+        }
+    }
+
+    private async Task Safely(Func<Task> action, string what)
+    {
+        try { await action(); }
+        catch (Exception error) { Dbg(what + " failed " + error); Report(error, what); }
     }
 
     // No managed exception may cross back into cldapi.
@@ -116,9 +164,250 @@ public sealed class SyncEngine : IDisposable
         if (fetches.TryGetValue(CallbackInfo.Read(info).Transfer, out var cancel)) try { cancel.Cancel(); } catch (ObjectDisposedException) { }
     }
 
-    private void OnNotifyDelete(nint info, nint parameters) => AckDelete(CallbackInfo.Read(info), Ok);
+    private void OnNotifyDelete(nint info, nint parameters)
+    {
+        var callback = CallbackInfo.Read(info);
+        var folder = (Marshal.ReadInt32(parameters, 8) & 1) != 0; // CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY
+        if (IsOwn(callback.Path)) { AckDelete(callback, Ok); return; }
+        _ = Task.Run(async () => {
+            var result = await RemoveRemoteAsync(callback.Path, folder ? null : SyncRules.EtagOf(callback.Identity));
+            AckDelete(callback, result);
+        });
+    }
 
-    private void OnNotifyRename(nint info, nint parameters) => AckRename(CallbackInfo.Read(info), Ok);
+    private void OnNotifyRename(nint info, nint parameters)
+    {
+        var callback = CallbackInfo.Read(info);
+        var folder = (Marshal.ReadInt32(parameters, 8) & 1) != 0; // CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY
+        var target = CallbackInfo.VolumePath(info, Marshal.ReadIntPtr(parameters, 16));
+        if (IsOwn(callback.Path)) { AckRename(callback, Ok); return; }
+        _ = Task.Run(async () => {
+            var etag = folder ? null : SyncRules.EtagOf(callback.Identity);
+            var to = SyncRules.ToRemote(root, target);
+            // Out of the folder (the Recycle Bin, another drive) is a delete on the server.
+            var result = to is null ? await RemoveRemoteAsync(callback.Path, etag) : await MoveRemoteAsync(callback.Path, to, etag);
+            AckRename(callback, result);
+            if (result == Ok && to is not null) {
+                state.Rename(Remote(callback.Path), to);
+                Touch(target); // a renamed file with local edits still has to upload
+            }
+        });
+    }
+
+    /// <summary>Server delete for a local delete. A file sends its known etag; a folder none (it goes with everything in it).
+    /// 403 granted-folder and other refusals leave the item where it was.</summary>
+    private async Task<int> RemoveRemoteAsync(string path, string? etag)
+    {
+        try {
+            var remote = Remote(path);
+            if (remote.Length == 0) return AccessDenied;
+            await api.DeleteAsync(remote, etag, stop.Token);
+            state.Forget(remote);
+            return Ok;
+        } catch (FilesApiException error) when (error.Status == 404) {
+            return Ok; // already gone
+        } catch (Exception error) {
+            return Refused(error, path, "deleted");
+        }
+    }
+
+    private async Task<int> MoveRemoteAsync(string path, string to, string? etag)
+    {
+        try {
+            var from = Remote(path);
+            if (from.Length == 0 || to.Split('/').Any(SyncRules.IsJunk)) return AccessDenied;
+            await api.MoveAsync(from, to, etag, stop.Token);
+            return Ok;
+        } catch (Exception error) {
+            return Refused(error, path, "moved or renamed");
+        }
+    }
+
+    private int Refused(Exception error, string path, string verb)
+    {
+        var name = Path.GetFileName(path);
+        if (error is FilesApiException { Status: 403 }) status($"\"{name}\" is a shared folder and can't be {verb} here.", false);
+        else if (error is FilesApiException { Status: 412 }) {
+            status($"\"{name}\" changed on the server, so it wasn't {verb}. It has been refreshed.", false);
+            Touch(Path.GetDirectoryName(path)!, 0); // refresh that folder from the server
+        }
+        else Report(error, "That change");
+        return error is FilesApiException { Status: 403 } ? AccessDenied : error is HttpRequestException ? NetworkUnavailable : Unsuccessful;
+    }
+
+    /// <summary>Uploads what changed at <paramref name="path"/>: a new or edited file, or a new folder.</summary>
+    private async Task ReconcileAsync(string path, CancellationToken token)
+    {
+        var remote = SyncRules.ToRemote(root, path);
+        if (remote is null || IsOwn(path) || remote.Split('/').Any(SyncRules.IsJunk)) return;
+        if (!Path.Exists(path)) return;
+        var folder = Directory.Exists(path);
+        await work.WaitAsync(token);
+        try {
+            if (folder && state.IsPopulated(remote)) { await RefreshAsync(remote, token); return; } // filled already: compare now
+            if (remote.Length == 0) return;
+            var info = CloudFilesApi.Info(path);
+            if (folder) { if (info is null) await AdoptFolderAsync(path, remote, token); }
+            else if (info is null || !info.InSync) await UploadAsync(path, remote, info, token);
+        } catch (FileNotFoundException) { } catch (DirectoryNotFoundException) { }
+        finally { work.Release(); }
+    }
+
+    /// <summary>Makes a server folder, and its missing parents (a shared parent the person can only pass through stays a 404).</summary>
+    private async Task EnsureFoldersAsync(string remote, CancellationToken token)
+    {
+        if (remote.Length == 0) return;
+        try { await api.MkdirAsync(remote, token); }
+        catch (FilesApiException error) when (error.Status == 404 && SyncRules.Parent(remote).Length > 0) {
+            await EnsureFoldersAsync(SyncRules.Parent(remote), token);
+            await api.MkdirAsync(remote, token);
+        }
+    }
+
+    private async Task AdoptFolderAsync(string path, string remote, CancellationToken token)
+    {
+        await EnsureFoldersAsync(remote, token);
+        using (var handle = Open(path, write: true)) Convert(handle, SyncRules.Identity(null, remote));
+        state.Populate(remote);
+        foreach (var child in Directory.EnumerateFileSystemEntries(path)) Touch(child, 0);
+    }
+
+    private async Task UploadAsync(string path, string remote, PlaceholderInfo? info, CancellationToken token)
+    {
+        FileStream file;
+        // Read+write with only readers allowed: fails while anyone still has it open for writing, and blocks writers during the upload.
+        try { file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.SequentialScan); }
+        catch (Exception error) when (error is IOException and not FileNotFoundException and not DirectoryNotFoundException) { Touch(path, 5); return; }
+        catch (UnauthorizedAccessException) { Touch(path, 60); return; } // read-only or locked down: try again later
+        string etag;
+        using (file) {
+            try { etag = await PutAsync(remote, file, info?.Etag, token); }
+            catch (FilesApiException error) when (error.Status == 412) { etag = ""; }
+            if (etag.Length > 0) {
+                var identity = SyncRules.Identity(etag, remote);
+                if (info is null) Convert(file.SafeFileHandle, identity); else Update(file.SafeFileHandle, identity, MarkInSync);
+                status("Up to date", false);
+                return;
+            }
+        }
+        await KeepConflictAsync(path, remote, info is not null, token);
+    }
+
+    private async Task<string> PutAsync(string remote, FileStream file, string? etag, CancellationToken token)
+    {
+        try { return await api.PutAsync(remote, file, file.Length, etag, token); }
+        catch (FilesApiException error) when (error.Status == 404) {
+            await EnsureFoldersAsync(SyncRules.Parent(remote), token); // the folder was removed on the server meanwhile
+            return await api.PutAsync(remote, file, file.Length, etag, token);
+        }
+    }
+
+    /// <summary>
+    /// The server has a different version (or none, or a same-named new file). The local file is kept and uploaded under a
+    /// conflict name; the original name then shows the server's version (downloaded when opened).
+    /// </summary>
+    private async Task KeepConflictAsync(string path, string remote, bool placeholder, CancellationToken token)
+    {
+        own[path] = 0;
+        string copy;
+        try {
+            copy = await KeepConflictCopyAsync(api, root, path, user, DateTime.Now, placeholder ? Revert : null,
+                (file, identity) => Convert(file.SafeFileHandle, identity), token);
+        }
+        finally { own.TryRemove(path, out _); }
+        var parent = SyncRules.Parent(remote);
+        var name = Path.GetFileName(path);
+        var server = (await api.ListAsync(parent, token)).Entries.FirstOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (server is not null && !Path.Exists(path)) CloudFilesApi.Create(Path.GetDirectoryName(path)!, parent, server);
+        status($"\"{name}\" was changed by someone else too. Your version is kept as \"{Path.GetFileName(copy)}\".", false);
+    }
+
+    /// <summary>
+    /// Renames the local file to a conflict name and uploads it as a new file (If-None-Match: *), picking another name while
+    /// the server already has one. Then marks it in sync. The bytes never leave the local disk; returns the copy's path.
+    /// </summary>
+    internal static async Task<string> KeepConflictCopyAsync(FilesApi api, string root, string path, string user, DateTime now,
+        Action<string>? revert, Action<FileStream, byte[]> convert, CancellationToken token)
+    {
+        var folder = Path.GetDirectoryName(path)!;
+        var name = Path.GetFileName(path);
+        string Candidate(int n) => Path.Combine(folder, SyncRules.ConflictName(name, n == 1 ? user : $"{user} {n}", now));
+        var n = 1;
+        while (Path.Exists(Candidate(n))) n++;
+        var copy = Candidate(n);
+        File.Move(path, copy);
+        revert?.Invoke(copy); // a placeholder becomes a plain file again, so it uploads as new
+        for (var attempt = 0; ; attempt++) {
+            var remote = SyncRules.ToRemote(root, copy)!;
+            await using var file = new FileStream(copy, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            try {
+                var etag = await api.PutAsync(remote, file, file.Length, null, token);
+                convert(file, SyncRules.Identity(etag, remote));
+                return copy;
+            } catch (FilesApiException error) when (error.Status == 412 && attempt < 20) {
+                await file.DisposeAsync();
+                for (n++; Path.Exists(Candidate(n)); n++) { }
+                File.Move(copy, Candidate(n));
+                copy = Candidate(n);
+            }
+        }
+    }
+
+    /// <summary>Compares one locally filled folder with the server and applies what changed on either side.</summary>
+    private async Task RefreshAsync(string folder, CancellationToken token)
+    {
+        var path = SyncRules.ToLocal(root, folder);
+        if (!Directory.Exists(path)) { state.Forget(folder); return; }
+        RemoteListing listing;
+        try { listing = await api.ListAsync(folder, token); }
+        catch (FilesApiException error) when (error.Status == 404) { return; } // removed: its parent's refresh handles it
+        var local = Directory.EnumerateFileSystemEntries(path).Select(item => {
+            var info = CloudFilesApi.Info(item);
+            return new LocalItem(Path.GetFileName(item), Directory.Exists(item), info is not null, info?.InSync ?? false, info?.Etag);
+        }).ToList();
+        foreach (var (name, server, item, action) in SyncRules.Diff(listing.Entries, local)) {
+            var child = Path.Combine(path, item?.Name ?? name);
+            var remote = folder.Length == 0 ? name : folder + "/" + name;
+            try {
+                switch (action) {
+                    case SyncAction.CreatePlaceholder: CloudFilesApi.Create(path, folder, server!); break;
+                    case SyncAction.UpdatePlaceholder:
+                        // Only while still unchanged locally; the bytes download again when next opened (or now, if pinned).
+                        using (var handle = Open(child, write: true))
+                            Update(handle, SyncRules.Identity(server!.Etag, remote), VerifyInSync | MarkInSync | Dehydrate, server);
+                        Touch(child, 0);
+                        break;
+                    case SyncAction.DeleteLocal: DeleteLocal(child, remote); break;
+                    case SyncAction.ConflictCopy: await KeepConflictAsync(child, remote, placeholder: true, token); break;
+                    case SyncAction.Upload: Touch(child, 0); break;
+                }
+            } catch (IOException error) { Dbg("refresh item failed " + error.Message); } // in use: the next refresh tries again
+        }
+    }
+
+    private async Task PollAsync(CancellationToken token)
+    {
+        foreach (var folder in state.Populated()) {
+            await work.WaitAsync(token);
+            try { await RefreshAsync(folder, token); } finally { work.Release(); }
+        }
+    }
+
+    /// <summary>Removed on the server: a file goes if unchanged here; a folder goes only if nothing in it changed here.</summary>
+    private void DeleteLocal(string path, string remote)
+    {
+        if (Directory.Exists(path) && Directory.EnumerateFileSystemEntries(path, "*", SearchOption.AllDirectories)
+                .Any(item => !Directory.Exists(item) && CloudFilesApi.Info(item) is not { InSync: true })) {
+            foreach (var item in Directory.EnumerateFileSystemEntries(path)) Touch(item, 0); // re-create it with the local changes
+            Touch(path, 0);
+            return;
+        }
+        own[path] = 0;
+        try {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true); else File.Delete(path);
+            state.Forget(remote);
+        } finally { own.TryRemove(path, out _); }
+    }
 
     private void OnDownloaded(string path) { }
 
@@ -155,6 +444,8 @@ public sealed class SyncEngine : IDisposable
     public void Dispose()
     {
         stop.Cancel();
+        watcher?.Dispose();
+        try { loop?.Wait(TimeSpan.FromSeconds(10)); } catch (AggregateException) { }
         connection?.Dispose();
         Save();
     }
@@ -167,6 +458,22 @@ internal sealed class SyncState
     private HashSet<string> populated = new(StringComparer.OrdinalIgnoreCase);
 
     internal void Populate(string folder) { lock (sync) populated.Add(folder); }
+    internal bool IsPopulated(string folder) { lock (sync) return populated.Contains(folder); }
+
+    /// <summary>Drops a folder (and everything below it) after it was removed.</summary>
+    internal void Forget(string path) { lock (sync) populated.RemoveWhere(f => Under(f, path)); }
+
+    internal void Rename(string from, string to)
+    {
+        lock (sync) {
+            var moved = populated.Where(f => Under(f, from)).ToList();
+            populated.ExceptWith(moved);
+            populated.UnionWith(moved.Select(f => to + f[from.Length..]));
+        }
+    }
+
+    internal static bool Under(string path, string folder) =>
+        folder.Length == 0 || path.Equals(folder, StringComparison.OrdinalIgnoreCase) || path.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase);
     internal List<string> Populated() { lock (sync) return populated.Order(StringComparer.OrdinalIgnoreCase).ToList(); }
 
     private sealed record Document(List<string> Populated);

@@ -10,6 +10,9 @@ internal static class SyncTests {
         ("sync skips OS junk and names Windows can't hold", Names),
         ("sync placeholder identity carries the server etag and path", Identity),
         ("sync API sends one auth header, ranges and preconditions, and checks the version it reads", Api),
+        ("sync conflict names keep the extension and say who and when", ConflictNames),
+        ("sync decisions per remote/local pair: create, update, upload, delete or keep a conflict copy", Decisions),
+        ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -84,6 +87,69 @@ internal static class SyncTests {
         catch (FilesApiException error) { Assert(error.Status == 412, "Changed version not reported as 412."); }
         try { await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 0, 4096); throw new Exception("A wrong range was read."); }
         catch (FilesApiException) { }
+    }
+
+    private static Task ConflictNames() {
+        var when = new DateTime(2026, 12, 5, 14, 30, 0);
+        Assert(SyncRules.ConflictName("Report.docx", "Ana Diaz", when) == "Report (conflict Ana Diaz 2026-12-05 1430).docx", "Conflict name wrong.");
+        Assert(SyncRules.ConflictName("archive.tar.gz", "Ana", when) == "archive.tar (conflict Ana 2026-12-05 1430).gz", "Last extension not kept.");
+        Assert(SyncRules.ConflictName(".gitignore", "Ana", when) == ".gitignore (conflict Ana 2026-12-05 1430)", "Dot file named wrongly.");
+        Assert(SyncRules.ConflictName("x.txt", "a/b:c", when) == "x (conflict abc 2026-12-05 1430).txt", "Unsafe user characters kept.");
+        Assert(SyncRules.IsWindowsName(SyncRules.ConflictName("x.txt", "", when)), "Empty user gives a bad name.");
+        return Task.CompletedTask;
+    }
+
+    private static Task Decisions() {
+        RemoteEntry File(string name, string etag) => new(name, false, 1, 1, etag, "edit");
+        LocalItem Placeholder(string name, string etag, bool inSync = true) => new(name, false, true, inSync, etag);
+        var cases = new (RemoteEntry? Remote, LocalItem? Local, SyncAction Expected)[] {
+            (File("a", "\"1\""), null, SyncAction.CreatePlaceholder),
+            (File("a", "\"1\""), Placeholder("a", "\"1\""), SyncAction.None),
+            (File("a", "\"2\""), Placeholder("a", "\"1\""), SyncAction.UpdatePlaceholder),
+            (File("a", "\"2\""), Placeholder("a", "\"1\"", inSync: false), SyncAction.Upload), // its If-Match then finds the conflict
+            (null, Placeholder("a", "\"1\""), SyncAction.DeleteLocal),
+            (null, Placeholder("a", "\"1\"", inSync: false), SyncAction.ConflictCopy),
+            (null, new LocalItem("a", false, false, false, null), SyncAction.Upload),
+            (File("a", "\"1\""), new LocalItem("a", false, false, false, null), SyncAction.Upload),
+            (new("d", true, 0, 1, null, "edit"), new LocalItem("d", true, true, false, null), SyncAction.None),
+            (null, new LocalItem("d", true, true, true, null), SyncAction.DeleteLocal),
+            (new("a", true, 0, 1, null, "edit"), Placeholder("a", "\"1\""), SyncAction.None),
+        };
+        foreach (var (remote, local, expected) in cases)
+            Assert(SyncRules.Decide(remote, local) == expected, $"{remote?.Name ?? "-"}/{local?.Name ?? "-"}: {SyncRules.Decide(remote, local)} not {expected}.");
+        var diff = SyncRules.Diff([File("Same.txt", "\"1\""), File("same.TXT", "\"9\""), File("Thumbs.db", "\"1\""), File("bad:name", "\"1\""), File("new", "\"1\"")],
+            [Placeholder("same.txt", "\"1\""), new LocalItem("~$lock.docx", false, false, false, null)]);
+        Assert(diff.Count == 2 && diff[0].Name == "new" && diff[0].Action == SyncAction.CreatePlaceholder
+            && diff[1].Remote!.Etag == "\"1\"" && diff[1].Action == SyncAction.None, "Diff paired names wrongly.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task ConflictUpload() {
+        var root = Path.Combine(Path.GetTempPath(), "ltsync-conflict-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "A"));
+        try {
+            var original = Path.Combine(root, "A", "Report.txt");
+            await File.WriteAllTextAsync(original, "my local change");
+            var when = new DateTime(2026, 12, 5, 14, 30, 0);
+            // A conflict copy of that name already exists locally; on the server the next name is taken too (412), the one after is free.
+            await File.WriteAllTextAsync(Path.Combine(root, "A", SyncRules.ConflictName("Report.txt", "Ana", when)), "an older conflict copy");
+            var handler = new RecordingHandler();
+            handler.Reply = request => request.RequestUri!.Query.Contains("Ana%202") ? Json(HttpStatusCode.PreconditionFailed, "{\"error\":\"exists\"}")
+                : Json(HttpStatusCode.OK, "{\"etag\":\"\\\"f-1\\\"\"}");
+            using var api = new FilesApi(new Uri("http://127.0.0.1:9"), "Cf-Access-Jwt-Assertion", (_, _) => Task.FromResult("t"), handler);
+            var converted = new List<string>();
+            var copy = await SyncEngine.KeepConflictCopyAsync(api, root, original, "Ana", when, null,
+                (file, identity) => converted.Add(file.Name + "|" + SyncRules.EtagOf(identity)), CancellationToken.None);
+            Assert(Path.GetFileName(copy) == SyncRules.ConflictName("Report.txt", "Ana 3", when), "Unexpected conflict name " + copy);
+            Assert(await File.ReadAllTextAsync(copy) == "my local change", "Local bytes lost.");
+            Assert(await File.ReadAllTextAsync(Path.Combine(root, "A", SyncRules.ConflictName("Report.txt", "Ana", when))) == "an older conflict copy", "Older copy overwritten.");
+            Assert(handler.Requests.All(r => r.Method == HttpMethod.Put && r.Headers.GetValues("If-None-Match").Single() == "*" && !r.Headers.Contains("If-Match")),
+                "A conflict copy was uploaded without If-None-Match or over the original.");
+            Assert(handler.Requests.Count == 2 && handler.Bodies.All(b => b == "my local change"), "Conflict upload attempts wrong.");
+            Assert(handler.Requests.All(r => !r.RequestUri!.Query.Contains("path=A%2FReport.txt")), "The original server file was written.");
+            Assert(converted is [var c] && c == copy + "|\"f-1\"", "The uploaded copy was not marked in sync with its new etag.");
+            Assert(!File.Exists(original), "The original name was not left for the server version.");
+        } finally { Directory.Delete(root, recursive: true); }
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, string json) =>

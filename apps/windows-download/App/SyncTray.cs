@@ -53,7 +53,7 @@ public sealed class SyncTray : IDisposable
             api ??= plan.CreateApi!();
             var me = await api.MeAsync();
             await SyncRoot.RegisterAsync(plan.SyncRootId, plan.Root, plan.DisplayName);
-            engine = new SyncEngine(api, plan.Root, plan.StatePath,
+            engine = new SyncEngine(api, plan.Root, plan.StatePath, me.Name,
                 (text, needsSignIn) => dispatcher.BeginInvoke(() => Show(text, needsSignIn)));
             engine.Start();
             Show($"Signed in as {me.Name}");
