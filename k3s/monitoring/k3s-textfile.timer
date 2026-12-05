@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 30 s: K3s workload health for node-exporter (ltops monitoring)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

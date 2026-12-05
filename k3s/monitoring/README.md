@@ -1,0 +1,152 @@
+# Monitoring and alerts for Ops on K3s (NAS Prometheus)
+
+Hub task C2 `3fbcf7d5`, for the monitoring item of task D `fb399770`. **Nothing here is installed.** It goes in
+with the staging deploy (Hermes, hosts and NAS), like A's clock rules. It uses the existing NAS Prometheus
+(192.168.50.80:30104, Prometheus 3.16, 1 min scrape and evaluation) with plain rule files: no
+PrometheusRule CRD and no second Prometheus.
+
+## How each thing is watched
+| What | Source | Why this way |
+|---|---|---|
+| rqlite members, both clusters | `k3s-textfile.sh` → node-exporter textfile → job `k3s-nodes` | rqlite 10.6.6 has no Prometheus endpoint (`/metrics` is 404; `/status` and `/debug/vars` are JSON). `/readyz` is open to anonymous `ready` in A's auth file, so no credential is needed. `/readyz?noleader` = member up, `/readyz` = leader known, `/readyz?sync&timeout=2s` = applied up to the leader's commit index (raft lag). |
+| Worker health, per Worker | same writer: Ops `/health` (:8080) and Clients `/health` (:8081) in each Workers pod, with the Host header from the pod's own probes | Sync's `/health` needs Access, so it is not probed. One workerd process serves all three Workers, so Ops/Clients health also covers Sync's process. |
+| Renderer | same writer: `/healthz` | |
+| PVC usage | same writer: this node's kubelet `kubelet_volume_stats_*` | No kubelet credential on the NAS. |
+| Longhorn volumes | same writer: `volumes.longhorn.io` size and actual size, attached volumes only | |
+| K3s certificates | same writer: `openssl` on `/var/lib/rancher/k3s/{server/tls,agent}/*.crt` | |
+| Pods, restarts, crash loops, Deployments, nodes | `kube-state-metrics.yaml` → job `kube-state-metrics` | Not present before (no such target on 2026-12-05). |
+| Node disks (Beau's 80% budget) | node-exporter, job `k3s-nodes` (already scraped) | |
+| Tunnel and Worker 5xx | cloudflared `--metrics`, job `cloudflared` (Hermes's connectors) | |
+| Backups | E's metric, `ltops_backup_last_success_timestamp_seconds{backup=…}` (proposed, waiting for E) | |
+
+The writer runs on each node every 30 s and reports only what runs on that node, so each series appears
+once. It probes pods the same way kubelet's own probes reach them, from the node. **Check at install** that a
+node can reach its local pods' ports under the namespace's default-deny policy, as kubelet does. If it can't,
+`ltops_*_health_ok` and `ltops_rqlite_member_up` read 0, and the alerts say so.
+
+## Files
+| File | What |
+|---|---|
+| `prometheus-scrape.yml` | Additions to `/config/prometheus.yml`: `rule_files`, plus jobs `kube-state-metrics` and `cloudflared`. Job `k3s-nodes` is unchanged. |
+| `ltops-k3s.rules.yml`, `ltops-k3s.rules.test.yml` | The rules and their promtool unit tests (injected series). |
+| `k3s-textfile.sh`, `.service`, `.timer` | The per-node writer, run as root every 30 s. |
+| `k3s-textfile.test.sh` | Offline test of the writer, with fake kubectl, curl and openssl. |
+| `kube-state-metrics.yaml` | Namespace `ltops-monitoring`. Reads pods, nodes, deployments and statefulsets only. NodePort 30880. |
+| `validate-rules.py` | Read-only check of every expression against the NAS Prometheus query API. Use it until promtool is there. |
+
+## Install (Hermes, with the staging deploy)
+Load the rules only after the writer, kube-state-metrics, cloudflared and the rqlite clusters are running.
+Before that, the "missing/unobserved" alerts fire, correctly.
+1. **Each node:**
+   - Install `k3s-textfile.sh` to `/usr/local/lib/ltops-monitoring/`.
+   - Install the two units to `/etc/systemd/system/`, then run `systemctl enable --now k3s-textfile.timer`.
+   - The node's hostname must be its Kubernetes node name (prod1–3); otherwise set `LTOPS_NODE` in the unit.
+   - Within a minute, `/var/lib/node_exporter/textfile_collector/ltops_k3s.prom` should show `ltops_k3s_read_ok{…} 1` for pods, kubelet, longhorn and certs.
+2. **Cluster:**
+   - Pin the kube-state-metrics image by digest and import it.
+   - Run `kubectl apply -f kube-state-metrics.yaml`.
+   - From the NAS, `curl 192.168.70.20:30880/metrics` should answer.
+   - Allow 30880 from the NAS only, once the host firewall allowlist exists.
+3. **cloudflared (task D):**
+   - Run every connector with `--metrics 0.0.0.0:2000`.
+   - Publish it on NodePort 30820 with `externalTrafficPolicy: Local`.
+   - Give it a NetworkPolicy ingress from the node addresses on 2000.
+4. **NAS Prometheus:**
+   - Merge `prometheus-scrape.yml` into the config and copy `ltops-k3s.rules.yml` next to it.
+   - Run `promtool check rules ltops-k3s.rules.yml && promtool test rules ltops-k3s.rules.test.yml`, then restart Prometheus. `--web.enable-lifecycle` is off, so there is no hot reload.
+   - Check `/targets`: kube-state-metrics shows 3 up; cloudflared is up on the nodes that run a connector.
+   - Check `/alerts`: only real problems fire.
+
+## Routing to Beau: **open decision**
+The NAS Prometheus has **no Alertmanager** and loaded **no rules** (`/api/v1/alertmanagers` and
+`/api/v1/rules` were both empty on 2026-12-05). So today an alert is visible only on Prometheus's `/alerts`
+page, and nothing reaches Beau. Existing channels that reach Beau:
+- the Hub's Needs Me items, with opt-in browser alerts (task `6599ed71`);
+- the Ops admin e-mail, `sendAdminAlert` through Cloudflare Email.
+
+The Hub already reads this Prometheus for Machine health.
+
+**Proposal (no new service):** the Hub also reads `ALERTS{alertstate="firing"}` from the same Prometheus and
+raises one Needs Me item per firing alert. That is a Hub change for the Hub's owner, and it needs Beau's OK.
+- The alternative, an Ops cron that e-mails, runs inside the cluster it watches, so it would go quiet exactly
+  when K3s is down.
+- Until one of these is chosen, someone has to look at `/alerts`.
+
+## Alerts: what each means and the first fix
+Severity `critical`: act now. `warning`: act today.
+
+**The writer itself.** If it is missing or stale, every rqlite, Worker, renderer, PVC and cert alert on that node is silent.
+- `K3sMonitorWriterAbsent` (one per node): no writer output for that node.
+  - **First fix:** `systemctl status k3s-textfile.timer`, then `node_exporter`'s textfile flag. Also check A's `NodeExporterDown`.
+- `K3sMonitorStale`: output over 3 min old.
+  - **First fix:** `journalctl -u k3s-textfile.service`. A run stuck on curl timeouts is capped at 60 s.
+- `K3sMonitorReadFailed`: `source` = pods, kubelet, longhorn or certs could not be read (the API server is down, or a permission or path changed). That part of the node's state is **unknown**.
+  - **First fix:** run the script by hand as root and read its stderr: `bash -x /usr/local/lib/ltops-monitoring/k3s-textfile.sh`.
+
+**rqlite** (`cluster` = rqlite-ops or rqlite-delivery):
+- `RqliteNoLeader`: no member sees a leader, so writes fail.
+  - **First fix:** `kubectl -n ltops-staging get pods -l app.kubernetes.io/name=<cluster> -o wide`. If fewer than 2 run, bring members back; quorum is 2 of 3.
+  - Then look at `rqlite-<cluster>-N` logs for election errors.
+  - Do not delete PVCs.
+- `RqliteMemberDown`: the member is not answering `/readyz?noleader`, so the cluster has lost a voter.
+  - **First fix:** `kubectl describe pod` and the logs. Liveness restarts it. If it is stuck on its volume, check Longhorn.
+- `RqliteMemberNoLeader` (warning): the member runs but is cut off while the others have a leader.
+  - **First fix:** check that node's network, and A's clock alerts.
+- `RqliteRaftLag` (warning): the member cannot apply the leader's committed log within 2 s.
+  - **First fix:** check node load, disk latency and Longhorn volume health.
+- `RqliteMemberMissing` (one per member): the member's pod is not running on any watched node (pending, deleted, or its node is gone).
+  - **First fix:** `kubectl get pod <member> -o wide`; for a pending pod, `kubectl describe` (quota, PVC attach, anti-affinity).
+
+**Workers, renderer and Kubernetes:**
+- `WorkerUnhealthy` (`worker` = ops or clients): `/health` fails on every pod, so the Worker is down.
+  - **First fix:** `kubectl -n ltops-staging logs deploy/ltds-ops-workers`. The usual causes are config/secret changes and D1/rqlite reachability. Roll back with B's `rollback-staging.sh`.
+- `WorkerPodUnhealthy` (warning): one pod fails while the others serve.
+  - **First fix:** delete that pod and watch its replacement.
+- `WorkerHealthUnobserved`: no Workers pod is running on a watched node. Check `DeploymentDown` and `NodeNotReady`.
+- `RendererUnhealthy` / `RendererHealthUnobserved` (warning): new thumbnails wait; nothing is lost, because the queue retries.
+  - **First fix:** `kubectl logs deploy/thumbnail-renderer`. Check that the image digest is imported on the node.
+- `KubeStateMetricsDown`: the pod, Deployment and node alerts are blind.
+  - **First fix:** `kubectl -n ltops-monitoring get pods`, and NodePort 30880 from the NAS.
+- `DeploymentDown`: a Deployment in ltops-staging has 0 available replicas.
+- `DeploymentReplicasMissing` (warning): replicas have been short for 15 min.
+  - **First fix:** `kubectl describe deploy/<name>` and its newest ReplicaSet. Usual causes are image not imported, quota (pods 11/12), or a node down.
+- `PodCrashLooping` (warning), `PodRestartingOften` (warning, ≥3 restarts in 30 min), any namespace.
+  - **First fix:** `kubectl logs <pod> -c <container> --previous`.
+- `NodeNotReady` (`node`): its pods are being moved or are down.
+  - **First fix:** check node power and network, then `journalctl -u k3s` on it. Hermes owns the hosts.
+- `NodeMissing` (one per node): the node is not in the cluster at all.
+
+**Storage:**
+- `PvcUsageHigh` (warning, >80%).
+  - **First fix:** find what grew. rqlite PVCs are 1 GiB; expand the PVC (Longhorn supports online expansion) within Beau's 80% disk budget.
+- `LonghornVolumeUsageHigh` (warning, >80%): the replica's actual size includes snapshots.
+  - **First fix:** review snapshots and recurring jobs in Longhorn before expanding.
+- `NodeDiskUsageHigh` (warning, `/` over 80%): Beau's budget is 80% of each node's disk, and Longhorn replicas and images live on `/`.
+  - **First fix:** `crictl rmi --prune`, old Longhorn snapshots. Any LVM growth is a host change for Beau.
+
+**Edge and certificates:**
+- `TunnelDown`: no cloudflared connector has an edge connection, so the Ops hostnames are unreachable.
+  - **First fix:** the cloudflared pods' logs, the tunnel token Secret, and outbound 7844.
+- `TunnelConnectorsBelowTwo` (warning): only one connector is connected, so there is no HA.
+- `WorkerErrorRateHigh` (warning): over 5% of requests through the tunnel end in 5xx or an origin error, over 10 min.
+  - It is whole-tunnel: cloudflared has no per-hostname response metric.
+  - **First fix:** check `WorkerUnhealthy` and the Workers logs for which Worker answers 5xx.
+- `CertExpiringSoon` (warning, <30 days) and `CertExpiryImminent` (critical, <7 days): a K3s certificate on that node.
+  - K3s renews certificates at start when they are within 120 days of expiry.
+  - **First fix:** restart k3s on that node, one node at a time (`systemctl restart k3s`), then confirm the new date.
+  - Cloudflare's edge certificates are Cloudflare-managed and not watched here.
+
+**Backups:**
+- `BackupMissing`: no verified success in 26 h for that `backup`.
+  - **First fix:** E's backup job logs and the NAS target, `/mnt/k3s-backup`.
+- `BackupMetricsAbsent`: the backup metric is not in Prometheus at all.
+
+## Checks run
+- `bash k3s/monitoring/k3s-textfile.test.sh`: 27 checks.
+  - Healthy members, a member without a leader, a pending member, Ops healthy and Clients 503, renderer, kubelet volume pass-through, Longhorn ownership, certs.
+  - Every read failing, which shows UNKNOWN, not healthy.
+  - Well-formed exposition lines.
+- `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 41 expressions parse on the NAS Prometheus (GET only).
+  - The negative control, a `rate()` of an instant vector, is rejected.
+  - With the threshold lowered to 20%, `NodeDiskUsageHigh` selects prod1–3 `/` (21.8–23.9% used).
+- **Not run:** `promtool test rules` (no promtool here) and anything on the cluster or the NAS config.

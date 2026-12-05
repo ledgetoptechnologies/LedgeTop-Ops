@@ -1,0 +1,10 @@
+[Unit]
+Description=Write K3s workload health (rqlite, Workers, renderer, PVCs, Longhorn, certs) for node-exporter
+After=k3s.service
+
+[Service]
+Type=oneshot
+# The node name must match the Kubernetes node name (prod1, prod2, prod3).
+ExecStart=/bin/bash /usr/local/lib/ltops-monitoring/k3s-textfile.sh
+# Each HTTP call is capped at 3 s; a run with every pod unreachable stays well under this.
+TimeoutStartSec=60s
