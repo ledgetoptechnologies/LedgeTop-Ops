@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import uuid
 
 EDIT, TRAVERSE, NONE = "edit", "traverse", None
 
@@ -15,6 +16,7 @@ class Grants:
     def __init__(self, path: str, owners: frozenset[str]):
         self.path, self.owners = path, owners
         self.lock = threading.Lock()
+        self.edit_lock = threading.Lock()  # one owner edit at a time: read, change one path, write
         self.stamp = None
         self.grants: list[tuple[tuple[str, ...], frozenset[str]]] = []
 
@@ -56,16 +58,30 @@ class Grants:
         """Staff can change everything inside a granted folder, but not delete or move the granted folder itself."""
         return staff_id not in self.owners and any(path == parts for path, _ in self.snapshot())
 
+    def set(self, path: tuple[str, ...], staff: list[str], base: list[str]):
+        """Replace one path's people, only if they are still `base` (what the editor saw); else 409."""
+        with self.edit_lock:
+            rows = {p: sorted(s) for p, s in self.snapshot()}
+            if rows.get(path, []) != sorted(set(base)):
+                raise ValueError("stale")
+            rows[path] = staff
+            self.save([{"path": "/".join(p), "staff": s} for p, s in rows.items()])
+
     def save(self, grants: list[dict]):
-        """Owner edits only. Atomic replace; empty staff lists are dropped."""
+        """Atomic replace through a unique temporary file; empty staff lists are dropped. Owner edits go through set()."""
         clean = sorted(({"path": "/".join(p for p in g["path"].split("/") if p), "staff": sorted(set(g["staff"]))}
                         for g in grants if g["staff"]), key=lambda g: g["path"])
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        temporary = self.path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "grants": clean}, handle, indent=1)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, self.path)
+        temporary = f"{self.path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temporary, "x", encoding="utf-8") as handle:
+                json.dump({"version": 1, "grants": clean}, handle, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+            raise
         with self.lock:
             self.stamp = None

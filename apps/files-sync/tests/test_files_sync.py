@@ -1,10 +1,13 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -12,6 +15,7 @@ from http.server import ThreadingHTTPServer
 from files_sync.auth import AuthError, Jwks, Staff, StaffDirectory, verify_access_jwt
 from files_sync.grants import EDIT, TRAVERSE, Grants
 from files_sync.server import App, Handler
+from files_sync import store as store_module
 from files_sync.store import Store, StoreError, parts_of
 from tests.helpers import AUDIENCE, ISSUER, KEY, jwks_document, keypair, sign, token
 
@@ -220,14 +224,120 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, json.loads(body)), (200, ["Clients/B"]))
         put = lambda body: self.call("PUT", "/v1/admin/grants", who="owner@example.test", body=json.dumps(body).encode(),
                                      headers={**admin, "Content-Type": "application/json"})
-        self.assertEqual(put({"path": "Clients/B", "staff": ["nobody"]})[0], 400)
-        self.assertEqual(put({"path": "Clients/Missing", "staff": [KOLIN]})[0], 404)
+        self.assertEqual(put({"path": "Clients/B", "staff": ["nobody"], "base": []})[0], 400)
+        self.assertEqual(put({"path": "Clients/Missing", "staff": [KOLIN], "base": []})[0], 404)
         self.assertEqual(put([1])[0], 400)
-        status, body, _ = put({"path": "Clients/B", "staff": [KOLIN]})
+        status, body, _ = put({"path": "Clients/B", "staff": [KOLIN], "base": []})
         self.assertEqual((status, len(json.loads(body))), (200, 2))
         self.assertEqual(self.call("GET", "/v1/list?path=Clients/B")[0], 200)
-        put({"path": "Clients/B", "staff": []})
+        put({"path": "Clients/B", "staff": [], "base": [KOLIN]})
         self.assertEqual(self.call("GET", "/v1/list?path=Clients/B")[0], 404)
+
+
+class EntrypointTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("FILES_SYNC_IMAGE_TEST"), "runs inside the built image (Dockerfile.test)")
+    def test_isolated_module_entrypoint_imports(self):
+        """Regression: the image's `python -I -m files_sync` must import the package from any working directory."""
+        result = subprocess.run([sys.executable, "-I", "-m", "files_sync", "--config", "/nonexistent/files-sync.json"],
+                                cwd="/", capture_output=True, text=True, timeout=30)
+        self.assertNotIn("No module named", result.stderr)
+        self.assertIn("FileNotFoundError", result.stderr)  # got as far as reading the config
+
+
+class RaceTests(unittest.TestCase):
+    """Regressions from Hermes's review of 872a31e8. Real filesystem, two threads, no sleeps for ordering."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = self.dir.name
+        os.makedirs(os.path.join(self.root, "Clients", "A", "Proj"))
+        os.makedirs(os.path.join(self.root, "Clients", "B"))
+        self.store = Store(self.root)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_write_returns_its_own_committed_etag(self):
+        path = ("Clients", "A", "f.txt")
+        first = self.store.write(path, io.BytesIO(b"0"), 1, if_none_match="*")
+        a_thread, renamed, b_done, committed, b_result = [], threading.Event(), threading.Event(), {}, {}
+        real_rename, real_stat = os.rename, os.stat
+
+        def rename(src, dst, **kw):
+            real_rename(src, dst, **kw)
+            if threading.current_thread() in a_thread and dst == "f.txt":
+                committed["a"] = store_module.etag(real_stat(dst, dir_fd=kw["dst_dir_fd"], follow_symlinks=False))
+                renamed.set()
+
+        def stat(name, *args, **kw):
+            # A, after its commit and outside the store lock, pauses while B commits over it.
+            if threading.current_thread() in a_thread and renamed.is_set() and name == "f.txt"                     and not self.store.lock.locked() and not b_done.is_set():
+                writer = threading.Thread(target=lambda: b_result.setdefault("etag", self.store.write(
+                    path, io.BytesIO(b"bbbbbb"), 6, if_match=committed["a"])))
+                writer.start()
+                writer.join(10)
+                b_done.set()
+            return real_stat(name, *args, **kw)
+
+        with mock.patch("os.rename", rename), mock.patch("os.stat", stat):
+            result = {}
+            worker = threading.Thread(target=lambda: result.setdefault("etag", self.store.write(
+                path, io.BytesIO(b"aa"), 2, if_match=first)))
+            a_thread.append(worker)
+            worker.start()
+            worker.join(10)
+        self.assertEqual(result["etag"], committed["a"])
+        self.assertNotEqual(result["etag"], b_result.get("etag"))
+
+    def test_stale_file_delete_spares_a_folder_that_replaced_it(self):
+        path = ("Clients", "A", "x")
+        tag = self.store.write(path, io.BytesIO(b"file"), 4, if_none_match="*")
+        os.unlink(os.path.join(self.root, *path))
+        self.store.mkdir(path)
+        self.store.write(path + ("keep.txt",), io.BytesIO(b"new"), 3, if_none_match="*")
+        with self.assertRaises(StoreError) as refused:
+            self.store.delete(path, tag)
+        self.assertEqual(refused.exception.status, 412)
+        with self.assertRaises(StoreError):
+            self.store.move(path, ("Clients", "A", "y"), tag)
+        self.assertEqual([e["name"] for e in self.store.list(path)], ["keep.txt"])
+
+    def app(self):
+        grants = Grants(os.path.join(self.root, ".ledgetop", "grants.json"), frozenset({OWNER}))
+        grants.save([{"path": "Clients/A/Proj", "staff": [KOLIN]}])
+        return App(self.store, grants, FakeDirectory(), jwks(), ISSUER, AUDIENCE)
+
+    def test_concurrent_owner_edits_keep_a_revoke(self):
+        app = self.app()
+        first, revoked, real_dump = [], threading.Event(), json.dump
+
+        def dump(*args, **kw):
+            if threading.current_thread() in first and not revoked.is_set():
+                revoker = threading.Thread(target=lambda: app.set_grant({"path": "Clients/A/Proj", "staff": [], "base": [KOLIN]}))
+                revoker.start()
+                revoker.join(1)  # blocks behind the edit lock once edits are serialized
+                revoked.set()
+            return real_dump(*args, **kw)
+
+        with mock.patch("json.dump", dump):
+            worker = threading.Thread(target=lambda: app.set_grant({"path": "Clients/B", "staff": [KOLIN], "base": []}))
+            first.append(worker)
+            worker.start()
+            worker.join(10)
+            deadline = time.monotonic() + 10
+            while app.grants.access(KOLIN, ("Clients", "A", "Proj")) is not None and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertIsNone(app.grants.access(KOLIN, ("Clients", "A", "Proj", "v.mp4")))
+        self.assertEqual(app.grants.access(KOLIN, ("Clients", "B")), EDIT)
+        self.assertEqual([n for n in os.listdir(os.path.join(self.root, ".ledgetop")) if n != "grants.json"], [])
+
+    def test_stale_grant_page_save_is_refused(self):
+        app = self.app()
+        app.set_grant({"path": "Clients/A/Proj", "staff": [], "base": [KOLIN]})  # another tab revoked Kolin
+        with self.assertRaises(StoreError) as stale:
+            app.set_grant({"path": "Clients/A/Proj", "staff": [KOLIN, OWNER], "base": [KOLIN]})
+        self.assertEqual(stale.exception.status, 409)
+        self.assertIsNone(app.grants.access(KOLIN, ("Clients", "A", "Proj")))
 
 
 if __name__ == "__main__":

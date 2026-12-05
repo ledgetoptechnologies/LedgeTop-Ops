@@ -19,5 +19,5 @@ Config: see `files_sync/__main__.py`. Staging manifest: `deploy/staging.yaml`.
 Tests (Linux; the store uses fd-relative calls):
 
 ```
-docker build -f Dockerfile.test -t files-sync-test . && docker run --rm files-sync-test
+apps/files-sync/build.sh && docker build -f Dockerfile.test --build-arg IMAGE=files-sync:<tag> -t files-sync-test . && docker run --rm files-sync-test
 ```

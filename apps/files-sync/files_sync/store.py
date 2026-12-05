@@ -166,6 +166,7 @@ class Store:
                     os.fsync(out.fileno())
                 with self.lock:
                     self._check(self._stat(fd, parts[-1]), if_match, if_none_match)
+                    committed = os.stat(temporary, dir_fd=fd, follow_symlinks=False)  # rename keeps size and mtime
                     os.rename(temporary, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
             except BaseException:
                 try:
@@ -173,12 +174,13 @@ class Store:
                 except FileNotFoundError:
                     pass
                 raise
-            return etag(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False))
+            return etag(committed)  # this write's version, even if another write has landed since
         finally:
             os.close(fd)
 
     def delete(self, parts, if_match=None):
-        """A file needs its current etag. A folder is removed with everything in it (NAS snapshots are the undo)."""
+        """A file needs its current etag. A folder (no If-Match) is removed with everything in it (NAS snapshots are
+        the undo). An If-Match never matches a folder, so a stale file delete can't remove a folder that replaced it."""
         if not parts:
             raise StoreError(400, "bad-path")
         fd = self._dir(parts[:-1])
@@ -187,10 +189,11 @@ class Store:
                 current = self._stat(fd, parts[-1])
                 if current is None:
                     raise StoreError(404, "not-found")
+                if if_match is not None or not stat.S_ISDIR(current.st_mode):
+                    self._check(current, if_match, None)
                 if stat.S_ISDIR(current.st_mode):
                     shutil.rmtree(parts[-1], dir_fd=fd)
                 else:
-                    self._check(current, if_match, None)
                     os.unlink(parts[-1], dir_fd=fd)
         finally:
             os.close(fd)
@@ -219,7 +222,7 @@ class Store:
                 current = self._stat(src_fd, source[-1])
                 if current is None:
                     raise StoreError(404, "not-found")
-                if not stat.S_ISDIR(current.st_mode):
+                if if_match is not None or not stat.S_ISDIR(current.st_mode):
                     self._check(current, if_match, None)
                 if self._exists(dst_fd, target[-1]):
                     raise StoreError(412, "exists")

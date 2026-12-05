@@ -33,15 +33,17 @@ class App:
     def set_grant(self, body):
         if not isinstance(body, dict):
             raise StoreError(400, "bad-grant")
-        path, ids = body.get("path"), body.get("staff")
+        path, ids, base = body.get("path"), body.get("staff"), body.get("base")
         parts = parts_of(path)
-        if not parts or not isinstance(ids, list) or not self.store.info(parts)["dir"]:
+        if not parts or not isinstance(ids, list) or not isinstance(base, list) or any(not isinstance(i, str) for i in base)                 or not self.store.info(parts)["dir"]:
             raise StoreError(400, "bad-grant")
         active = {s.id for s in self.directory.all_active()}
         if any(not isinstance(i, str) or i not in active for i in ids):
             raise StoreError(400, "unknown-staff")
-        rows = [g for g in self.grant_rows() if g["path"] != "/".join(parts)] + [{"path": "/".join(parts), "staff": ids}]
-        self.grants.save(rows)
+        try:
+            self.grants.set(parts, ids, base)
+        except ValueError:
+            raise StoreError(409, "stale")  # someone changed this folder since the page loaded it
         return self.grant_rows()
 
     def staff(self, headers):

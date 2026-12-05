@@ -64,19 +64,23 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid #ddd;font-weight:n
 <section id="folder" hidden><h2 id="fp"></h2><div id="inh" class="muted"></div><div id="people"></div></section>
 <table><thead><tr><th id="gc">Grants</th><th>People</th><th></th></tr></thead><tbody id="grants"></tbody></table>
 <script>
-const H={"X-Files-Admin":"1"};let staff=[],grants=[],timer;const name=id=>(staff.find(s=>s.id===id)||{name:id}).name;
+const H={"X-Files-Admin":"1"};let staff=[],grants=[],timer,busy=false;const name=id=>(staff.find(s=>s.id===id)||{name:id}).name;
 async function api(p,o={}){const r=await fetch(p,{...o,headers:{...H,...(o.headers||{})}});if(!r.ok)throw new Error(r.status);return r.status===204?null:r.json()}
 function el(t,props={},kids=[]){const e=document.createElement(t);Object.assign(e,props);e.append(...kids);return e}
 function render(){const b=document.getElementById("grants");b.replaceChildren(...grants.map(g=>el("tr",{},[el("td",{},[el("button",{className:"small",textContent:g.path,onclick:()=>open(g.path)})]),
 el("td",{textContent:g.staff.map(name).join(", ")}),el("td",{},[el("button",{className:"small",textContent:"Remove",onclick:()=>save(g.path,[])})])])));
 document.getElementById("gc").textContent=`Grants (${grants.length})`}
 async function load(){[staff,grants]=await Promise.all([api("/v1/admin/staff"),api("/v1/admin/grants")]);render()}
-async function save(path,ids){grants=(await api("/v1/admin/grants",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,staff:ids})}));render();if(!document.getElementById("folder").hidden)open(path)}
+const seen=path=>(grants.find(g=>g.path===path)||{staff:[]}).staff;
+async function save(path,ids){if(busy)return;busy=true;document.body.setAttribute("aria-busy","true");
+try{grants=await api("/v1/admin/grants",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({path,staff:ids,base:seen(path)})})}
+catch(e){alert(e.message==="409"?"Someone else changed this folder. Showing the current access.":"Not saved ("+e.message+").");await load()}
+finally{busy=false;document.body.removeAttribute("aria-busy")}render();if(!document.getElementById("folder").hidden)open(document.getElementById("fp").textContent)}
 function open(path){document.getElementById("folder").hidden=false;document.getElementById("fp").textContent=path;
-const own=(grants.find(g=>g.path===path)||{staff:[]}).staff;const above=grants.filter(g=>path.startsWith(g.path+"/"));
+const own=seen(path);const above=grants.filter(g=>path.startsWith(g.path+"/"));
 document.getElementById("inh").textContent=above.length?"Also from "+above.map(g=>g.path+": "+g.staff.map(name).join(", ")).join("; "):"";
 document.getElementById("people").replaceChildren(...staff.filter(s=>!s.owner).map(s=>{const c=el("input",{type:"checkbox",checked:own.includes(s.id),
-onchange:()=>save(path,staff.filter(x=>x.id===s.id?c.checked:own.includes(x.id)).map(x=>x.id))});return el("label",{},[c," "+s.name])}))}
+disabled:busy,onchange:()=>save(path,staff.filter(x=>x.id===s.id?c.checked:own.includes(x.id)).map(x=>x.id))});return el("label",{},[c," "+s.name])}))}
 document.getElementById("q").addEventListener("input",e=>{clearTimeout(timer);const q=e.target.value.trim();timer=setTimeout(async()=>{
 const hits=q.length<2?[]:await api("/v1/admin/search?q="+encodeURIComponent(q));
 document.getElementById("hits").replaceChildren(...hits.map(p=>el("li",{},[el("button",{textContent:p,onclick:()=>open(p)})])))},200)});
