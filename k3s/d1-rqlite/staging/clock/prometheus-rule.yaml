@@ -1,0 +1,38 @@
+# Clock alerts for the K3s staging nodes (Hub decision dbf5847a). Assumes the Prometheus Operator and node-exporter
+# with its textfile collector, fed by clock-textfile.sh from `chronyc tracking` (not node_timex_*: the kernel's view
+# misses a stopped chronyd for hours). Neither is deployed by this repo yet (see README).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ltops-node-clock
+  labels: { app.kubernetes.io/name: ltops-node-clock }
+spec:
+  groups:
+    - name: ltops-node-clock
+      rules:
+        - alert: NodeClockUnsynchronised
+          expr: ltops_clock_synced != 1
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.instance }}: clock not synchronised (chrony)"
+            description: "chronyc reports the clock unsynchronised (or chronyd is down). rqlite pins 'now' to each worker's clock; cross-node skew breaks ordering checks (go/no-go v3)."
+        - alert: NodeClockOffsetOverBound
+          expr: abs(ltops_clock_offset_seconds) > 0.005
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.instance }}: clock offset {{ $value | humanizeDuration }} over the 5 ms bound"
+            description: "The node is over the ±5 ms bound. The auto-cordon job stops new pods being scheduled on it; running pods stay."
+        - alert: NodeClockMetricsStale
+          expr: time() - ltops_clock_updated_timestamp_seconds > 120
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.instance }}: chrony tracking not written for over 2 min (the auto-cordon treats it as unsynchronised)"
+        - alert: NodeClockMetricsAbsent
+          expr: absent(ltops_clock_synced)
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "No node clock metrics: the clock bound is not being watched"
