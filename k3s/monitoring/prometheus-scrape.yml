@@ -1,0 +1,39 @@
+# Additions to the NAS Prometheus config (/config/prometheus.yml, Prometheus 3.16, global 1m scrape and
+# evaluation). Merge these by hand; the existing jobs stay as they are. Nothing here is applied yet.
+#
+# Existing job k3s-nodes (node-exporter :9100 on prod1-3) needs no change: k3s-textfile.sh writes its
+# ltops_* metrics into node-exporter's textfile collector, which is already on (node_textfile_scrape_error 0).
+
+rule_files:
+  - ltops-k3s.rules.yml # next to the existing rule files, e.g. A's ltops-clock.rules.yml
+
+scrape_configs:
+  # kube-state-metrics (kube-state-metrics.yaml): NodePort 30880 on every node, all three reach the one pod.
+  # Three targets so the data survives any one node; the rules take max without(instance).
+  - job_name: kube-state-metrics
+    scrape_interval: 1m
+    scrape_timeout: 10s
+    static_configs:
+      - targets: [192.168.70.20:30880, 192.168.70.21:30880, 192.168.70.22:30880]
+        labels: { env: testing, role: k3s }
+
+  # Backup success files from E's CronJobs (PR #905): node-exporter on the NAS itself, run with
+  # --collector.textfile.directory=<backup export>/metrics. That is a NAS host change (Beau's list); the NAS
+  # runs no node-exporter today.
+  - job_name: nas-backups
+    scrape_interval: 1m
+    scrape_timeout: 10s
+    static_configs:
+      - targets: [192.168.50.80:9100]
+        labels: { env: production, host: nas, role: backups }
+
+  # cloudflared connectors (Hermes, task D). Each connector must run with `--metrics 0.0.0.0:2000` (its
+  # default port is picked from 20241-20245, so it has to be set) and be published on NodePort 30820 with
+  # externalTrafficPolicy: Local, so each node answers with its own connector only. A node without a
+  # connector refuses the scrape (up 0); that is expected and not alerted. The rules sum over the targets.
+  - job_name: cloudflared
+    scrape_interval: 1m
+    scrape_timeout: 10s
+    static_configs:
+      - targets: [192.168.70.20:30820, 192.168.70.21:30820, 192.168.70.22:30820]
+        labels: { env: testing, role: k3s }
