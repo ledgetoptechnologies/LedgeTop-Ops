@@ -2,16 +2,21 @@
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
 
 export interface RqliteD1Options {
-  /** Base URL of the rqlite HTTP API, e.g. http://rqlite.ops.svc:4001 (a Service in front of all nodes). */
-  url: string;
+  /** Base URL of the rqlite HTTP API, or one per member (e.g. the StatefulSet pods' stable names). With several, a
+   * request that cannot reach one member, or reaches one without a leader, is retried on the others (README). */
+  url: string | string[];
   /** Sent as the Authorization header when rqlite has auth enabled, e.g. "Basic …". */
   authorization?: string;
   /** Read consistency for read-only requests. Never "none"/"weak": ACL, leases and revocation need fresh reads. */
   readConsistency?: "linearizable" | "strong";
   /** Pinned-clock extension mode (see README): prefix every request with rq_pin and turn off rqlite rewriting. */
   pinClock?: boolean;
-  /** Per-request timeout in ms (default 30000). */
+  /** Overall time limit for one call, retries included, in ms (default 30000). */
   timeoutMs?: number;
+  /** Time limit for one HTTP attempt, in ms (default 2000, never more than timeoutMs). A member that does not answer
+   * in this time is given up on; a write sent to it is then fenced (README) before anything is retried. Raise it for
+   * calls that legitimately take longer (a large exec()), or they end as "applied but result lost". */
+  attemptTimeoutMs?: number;
   fetch?: typeof fetch;
 }
 
@@ -128,32 +133,103 @@ function isWrite(sql: string): boolean {
 const parseChecked = new Map<string, string | null>();
 function hasReturning(sql: string): boolean { for (const t of tokens(sql)) if (t.toUpperCase() === "RETURNING") return true; return false; }
 
+// Write outcome fence (README "Lost write responses"). Every request that writes ends with an insert of a fresh random id
+// into this table, in the same transaction. If the answer is lost, the adapter inserts the same id with fenced=1 in a
+// transaction of its own. Raft applies entries in one order on every member, so exactly one of the two inserts takes the
+// id: if the write's did, it committed (fenced reads 0); if the fence's did, the write did not commit and never can,
+// because its own insert would now fail and roll it back. The `_cf_` prefix is D1's reserved prefix, which the app's
+// schema checks already skip.
+const OUTCOME = "_cf_rq_write_outcome";
+const OUTCOME_DDL = `CREATE TABLE IF NOT EXISTS ${OUTCOME}(id TEXT PRIMARY KEY, at INTEGER NOT NULL, fenced INTEGER NOT NULL DEFAULT 0)`;
+const OUTCOME_KEEP_MS = 86_400_000; // a fence must be written within a day of its write; it is written within seconds
+const hex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, "0")).join("");
+const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+// rqlite's own answers that mean "no leader here right now"; the request was not run, so it may go to another member.
+const NO_LEADER = /not leader|leader not found|no leader|leadership lost|election|shutdown|raft is not open/i;
+
+type Sent = { ok: true; status: number; text: string } | { ok: false; why: string };
+type Outcome = { results: RqResult[]; duration: number };
+// One attempt's result: done, a failure that settles the call, or a transient failure (another member may answer).
+type Attempt = { done: Outcome } | { fail: Error } | { retry: string; readMsg: string };
+
 class Client {
-  private readonly _o: Required<Omit<RqliteD1Options, "authorization">> & { authorization?: string };
+  private readonly _o: Required<Omit<RqliteD1Options, "authorization" | "url">> & { authorization?: string };
+  private readonly _urls: string[];
+  private _at = 0; // member that answered last
   lastRaftIndex = 0;
   constructor(o: RqliteD1Options) {
-    this._o = { readConsistency: "linearizable", pinClock: true, timeoutMs: 30_000, fetch: globalThis.fetch.bind(globalThis), ...o, url: o.url.replace(/\/+$/, "") };
+    const timeoutMs = o.timeoutMs ?? 30_000;
+    this._o = { readConsistency: "linearizable", pinClock: true, fetch: globalThis.fetch.bind(globalThis), ...o, timeoutMs, attemptTimeoutMs: Math.min(o.attemptTimeoutMs ?? 2_000, timeoutMs) };
+    this._urls = (Array.isArray(o.url) ? o.url : [o.url]).map((u) => u.replace(/\/+$/, ""));
+    if (!this._urls.length) throw new Error("rqlite D1 adapter: no url");
     if (this._o.readConsistency !== "linearizable" && this._o.readConsistency !== "strong") throw new Error("rqlite D1 adapter: read consistency must be linearizable or strong");
+  }
+  /** One HTTP POST to the current member, within `ms`; never throws. `at` is the member it went to. */
+  private async post(path: string, body: string, ms: number): Promise<Sent & { at: number }> {
+    const o = this._o, at = this._at;
+    try {
+      const res = await o.fetch(`${this._urls[at]}${path}`, { method: "POST", body, signal: AbortSignal.timeout(Math.max(1, ms)),
+        headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) } });
+      return { ok: true, status: res.status, text: await res.text(), at };
+    } catch (e) {
+      return { ok: false, at, why: (e as Error)?.name === "TimeoutError" ? `timed out after ${Math.max(1, ms)} ms` : e instanceof Error ? e.message : String(e) };
+    }
+  }
+  // Moves off a member that failed, unless a concurrent call already has: N calls failing on one dead member must not
+  // step the shared pointer N times (and back onto it).
+  private rotate(from: number) { if (this._at === from) this._at = (from + 1) % this._urls.length; }
+  /** Runs `attempt` on one member after another until it settles or `deadline` passes; returns the last transient. */
+  private async retrying(deadline: number, attempt: (ms: number) => Promise<Attempt>): Promise<Attempt> {
+    for (let n = 0; ; n++) {
+      const from = this._at;
+      const a = await attempt(Math.min(this._o.attemptTimeoutMs, deadline - Date.now()));
+      if (!("retry" in a)) return a;
+      this.rotate(from);
+      // A full round of members failed: wait a little (an election takes about a second), never past the deadline.
+      const pause = (n + 1) % this._urls.length === 0 ? Math.min(250 * 2 ** Math.min(n / this._urls.length, 2), 1000) : 0;
+      if (Date.now() + pause + 50 >= deadline) return a;
+      if (pause) await sleep(pause);
+    }
   }
   private async checkParse(sqls: string[]): Promise<void> {
     const unknown = [...new Set(sqls)].filter((q) => !parseChecked.has(q));
     if (unknown.length) {
-      let res: Response;
-      try {
-        res = await this._o.fetch(`${this._o.url}/db/sql`, { method: "POST", body: JSON.stringify(unknown), signal: AbortSignal.timeout(this._o.timeoutMs),
-          headers: { "content-type": "application/json", ...(this._o.authorization ? { authorization: this._o.authorization } : {}) } });
-      } catch (e) { throw d1Error(`Network connection lost. (${e instanceof Error ? e.message : String(e)})`); }
-      if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${(await res.text()).trim().slice(0, 200)}`);
-      const { results } = (await res.json()) as { results: { error?: string }[] };
-      unknown.forEach((q, i) => parseChecked.set(q, results[i]?.error ?? null));
+      const a = await this.retrying(Date.now() + this._o.timeoutMs, async (ms) => {
+        const sent = await this.post("/db/sql", JSON.stringify(unknown), ms);
+        if (!sent.ok) return { retry: sent.why, readMsg: `Network connection lost. (${sent.why})` };
+        if (sent.status >= 500) return { retry: `HTTP ${sent.status}`, readMsg: `rqlite unavailable (HTTP ${sent.status}): ${sent.text.trim().slice(0, 200)}` };
+        if (sent.status >= 300) return { fail: d1Error(`rqlite unavailable (HTTP ${sent.status}): ${sent.text.trim().slice(0, 200)}`) };
+        try {
+          const { results } = JSON.parse(sent.text) as { results: { error?: string }[] };
+          unknown.forEach((q, i) => parseChecked.set(q, results[i]?.error ?? null));
+          return { done: { results: [], duration: 0 } };
+        } catch { return { retry: "invalid JSON", readMsg: `rqlite returned invalid JSON: ${sent.text.slice(0, 200)}` }; }
+      });
+      if ("fail" in a) throw a.fail;
+      if ("retry" in a) throw d1Error(a.readMsg);
     }
     for (const q of sqls) {
       const err = parseChecked.get(q);
-      if (err) throw d1Error(`rqlite cannot parse this RETURNING statement (${err}), so it would drop the returned rows; nothing was written: ${q.replace(/s+/g, " ").slice(0, 120)}`);
+      if (err) throw d1Error(`rqlite cannot parse this RETURNING statement (${err}), so it would drop the returned rows; nothing was written: ${q.replace(/\s+/g, " ").slice(0, 120)}`);
     }
   }
-  /** One atomic /db/request. Returns one result per statement; throws D1-shaped errors. */
-  async request(stmts: { sql: string; values: Value[] }[], endpoint: "request" | "execute" = "request"): Promise<{ results: RqResult[]; duration: number }> {
+  /** Resolves a write whose answer was lost: "applied", "not applied", or undefined if no member could be asked. */
+  private async fence(id: string, deadline: number): Promise<"applied" | "not applied" | undefined> {
+    const body = JSON.stringify([[OUTCOME_DDL], [`INSERT OR IGNORE INTO ${OUTCOME}(id, at, fenced) VALUES (?, ?, 1)`, id, Date.now()], [`SELECT fenced FROM ${OUTCOME} WHERE id = ?`, id]]);
+    const a = await this.retrying(deadline, async (ms) => {
+      const sent = await this.post(`/db/request?transaction&level=${this._o.readConsistency}&errors=v2&raft_index`, body, ms);
+      if (!sent.ok || sent.status !== 200) return { retry: sent.ok ? `HTTP ${sent.status}` : sent.why, readMsg: "" };
+      try {
+        const b = JSON.parse(sent.text) as { results?: RqResult[]; error?: string; raft_index?: number };
+        const v = b.results?.[2]?.values?.[0]?.[0];
+        if (b.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, b.raft_index);
+        return v === 0 || v === 1 ? { done: { results: [{ values: [[v]] }], duration: 0 } } : { retry: b.error ?? "no fence result", readMsg: "" };
+      } catch { return { retry: "invalid JSON", readMsg: "" }; }
+    });
+    return "done" in a ? (a.done.results[0].values![0][0] === 0 ? "applied" : "not applied") : undefined;
+  }
+  /** One atomic /db/request (or /db/execute). Returns one result per statement; throws D1-shaped errors. */
+  async request(stmts: { sql: string; values: Value[] }[], endpoint: "request" | "execute" = "request"): Promise<Outcome> {
     const o = this._o;
     if (endpoint === "request") await this.checkParse(stmts.filter((s) => isWrite(s.sql) && hasReturning(s.sql)).map((s) => s.sql));
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
@@ -161,48 +237,65 @@ class Client {
     // Every request is pinned, reads too (rq_pin v4): its 'now' is this client's clock at dispatch, not the rqlite
     // node's, so this client's reads agree with its own writes. Another client's writes carry that client's clock.
     const pin = o.pinClock;
-    // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
-    // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
-    if (pin) parts.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")}"]`);
     const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${pin ? "&norwtime&norwrandom" : ""}`;
-    const started = Date.now();
-    // Once a request that writes is dispatched, anything short of a well-formed rqlite answer (lost or cut-off response,
-    // a 5xx from a proxy or a dying leader, unparseable JSON) leaves its outcome unknown: it may have committed. That
-    // error must not be "Network connection lost", which the app retries. Reads are safe to retry.
-    const lost = (why: string, readMsg: string) =>
-      d1Error(writes ? `rqlite write outcome unknown (${why}); the write may have been applied, read back before retrying` : readMsg);
-    const reason = (e: unknown) => (e as Error)?.name === "TimeoutError" ? `timed out after ${o.timeoutMs} ms` : e instanceof Error ? e.message : String(e);
-    let res: Response, text: string;
-    try {
-      res = await o.fetch(`${o.url}/db/${endpoint}?${query}`, {
-        method: "POST", body: `[${parts.join(",")}]`, signal: AbortSignal.timeout(o.timeoutMs),
-        headers: { "content-type": "application/json", ...(o.authorization ? { authorization: o.authorization } : {}) },
-      });
-      text = await res.text();
-    } catch (e) { throw lost(reason(e), `Network connection lost. (${reason(e)})`); }
-    // 4xx is rqlite (or auth) refusing the request before it ran; 5xx may come after the leader applied it.
-    if (res.status >= 500) throw lost(`HTTP ${res.status}: ${text.trim().slice(0, 200)}`, `rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
-    if (!res.ok) throw d1Error(`rqlite unavailable (HTTP ${res.status}): ${text.trim().slice(0, 200)}`);
-    let body: { results?: RqResult[]; error?: string; raft_index?: number };
-    try { body = JSON.parse(text); } catch { throw lost(`invalid JSON: ${text.slice(0, 200)}`, `rqlite returned invalid JSON: ${text.slice(0, 200)}`); }
-    if (body.error) throw d1Error(body.error);
-    if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
-    let results = body.results ?? [];
-    if (pin) {
-      if (results[0]?.error || results[0]?.error_v2) throw sqliteError(results[0]);
-      // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
-      // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
-      if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
-        throw d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
-          : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)");
-      results = results.slice(1);
+    const started = Date.now(), deadline = started + o.timeoutMs;
+    let id = "";
+    const attempt = async (ms: number): Promise<Attempt> => {
+      const all = [...parts];
+      // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
+      // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
+      if (pin) all.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${hex(32)}"]`);
+      if (writes) {
+        id = hex(16); // a new id per attempt: an earlier attempt's id may be fenced
+        all.push(JSON.stringify([OUTCOME_DDL]), JSON.stringify([`INSERT INTO ${OUTCOME}(id, at) VALUES (?, ?)`, id, Date.now()]));
+        if (Math.random() < 1 / 64) all.push(JSON.stringify([`DELETE FROM ${OUTCOME} WHERE at < ?`, Date.now() - OUTCOME_KEEP_MS]));
+      }
+      const sent = await this.post(`/db/${endpoint}?${query}`, `[${all.join(",")}]`, ms);
+      // Once a request that writes is sent, anything short of a well-formed rqlite answer (lost or cut-off response, a
+      // 5xx from a proxy or a dying leader, unparseable JSON) leaves its outcome unknown until it is fenced.
+      if (!sent.ok) return { retry: sent.why, readMsg: `Network connection lost. (${sent.why})` };
+      const { status, text } = sent;
+      if (status >= 500) return { retry: `HTTP ${status}: ${text.trim().slice(0, 200)}`, readMsg: `rqlite unavailable (HTTP ${status}): ${text.trim().slice(0, 200)}` };
+      // 4xx is rqlite (or auth) refusing the request before it ran.
+      if (status >= 300) return { fail: d1Error(`rqlite unavailable (HTTP ${status}): ${text.trim().slice(0, 200)}`) };
+      let body: { results?: RqResult[]; error?: string; raft_index?: number };
+      try { body = JSON.parse(text); } catch { return { retry: `invalid JSON: ${text.slice(0, 200)}`, readMsg: `rqlite returned invalid JSON: ${text.slice(0, 200)}` }; }
+      if (body.error) return NO_LEADER.test(body.error) ? { retry: body.error, readMsg: `rqlite unavailable: ${body.error}` } : { fail: d1Error(body.error) };
+      if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
+      let results = body.results ?? [];
+      if (pin) {
+        if (results[0]?.error || results[0]?.error_v2) return { fail: sqliteError(results[0]) };
+        // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
+        // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
+        if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
+          return { fail: d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
+            : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)") };
+        results = results.slice(1);
+      }
+      // The transaction rolled back as a whole; report the first failure like D1 does.
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r.error !== undefined || r.error_v2 !== undefined) return { fail: Object.assign(sqliteError(r), { statementIndex: i }) };
+      }
+      if (writes) results = results.slice(0, stmts.length); // the outcome marker's results
+      if (results.length !== stmts.length) return { fail: d1Error(`rqlite returned ${results.length} results for ${stmts.length} statements`) };
+      return { done: { results, duration: Date.now() - started } };
+    };
+    for (;;) {
+      // A read is resent freely; a write is sent once per fence, never twice blind.
+      const from = this._at;
+      const a = writes ? await attempt(Math.min(o.attemptTimeoutMs, deadline - Date.now())) : await this.retrying(deadline, attempt);
+      if ("done" in a) return a.done;
+      if ("fail" in a) throw a.fail;
+      if (!writes) throw d1Error(a.readMsg);
+      // A lost write: fence it (on any member, riding out an election), then retry it only if it did not apply.
+      const fenced = await this.fence(id, Math.max(deadline, Date.now() + o.attemptTimeoutMs));
+      if (fenced === "applied") throw Object.assign(d1Error(`rqlite write applied but its result was lost (${a.retry}); do not retry it, read back instead`), { code: "RQLITE_WRITE_APPLIED_RESULT_LOST" });
+      if (fenced === undefined) throw Object.assign(d1Error(`rqlite write outcome unknown (${a.retry}); the write may have been applied, read back before retrying`), { code: "RQLITE_WRITE_OUTCOME_UNKNOWN" });
+      // Not applied, and never will be: safe to send again, as a new attempt with a new id.
+      if (Date.now() + 50 >= deadline) throw Object.assign(d1Error(`Network connection lost. (rqlite write not applied: ${a.retry})`), { code: "RQLITE_WRITE_NOT_APPLIED" });
+      this.rotate(from);
     }
-    // The transaction rolled back as a whole; report the first failure like D1 does.
-    results.forEach((r, i) => {
-      if (r.error !== undefined || r.error_v2 !== undefined) throw Object.assign(sqliteError(r), { statementIndex: i });
-    });
-    if (results.length !== stmts.length) throw d1Error(`rqlite returned ${results.length} results for ${stmts.length} statements`);
-    return { results, duration: Date.now() - started };
   }
 }
 

@@ -18,8 +18,8 @@ test("a bookmark passed in never moves backwards", async () => {
 
 test("a write whose response is lost is not reported as retryable; a read is", async () => {
   const fail = async () => { throw new TypeError("fetch failed"); };
-  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: fail });
-  await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: Error) => /^D1_ERROR: rqlite write outcome unknown \(fetch failed\); the write may have been applied/.test(e.message) && !/Network connection lost/.test(e.message));
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 300, fetch: fail });
+  await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: any) => /^D1_ERROR: rqlite write outcome unknown \(fetch failed\); the write may have been applied/.test(e.message) && !/Network connection lost/.test(e.message) && e.code === "RQLITE_WRITE_OUTCOME_UNKNOWN");
   await assert.rejects(db.batch([db.prepare("SELECT 1"), db.prepare("UPDATE t SET a = 1")]), /write outcome unknown/);
   await assert.rejects(db.exec("CREATE TABLE z(a);"), /write outcome unknown/);
   await assert.rejects(db.prepare("SELECT 1").all(), /^Error: D1_ERROR: Network connection lost\. \(fetch failed\)/);
@@ -39,7 +39,7 @@ test("after dispatch, a cut-off body, a 5xx or invalid JSON leaves a write's out
     ["invalid JSON", status(200, "{not json"), /write outcome unknown \(invalid JSON/, /^D1_ERROR: rqlite returned invalid JSON/],
   ];
   for (const [what, fetch, write, read] of cases) {
-    const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 300, fetch });
     await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: Error) => unknown.test(e.message) && write.test(e.message), what);
     await assert.rejects(db.exec("CREATE TABLE z(a);"), (e: Error) => /rqlite write outcome unknown/.test(e.message), `${what} (exec)`);
     await assert.rejects(db.prepare("SELECT 1").all(), (e: Error) => read.test(e.message) && !/outcome unknown/.test(e.message), `${what} (read)`);
@@ -55,7 +55,7 @@ test("exec skips blank lines like D1 (rqlite returns no result for an empty stat
   const fetch = async (_u: string | URL | Request, i?: RequestInit) => { sent = JSON.parse(String(i?.body)); return new Response(JSON.stringify({ results: sent.map(() => ({})) })); };
   const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
   assert.equal((await db.exec("\n  CREATE TABLE a(x);\n\n  CREATE TABLE b(x);\n    ")).count, 2);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.filter((st: any) => !String(st[0]).includes("_cf_rq_write_outcome")).length, 2);
   await assert.rejects(db.exec("\n  \n"), /^Error: D1_EXEC_ERROR: Error in line 1: : No SQL statements detected\./);
 });
 
@@ -75,4 +75,100 @@ test("pinClock is on by default and pins every request, reads too (rq_pin v4)", 
   await assert.rejects(old.prepare("SELECT 1 a").all(), /rq_pin was not applied to a read/);
   assert.throws(() => new RqliteD1Database({ url: "http://x", readConsistency: "weak" as any }));
   assert.throws(() => new RqliteD1Database({ url: "http://x", readConsistency: "linearisable" as any }));
+});
+
+// ---- Write outcome fence and member failover (production gates 1 and 2) ----
+// A fake 3-member rqlite: a shared table of outcome ids, and per-call scripted failures.
+type Script = (call: { url: string; stmts: any[][]; n: number }) => "drop-before" | "drop-after" | "refuse" | "no-leader" | "hang" | undefined;
+function fakeCluster(script: Script) {
+  const ids = new Map<string, number>(); // id -> fenced
+  const applied: string[] = []; const calls: { url: string; kind: string }[] = [];
+  let n = 0;
+  const fetch = async (u: string | URL | Request, i?: RequestInit): Promise<Response> => {
+    const url = String(u), stmts = JSON.parse(String(i?.body)) as any[][];
+    const fence = stmts.find((st) => /^INSERT OR IGNORE INTO _cf_rq_write_outcome/.test(st[0]));
+    const mark = stmts.find((st) => /^INSERT INTO _cf_rq_write_outcome/.test(st[0]));
+    const kind = url.includes("/db/sql") ? "sql" : fence ? "fence" : mark ? "write" : "read";
+    calls.push({ url: url.replace(/\/db.*/, ""), kind });
+    const what = script({ url, stmts, n: n++ });
+    if (what === "refuse") throw new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED") });
+    if (what === "hang") return new Promise((_r, rej) => i!.signal!.addEventListener("abort", () => rej(i!.signal!.reason)));
+    if (what === "no-leader") return new Response(JSON.stringify({ error: "not leader" }), { status: 200 });
+    if (what === "drop-before") throw new TypeError("fetch failed", { cause: new Error("socket hang up") });
+    if (fence) {
+      if (!ids.has(fence[1])) ids.set(fence[1], 1);
+      return new Response(JSON.stringify({ results: [{}, { rows_affected: 1 }, { columns: ["fenced"], values: [[ids.get(fence[1])]] }] }));
+    }
+    let results: any[] = stmts.map(() => ({ columns: ["a"], values: [[1]] }));
+    if (mark) {
+      if (ids.has(mark[1])) results = stmts.map((st) => (st === mark ? { error: "UNIQUE constraint failed", error_v2: { message: "UNIQUE constraint failed", sqlite: { code: 19, extended_code: 1555 } } } : {}));
+      else { ids.set(mark[1], 0); applied.push(stmts[0][0]); results = stmts.map(() => ({ rows_affected: 1, last_insert_id: 1 })); }
+    }
+    if (what === "drop-after") throw new TypeError("fetch failed", { cause: new Error("socket hang up") }); // committed, answer lost
+    return new Response(JSON.stringify({ results, raft_index: n }));
+  };
+  return { fetch, applied, calls };
+}
+const urls = ["http://rq1", "http://rq2", "http://rq3"];
+const keep = async <T>(f: () => Promise<T>) => { const k = setInterval(() => {}, 1000); try { return await f(); } finally { clearInterval(k); } };
+
+test("a write lost before it committed is fenced, then retried once on another member: one commit, success", async () => {
+  const c = fakeCluster(({ n }) => (n === 0 ? "drop-before" : undefined));
+  const db = new RqliteD1Database({ url: urls, pinClock: false, fetch: c.fetch });
+  const r = await db.prepare("INSERT INTO t VALUES (1)").run();
+  assert.equal(r.meta.changes, 1);
+  assert.deepEqual(c.applied, ["INSERT INTO t VALUES (1)"]);
+  assert.deepEqual(c.calls.map((x) => x.kind), ["write", "fence", "write"]);
+});
+
+test("a write that committed but lost its answer is never retried: a distinct do-not-retry error", async () => {
+  const c = fakeCluster(({ n }) => (n === 0 ? "drop-after" : undefined));
+  const db = new RqliteD1Database({ url: urls, pinClock: false, fetch: c.fetch });
+  await assert.rejects(db.batch([db.prepare("UPDATE t SET a = 1"), db.prepare("SELECT 1")]), (e: any) =>
+    /^D1_ERROR: rqlite write applied but its result was lost \(fetch failed\); do not retry it/.test(e.message) && e.code === "RQLITE_WRITE_APPLIED_RESULT_LOST" && !/Network connection lost/.test(e.message));
+  assert.equal(c.applied.length, 1);
+  assert.deepEqual(c.calls.map((x) => x.kind), ["write", "fence"]);
+});
+
+test("a fenced write that arrives late cannot commit (its marker insert fails, so its transaction rolls back)", async () => {
+  // The fence takes the id first; the original request then reaches the leader.
+  const c = fakeCluster(({ n }) => (n === 0 ? "drop-before" : n === 2 ? "refuse" : undefined));
+  let firstBody = "";
+  const fetch = async (u: any, i?: RequestInit) => { if (!firstBody) firstBody = String(i?.body); return c.fetch(u, i); };
+  const db = new RqliteD1Database({ url: urls, pinClock: false, fetch });
+  await db.prepare("INSERT INTO t VALUES (1)").run(); // write dropped, fence, retry refused, retry ok
+  const late = await (await c.fetch("http://rq1/db/request", { method: "POST", body: firstBody })).json() as any;
+  assert.ok(late.results.some((x: any) => /UNIQUE/.test(x.error ?? "")));
+  assert.equal(c.applied.length, 1);
+});
+
+test("when no member can be asked, a lost write stays outcome-unknown; when the fence proves it unapplied but no retry fits, it is retryable", async () => {
+  await keep(async () => {
+    const down = fakeCluster(({ n }) => (n === 0 ? "drop-after" : "refuse"));
+    const db = new RqliteD1Database({ url: urls, pinClock: false, timeoutMs: 400, fetch: down.fetch });
+    await assert.rejects(db.prepare("DELETE FROM t").run(), (e: any) => e.code === "RQLITE_WRITE_OUTCOME_UNKNOWN" && /outcome unknown/.test(e.message));
+    // Every write attempt is lost before commit, every fence answers: the caller gets the app's retryable error.
+    const flaky = fakeCluster(({ stmts }) => (stmts.some((st) => /^INSERT INTO _cf_rq/.test(st[0])) ? "drop-before" : undefined));
+    const db2 = new RqliteD1Database({ url: urls, pinClock: false, timeoutMs: 400, attemptTimeoutMs: 50, fetch: flaky.fetch });
+    await assert.rejects(db2.prepare("DELETE FROM t").run(), (e: any) => e.code === "RQLITE_WRITE_NOT_APPLIED" && /^D1_ERROR: Network connection lost\. \(rqlite write not applied: fetch failed\)/.test(e.message));
+    assert.equal(flaky.applied.length, 0);
+  });
+});
+
+test("a dead or leaderless member is skipped: reads and writes go to the next member within the deadline", async () => {
+  await keep(async () => {
+    const c = fakeCluster(({ url }) => (url.startsWith("http://rq1") ? "hang" : url.startsWith("http://rq2") ? "no-leader" : undefined));
+    const db = new RqliteD1Database({ url: urls, pinClock: false, attemptTimeoutMs: 100, fetch: c.fetch });
+    const t0 = Date.now();
+    assert.deepEqual((await db.prepare("SELECT 1 a").all()).results, [{ a: 1 }]);
+    assert.ok(Date.now() - t0 < 1000, `read took ${Date.now() - t0} ms`);
+    // The client now starts at the member that answered.
+    await db.prepare("INSERT INTO t VALUES (2)").run();
+    assert.equal(c.calls.at(-1)!.url, "http://rq3");
+    assert.equal(c.applied.length, 1);
+    // "not leader" may also come after a commit (leadership lost while committing): fenced, then retried.
+    const nl = fakeCluster(({ n }) => (n === 0 ? "no-leader" : undefined));
+    await new RqliteD1Database({ url: urls, pinClock: false, fetch: nl.fetch }).prepare("INSERT INTO t VALUES (3)").run();
+    assert.deepEqual(nl.calls.map((x) => x.kind), ["write", "fence", "write"]);
+  });
 });

@@ -108,6 +108,28 @@ const cases: [string, (db: Db) => Promise<unknown>][] = [
     const s = db.withSession("first-primary");
     return [await s.prepare("SELECT count(*) n FROM e2").first("n"), normalize(await s.batch([s.prepare("INSERT INTO e2 VALUES (3)"), s.prepare("SELECT count(*) n FROM e2")]))];
   }],
+  // Gate 3: the app's rewrite of RETURNING writes whose guard holds a CTE in a subquery (request-attachments.ts):
+  // batch([write without RETURNING, SELECT the row WHERE changes()=1 AND key]). Each shape runs on two identical
+  // tables: with RETURNING and a plain guard (parseable everywhere), and as the batch with a CTE guard. Both must give
+  // the same rows, on D1 and on rqlite. Seed: k=1 consumed (an upsert may replace it), k=2 live (an upsert leaves it).
+  ...([
+    ["insert", "INSERT INTO TBL(k,nonce,exp) SELECT ?, ?, ? WHERE GUARD ON CONFLICT(k) DO UPDATE SET nonce=excluded.nonce,consumed=NULL WHERE TBL.consumed IS NOT NULL", [9, "n9", "2026-12-06"], 9],
+    ["upsert, conflict updates", "INSERT INTO TBL(k,nonce,exp) SELECT ?, ?, ? WHERE GUARD ON CONFLICT(k) DO UPDATE SET nonce=excluded.nonce,consumed=NULL WHERE TBL.consumed IS NOT NULL", [1, "m1", "2026-12-07"], 1],
+    ["upsert, conflict does nothing", "INSERT INTO TBL(k,nonce,exp) SELECT ?, ?, ? WHERE GUARD ON CONFLICT(k) DO UPDATE SET nonce=excluded.nonce,consumed=NULL WHERE TBL.consumed IS NOT NULL", [2, "z2", "2026-12-08"], 2],
+    ["update one row", "UPDATE TBL SET exp=? WHERE k=? AND GUARD", ["2027-01-01", 2], 2],
+    ["update no row", "UPDATE TBL SET exp=? WHERE k=? AND GUARD", ["2027-01-01", 99], 99],
+    ["guard false", "UPDATE TBL SET exp=? WHERE k=? AND GUARD", ["2027-01-01", 2], 2, 0],
+  ] as [string, string, unknown[], number, number?][]).map(([name, sql, args, key, ok = 1], i): [string, (db: Db) => Promise<unknown>] => [`RETURNING rewrite parity: ${name}`, async (db) => {
+    const [ta, tb] = [`rp${i}a`, `rp${i}b`];
+    for (const t of [ta, tb]) await db.exec(`CREATE TABLE ${t}(k INTEGER PRIMARY KEY, nonce TEXT NOT NULL, exp TEXT NOT NULL, consumed TEXT);\nINSERT INTO ${t} VALUES (1, 'a', '2026-01-01', 'used'), (2, 'b', '2026-01-01', NULL);`);
+    const plain = sql.replaceAll("TBL", ta).replace("GUARD", "(SELECT ?) = 1"), cte = sql.replaceAll("TBL", tb).replace("GUARD", "(WITH g(x) AS (VALUES (?)) SELECT x FROM g) = 1");
+    const ret = await db.prepare(`${plain} RETURNING nonce, exp expiresAt`).bind(...args, ok).all();
+    const [, back] = await db.batch([db.prepare(cte).bind(...args, ok), db.prepare(`SELECT nonce, exp expiresAt FROM ${tb} WHERE changes()=1 AND k=?`).bind(key)]);
+    const rows = async (t: string) => (await db.prepare(`SELECT * FROM ${t} ORDER BY k`).all()).results;
+    const out = { returning: ret.results, readBack: back.results, same: JSON.stringify(ret.results) === JSON.stringify(back.results), tablesEqual: JSON.stringify(await rows(ta)) === JSON.stringify(await rows(tb)) };
+    if (!out.same || !out.tablesEqual) throw new Error(`PARITY MISMATCH ${JSON.stringify(out)}`);
+    return out;
+  }]),
   ["read after write in a session sees it", async (db) => {
     const s = db.withSession("first-unconstrained");
     await s.prepare("INSERT INTO e2 VALUES (4)").run();
@@ -120,6 +142,7 @@ for (const [name, f] of cases) {
     const want = await outcome(() => f(ref));
     const got = await outcome(() => f(rq));
     assert.deepEqual(got, want);
+    assert.doesNotMatch(JSON.stringify(want), /PARITY MISMATCH/);
   });
 }
 
