@@ -1,11 +1,19 @@
 """Offline dry run of the staging apply: structural checks on the rendered objects, no cluster needed.
 
-  kubectl kustomize k3s/deploy/staging | python3 -I k3s/deploy/check-render.py -
+  kubectl kustomize k3s/deploy/staging > b.yaml
+  kubectl kustomize <E's k3s/d1-rqlite/manifests/staging> > rqlite.yaml       # optional, see below
+  python3 -I k3s/deploy/check-render.py b.yaml [rqlite.yaml]
 
-Fails on: an object outside ltops-staging, a Namespace/LimitRange/ResourceQuota (Hermes owns those), an image
-that is not pinned to a tag, a container without CPU and memory limits, a Service or PDB selecting no pod, a
-Service targetPort no pod declares, a NetworkPolicy peer that is any pod or any namespace, or the namespace
-quota (12 pods, 8 Services, 6 PVCs, limits 6 CPU / 6 GiB) exceeded once A's and C's staging objects are added.
+Fails on:
+- an object outside ltops-staging, or a Namespace/LimitRange/ResourceQuota (Hermes owns those);
+- an image not pinned to a tag or digest, or a container without CPU and memory limits;
+- a Deployment that may surge (needs maxSurge 0 or Recreate), or a StatefulSet that is not RollingUpdate/OnDelete;
+- a Service, PDB or NetworkPolicy selecting no pod, or a Service targetPort no selected pod declares;
+- a NetworkPolicy peer that is any pod, any namespace or an address, or a rule with no peers or no ports;
+- a flow between two rendered workloads that one side's policies allow and the other side's refuse;
+- the namespace quota (12 pods, 8 Services, 6 PVCs, limits 6 CPU / 6 GiB).
+Stream A's rqlite objects are counted from the rqlite render when given (both StatefulSets, their PVCs and
+Services, never twice), else from the constants below. C's renderer and one test Job are always constants.
 Prints what `kubectl apply` would create. Needs PyYAML.
 """
 import sys
@@ -14,11 +22,13 @@ import yaml
 
 NS = "ltops-staging"
 QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "cpu_m": 6000, "mem_mi": 6144}
-# The rest of the namespace (staging-images.md): A = 2 rqlite clusters of 3 (limits 400m / 448Mi each, 1 PVC
-# each, Services rqlite-{ops,delivery}[-peers]); C = 1 renderer (limits 1 CPU / 1 GiB, Service
-# thumbnail-renderer); one test Job at a time (limits 200m / 128Mi).
-OTHERS = {"pods": 6 + 1 + 1, "services": 4 + 1, "pvcs": 6, "cpu_m": 6 * 400 + 1000 + 200, "mem_mi": 6 * 448 + 1024 + 128}
-EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-ops", "rqlite-delivery"}  # others' pods
+# Not rendered here (staging-images.md): C = 1 renderer (limits 1 CPU / 1 GiB, Service thumbnail-renderer);
+# one test Job at a time (limits 200m / 128Mi). A, only when its render is not given: 2 rqlite clusters of 3
+# (limits 400m / 448Mi each, 1 PVC each, at most 4 Services).
+C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
+A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
+RQLITE = {"rqlite-ops", "rqlite-delivery"}
+EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer"}  # pods of workloads never rendered here
 
 
 def cpu_m(v):
@@ -34,61 +44,88 @@ def mem_mi(v):
     raise ValueError(f"memory {v}: use Mi or Gi")
 
 
-def main(path):
-    docs = [d for d in yaml.safe_load_all(sys.stdin if path == "-" else open(path, encoding="utf-8")) if d]
+def matches(sel, labels):
+    """Label selector semantics: matchLabels and matchExpressions (In, NotIn, Exists, DoesNotExist)."""
+    if not sel:
+        return False  # empty or missing never counts as a match here: "any pod" is refused separately
+    if any(labels.get(k) != v for k, v in (sel.get("matchLabels") or {}).items()):
+        return False
+    for e in sel.get("matchExpressions") or []:
+        k, op, vals = e["key"], e["operator"], e.get("values") or []
+        ok = {"In": labels.get(k) in vals, "NotIn": labels.get(k) not in vals,
+              "Exists": k in labels, "DoesNotExist": k not in labels}[op]
+        if not ok:
+            return False
+    return True
+
+
+def main(paths):
+    docs = [d for p in paths for d in yaml.safe_load_all(sys.stdin if p == "-" else open(p, encoding="utf-8")) if d]
     errs, use = [], {"pods": 0, "services": 0, "pvcs": 0, "cpu_m": 0, "mem_mi": 0}
     workloads = [d for d in docs if d["kind"] in ("Deployment", "StatefulSet")]
-    pod_labels = [(w["spec"]["template"]["metadata"].get("labels", {}), w) for w in workloads]
+    labels_of = {id(w): w["spec"]["template"]["metadata"].get("labels", {}) for w in workloads}
+    policies = [d for d in docs if d["kind"] == "NetworkPolicy"]
+    rq_rendered = {w["metadata"]["name"] for w in workloads if w["kind"] == "StatefulSet"} & RQLITE
+    if rq_rendered and rq_rendered != RQLITE:
+        errs.append(f"rqlite render has {sorted(rq_rendered)}, want both of {sorted(RQLITE)}")
+    external = EXTERNAL_PEERS | (set() if rq_rendered else RQLITE)
 
     def selects(sel):
-        return [w for labels, w in pod_labels if sel and all(labels.get(k) == v for k, v in sel.items())]
+        return [w for w in workloads if matches(sel, labels_of[id(w)])]
+
+    def names(w):
+        return f'{w["kind"]}/{w["metadata"]["name"]}'
 
     for d in docs:
         kind, name = d["kind"], d["metadata"]["name"]
         where = f"{kind}/{name}"
         print(f"would apply: {where}")
         if kind in ("Namespace", "LimitRange", "ResourceQuota"):
-            errs.append(f"{where}: Hermes owns the namespace and its limits; B must not ship this")
+            errs.append(f"{where}: Hermes owns the namespace and its limits; streams must not ship this")
         if d["metadata"].get("namespace") != NS:
             errs.append(f"{where}: namespace {d['metadata'].get('namespace')!r}, want {NS}")
         if kind == "Service":
             use["services"] += 1
-            pods = selects(d["spec"].get("selector"))
+            pods = selects({"matchLabels": d["spec"].get("selector")})
             if not pods:
                 errs.append(f"{where}: selects no pod")
+            declared = {x for w in pods for c in w["spec"]["template"]["spec"]["containers"] for cp in c.get("ports", []) for x in (cp.get("name"), cp["containerPort"])}
             for p in d["spec"]["ports"]:
-                ports = {cp.get("name") for w in pods for c in w["spec"]["template"]["spec"]["containers"] for cp in c.get("ports", [])}
-                ports |= {cp["containerPort"] for w in pods for c in w["spec"]["template"]["spec"]["containers"] for cp in c.get("ports", [])}
-                if p.get("targetPort", p["port"]) not in ports:
+                if p.get("targetPort", p["port"]) not in declared:
                     errs.append(f"{where}: targetPort {p.get('targetPort')} is not a port of the pods it selects")
-        if kind == "PodDisruptionBudget" and not selects(d["spec"]["selector"].get("matchLabels")):
+        if kind == "PodDisruptionBudget" and not selects(d["spec"]["selector"]):
             errs.append(f"{where}: selects no pod")
         if kind == "PersistentVolumeClaim":
             use["pvcs"] += 1
         if kind == "NetworkPolicy":
-            if not selects(d["spec"]["podSelector"].get("matchLabels")):
+            if not selects(d["spec"]["podSelector"]):
                 errs.append(f"{where}: applies to no pod")
-            rules = [p for r in d["spec"].get("ingress", []) for p in r.get("from", [])] + [p for r in d["spec"].get("egress", []) for p in r.get("to", [])]
-            for r in d["spec"].get("ingress", []) + d["spec"].get("egress", []):
+            rules = d["spec"].get("ingress", []) + d["spec"].get("egress", [])
+            for r in rules:
                 if not r.get("from", r.get("to")):
                     errs.append(f"{where}: a rule with no peers allows every peer")
                 if not r.get("ports"):
                     errs.append(f"{where}: a rule with no ports allows every port")
-            for peer in rules:
+            for peer in [p for r in rules for p in r.get("from", r.get("to", []))]:
                 ps, ns = peer.get("podSelector"), peer.get("namespaceSelector")
                 if "ipBlock" in peer or ps in (None, {}) or ns == {}:
                     errs.append(f"{where}: peer {peer} matches any pod, namespace or address")
                     continue
-                names = set((ps.get("matchLabels") or {}).values()) | {v for e in ps.get("matchExpressions", []) for v in e.get("values", [])}
-                if ns is None and not any(selects(ps.get("matchLabels"))) and not names <= EXTERNAL_PEERS:
-                    errs.append(f"{where}: peer {ps} matches no pod here and no known external workload")
+                named = set((ps.get("matchLabels") or {}).values()) | {v for e in ps.get("matchExpressions", []) for v in e.get("values", [])}
+                if ns is None and not selects(ps) and not named <= external:
+                    errs.append(f"{where}: peer {ps} matches no rendered pod and no known external workload")
         if kind in ("Deployment", "StatefulSet"):
             replicas = d["spec"].get("replicas", 1)
             use["pods"] += replicas
-            # maxSurge 0 / Recreate: a rollout never runs an extra pod; anything else needs headroom.
-            strat = d["spec"].get("strategy", {})
-            if not (strat.get("type") == "Recreate" or strat.get("rollingUpdate", {}).get("maxSurge") == 0):
-                errs.append(f"{where}: a rollout may surge past the pod quota; use maxSurge 0 or Recreate")
+            use["pvcs"] += replicas * len(d["spec"].get("volumeClaimTemplates", []))
+            if kind == "Deployment":  # maxSurge 0 / Recreate: a rollout never runs an extra pod
+                strat = d["spec"].get("strategy", {})
+                if not (strat.get("type") == "Recreate" or strat.get("rollingUpdate", {}).get("maxSurge") == 0):
+                    errs.append(f"{where}: a rollout may surge past the pod quota; use maxSurge 0 or Recreate")
+            else:  # a StatefulSet replaces pods in place and never surges; more than one at a time loses quorum
+                strat = d["spec"].get("updateStrategy", {"type": "RollingUpdate"})
+                if strat.get("type") not in ("RollingUpdate", "OnDelete") or strat.get("rollingUpdate", {}).get("maxUnavailable", 1) != 1:
+                    errs.append(f"{where}: updateStrategy must be RollingUpdate (one pod at a time) or OnDelete")
             for c in d["spec"]["template"]["spec"]["containers"]:
                 img = c["image"]
                 if ":" not in img.rsplit("/", 1)[-1] and "@sha256:" not in img:
@@ -99,16 +136,52 @@ def main(path):
                     continue
                 use["cpu_m"] += replicas * cpu_m(lim["cpu"])
                 use["mem_mi"] += replicas * mem_mi(lim["memory"])
+
+    # Both ends of every in-namespace flow between rendered workloads: a policy that lets X send to Y on p is
+    # useless (and hides a mistake) if Y's policies refuse X on p, and the other way round.
+    def allowed(pols, direction, peer_w, port):
+        key = "from" if direction == "Ingress" else "to"
+        rel = [p for p in pols if direction in p["spec"].get("policyTypes", ["Ingress"])]
+        if not rel:
+            return True  # no policy of that type on this side: the namespace default decides, not this check
+        return any(any(pr.get("namespaceSelector") is None and matches(pr.get("podSelector"), labels_of[id(peer_w)]) for pr in r.get(key, []))
+                   and any(pt.get("port") == port for pt in r.get("ports", []))
+                   for p in rel for r in p["spec"].get(direction.lower(), []))
+
+    def pols_on(w):
+        return [p for p in policies if matches(p["spec"]["podSelector"], labels_of[id(w)])]
+
+    for p in policies:
+        for direction, key, other in (("Egress", "to", "Ingress"), ("Ingress", "from", "Egress")):
+            if direction not in p["spec"].get("policyTypes", ["Ingress"]):
+                continue
+            for r in p["spec"].get(direction.lower(), []):
+                ports = [pt.get("port") for pt in r.get("ports", [])]
+                for pr in r.get(key, []):
+                    if pr.get("namespaceSelector") is not None:
+                        continue
+                    for x in selects(p["spec"]["podSelector"]):
+                        for y in selects(pr.get("podSelector")):
+                            if x is y:
+                                continue
+                            for port in ports:
+                                if not allowed(pols_on(y), other, x, port):
+                                    src, dst = (x, y) if direction == "Egress" else (y, x)
+                                    errs.append(f"NetworkPolicy/{p['metadata']['name']}: {names(src)} -> {names(dst)} :{port} "
+                                                f"is allowed on one side but {names(y)}'s policies refuse it")
+
+    others = {k: C_AND_JOB[k] + (0 if rq_rendered else A_CONST[k]) for k in QUOTA}
+    label = "C/Job" if rq_rendered else "A(constant)/C/Job"
     for k, q in QUOTA.items():
-        total = use[k] + OTHERS[k]
-        print(f"quota {k}: B {use[k]} + A/C/Job {OTHERS[k]} = {total} of {q}")
+        total = use[k] + others[k]
+        print(f"quota {k}: rendered {use[k]} + {label} {others[k]} = {total} of {q}")
         if total > q:
             errs.append(f"quota {k}: {total} exceeds {q}")
     for e in errs:
         print(f"FAIL: {e}")
-    print(f"render check: {'FAIL' if errs else 'ok'} ({len(docs)} objects)")
+    print(f"render check: {'FAIL' if errs else 'ok'} ({len(docs)} objects{', rqlite rendered' if rq_rendered else ''})")
     return 1 if errs else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]) if len(sys.argv) == 2 else __doc__)
+    sys.exit(main(sys.argv[1:]) if len(sys.argv) >= 2 else __doc__)

@@ -26,20 +26,22 @@ For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync
 python3 -I k3s/deploy/check-env-allowlist.py --secrets k3s/deploy/base/generated/$w.secrets <env-file>   # must say "secrets: ok"
 kubectl -n ltops-staging create secret generic $w-secrets --from-env-file=<env-file>
 ```
-Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS) and `ltds-rqlite-auth` (keys `ops` and
-`delivery`).
+Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS). E's rqlite (3f05883f4) runs without auth, so
+`ltds-rqlite-auth` is not created; the Workers' references to it are optional and stay unset.
 
 ## 2. Dry run (local, then against the cluster)
 ```sh
-PYTHON=python3 k3s/deploy/dry-run-staging.sh            # render, denylist, env allowlist, structure, quota
+RQLITE_OVERLAY=<E's k3s/d1-rqlite/manifests/staging> PYTHON=python3 k3s/deploy/dry-run-staging.sh
+                                                        # render, denylist, env allowlist, structure, both ends of every flow, quota
 PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --dry-run=server
 ```
 Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
 
 ## 3. Seed the staff tester (gate 3)
 ```sh
-kubectl -n ltops-staging port-forward svc/rqlite-ops 4001:4001 &
-RQLITE_AUTH_FILE=<file holding the ops "Basic …" header> node k3s/deploy/seed-staff.mjs \
+kubectl -n ltops-staging wait --for=condition=Ready pod -l app.kubernetes.io/name=rqlite-ops --timeout=300s
+kubectl -n ltops-staging port-forward pod/rqlite-ops-0 4001:4001 &   # a Ready member, not the headless Service
+node k3s/deploy/seed-staff.mjs \
   --email tester@ltops-staging.test --sub <tester's synthetic sub>
 ```
 Expect `seed-staff: … bound to the synthetic subject`, exit 0.
@@ -82,7 +84,7 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 **DB read and write path (rqlite, clock pin on)**
 - [ ] Read: the tester's sign-in above found the seeded row on both pods.
 - [ ] Write: after a sign-in, `SELECT last_seen_at FROM staff_users WHERE email='tester@ltops-staging.test'`
-      shows the time of that sign-in. Query it as rqlite user `probe` through the port-forward. This
+      shows the time of that sign-in. Query it through the step 3 port-forward. This
       `last_seen_at` update is a pinned write made by the Workers.
 - [ ] Neither pod's log shows `rq_pin was not applied`, `write outcome unknown` or `rqlite unavailable`.
 
