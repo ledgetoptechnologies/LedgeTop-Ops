@@ -91,6 +91,8 @@ class Staff:
     name: str
 
 
+# shortcut: reads rqlite directly with a query-only user that can read every Ops table; before production, switch to a
+# narrow Ops staff endpoint or a per-table proxy (Lead decision, production gate with Hermes).
 STAFF_QUERY = ("SELECT id, email, display_name FROM staff_users WHERE status = 'active' "
                "AND (access_subject = ? OR (access_subject IS NULL AND lower(email) = lower(?)))")
 
