@@ -20,7 +20,13 @@ gives staff the folders Beau grants them. Standard library only.
 - **Keys:** the Access JWKS is fetched from `jwksUrl` or read from `jwksFile`. A failed fetch keeps the last good
   keys and is retried after 30 s; with no usable key, requests get 503. Staging has no egress to
   `cloudflareaccess.com`, so it mounts the file; production needs the same, or an egress rule to the issuer.
-- **Known limits:** no per-user quota; names are not Unicode-normalized (NFC and NFD forms are different files);
+- **Connections:** the API takes at most 64 connections at once, idle keep-alive ones included. Set cloudflared's
+  `originRequest.keepAliveConnections` for this service below 64 (for example 32). kubelet probes use their own
+  port, 8081, so a full API can't fail them and restart the pod mid-upload.
+- **Production mount:** `fsGroupChangePolicy: OnRootMismatch` still re-owns the whole dataset once if the root's
+  group doesn't match. Before the NAS mount, drop `fsGroup` and set the dataset's ownership on the NAS instead.
+- **Known limits:** a grant names a path, so a granted folder that is moved or deleted gives its grant to any new
+  folder later made at the same path; no per-user quota; names are not Unicode-normalized (NFC and NFD forms are different files);
   one replica (store and grant locks are in-process); stale upload temp files from a killed process are not swept.
 - **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore` and upload temp files. Granted staff
   see everything else, Dump, Raw, Map, Proxy and Archive included; the R2 exclude list is for the client view only.
