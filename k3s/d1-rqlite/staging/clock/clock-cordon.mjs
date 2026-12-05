@@ -1,13 +1,16 @@
 // Auto-cordon for the clock bound (Hub decision dbf5847a). Run every minute by clock-cordon.yaml (CronJob).
 // CORDON ONLY. It never uncordons: a person does that (README, "Uncordon"). It only ever looks at the nodes named in
 // CLOCK_NODES (prod1-3), reads their ltops_clock_* observations from the existing NAS Prometheus, and cordons a node
-// only on fresh, complete, positive evidence that its clock is bad:
+// on evidence that its clock is bad (Hub dbf5847a: within 5 ms of the time source):
+//   - "source offset": a fresh file's measured offset to chrony's selected source is over 5 ms;
 //   - "unsynchronised": a fresh file says ltops_clock_synced 0;
-//   - "skew outlier": over the node-to-node bound (|offset| + error > 10 ms) against BOTH other nodes, each pair
-//     freshly measured from at least one fresh side.
-// Anything it cannot read is UNKNOWN, never healthy and never a reason to cordon: a Prometheus error, timeout or
-// non-success answer, a missing node, a stale or future timestamp, a non-finite value. Unknown is logged and the job
-// exits 1 (a failed Job is visible; the alerts in ltops-clock.rules.yml cover the same cases per node).
+//   - "stale": the node's file is over 120 s old while at least one other listed node's file is fresh in the same
+//     answer (so the observation pipeline works and this node's writer or chrony is what stopped).
+// The node-to-node pair bound (|offset| + error <= 10 ms) is a diagnostic here (logged; it has its own alert); it
+// never cordons. Anything it cannot read is UNKNOWN, never healthy and never a reason to cordon: a Prometheus error,
+// timeout or non-success answer, a missing node, a future timestamp, a non-finite value, or every listed node stale
+// at once (a pipeline failure, not three bad clocks). Unknown is logged and the job exits 1 (a failed Job is visible;
+// the alerts in ltops-clock.rules.yml cover the same cases per node).
 // Each cordon is a GET by name, then a merge patch carrying that GET's resourceVersion: if the node changed in between
 // (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written. A node
 // that is already unschedulable is never patched. Every call has a deadline; one node's failure does not stop the others.
@@ -16,7 +19,7 @@
 import { readFileSync } from "node:fs";
 
 export const ANNOTATION = "ltops.io/clock-cordon";
-const BOUND = 0.010, STALE_SECONDS = 120, FUTURE_SECONDS = 5, PEER_MAX_AGE = 300, DEADLINE_MS = 8000;
+const SOURCE_BOUND = 0.005, PAIR_BOUND = 0.010, STALE_SECONDS = 120, FUTURE_SECONDS = 5, PEER_MAX_AGE = 300, DEADLINE_MS = 8000;
 export const DEFAULT_NODES = "prod1=192.168.70.20,prod2=192.168.70.21,prod3=192.168.70.22";
 
 /** "name=ip,name=ip" → [{ name, ip }] */
@@ -35,6 +38,7 @@ export function observations(result) {
     const o = (obs[ip] ??= { peers: {} });
     const name = String(metric.__name__).replace(/^ltops_clock_/, "");
     if (name === "synced") o.synced = v;
+    else if (name === "source_offset_seconds") o.source = v;
     else if (name === "updated_timestamp_seconds") o.updated = v;
     else if (name.startsWith("peer_") && metric.peer) {
       const p = (o.peers[metric.peer] ??= {});
@@ -46,29 +50,30 @@ export function observations(result) {
 }
 
 /** For each expected node: { state: "ok" | "bad" | "unknown", why }. */
-export function classify(obs, nodes, nowSeconds, bound = BOUND) {
-  const fileOk = (ip) => { // a file we can trust: identified, finite, fresh, not from the future
+export function classify(obs, nodes, nowSeconds, bound = SOURCE_BOUND, pairBound = PAIR_BOUND) {
+  const fileState = (ip) => { // "fresh" or why the file cannot be trusted
     const o = obs[ip];
     if (!o) return "missing";
     if (!Number.isFinite(o.updated) || !Number.isFinite(o.synced) || (o.synced !== 0 && o.synced !== 1)) return "incomplete";
     if (o.updated - nowSeconds > FUTURE_SECONDS) return "future timestamp";
     if (nowSeconds - o.updated > STALE_SECONDS) return "stale";
-    return null;
+    return "fresh";
   };
+  const states = Object.fromEntries(nodes.map(({ ip }) => [ip, fileState(ip)]));
   const fresh = (m) => m && m.up === 1 && Number.isFinite(m.offset) && Number.isFinite(m.error) && m.error >= 0
     && Number.isFinite(m.age) && m.age >= 0 && m.age <= PEER_MAX_AGE;
-  const pair = (a, b) => { // either fresh side's fresh measurement of the a-b pair
-    const sides = [!fileOk(a) && obs[a].peers[b], !fileOk(b) && obs[b].peers[a]].filter(fresh);
-    return { known: sides.length > 0, over: sides.some((m) => Math.abs(m.offset) + m.error > bound) };
-  };
+  const overPairs = (ip) => nodes.filter((n) => n.ip !== ip && [states[ip] === "fresh" && obs[ip].peers[n.ip],
+    states[n.ip] === "fresh" && obs[n.ip].peers[ip]].filter(fresh).some((m) => Math.abs(m.offset) + m.error > pairBound)).map((n) => n.name);
   const out = {};
   for (const { name, ip } of nodes) {
-    const bad = fileOk(ip);
-    if (bad) { out[name] = { state: "unknown", why: bad }; continue; }
-    if (obs[ip].synced === 0) { out[name] = { state: "bad", why: "unsynchronised" }; continue; }
-    const pairs = nodes.filter((n) => n.ip !== ip).map((n) => pair(ip, n.ip));
-    if (pairs.length >= 2 && pairs.every((p) => p.known && p.over)) out[name] = { state: "bad", why: "skew outlier" };
-    else out[name] = { state: "ok", why: pairs.some((p) => !p.known) ? "ok (a pair is unmeasured)" : "ok" };
+    const st = states[ip];
+    if (st === "stale" && nodes.some((n) => n.ip !== ip && states[n.ip] === "fresh")) { out[name] = { state: "bad", why: "stale" }; continue; }
+    if (st !== "fresh") { out[name] = { state: "unknown", why: st === "stale" ? "stale (every listed node stale)" : st }; continue; }
+    const o = obs[ip], diag = overPairs(ip).length ? `; diagnostic: pair bound over vs ${overPairs(ip).join(",")}` : "";
+    if (o.synced === 0) { out[name] = { state: "bad", why: `unsynchronised${diag}` }; continue; }
+    if (!Number.isFinite(o.source)) { out[name] = { state: "unknown", why: `source offset missing${diag}` }; continue; }
+    if (Math.abs(o.source) > bound) { out[name] = { state: "bad", why: `source offset ${o.source}${diag}` }; continue; }
+    out[name] = { state: "ok", why: `ok source offset ${o.source}${diag}` };
   }
   return out;
 }

@@ -16,13 +16,26 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "{{ $labels.instance }}: clock observations over 2 min old (or from the future)"
-      # Node-to-node skew bound: |offset| + chrony's error estimate, per measured pair, must stay <= 10 ms.
+      # Primary gate (Hub dbf5847a): chrony's measured offset to its selected source within 5 ms.
+      - alert: NodeClockSourceOffsetOverBound
+        expr: abs(ltops_clock_source_offset_seconds{job="k3s-nodes"}) > 0.005
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: offset to chrony's selected time source {{ $value | humanize }}s, over 5 ms"
+      - alert: NodeClockSourceOffsetUnknown
+        expr: ltops_clock_synced{job="k3s-nodes"} unless on(instance, job) ltops_clock_source_offset_seconds{job="k3s-nodes"}
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: no measured offset to a selected time source: the 5 ms gate cannot be checked"
+      # Diagnostic: node-to-node skew bound, |offset| + chrony's error estimate per measured pair, <= 10 ms.
       - alert: NodePairSkewOverBound
         expr: >
           (abs(ltops_clock_peer_offset_seconds{job="k3s-nodes"}) + on(instance, job, peer) ltops_clock_peer_error_seconds{job="k3s-nodes"}) > 0.010
           and on(instance, job, peer) ltops_clock_peer_age_seconds{job="k3s-nodes"} <= 300
         for: 1m
-        labels: { severity: critical }
+        labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} vs {{ $labels.peer }}: clock skew bound {{ $value | humanize }}s over 10 ms (|offset| + error)"
       - alert: NodePairSkewUnmeasured

@@ -1,14 +1,16 @@
 # Clock bound for the K3s staging nodes (prod1-3: 192.168.70.20, .21, .22)
 
-**Hub decision dbf5847a** (Beau): chrony, an alert, a pre-deploy check, and auto-cordon. Why: rq_pin v4 pins each request to its worker's clock, so different worker pods run on different clocks (go/no-go v3, "cross-caller skew"). What matters is how far the **nodes' clocks are from each other**.
+**Hub decision dbf5847a** (Beau): chrony, an alert, a pre-deploy check, and auto-cordon, with each node **within 5 ms of the time source**. Why: rq_pin v4 pins each request to its worker's clock, so different worker pods run on different clocks (go/no-go v3, "cross-caller skew").
 
-**Bound: node-to-node skew ≤ 10 ms**, measured per pair as `|offset| + error`.
+**Primary gate (check, alert and cordon): chrony's measured offset to its selected source, `|offset| <= 5 ms`**, plus synchronised and fresh. The metric is `ltops_clock_source_offset_seconds`: the "last sample" offset (adjusted) of the source chrony has selected (`*` in `chronyc sources`). No selected source, or no offset, is unhealthy.
+
+**Additional diagnostic: node-to-node skew `|offset| + error <= 10 ms`** per measured pair. It has its own alert and is printed by the check, but it never blocks a deploy and never cordons.
 
 ## What is proven, and what is not
-- **Proven, per measured pair:** chrony on node A samples node B over the LAN. It reports the offset of B's clock from A's, and an error estimate (half the round-trip delay plus dispersion). `|offset| + error` is an upper bound on the A–B clock difference at that sample, under NTP's error model (one-way path asymmetry no larger than the round trip). On this LAN the error is expected to be well under 1 ms. Pods use their node's kernel clock, so this is the skew between worker pods on different nodes.
-- **Between samples** (every 16–64 s) the bound is not re-measured. Both clocks are disciplined by chrony, so they drift by microseconds over that interval, not milliseconds.
-- **Not proven: closeness to UTC.** The nodes follow Ubuntu's NTS servers over the internet: the tracking offset is about 0.3 ms, but root delay is about 80 ms and the source error estimate 42–51 ms. "±5 ms of an external reference" cannot be shown. Nothing here depends on UTC accuracy, only on the nodes agreeing with each other.
-- **Not covered: two nodes drifting together.** If all three nodes lose their source and drift the same way, the bound still holds between them. `NodeClockUnsynchronised` reports the lost source.
+- **What the 5 ms gate shows:** that chrony's last measured offset between this node's clock and its selected NTS server is within 5 ms. **It does not prove the node is within 5 ms of true time (UTC).** That measurement assumes the network path to the server is symmetric; over the internet the source's error estimate (root delay/2 + root dispersion) is about **42–51 ms** (root delay about 80 ms). A node can pass the 5 ms gate and still be tens of milliseconds from UTC. The gate catches a node whose clock has moved away from what its source reports; it is not an accuracy proof.
+- **Per measured pair (diagnostic):** chrony on node A samples node B over the LAN. It reports the offset of B's clock from A's, and an error estimate (half the round-trip delay plus dispersion). `|offset| + error` is an upper bound on the A–B clock difference at that sample, under NTP's error model (one-way path asymmetry no larger than the round trip). On this LAN the error is expected to be well under 1 ms. Pods use their node's kernel clock, so this is the skew between worker pods on different nodes, and it is the better measure of what rq_pin cares about.
+- **Between samples** (every 16–64 s for peers, up to 1024 s for the NTS source) nothing is re-measured. The clocks are disciplined by chrony, so they drift by microseconds over that interval, not milliseconds.
+- **Not covered: all nodes drifting together.** If all three nodes lose their source and drift the same way, the pair bound still holds between them. `NodeClockUnsynchronised` (old reference) reports the lost source.
 
 ## Files
 | File | What |
@@ -25,9 +27,11 @@
 ## Alerts (`ltops-clock.rules.yml`)
 | Alert | When |
 |---|---|
-| `NodeClockUnsynchronised` | `synced 0`: chronyc failed, leap not `Normal`, reference older than 1200 s, or upstream error (root delay/2 + root dispersion) over 0.1 s |
+| `NodeClockSourceOffsetOverBound` | **primary:** the measured offset to chrony's selected source is over 5 ms |
+| `NodeClockSourceOffsetUnknown` | a node reports but has no measured source offset, so the 5 ms gate cannot be checked |
+| `NodeClockUnsynchronised` | `synced 0`: chronyc failed, leap not `Normal`, no selected source, reference older than 1200 s, or upstream error (root delay/2 + root dispersion) over 0.1 s |
 | `NodeClockMetricsStale` | a node's metrics file is over 2 min old, or its timestamp is from the future |
-| `NodePairSkewOverBound` | a fresh pair measurement has `\|offset\| + error` > 10 ms |
+| `NodePairSkewOverBound` | diagnostic (warning): a fresh pair measurement has `\|offset\| + error` > 10 ms |
 | `NodePairSkewUnmeasured` | a node has no fresh measurement of a peer, so skew is not being watched |
 | `NodeClockMetricsAbsent` | one rule per node (prod1, prod2, prod3): that node has no `ltops_clock_synced` in Prometheus |
 | `NodeExporterDown` | one rule per node: `up` is 0 or absent for that node's exporter |
@@ -37,18 +41,19 @@
 
 **Cordon only.** The job never uncordons, not even its own cordon. A person decides when a node is back (below).
 
-It looks only at the nodes in `CLOCK_NODES` (prod1=.20, prod2=.21, prod3=.22) and **cordons** a node, marking it `ltops.io/clock-cordon=true`, only on fresh, positive evidence:
+It looks only at the nodes in `CLOCK_NODES` (prod1=.20, prod2=.21, prod3=.22) and **cordons** a node, marking it `ltops.io/clock-cordon=true`, when:
+- **source offset:** a fresh file's measured offset to the selected source is over 5 ms;
 - **unsynchronised:** a fresh file says `ltops_clock_synced 0`;
-- **skew outlier:** over the bound against *both* other nodes, each pair freshly measured from at least one fresh side.
+- **stale:** the node's file is over 120 s old **while at least one other listed node's file is fresh** in the same Prometheus answer, so the pipeline works and that node's writer or chrony has stopped.
 
 It does nothing, and says so, in these cases:
-- **Unknown:** Prometheus unreachable, timing out, a non-2xx or non-`success` answer; a node missing from the answer; a stale (> 120 s) or future (> 5 s) timestamp; a non-finite value. The node is logged `UNKNOWN`, nothing is patched, and the Job **exits 1** (a failed Job). Unknown is never treated as healthy, and never as a reason to cordon. The per-node alerts cover the same cases.
-- **One bad pair alone:** that does not say which clock is wrong (the alert still fires).
+- **Unknown:** Prometheus unreachable, timing out, a non-2xx or non-`success` answer; a node missing from the answer; a future (> 5 s) timestamp; a non-finite or missing value (including no source offset); every listed node stale at once (a pipeline failure, not three bad clocks: no mass cordon). The node is logged `UNKNOWN`, nothing is patched, and the Job **exits 1** (a failed Job). Unknown is never treated as healthy, and never as a reason to cordon. The per-node alerts cover the same cases.
+- **Pair bound over 10 ms:** diagnostic only; logged on the node's line and alerted, never a cordon.
 - **Already unschedulable:** a node cordoned by anyone, for any reason, is never patched; its annotations are not touched.
 
 **How a cordon is written:** a GET of that node by name, a check that its `InternalIP` is the expected address, then a merge patch carrying the GET's `resourceVersion`. If the node changed in between (a person cordoned it, started maintenance, edited it), the API server answers 409 and nothing is written; the next run reads again. Every API and Prometheus call has an 8 s deadline. A failure on one node is logged and the job goes on to the next, then exits 1. `concurrencyPolicy: Forbid` with a 50 s `activeDeadlineSeconds` keeps it to one run at a time.
 
-**Uncordon (a person):** check the node's clock (`chronyc -n tracking`, `check-clock.sh`), then
+**Uncordon (a person):** check the node's clock (`chronyc -n tracking`, `chronyc -n sources`, `check-clock.sh`), then
 `kubectl uncordon <node> && kubectl annotate node <node> ltops.io/clock-cordon-`.
 
 **Egress:** only the API server (192.168.70.20–22:6443) and a read-only query to the NAS Prometheus (192.168.50.80:30104).

@@ -7,6 +7,8 @@ tests:
       - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
       - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
       - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x10' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0.007x10' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '-0.001x10' }
       # .20 is 12 ms ahead of .21 and .22 (bound used 12.3 ms); .21 and .22 agree.
       - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
       - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
@@ -25,8 +27,18 @@ tests:
       - eval_time: 3m
         alertname: NodePairSkewOverBound
         exp_alerts:
-          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100", peer: "192.168.70.21" }
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.20:9100", peer: "192.168.70.21" }
             exp_annotations: { summary: "192.168.70.20:9100 vs 192.168.70.21: clock skew bound 12.3ms over 10 ms (|offset| + error)" }
+      - eval_time: 3m
+        alertname: NodeClockSourceOffsetOverBound
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100" }
+            exp_annotations: { summary: "192.168.70.20:9100: offset to chrony's selected time source 7ms, over 5 ms" }
+      - eval_time: 3m
+        alertname: NodeClockSourceOffsetUnknown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
+            exp_annotations: { summary: "192.168.70.22:9100: no measured offset to a selected time source: the 5 ms gate cannot be checked" }
       - eval_time: 3m
         alertname: NodeClockUnsynchronised
         exp_alerts:

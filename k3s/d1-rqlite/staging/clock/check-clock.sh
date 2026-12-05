@@ -1,22 +1,26 @@
 #!/bin/sh
 # Pre-deploy clock check (Hub decision dbf5847a). Reads one node's ltops_clock.prom (written by clock-textfile.sh) on
 # stdin and exits non-zero, blocking the deploy, if that node:
-#   - is not synchronised (synced missing or not 1: chronyc failed, leap not Normal, old reference, high upstream error);
-#   - has a stale (> 120 s old), missing or future (> 5 s ahead of this host) file timestamp;
-#   - has fewer than EXPECTED_PEERS fresh peer measurements (sample age <= 300 s);
-#   - has any peer with |offset| + error > BOUND (default 10 ms: the node-to-node skew bound).
-# Usage, for every node, before every deploy:
-#   ssh <node> cat /var/lib/node_exporter/textfile_collector/ltops_clock.prom | sh check-clock.sh <node> [expected_peers] [bound_s]
-# Prints "clock <node> ok|FAIL <reasons>" and one line per peer.
+#   - is not synchronised (synced missing or not 1: chronyc failed, leap not Normal, old reference, high upstream
+#     error, no selected source);
+#   - has its measured offset to its selected source missing, or over SOURCE_BOUND (default 5 ms): the primary gate;
+#   - has a stale (> 120 s old), missing or future (> 5 s ahead of this host) file timestamp.
+# Diagnostic only (printed, never fails the check): each peer's node-to-node |offset| + error against PAIR_BOUND
+# (default 10 ms), and how many peers are freshly measured.
+# Usage, for every node, before every deploy (deploy-gate.sh does this):
+#   ssh <node> cat /var/lib/node_exporter/textfile_collector/ltops_clock.prom | sh check-clock.sh <node> [source_bound_s] [pair_bound_s]
+# Prints the source offset, one diagnostic line per peer, then "clock <node> ok|FAIL <reasons>".
 set -u
 node=${1:?node name}
-expected=${2:-2}
-bound=${3:-0.010}
+bound=${2:-0.005}
+pairbound=${3:-0.010}
 now=${CHECK_NOW:-$(date +%s)}
-awk -v node="$node" -v expected="$expected" -v bound="$bound" -v now="$now" '
+awk -v node="$node" -v bound="$bound" -v pairbound="$pairbound" -v now="$now" '
   function num(v) { return v ~ /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/ }
+  function abs(v) { return v < 0 ? -v : v }
   function peer(l) { match(l, /peer="[^"]*"/); return substr(l, RSTART + 6, RLENGTH - 7) }
   $1 == "ltops_clock_synced" { synced = $2 }
+  $1 == "ltops_clock_source_offset_seconds" { src = $2 }
   $1 == "ltops_clock_updated_timestamp_seconds" { updated = $2 }
   $1 ~ /^ltops_clock_peer_up\{/ { p = peer($1); up[p] = $2; peers[p] = 1 }
   $1 ~ /^ltops_clock_peer_offset_seconds\{/ { off[peer($1)] = $2 }
@@ -25,18 +29,22 @@ awk -v node="$node" -v expected="$expected" -v bound="$bound" -v now="$now" '
   END {
     why = ""
     if (synced != "1") why = why " unsynchronised"
+    if (!num(src)) why = why " source-offset:unknown"
+    else {
+      over = abs(src) > bound + 0
+      printf "  source offset=%s bound=%s %s\n", src, bound, over ? "OVER" : "ok"
+      if (over) why = why " source-offset:" src
+    }
     if (!num(updated) || now - updated > 120) why = why " stale"
     else if (updated - now > 5) why = why " future"
     fresh = 0
     for (p in peers) {
       if (up[p] == "1" && num(off[p]) && num(err[p]) && num(age[p]) && age[p] >= 0 && age[p] <= 300) {
-        fresh++; s = (off[p] < 0 ? -off[p] : off[p]) + err[p]
-        over = s > bound + 0
-        printf "  peer %s offset=%s error=%s bound_used=%.6f %s\n", p, off[p], err[p], s, over ? "OVER" : "ok"
-        if (over) why = why " skew:" p
-      } else printf "  peer %s no fresh measurement\n", p
+        fresh++; s = abs(off[p]) + err[p]
+        printf "  diagnostic peer %s offset=%s error=%s bound_used=%.6f %s\n", p, off[p], err[p], s, (s > pairbound + 0) ? "OVER pair bound" : "ok"
+      } else printf "  diagnostic peer %s no fresh measurement\n", p
     }
-    if (fresh < expected) why = why " peers:" fresh "/" expected
+    printf "  diagnostic peers measured: %d\n", fresh
     printf "clock %s %s%s\n", node, why == "" ? "ok" : "FAIL", why
     exit why == "" ? 0 : 1
   }'
