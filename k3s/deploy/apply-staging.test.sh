@@ -10,8 +10,8 @@ printf '#!/bin/sh\necho "$*" >> "%s/kubectl.calls"\nexit "${KUBECTL_EXIT:-0}"\n'
 # Fake reader, called as: <reader> <node> cat <file>. Missing node file = unreadable.
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
-prom() { # node synced source_offset [age_s]
-  printf 'ltops_clock_synced %s\nltops_clock_source_offset_seconds %s\nltops_clock_updated_timestamp_seconds %s\n' "$2" "$3" $(( $(date +%s) - ${4:-10} )) > "$T/$1.prom"; }
+prom() { # node synced source_offset [age_s] [read_ok]
+  printf 'ltops_clock_read_ok %s\nltops_clock_synced %s\nltops_clock_source_offset_seconds %s\nltops_clock_updated_timestamp_seconds %s\n' "${5:-1}" "$2" "$3" $(( $(date +%s) - ${4:-10} )) > "$T/$1.prom"; }
 fail=0
 run() { # name expected_exit expect_kubectl(yes|no)
   rm -f "$T/kubectl.calls"
@@ -27,5 +27,8 @@ good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
 good; prom prod1 1 0.0001 600;          run "prod1 metrics stale (600 s): refused" 1 no
 good; rm "$T/prod2.prom";               run "prod2 unreadable: refused" 1 no
+good; prom prod3 1 0.0001 10 0;         run "prod3 chrony query failed (read_ok 0, UNKNOWN): refused" 1 no
+good; sed -i /read_ok/d "$T/prod1.prom"; run "prod1 read_ok missing (UNKNOWN): refused" 1 no
+good; echo "ltops_clock_source_offset_seconds 0.0001" >> "$T/prod2.prom"; run "prod2 duplicate offset line (ambiguous): refused" 1 no
 good; KUBECTL_EXIT=3 run "gate passes but kubectl apply fails: exit passes through" 3 yes
 exit $fail

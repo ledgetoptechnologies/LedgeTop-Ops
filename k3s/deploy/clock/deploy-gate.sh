@@ -1,5 +1,5 @@
 #!/bin/sh
-# Vendored from stream A: PR #902 @ 3c5ad1ca7, k3s/d1-rqlite/staging/clock/deploy-gate.sh. Do not edit here; replace with A's copy once it merges.
+# Vendored from stream A: PR #902 @ 3a177a2c3, k3s/d1-rqlite/staging/clock/deploy-gate.sh. Do not edit here; replace with A's copy once it merges.
 # Deploy gate for the clock bound (Hub decision dbf5847a): wraps the real deploy command and runs it only if every
 # staging node passes check-clock.sh. Usage, as the deploy entrypoint:
 #   sh deploy-gate.sh -- kubectl apply -k k3s/deploy/staging      (or whatever the deploy command is)

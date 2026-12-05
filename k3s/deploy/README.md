@@ -42,8 +42,8 @@ Hermes and Beau set.
    The image tag must come from a commit that contains `k3s/runtime` (or a `--dev` build).
 5. **Apply** with `k3s/deploy/apply-staging.sh`, never with a bare `kubectl apply`. It runs
    `kubectl apply -k k3s/deploy/staging` only through stream A's clock gate (`clock/deploy-gate.sh`,
-   vendored from PR #902 @3c5ad1ca7; Hub decision dbf5847a). If any node is unsynchronised, has stale
-   or unreadable clock metrics, or is more than 5 ms from its chrony source, the gate refuses: nothing
+   vendored from PR #902 @3a177a2c3; Hub decision dbf5847a). If any node is unsynchronised, has stale,
+   unreadable, duplicated or UNKNOWN (chrony read failed) clock metrics, or is more than 5 ms from its chrony source, the gate refuses: nothing
    is applied and the script exits non-zero. `apply-staging.test.sh` is a dry run of both outcomes.
 
 Not included: cloudflared connectors and their tunnel (Hermes), crons and queue consumers
