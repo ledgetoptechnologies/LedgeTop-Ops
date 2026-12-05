@@ -1,0 +1,90 @@
+# Auto-cordon CronJob for the clock bound (Hub decision dbf5847a). Its own namespace, outside ltops-staging, because it
+# needs cluster-scoped node access. RBAC: get and patch on prod1, prod2 and prod3 by name only (no list, no other node,
+# no pods, no eviction). clock-cordon-policy.yaml further limits its patches to cordoning (spec.unschedulable false ->
+# true plus the ltops.io/clock-cordon annotation). It never uncordons, drains or evicts.
+# Create the ConfigMap from the script first:
+#   kubectl -n ltops-clock create configmap clock-cordon --from-file=clock-cordon.mjs
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ltops-clock
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: clock-cordon, namespace: ltops-clock }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: ltops-clock-cordon }
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    resourceNames: [prod1, prod2, prod3] # keep in step with CLOCK_NODES below
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: ltops-clock-cordon }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ltops-clock-cordon }
+subjects: [{ kind: ServiceAccount, name: clock-cordon, namespace: ltops-clock }]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: clock-cordon, namespace: ltops-clock }
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid # with activeDeadlineSeconds < 60: at most one run at a time
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 50
+      template:
+        metadata: { labels: { app.kubernetes.io/name: clock-cordon } }
+        spec:
+          serviceAccountName: clock-cordon
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: clock-cordon
+              image: node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c
+              command: [node, /clock/clock-cordon.mjs]
+              env:
+                - { name: CLOCK_NODES, value: "prod1=192.168.70.20,prod2=192.168.70.21,prod3=192.168.70.22" }
+                - { name: PROMETHEUS_URL, value: "http://192.168.50.80:30104" } # existing NAS Prometheus, job k3s-nodes
+                - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
+              resources:
+                requests: { cpu: 20m, memory: 48Mi }
+                limits: { cpu: 100m, memory: 96Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts: [{ name: script, mountPath: /clock, readOnly: true }]
+          volumes: [{ name: script, configMap: { name: clock-cordon } }]
+---
+# Egress only: the API server (K3s: the server nodes' 6443, reached after the kubernetes Service is translated) and a
+# read-only query to the NAS Prometheus. No DNS (both are IPs), no node-exporter, no other host. No ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clock-cordon, namespace: ltops-clock }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: clock-cordon } }
+  policyTypes: [Ingress, Egress]
+  egress:
+    - ports: [{ port: 6443, protocol: TCP }]
+      to:
+        - { ipBlock: { cidr: 192.168.70.20/32 } }
+        - { ipBlock: { cidr: 192.168.70.21/32 } }
+        - { ipBlock: { cidr: 192.168.70.22/32 } }
+    - ports: [{ port: 30104, protocol: TCP }]
+      to: [{ ipBlock: { cidr: 192.168.50.80/32 } }]

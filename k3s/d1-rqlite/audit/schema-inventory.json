@@ -1,0 +1,3666 @@
+{
+ "ltds-ops (OPS_DB)": {
+  "migrations": 238,
+  "lastMigration": "0248_client_onboarding_invite_mail_outbox.sql",
+  "objects": {
+   "table": 548,
+   "trigger": 1734,
+   "view": 96,
+   "index": 231
+  },
+  "summary": {
+   "default": 453,
+   "trigger": 140,
+   "view": 23,
+   "check-or-generated": 0
+  },
+  "triggers": [
+   {
+    "name": "business_party_client_archive_delete",
+    "table": "pa_clients",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_client_return_insert",
+    "table": "pa_clients",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_client_state",
+    "table": "pa_clients",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_lifecycle_history",
+    "table": "business_parties",
+    "class": [
+     "random"
+    ]
+   },
+   {
+    "name": "business_party_lifecycle_history_insert",
+    "table": "business_parties",
+    "class": [
+     "random"
+    ]
+   },
+   {
+    "name": "business_party_organization_archive",
+    "table": "pa_organizations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_organization_archive_delete",
+    "table": "pa_organizations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_organization_return_insert",
+    "table": "pa_organizations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "business_party_organization_return_update",
+    "table": "pa_organizations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "client_hub_native_project_recovery_authorizations_insert_guard",
+    "table": "client_hub_native_project_recovery_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_decision_fence_insert_guard",
+    "table": "client_onboarding_decision_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_invite_mail_transition",
+    "table": "client_onboarding_invite_mail_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_issuance_commands_insert_guard",
+    "table": "client_onboarding_issuance_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_prefill_authorization_intents_insert_guard",
+    "table": "client_onboarding_prefill_authorization_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_prefill_disclosures_insert_guard",
+    "table": "client_onboarding_prefill_disclosures",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_prefill_disclosures_recipient_guard",
+    "table": "client_onboarding_prefill_disclosures",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_reveal_audit_insert_guard",
+    "table": "client_onboarding_reveal_audit",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_reveal_consumptions_insert_guard",
+    "table": "client_onboarding_reveal_consumptions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_onboarding_submissions_insert_guard",
+    "table": "client_onboarding_submissions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_authority_v2_outbox_insert_guard",
+    "table": "client_portal_authority_v2_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_authority_v2_outbox_receipt_guard",
+    "table": "client_portal_authority_v2_outbox_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_authority_v2_outbox_transition_guard",
+    "table": "client_portal_authority_v2_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_cancellation_insert_guard",
+    "table": "client_portal_recipient_enrollment_cancellations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_finalize_owner_guard",
+    "table": "client_portal_recipient_enrollment_operations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_insert_guard",
+    "table": "client_portal_recipient_enrollment_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_operation_insert_guard",
+    "table": "client_portal_recipient_enrollment_operations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_redeem_expiry_guard",
+    "table": "client_portal_recipient_enrollment_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_recipient_enrollment_transition_guard",
+    "table": "client_portal_recipient_enrollment_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_workspace_binding_outbox_insert_guard",
+    "table": "client_portal_workspace_binding_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_workspace_binding_outbox_receipt_guard",
+    "table": "client_portal_workspace_binding_outbox_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_workspace_binding_outbox_transition_guard",
+    "table": "client_portal_workspace_binding_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_portal_workspace_binding_selection_guard",
+    "table": "client_portal_workspace_binding_selections",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_active_binding_refresh_dispatch_identity",
+    "table": "native_directory_active_binding_refresh_dispatch",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_active_binding_refresh_successor_dispatch_identity",
+    "table": "native_directory_active_binding_refresh_successor_dispatch",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_binding_intent_guard",
+    "table": "native_directory_existing_import_binding_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_create_guard",
+    "table": "native_directory_create_admissions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_execution_guard",
+    "table": "native_directory_existing_import_execution_admissions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_fence_guard",
+    "table": "operations_directory_write_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_local_guard",
+    "table": "native_directory_existing_import_local_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_renewal_guard",
+    "table": "native_directory_existing_import_renewals",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_existing_import_review_guard",
+    "table": "native_directory_existing_import_reviews",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_grants_generation_insert",
+    "table": "native_directory_grants",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "native_directory_grants_generation_update",
+    "table": "native_directory_grants",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "native_directory_profile_binding_continuation_ack",
+    "table": "project_alpha_directory_outbox",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "native_directory_profile_binding_dispatch_progress",
+    "table": "native_directory_profile_binding_dispatch",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_profile_binding_dispatch_transition",
+    "table": "native_directory_profile_binding_dispatch",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_shared_creation_preview",
+    "table": "native_directory_shared_profile_creation_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_directory_shared_portal_command_authority",
+    "table": "native_directory_shared_profile_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_integration_alert_reconciliation_fence_guard",
+    "table": "native_integration_alert_reconciliation_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_integration_grant_command_fence_guard",
+    "table": "native_integration_grant_command_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_command_proofs_insert_guard",
+    "table": "native_project_command_proofs",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_authorization_guard",
+    "table": "native_project_lifecycle_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_fence_guard",
+    "table": "native_project_lifecycle_activation_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_insert_guard",
+    "table": "native_project_lifecycle_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_post_attempt_guard",
+    "table": "native_project_lifecycle_post_attempts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_refresh_insert",
+    "table": "native_project_lifecycle_refreshes",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_refresh_transition",
+    "table": "native_project_lifecycle_refreshes",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_settlement_guard",
+    "table": "native_project_lifecycle_settlements",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_project_lifecycle_transition",
+    "table": "native_project_lifecycle_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_lifecycle_fence_close",
+    "table": "native_staff_lifecycle_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_lifecycle_fence_insert",
+    "table": "native_staff_lifecycle_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_onboarding_approve_fence_prestate",
+    "table": "native_staff_management_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_onboarding_approve_finish",
+    "table": "native_staff_management_commands",
+    "class": [
+     "writes-time",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_onboarding_approve_receipt",
+    "table": "native_staff_management_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "native_staff_onboarding_reveal_audit_insert_guard",
+    "table": "native_staff_onboarding_reveal_audit",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_directory_lifecycle_observation_sets_insert_guard",
+    "table": "operations_directory_lifecycle_observation_sets",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_directory_records_write_guard_insert_consume",
+    "table": "operations_directory_records",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "operations_directory_write_fences_insert_shape",
+    "table": "operations_directory_write_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_native_billing_source_command_actor_guard",
+    "table": "operations_portal_native_billing_source_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_command_actor_guard",
+    "table": "operations_portal_native_billing_authority_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_command_lineage_guard",
+    "table": "operations_portal_native_billing_authority_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_finalization_actor_guard",
+    "table": "operations_portal_native_billing_grant_finalizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_finalization_lineage_guard",
+    "table": "operations_portal_native_billing_grant_finalizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_head_insert_guard",
+    "table": "operations_portal_native_billing_authority_heads",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_head_update_guard",
+    "table": "operations_portal_native_billing_authority_heads",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_outbox_transition_guard",
+    "table": "operations_portal_native_billing_authority_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_billing_permission_command_guard",
+    "table": "operations_portal_native_billing_permission_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_authorization_guard",
+    "table": "operations_portal_native_delivery_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_cancellation_intent_insert",
+    "table": "operations_portal_native_delivery_cancellation_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_cancellation_receipt_actor_guard",
+    "table": "operations_portal_native_delivery_cancellation_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_cancellation_receipt_json_guard",
+    "table": "operations_portal_native_delivery_cancellation_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_cancellation_receipt_state_guard",
+    "table": "operations_portal_native_delivery_cancellation_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_receipt_guard",
+    "table": "operations_portal_native_delivery_authority_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_recovery_claim_guard",
+    "table": "operations_portal_native_delivery_recovery_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_recovery_command_guard",
+    "table": "operations_portal_native_delivery_recovery_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_delivery_recovery_identity_guard",
+    "table": "operations_portal_native_delivery_recovery_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_recipient_intent_insert_guard",
+    "table": "operations_portal_native_recipient_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_recipient_operation_request_guard",
+    "table": "operations_portal_native_recipient_operations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_recipient_transition_guard",
+    "table": "operations_portal_native_recipient_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_workspace_cleanup_command_guard",
+    "table": "operations_portal_native_workspace_cleanup_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_workspace_cleanup_invocation_claim_guard",
+    "table": "operations_portal_native_workspace_cleanup_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_workspace_cleanup_invocation_insert_guard",
+    "table": "operations_portal_native_workspace_cleanup_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_workspace_publication_invocation_claim_guard",
+    "table": "operations_portal_workspace_publication_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_workspace_publication_invocation_insert_guard",
+    "table": "operations_portal_workspace_publication_invocations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_workspace_publication_outbox_transition_guard",
+    "table": "operations_portal_workspace_publication_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_project_revisions_lifecycle_guard",
+    "table": "operations_shared_project_revisions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_project_revisions_v2_settlement_guard",
+    "table": "operations_shared_project_revisions",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_projects_bind_fence_authority",
+    "table": "operations_shared_projects",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_projects_bound_refresh_guard",
+    "table": "operations_shared_projects",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_projects_lifecycle_fence",
+    "table": "operations_shared_projects",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_projects_no_update",
+    "table": "operations_shared_projects",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_shared_projects_update_fence_authority",
+    "table": "operations_shared_projects",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "ops_employee_content_start_current",
+    "table": "ops_employee_read_content_starts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "ops_employee_read_command_authorize",
+    "table": "ops_employee_read_commands",
+    "class": [
+     "raises"
+    ]
+   },
+   {
+    "name": "ops_employee_read_command_preconditions",
+    "table": "ops_employee_read_commands",
+    "class": [
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_api_v2_monitor_operator_audit_insert_guard",
+    "table": "project_alpha_api_v2_monitor_operator_audit",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_directory_lifecycle_outbox_transition_guard",
+    "table": "project_alpha_directory_lifecycle_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_directory_relationship_generation_recovery_review_exact",
+    "table": "project_alpha_directory_relationship_generation_recoveries",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_existing_directory_binding_activation_exact",
+    "table": "project_alpha_existing_directory_binding_activation_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_adoption_bind_receipts_reservation_exact",
+    "table": "project_alpha_project_adoption_bind_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_adoption_review_evidence_current",
+    "table": "project_alpha_project_adoption_review_evidence",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_adoption_review_reservations_exact",
+    "table": "project_alpha_project_adoption_review_reservations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_inbound_resolution_authorizations_proposal_exact",
+    "table": "project_alpha_project_inbound_resolution_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_mappings_v2_settlement_guard",
+    "table": "project_alpha_project_mappings",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_outbox_client_hub_recovery_binding_guard",
+    "table": "project_alpha_project_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_canonical_activation_receipts_exact",
+    "table": "project_alpha_project_v2_canonical_activation_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_canonical_intents_exact",
+    "table": "project_alpha_project_v2_canonical_intents",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_canonical_settlement_receipts_exact",
+    "table": "project_alpha_project_v2_canonical_settlement_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_post_ack_authorizations_insert_guard",
+    "table": "project_alpha_project_v2_post_ack_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_recovery_authorizations_insert_guard",
+    "table": "project_alpha_project_v2_recovery_authorizations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_recovery_outbox_reopen_guard",
+    "table": "project_alpha_project_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_recovery_pending_event_guard",
+    "table": "project_alpha_project_v2_events",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_project_v2_update_activation_fences_authority",
+    "table": "project_alpha_project_v2_update_activation_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "project_alpha_reviewed_standalone_client_display_after_seal",
+    "table": "project_alpha_directory_read_adoption_field_review_audit",
+    "class": [
+     "writes-time",
+     "random"
+    ]
+   },
+   {
+    "name": "reviewed_import_enrollment_receipts_guard",
+    "table": "reviewed_import_enrollment_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "reviewed_import_enrollment_receipts_inventory_guard",
+    "table": "reviewed_import_enrollment_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "reviewed_import_enrollment_receipts_native_history_inventory_guard",
+    "table": "reviewed_import_enrollment_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "shared_profile_portal_delivery_authority_guard",
+    "table": "shared_profile_portal_audit",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "shared_profile_portal_write_fence_guard",
+    "table": "shared_profile_portal_write_fences",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "staff_login_binding_insert",
+    "table": "staff_login_bindings",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "staff_login_binding_linked",
+    "table": "staff_login_bindings",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "staff_login_binding_revoked",
+    "table": "staff_login_bindings",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "staff_logs_device_command_authorize",
+    "table": "staff_logs_device_eligibility_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "staff_operations_access_command_authorize",
+    "table": "staff_operations_access_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_command_owner_guard",
+    "table": "verified_recipient_delivery_authority_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_command_recipient_guard",
+    "table": "verified_recipient_delivery_authority_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_command_resource_guard",
+    "table": "verified_recipient_delivery_authority_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_outbox_control_guard",
+    "table": "verified_recipient_delivery_authority_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_outbox_transition_guard",
+    "table": "verified_recipient_delivery_authority_outbox",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_receipt_command_guard",
+    "table": "verified_recipient_delivery_authority_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   }
+  ],
+  "ndViews": {
+   "client_hub_native_project_live_recovery_authorizations": [
+    "client_hub_native_project_recovery_authorizations_insert_guard",
+    "client_hub_native_project_recovery_renewal_receipts_insert_guard"
+   ],
+   "client_onboarding_live_decision_fences": [
+    "client_onboarding_decision_fence_live",
+    "client_onboarding_decision_admission_guard",
+    "client_onboarding_decisions_legacy_insert_guard"
+   ],
+   "client_onboarding_live_issuances": [
+    "client_onboarding_issuance_commands_authority",
+    "client_onboarding_submissions_issuance_authority",
+    "client_onboarding_handoffs_insert_guard",
+    "client_onboarding_reveal_audit_insert_guard",
+    "client_onboarding_prefill_disclosures_insert_guard",
+    "client_onboarding_prefill_authorization_intents_insert_guard",
+    "client_onboarding_reveal_consumptions_insert_guard",
+    "client_onboarding_invite_mail_insert_guard",
+    "client_onboarding_invite_mail_transition"
+   ],
+   "client_onboarding_live_shared_company_execution_fences": [
+    "client_onboarding_shared_company_execution_insert",
+    "client_onboarding_shared_child_live_evidence",
+    "client_onboarding_shared_decision_live_evidence",
+    "client_onboarding_shared_admission_live_evidence"
+   ],
+   "client_onboarding_live_shared_company_plans": [
+    "client_onboarding_shared_company_plan_insert",
+    "client_onboarding_shared_company_plan_child_insert",
+    "client_onboarding_shared_company_plan_seal_insert",
+    "client_onboarding_shared_execution_live_plan",
+    "client_onboarding_shared_child_live_plan",
+    "client_onboarding_shared_decision_live_plan",
+    "client_onboarding_shared_admission_live_plan"
+   ],
+   "native_directory_existing_import_live_reviews": [
+    "native_directory_existing_import_review_guard",
+    "native_directory_existing_import_cursor_insert_guard",
+    "native_directory_existing_import_execution_guard",
+    "native_directory_existing_import_create_guard",
+    "operations_directory_write_fences_insert_shape",
+    "native_directory_existing_import_binding_intent_guard"
+   ],
+   "native_project_lifecycle_live_authorizations": [
+    "native_project_lifecycle_handoff_guard",
+    "native_project_lifecycle_authorization_guard",
+    "native_project_lifecycle_transition",
+    "native_project_lifecycle_receipt_guard",
+    "native_project_lifecycle_refresh_transition",
+    "native_project_lifecycle_refresh_receipt_guard",
+    "native_project_lifecycle_abandon_guard",
+    "native_project_lifecycle_refresh_abandon_guard",
+    "native_project_lifecycle_post_attempt_guard"
+   ],
+   "operations_directory_live_lifecycle_fences": [
+    "operations_directory_lifecycle_events_insert_guard",
+    "operations_directory_lifecycle_state_update_guard",
+    "project_alpha_directory_lifecycle_outbox_insert_guard"
+   ],
+   "operations_directory_live_portal_write_fences": [
+    "operations_directory_portal_write_authority",
+    "operations_directory_audit_system_subject_null",
+    "operations_directory_audit_write_guard",
+    "operations_directory_materializations_original_subject_required"
+   ],
+   "operations_directory_live_relationship_fences": [
+    "operations_directory_relationship_fences_complete",
+    "operations_directory_client_organization_history_insert_guard",
+    "operations_directory_client_organizations_insert_guard",
+    "operations_directory_client_organizations_update_guard",
+    "operations_directory_client_organizations_insert_history",
+    "operations_directory_client_organizations_update_history"
+   ],
+   "operations_portal_native_billing_current_finalization_actor": [
+    "operations_portal_native_billing_head_activation_current_insert",
+    "operations_portal_native_billing_head_activation_current_update"
+   ],
+   "operations_portal_native_billing_current_finalization_lineage": [
+    "operations_portal_native_billing_head_activation_current_insert",
+    "operations_portal_native_billing_head_activation_current_update"
+   ],
+   "operations_portal_native_billing_live_authority": [
+    "operations_native_billing_source_command_parent_guard"
+   ],
+   "operations_portal_native_delivery_cancellation_current_home": [
+    "operations_portal_native_delivery_cancellation_receipt_context_guard"
+   ],
+   "operations_portal_native_recipient_live_owner_authority": [],
+   "operations_portal_native_workspace_cleanup_live_commands": [],
+   "operations_portal_workspace_live_command_authority": [
+    "operations_portal_workspace_command_authority_guard",
+    "operations_portal_workspace_heads_insert_guard",
+    "operations_portal_workspace_heads_update_guard",
+    "operations_portal_folder_heads_insert_guard",
+    "operations_portal_folder_heads_update_guard"
+   ],
+   "operations_portal_workspace_publication_live_commands": [
+    "operations_portal_workspace_publication_command_guard",
+    "operations_portal_workspace_publication_remote_attempt_guard",
+    "operations_portal_workspace_publication_outbox_transition_guard",
+    "operations_portal_workspace_publication_invocation_insert_guard",
+    "operations_portal_workspace_publication_invocation_claim_guard"
+   ],
+   "project_alpha_directory_live_relationship_generation_recoveries": [],
+   "project_alpha_project_v2_live_post_ack_authorizations": [
+    "project_alpha_project_v2_post_ack_authorizations_insert_guard"
+   ],
+   "project_alpha_project_v2_live_recovery_authorizations": [
+    "project_alpha_project_v2_recovery_authorizations_insert_guard",
+    "project_alpha_project_v2_recovery_pending_event_guard",
+    "project_alpha_project_v2_recovery_outbox_reopen_guard"
+   ],
+   "project_alpha_project_v2_live_settlement_proofs": [
+    "project_alpha_project_v2_canonical_settlement_receipts_exact",
+    "project_alpha_project_v2_canonical_activation_receipts_exact",
+    "operations_shared_project_revisions_v2_settlement_guard",
+    "project_alpha_project_mappings_v2_settlement_guard",
+    "operations_shared_projects_bound_refresh_guard",
+    "project_alpha_project_v2_update_activation_fences_authority",
+    "operations_shared_projects_bind_fence_authority"
+   ],
+   "reviewed_import_enrollment_live_admissions": []
+  },
+  "defaultsByTable": {
+   "airspace_source_health": [
+    "updated_at=datetime('now')"
+   ],
+   "audit_cost_budgets": [
+    "updated_at=datetime('now')"
+   ],
+   "audit_events": [
+    "created_at=datetime('now')"
+   ],
+   "audit_retention_policies": [
+    "updated_at=datetime('now')"
+   ],
+   "browser_upload_intent_files": [
+    "updated_at=datetime('now')"
+   ],
+   "browser_upload_intents": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "business_parties": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "business_party_events": [
+    "created_at=datetime('now')"
+   ],
+   "business_party_lifecycle_events": [
+    "created_at=datetime('now')"
+   ],
+   "business_party_links": [
+    "linked_at=datetime('now')"
+   ],
+   "business_party_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "client_business_activity": [
+    "observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_hub_native_project_post_ack_continuations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_hub_native_project_preparations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes')"
+   ],
+   "client_hub_native_project_recovery_authorizations": [
+    "authorized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_hub_native_project_recovery_renewal_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_hub_roots": [
+    "indexed_at=datetime('now')"
+   ],
+   "client_internal_note_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_internal_note_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_internal_notes": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_decision_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_decisions": [
+    "decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_handoffs": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_invitations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_issuance_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_portal_activation_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_portal_activation_proofs": [
+    "observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_prefill_authorization_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_prefill_binding_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_prefill_disclosures": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_recipient_identity_bindings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_reveal_audit": [
+    "revealed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_reveal_consumptions": [
+    "consumed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_review_notification_recipients": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_shared_company_plan_seals": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_shared_company_plans": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_onboarding_submissions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_access_authority_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_access_authority_outbox_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_access_authority_receipts": [
+    "acknowledged_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_authority_v2_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_authority_v2_outbox_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_authority_v2_outbox_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_recipient_enrollment_cancellations": [
+    "cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_recipient_enrollment_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_recipient_enrollment_operation_commits": [
+    "committed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_recipient_enrollment_operations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_workspace_binding_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_workspace_binding_outbox_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_workspace_binding_outbox_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_portal_workspace_binding_selections": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "delivery_reconciliation_alerts": [
+    "created_at=datetime('now')"
+   ],
+   "delivery_reconciliation_state": [
+    "updated_at=datetime('now')"
+   ],
+   "divisions": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "dropbox_import_authorizations": [
+    "created_at=datetime('now')"
+   ],
+   "dropbox_import_items": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "dropbox_import_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "dropbox_import_oauth_states": [
+    "created_at=datetime('now')"
+   ],
+   "folder_rules": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "idempotency_keys": [
+    "created_at=datetime('now')"
+   ],
+   "integration_event_receipts": [
+    "received_at=datetime('now')"
+   ],
+   "integration_health": [
+    "updated_at=datetime('now')"
+   ],
+   "integration_keys": [
+    "created_at=datetime('now')"
+   ],
+   "integration_reconciliation": [
+    "updated_at=datetime('now')"
+   ],
+   "invitation_review_authorizations": [
+    "created_at=datetime('now')"
+   ],
+   "local_staff_role_assignments": [
+    "created_at=datetime('now')"
+   ],
+   "native_delivery_authorizations": [
+    "created_at=datetime('now')"
+   ],
+   "native_directory_active_binding_refresh_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_active_binding_refresh_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_active_binding_refresh_successor_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_active_binding_refresh_supersessions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_assignments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_create_admission_relationships": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_create_admissions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_enrollments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_existing_import_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_grant_generations": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_grant_history": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_maintenance_authority_receipts": [
+    "executed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_profile_binding_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_profile_binding_jobs": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_profile_binding_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_directory_shared_profile_commands": [
+    "created_at=datetime('now')"
+   ],
+   "native_directory_shared_profile_creation_fences": [
+    "created_at=datetime('now')"
+   ],
+   "native_directory_shared_profiles": [
+    "created_at=datetime('now')"
+   ],
+   "native_integration_alert_reconciliation_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_integration_control_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_integration_grant_command_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_integration_grant_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_integration_management_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_command_proofs": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_command_reservations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_activations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_authorizations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_inbound_handoffs": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_post_attempts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_refresh_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_refreshes": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_project_lifecycle_settlements": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_access_reconciliation_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_admin_command_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_admin_commands": [
+    "executed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_admin_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_admissions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_bootstrap_receipts": [
+    "executed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_delegation_ceilings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_management_commands": [
+    "executed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_management_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_management_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_onboarding_handoffs": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_onboarding_reveal_audit": [
+    "revealed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_pending_onboarding": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_profiles": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_staff_target_memberships": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_authority_grant_change_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_authority_grant_changes": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_authority_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_bonus_adjustments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_bonus_reviews": [
+    "reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_bonus_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_bonus_submissions": [
+    "attested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_grant_issuance_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_grant_issuances": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_grant_issuer_ceilings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_grant_manager_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_issuance_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_issuances": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_issuer_ceilings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_issuer_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_lifecycle_audits": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_lifecycle_ceilings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_lifecycle_delegations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_beneficiary_selection_lifecycle_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_entries": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_record_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_review_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_reviews": [
+    "reviewed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_submissions": [
+    "attested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_workforce_time_submit_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operation_airspace_matches": [
+    "matched_at=datetime('now')"
+   ],
+   "operational_job_brief_attachments": [
+    "created_at=datetime('now')"
+   ],
+   "operational_job_brief_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "operational_job_brief_sop_links": [
+    "linked_at=datetime('now')"
+   ],
+   "operational_job_briefs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "operations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "operations_customer_service_enrollment_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_customer_service_enrollments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_client_materialization_cursor": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_client_organization_history": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_client_organizations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_intent_relationship_dependencies": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_lifecycle_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_lifecycle_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_lifecycle_observation_sets": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_lifecycle_state": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_materializations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_records": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_relationship_write_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_directory_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_folder_reservation_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_finalizations": [
+    "finalized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_outbox": [
+    "available_at=unixepoch()*1000",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_receipts": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_authority_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_authority_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_authority_outbox": [
+    "available_at=unixepoch()*1000",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_authority_receipts": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_grant_finalizations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_permission_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_permission_generations": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_permission_revocations": [
+    "revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_billing_permissions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_commits": [
+    "committed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authority_tombstones": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_authorizations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_cancellation_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_cancellation_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_recovery_invocation_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_recovery_invocations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_authority_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_labels": [
+    "captured_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_operation_commits": [
+    "committed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_operations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_authority_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_finalizations": [
+    "finalized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_invocation_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_invocations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_outbox": [
+    "available_at=unixepoch()*1000",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_cleanup_receipts": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_cancellation_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_cancellation_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_checkpoints": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_invocation_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_invocations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_snapshots": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_reservation_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_reservation_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_service_definition_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_service_definitions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_shared_project_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_shared_projects": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_agent_principals": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_agent_read_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_employee_read_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_employee_read_content_starts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_employee_read_grants": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_employee_read_mutation_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_employee_read_roots": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "organization_operational_contact_assignments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "organization_operational_contact_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "organization_operational_contact_sets": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "organization_operational_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "organization_operational_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "pa_application_entitlements": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_business_units": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_calendar_events": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_clients": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_connector_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connector_draft_quote_credentials": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connector_portal_coordination_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connector_portal_sources": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connector_project_management_route_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "pa_connector_project_management_route_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "pa_connector_project_management_route_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "pa_connector_project_management_routes": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "pa_connector_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connector_signing_keys": [
+    "created_at=datetime('now')"
+   ],
+   "pa_connectors": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "pa_local_division_changes": [
+    "created_at=datetime('now')"
+   ],
+   "pa_local_division_mappings": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_operation_airspace_matches": [
+    "created_at=datetime('now')"
+   ],
+   "pa_operations": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_organizations": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_projection_entity_leases": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_projection_entity_versions": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_projection_fingerprints": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_projection_record_ids": [
+    "created_at=datetime('now')"
+   ],
+   "pa_projects": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_tasks": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_users": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_directory_correspondence_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "portal_directory_correspondence_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_acquired_canonical_mappings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_acquired_mapping_activation": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_acquired_native_owner_claims": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_api_v2_inventory_conflicts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_api_v2_inventory_receipts": [
+    "observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_api_v2_monitor_operator_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_create_generation_recoveries": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_lifecycle_outbox": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_mappings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_outbox": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_profile_generation_recoveries": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_claims": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_field_review_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_field_review_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_finalizations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_local_profile_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_read_adoption_reviews": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_directory_relationship_outbox": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_acquired_mapping_receipts": [
+    "acquired_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_acquisition_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_acquisition_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_acquisition_response_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_activation_receipts": [
+    "activated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_review_evidence": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_revision_refresh_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_revision_refresh_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_existing_directory_binding_revision_refresh_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_adoption_bind_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_adoption_review_evidence": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_adoption_review_producer_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_adoption_review_reservations": [
+    "reserved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_destinations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_inbound_proposals": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_inbound_resolution_authorizations": [
+    "authorized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_inbound_resolution_receipts": [
+    "resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_mappings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_outbox": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_refresh": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_refresh_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_canonical_activation_receipts": [
+    "activated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_canonical_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_canonical_settlement_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_events": [
+    "occurred_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_post_ack_authorizations": [
+    "authorized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_recovery_authorizations": [
+    "authorized_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_request_fingerprints": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_success_receipts": [
+    "received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_update_activation_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_project_v2_validated_acknowledgements": [
+    "validated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_alpha_reviewed_standalone_client_displays": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_folders": [
+    "confirmed_at=datetime('now')"
+   ],
+   "project_internal_note_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_internal_note_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_internal_notes": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_archive": [
+    "archived_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_event_archive": [
+    "archived_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_mutation_archive": [
+    "archived_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachment_upload_intents": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_memory_attachments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_contact_assignments": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_contact_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_contact_sets": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_copy_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_memory": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_memory_revision_archive": [
+    "archived_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_memory_revisions": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "project_operational_recovery_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "r2_operation_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "r2_replacement_recovery": [
+    "created_at=datetime('now')"
+   ],
+   "r2_upload_parts": [
+    "uploaded_at=datetime('now')"
+   ],
+   "r2_upload_sessions": [
+    "created_at=datetime('now')"
+   ],
+   "roles": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "shared_profile_authority_recoveries": [
+    "created_at=datetime('now')"
+   ],
+   "shared_profile_authority_recovery_audit": [
+    "created_at=datetime('now')"
+   ],
+   "shared_profile_portal_audit": [
+    "created_at=datetime('now')"
+   ],
+   "shared_profile_portal_authority_heads": [
+    "updated_at=datetime('now')"
+   ],
+   "shared_profile_portal_grants": [
+    "created_at=datetime('now')"
+   ],
+   "sop_documents": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "sop_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "staff_divisions": [
+    "created_at=datetime('now')"
+   ],
+   "staff_logs_device_eligibility_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "staff_operations_access_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "staff_permission_overrides": [
+    "created_at=datetime('now')"
+   ],
+   "staff_role_assignments": [
+    "created_at=datetime('now')"
+   ],
+   "staff_usernames": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "staff_users": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "sua_areas": [
+    "updated_at=datetime('now')"
+   ],
+   "sua_reservations": [
+    "updated_at=datetime('now')"
+   ],
+   "sync_runs": [
+    "started_at=datetime('now')"
+   ],
+   "tasks": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "tfr_notices": [
+    "updated_at=datetime('now')"
+   ],
+   "verified_recipient_delivery_authority_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_commits": [
+    "committed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "verified_recipient_delivery_authority_tombstones": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "viewer_event_nonces": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_processing_events": [
+    "received_at=datetime('now')"
+   ],
+   "viewer_processing_notification_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "viewer_staff_preferences": [
+    "updated_at=datetime('now')"
+   ],
+   "work_context_sop_link_sets": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "work_context_sop_links": [
+    "linked_at=datetime('now')"
+   ],
+   "work_context_sop_mutation_guards": [
+    "created_at=datetime('now')"
+   ]
+  }
+ },
+ "client-data (DELIVERY_DB)": {
+  "migrations": 164,
+  "lastMigration": "0245_open_file_grants.sql",
+  "objects": {
+   "table": 327,
+   "trigger": 585,
+   "view": 7,
+   "index": 289
+  },
+  "summary": {
+   "default": 382,
+   "trigger": 36,
+   "view": 2,
+   "check-or-generated": 0
+  },
+  "triggers": [
+   {
+    "name": "app_release_pilot_eligibility_insert_guard",
+    "table": "app_release_pilot_eligibilities",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "client_request_drafts_native_owner_insert",
+    "table": "client_service_request_drafts",
+    "class": [
+     "raises"
+    ]
+   },
+   {
+    "name": "client_requests_native_owner_insert",
+    "table": "client_service_requests",
+    "class": [
+     "raises"
+    ]
+   },
+   {
+    "name": "file_request_upload_quota_release",
+    "table": "file_request_uploads",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "incoming_upload_notification_digest_item_aggregate",
+    "table": "incoming_upload_notification_digest_items",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "operations_native_delivery_cancellation_insert",
+    "table": "operations_portal_native_delivery_cancellations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_native_delivery_command_shape",
+    "table": "operations_portal_native_delivery_commands",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "operations_portal_native_content_start_insert_guard",
+    "table": "operations_portal_native_content_start_events",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_address_contact_revision_insert",
+    "table": "portal_workspace_address_contacts",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_address_contact_revision_update",
+    "table": "portal_workspace_address_contacts",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_invitation_approval_insert",
+    "table": "portal_workspace_invitation_approvals",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_invitation_approval_update",
+    "table": "portal_workspace_invitation_approvals",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_invitation_policy_accept",
+    "table": "portal_v2_invitations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_invitation_policy_issue",
+    "table": "portal_v2_invitations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_legacy_account_authority_invalidate",
+    "table": "client_accounts",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_legacy_client_account_members_delete",
+    "table": "client_account_members",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_legacy_client_account_members_revoke",
+    "table": "client_account_members",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_legacy_client_identity_links_delete",
+    "table": "client_identity_links",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_legacy_client_identity_links_revoke",
+    "table": "client_identity_links",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_pa_membership_reenrollment_receipt_guard",
+    "table": "portal_pa_membership_reenrollment_receipts",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_primary_staff_folder_revoke_grant_guard",
+    "table": "portal_v2_folder_bindings",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_project_access_terms_insert",
+    "table": "portal_project_access_terms",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_secondary_invitation_accept",
+    "table": "portal_v2_invitations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_secondary_invitation_accept_terms",
+    "table": "portal_v2_invitations",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_secondary_membership_authority_update",
+    "table": "portal_v2_workspace_memberships",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "portal_v2_invitation_revoke_access_receipt",
+    "table": "portal_v2_invitations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_v2_invitation_scrub_terminal",
+    "table": "portal_v2_invitations",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_v2_legacy_bridge_project_grant_lifecycle",
+    "table": "client_project_grants",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_v2_legacy_bridge_reactivate_membership",
+    "table": "portal_v2_workspace_memberships",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "portal_v2_legacy_bridge_suspend_membership",
+    "table": "portal_v2_workspace_memberships",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "trg_client_request_attachment_link_submission",
+    "table": "client_service_request_drafts",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "trg_image_thumbnail_retire_delete",
+    "table": "image_thumbnail_jobs",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "trg_image_thumbnail_retire_manifest_update",
+    "table": "image_thumbnail_jobs",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "trg_image_thumbnail_retire_update",
+    "table": "image_thumbnail_jobs",
+    "class": [
+     "writes-time"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_head_current_proof_guard",
+    "table": "portal_verified_recipient_delivery_authority_heads",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   },
+   {
+    "name": "verified_recipient_delivery_head_renewal_current_proof_guard",
+    "table": "portal_verified_recipient_delivery_authority_heads",
+    "class": [
+     "when-condition",
+     "raises"
+    ]
+   }
+  ],
+  "ndViews": {
+   "operations_portal_native_delivery_locally_authorized_commands": [
+    "operations_native_delivery_head_insert",
+    "operations_native_delivery_head_update",
+    "operations_native_delivery_replacement_grant_guard"
+   ],
+   "operations_portal_native_delivery_successor_candidates": [
+    "windows_portal_successor_content_start_insert_guard"
+   ]
+  },
+  "defaultsByTable": {
+   "api_keys": [
+    "created_at=datetime('now')"
+   ],
+   "audit_log": [
+    "created_at=datetime('now')"
+   ],
+   "authenticated_delivery_recipient_event_email_controls": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "authenticated_delivery_recipient_event_state": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "authenticated_delivery_recipient_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "bulk_download_archive_cache": [
+    "created_at=datetime('now')",
+    "last_used_at=datetime('now')"
+   ],
+   "bulk_download_archive_generations": [
+    "created_at=datetime('now')"
+   ],
+   "bulk_download_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "bulk_download_object_checksums": [
+    "calculated_at=datetime('now')",
+    "last_used_at=datetime('now')"
+   ],
+   "bulk_download_quota": [
+    "updated_at=datetime('now')"
+   ],
+   "client_access_sync_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_account_invitations": [
+    "created_at=datetime('now')"
+   ],
+   "client_account_members": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_accounts": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_delegated_share_events": [
+    "created_at=datetime('now')"
+   ],
+   "client_delegated_share_expiry_health": [
+    "updated_at=datetime('now')"
+   ],
+   "client_delegated_share_rate_windows": [
+    "updated_at=datetime('now')"
+   ],
+   "client_delegated_share_staff_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "client_delegated_shares": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_delivery_grants": [
+    "granted_at=datetime('now')"
+   ],
+   "client_feedback": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_feedback_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_feedback_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_feedback_notification_outbox": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_feedback_notifications": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "client_folder_associations": [
+    "created_at=datetime('now')"
+   ],
+   "client_folder_change_notifications": [
+    "next_attempt_at=datetime('now','+5 minutes')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_folder_grant_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "client_folder_grant_notifications": [
+    "next_attempt_at=datetime('now','+5 minutes')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_folder_notification_batch_controls": [
+    "created_at=datetime('now')"
+   ],
+   "client_folder_notification_batch_items": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_folder_notification_batches": [
+    "eligible_at=datetime('now','+5 minutes')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_folder_notification_object_state": [
+    "updated_at=datetime('now')"
+   ],
+   "client_folder_notification_preferences": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_identity_links": [
+    "created_at=datetime('now')"
+   ],
+   "client_member_project_grants": [
+    "created_at=datetime('now')"
+   ],
+   "client_ops_triage_inquiries": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_ops_triage_notification_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_portal_notification_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_portal_notifications": [
+    "created_at=datetime('now')"
+   ],
+   "client_project_grants": [
+    "granted_at=datetime('now')"
+   ],
+   "client_service_request_area_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "client_service_request_attachment_parts": [
+    "updated_at=datetime('now')"
+   ],
+   "client_service_request_attachments": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_service_request_draft_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "client_service_request_drafts": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_service_requests": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_share_delegation_policies": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_share_delegations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_share_folder_target_labels": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_share_folder_targets": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "client_viewer_share_revocation_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "client_viewer_source_authorizations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "cloud_oauth_states": [
+    "created_at=datetime('now')"
+   ],
+   "cloud_transfer_authorizations": [
+    "created_at=datetime('now')"
+   ],
+   "cloud_transfer_items": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "cloud_transfer_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "cloud_transfer_quota": [
+    "updated_at=datetime('now')"
+   ],
+   "delivery_notifications": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "delivery_share_audience_snapshots": [
+    "created_at=datetime('now')"
+   ],
+   "delivery_sync_health": [
+    "updated_at=datetime('now')"
+   ],
+   "delivery_tombstones": [
+    "deleted_at=datetime('now')"
+   ],
+   "file_aliases": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_index": [
+    "indexed_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_request_contributors": [
+    "created_at=datetime('now')"
+   ],
+   "file_request_upload_archive_inventory": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_request_upload_basic_checks": [
+    "checked_at=datetime('now')"
+   ],
+   "file_request_upload_parts": [
+    "updated_at=datetime('now')"
+   ],
+   "file_request_upload_promotion_journal": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_request_upload_promotion_outbox": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_request_uploads": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "file_requests": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "folder_rules": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "image_asset_locations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "image_thumbnail_backfill_runs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "image_thumbnail_cleanup_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "image_thumbnail_jobs": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "image_thumbnail_managed_orphan_reconciliation": [
+    "updated_at=datetime('now')"
+   ],
+   "image_thumbnail_registration_reconciliation": [
+    "updated_at=datetime('now')"
+   ],
+   "incoming_link_state": [
+    "updated_at=datetime('now')"
+   ],
+   "incoming_upload_notification_digest_items": [
+    "created_at=datetime('now')"
+   ],
+   "incoming_upload_notification_digests": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "legacy_video_thumbnail_recovery": [
+    "cutoff_at=datetime('now','-1 second')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "native_delivery_recipient_event_state": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "native_delivery_recipient_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_access_authorities": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_access_authority_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_access_authority_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_history": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_authority_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_cancellations": [
+    "cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_history": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_delivery_replacements": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_recipient_authority_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_native_workspace_authority_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_cancellations": [
+    "cancelled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_heads": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_history": [
+    "recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "operations_portal_workspace_publication_snapshots": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "ops_inventory_catalog_staging_items": [
+    "received_at=datetime('now')"
+   ],
+   "ops_inventory_catalog_staging_pages": [
+    "received_at=datetime('now')"
+   ],
+   "ops_inventory_catalog_staging_sources": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "pa_portal_entitlement_intents": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_portal_primary_private_authority": [
+    "created_at=datetime('now')"
+   ],
+   "pa_portal_principals": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_portal_projection_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_portal_projection_checkpoints": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_portal_projection_generations": [
+    "created_at=datetime('now')"
+   ],
+   "pa_portal_projection_receipts": [
+    "received_at=datetime('now')"
+   ],
+   "pa_portal_source_authorities": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "pa_portal_source_authority_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_portal_source_authority_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "pa_portal_source_signing_keys": [
+    "created_at=datetime('now')"
+   ],
+   "pa_primary_delivery_authority": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_assignment_checkpoints": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_assignment_entity_state": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_assignment_generation_pages": [
+    "received_at=datetime('now')"
+   ],
+   "pa_service_assignment_generations": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_assignment_projection_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_assignment_projection_receipts": [
+    "received_at=datetime('now')",
+    "processed_at=datetime('now')"
+   ],
+   "pa_service_assignment_receiver_grants": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_assignment_receiver_workspaces": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_assignment_request_policy_reviews": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_assignment_source_capabilities": [
+    "first_seen_at=datetime('now')",
+    "last_seen_at=datetime('now')"
+   ],
+   "pa_service_assignment_write_fences": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_assignments": [
+    "mirrored_at=datetime('now')"
+   ],
+   "pa_service_catalog_checkpoint": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_catalog_entity_state": [
+    "updated_at=datetime('now')"
+   ],
+   "pa_service_catalog_generation_pages": [
+    "received_at=datetime('now')"
+   ],
+   "pa_service_catalog_generations": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_catalog_items": [
+    "mirrored_at=datetime('now')"
+   ],
+   "pa_service_catalog_projection_audit": [
+    "created_at=datetime('now')"
+   ],
+   "pa_service_catalog_projection_receipts": [
+    "received_at=datetime('now')",
+    "processed_at=datetime('now')"
+   ],
+   "portal_authenticated_delivery_change_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_batch_items": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_batches": [
+    "eligible_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_controls": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_object_versions": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_projection_jobs": [
+    "next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_change_receipts": [
+    "accepted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_notification_policies": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_notification_policy_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_authenticated_delivery_notification_policy_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_binding_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_binding_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_bindings": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_claim_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_claim_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_client_authority_workspace_claims": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_delivery_notification_batches": [
+    "eligible_at=datetime('now','+5 minutes')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_delivery_notification_controls": [
+    "created_at=datetime('now')"
+   ],
+   "portal_delivery_notification_items": [
+    "created_at=datetime('now')"
+   ],
+   "portal_delivery_notification_scheduler": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_native_feedback": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_native_feedback_events": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_native_feedback_mutations": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_native_feedback_notifications": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_native_request_storage_bindings": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_native_staff_bindings": [
+    "created_at=datetime('now')"
+   ],
+   "portal_native_staff_grant_events": [
+    "created_at=datetime('now')"
+   ],
+   "portal_native_staff_grants": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_operations_authority_v2_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_operations_authority_v2_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_operations_principal_grant_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_operations_workspace_authority_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_pa_membership_reenrollment_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "portal_primary_folder_authority_mutations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_primary_staff_binding_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_primary_staff_binding_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_primary_staff_bindings": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_project_access_authority_events": [
+    "occurred_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_project_access_authority_history_state": [
+    "collection_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_project_access_companion_notice_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_project_access_companion_notice_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_project_access_companion_recipient_claims": [
+    "created_at=datetime('now')"
+   ],
+   "portal_project_access_companion_recipient_reservations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_project_access_deadlines": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_project_access_notice_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_project_access_notice_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_project_access_terms": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_secondary_workspace_invitation_authority": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_shared_profile_authority_heads": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_shared_profile_authority_recoveries": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_authenticated_delivery_grant_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_authenticated_delivery_grant_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_authenticated_delivery_grants": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_contact_assignments": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_directory_checkpoints": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_directory_entities": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_directory_generations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_directory_relations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_entitlements": [
+    "valid_from=datetime('now')",
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_folder_bindings": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_identities": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_identity_denial_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_identity_denial_invariant_lock": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_identity_denial_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_identity_denials": [
+    "valid_from=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_identity_eligibility_bindings": [
+    "created_at=datetime('now')",
+    "last_verified_at=datetime('now')"
+   ],
+   "portal_v2_identity_eligibility_block_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_identity_eligibility_block_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_identity_eligibility_blocks": [
+    "valid_from=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_identity_eligibility_legacy_bridges": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_invitation_access_enrollment_receipts": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_invitation_access_enrollment_revocations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_invitation_commands": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_invitation_email_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_invitations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_legacy_member_bridges": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_membership_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_operations_management_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_operations_management_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_project_lifecycle": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_root_access_policies": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_root_access_policy_audit": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_root_access_policy_lock": [
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_root_access_policy_mutations": [
+    "created_at=datetime('now')"
+   ],
+   "portal_v2_workspace_memberships": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_v2_workspaces": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "portal_verified_recipient_delivery_authority_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_verified_recipient_delivery_authority_heads": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_verified_recipient_delivery_authority_receipts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_address_book_states": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_address_contact_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_address_contact_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_address_contacts": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_invitation_approvals": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_invitation_policies": [
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_invitation_request_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_invitation_request_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_invitation_requests": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_peer_admin_audit": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_peer_admin_commands": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "portal_workspace_peer_admin_fences": [
+    "created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+   ],
+   "preview_artifacts": [
+    "last_seen_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "project_alpha_delivery_guest_authority": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_delivery_intent_audit": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_delivery_intent_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_delivery_intent_revocation_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_delivery_portal_grants": [
+    "created_at=datetime('now')"
+   ],
+   "project_alpha_delivery_portal_notification_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "projects": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "request_admin_audit": [
+    "created_at=datetime('now')"
+   ],
+   "request_operational_estimates": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "request_pa_artifacts": [
+    "created_at=datetime('now')"
+   ],
+   "request_pa_draft_quote_commands": [
+    "created_at=datetime('now')"
+   ],
+   "request_pa_draft_quote_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "request_revisions": [
+    "created_at=datetime('now')"
+   ],
+   "share_events": [
+    "created_at=datetime('now')"
+   ],
+   "shares": [
+    "created_at=datetime('now')"
+   ],
+   "staff_users": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_association_mutation_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_client_grant_audit": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_client_grant_mutation_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_client_grants": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "viewer_client_preferences": [
+    "updated_at=datetime('now')"
+   ],
+   "viewer_direct_client_session_intents": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_model_associations": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "viewer_native_client_grant_audit": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_native_client_grant_mutation_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_native_client_grants": [
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ],
+   "viewer_session_issuance_receipts": [
+    "created_at=datetime('now')"
+   ],
+   "viewer_session_revocation_outbox": [
+    "next_attempt_at=datetime('now')",
+    "created_at=datetime('now')",
+    "updated_at=datetime('now')"
+   ]
+  }
+ }
+}
