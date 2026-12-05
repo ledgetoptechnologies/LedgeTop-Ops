@@ -18,7 +18,7 @@ is already applied.
 - [ ] The cloudflared pods carry `app.kubernetes.io/name: cloudflared`. They route the staging hostnames to
       `ltds-ops-workers:8080` (ops), `:8081` (portal/delivery) and `:8082` (ops-sync).
 - [ ] Images are imported on every node from tarballs whose hashes match `staging-images.md`:
-      `ltds-ops-workers` / `ltds-ops-standin` `745bf1eac803-ceff22bff6`.
+      `ltds-ops-workers` / `ltds-ops-standin` `39caf53be249-ceff22bff6`.
 
 ## 1. Secrets (synthetic only, never in git, never printed)
 For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync`:

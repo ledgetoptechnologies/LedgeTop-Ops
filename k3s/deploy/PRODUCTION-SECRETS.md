@@ -17,7 +17,7 @@ There is one Secret per Worker. Each key is a Cloudflare secret name, and the po
 `wrangler secret list --name <worker>` shows, and each must be a name the image reads (from
 `base/generated/<worker>.secrets`). If Cloudflare holds a name the image doesn't read, the script refuses,
 because workerd would silently drop that value. The lists below are what the source and the image agree on
-at 745bf1eac803. They are for review; the script checks the real lists.
+at 39caf53be249. They are for review; the script checks the real lists.
 
 **Reuse or new:** reuse, every one. Do not rotate any value during the cutover. If a value appears on two
 Workers, copy each Worker's own value from Cloudflare; don't assume they match.
@@ -30,13 +30,13 @@ Workers, copy each Worker's own value from Cloudflare; don't assume they match.
 
 The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold one today, it isn't created.
 
-### 1b. Read by current source but not by image 745bf1eac803
+### 1b. Read by current source but not by image 39caf53be249
 
 | Worker | Names | What to do |
 |---|---|---|
 | ledgetop-ops | WINDOWS_EMPLOYEE_GATEWAY_SIGNING_KEY, WINDOWS_EMPLOYEE_HANDLE_KEY, WINDOWS_EMPLOYEE_QUEUE_KEY | Read only by `windows-files-staging-worker.ts`, a separate Worker, not one of these three. Nothing to carry. |
 | ledgetop-clients | WINDOWS_PORTAL_QUEUE_KEY | The same, for the clients side. |
-| ledgetop-clients | PROJECT_ALPHA_CATALOG_HMAC_SECRET, PROJECT_ALPHA_CATALOG_PREVIOUS_HMAC_SECRET, PROJECT_ALPHA_CONNECTOR_CREDENTIALS | Source files declare them, but no code path reachable from `src/worker/index.ts` reads them. The bundler drops that code, and the shipped bundle contains none of these names. The image matches current source: `apps/` is unchanged since 745bf1eac, and main has not moved. wrangler bundles the same way, so the deployed Worker doesn't read them either. If Cloudflare still holds them they are stale. The script refuses until Beau decides: delete the stale secret in Cloudflare, or tell us which code should read it. |
+| ledgetop-clients | PROJECT_ALPHA_CATALOG_HMAC_SECRET, PROJECT_ALPHA_CATALOG_PREVIOUS_HMAC_SECRET, PROJECT_ALPHA_CONNECTOR_CREDENTIALS | Source files declare them, but no code path reachable from `src/worker/index.ts` reads them. The bundler drops that code, and the shipped bundle contains none of these names. The image matches current source: `apps/` is unchanged since the branch base, and main has not moved. wrangler bundles the same way, so the deployed Worker doesn't read them either. If Cloudflare still holds them they are stale. The script refuses until Beau decides: delete the stale secret in Cloudflare, or tell us which code should read it. |
 
 ## 2. rqlite (new: production has no rqlite today, and D1 needs no password)
 
