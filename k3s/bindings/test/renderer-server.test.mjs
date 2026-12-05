@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, writeFile, readdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,4 +48,27 @@ writeFileSync(output, Buffer.from("RIFF0000WEBP" + kind));`);
   let left = await readdir(root);
   for (let i = 0; i < 20 && left.length; i++) { await new Promise((r) => setTimeout(r, 50)); left = await readdir(root); }
   assert.deepEqual(left, [], "every job's workspace is removed");
+});
+
+// Hermes's renderer-eff22 HOLD: a timeout must stop the render's whole process tree, not only the Node
+// child, before the reply, the queue and cleanup move on. Process groups are POSIX: run in Linux.
+test("a timed-out render leaves no descendant running", { skip: process.platform === "win32" && "needs POSIX process groups" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ltds-renderer-tree-"));
+  const script = join(dir, "tree.mjs");
+  const marker = join(dir, "late-marker");
+  // Child starts a grandchild (stand-in for vips/ffmpeg) that writes a marker at 1200 ms, then hangs.
+  await writeFile(script, `import { spawn } from "node:child_process";
+spawn(process.execPath, ["-e", "setTimeout(() => require('fs').writeFileSync(process.env.TMPDIR + '/late-marker', 'x'), 1200)"], { stdio: "ignore" });
+setInterval(() => {}, 1000);`);
+  const port = 19000 + Math.floor(Math.random() * 1000);
+  const serverPath = process.env.RENDERER_SERVER || server; // the OLD/NEW comparison swaps in another server.mjs
+  const child = spawn(process.execPath, [serverPath], { env: { ...process.env, PORT: String(port), RENDER_ROOT: join(dir, "work"), RENDER_SCRIPT: script, RENDER_TIMEOUT_MS: "500", TMPDIR: dir }, stdio: "ignore" });
+  t.after(() => child.kill());
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) { try { await fetch(`${base}/healthz`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+  const res = await fetch(`${base}/render`, { method: "POST", body: "abc", headers: { "x-ltds-kind": "image", "x-ltds-expected-size": "3" } });
+  assert.deepEqual(await res.json(), { ok: false, exitCode: 124 });
+  assert.equal(existsSync(marker), false, "marker absent when the timeout reply arrives");
+  await new Promise((r) => setTimeout(r, 1800));
+  assert.equal(existsSync(marker), false, "no descendant of the timed-out render wrote after the timeout completed");
 });

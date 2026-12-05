@@ -6,13 +6,14 @@
 // egress, like the Container's enableInternet=false.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm, stat, open } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 
 const PORT = Number(process.env.PORT || 8080);
 const ROOT = process.env.RENDER_ROOT || "/tmp/ltds-renderer";
 const SCRIPT = process.env.RENDER_SCRIPT || "/app/render-thumbnail.mjs";
-const TIMEOUT_MS = 300_000;
+const TIMEOUT_MS = Number(process.env.RENDER_TIMEOUT_MS || 300_000); // env only for the tests
+const KILL_GRACE_MS = 2_000;
 const MAX_OUTPUT_BYTES = 128 * 1024; // CONTAINER_RENDER_MAX_OUTPUT_BYTES
 const KINDS = new Set(["image", "pdf"]);
 
@@ -42,13 +43,33 @@ async function writeExact(request, path, expectedSize) {
   if (received !== expectedSize) throw Object.assign(new Error("size mismatch"), { code: "invalid_input" });
 }
 
+// Whether any process of group `pgid` still runs. Zombies (state Z) have exited and only await
+// PID 1's reaping, so they don't count: without that, a missing reaper would stall the queue forever.
+async function groupAlive(pgid) {
+  for (const id of await readdir("/proc").catch(() => [])) {
+    const stat = await readFile(`/proc/${id}/stat`, "utf8").catch(() => "");
+    const [state, , pgrp] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (pgrp === String(pgid) && state !== "Z") return true;
+  }
+  return false;
+}
+
 function run(args) {
   return new Promise((resolve) => {
     // The child parses untrusted media: give it only the variables it needs.
     const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, VIPS_CONCURRENCY: process.env.VIPS_CONCURRENCY, MALLOC_ARENA_MAX: process.env.MALLOC_ARENA_MAX };
-    const child = spawn(process.execPath, [SCRIPT, ...args], { stdio: ["ignore", "ignore", "ignore"], env: Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) });
-    const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
-    child.on("exit", (code, signal) => { clearTimeout(timer); resolve(signal === "SIGKILL" ? 124 : code ?? 1); });
+    // detached: the child leads its own process group, so the vips/poppler/ffmpeg tools it starts can be
+    // stopped with it. Killing only the Node child left them running past the timeout and the cleanup.
+    const child = spawn(process.execPath, [SCRIPT, ...args], { detached: true, windowsHide: true, stdio: ["ignore", "ignore", "ignore"], env: Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) });
+    const group = (signal) => { try { process.kill(-child.pid, signal); return true; } catch { return false; } }; // false: group gone
+    let timedOut = false, grace;
+    const timer = setTimeout(() => { timedOut = true; group("SIGTERM"); grace = setTimeout(() => group("SIGKILL"), KILL_GRACE_MS); }, TIMEOUT_MS);
+    child.on("exit", async (code) => {
+      clearTimeout(timer); clearTimeout(grace);
+      // Reply, release the queue and clean up only once no process of this render still runs.
+      while (group("SIGKILL") && await groupAlive(child.pid)) await new Promise((r) => setTimeout(r, 20));
+      resolve(timedOut ? 124 : code ?? 1);
+    });
     child.on("error", () => { clearTimeout(timer); resolve(1); });
   });
 }
