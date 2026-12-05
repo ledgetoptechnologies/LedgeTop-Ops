@@ -39,7 +39,7 @@ step "source loaded" "$t"
 t=$(now)
 docker run --rm --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
 docker run --rm --network rqm-ltops-staging --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --cpus 0.15 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \
+  --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \
   -e DB="$db" -e DEST=/nas -e RQ_USER=backup -e "RQ_PASSWORD=$(SVC=rqlite-$db bash "$pods" secret backup-password)" \
   -e MEMBERS="http://rqlite-$db-0.rqlite-$db:4001 http://rqlite-$db-1.rqlite-$db:4001 http://rqlite-$db-2.rqlite-$db:4001" \
   --entrypoint sh "$IMG" /scripts/backup.sh

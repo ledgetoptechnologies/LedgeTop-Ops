@@ -33,12 +33,20 @@ go, and the NAS export below (the overlay's `server` and `path` are placeholders
   - `backup-password`, user `backup` with perms `backup`, `ready`.
   - `restore-password`, user `restore` with perms `load`, `backup`, `query`, `nodes`, `status`, `ready`. Used
     only by the drill and a real restore.
-- **Quota:** a backup pod is one Job pod: limits 150m / 128Mi, requests 50m / 64Mi. It needs **its own slot**
-  (lead's decision: a refused backup is worse than one more pod). The quota counts limits (6 CPU / 6 GiB), so:
-  - pods: 12 → **13** (Hermes changes the quota). 12/13 normally, 13/13 while a backup runs.
-  - CPU limits: 5,850 m + 150 m = **6,000 / 6,000 m**, exactly full. That is why the limit is 150m, not
-    200m. Any other CPU growth needs the CPU quota raised too (6.2 CPU would restore a 200m margin).
-  - memory limits: 5,632 + 128 = 5,760 / 6,144 MiB.
+- **Quota:** a backup pod is one Job pod: limits 200m / 128Mi, requests 50m / 64Mi, in **its own slot** (lead:
+  a refused backup is worse than one more pod). The quota counts limits. Asked of Hermes: **pods 13, CPU 6.5**
+  (memory stays 6 GiB).
+
+  | | pods | CPU limits | memory limits |
+  |---|---|---|---|
+  | members, B, C, test Job | 11 | 5,850 m | 5,632 MiB |
+  | + a backup running | 12 / 13 | 6,050 / 6,500 m | 5,760 / 6,144 MiB |
+  | headroom | 1 pod | 450 m | 384 MiB |
+
+  - Rollouts need no extra quota today: B's Workers roll with `maxSurge: 0, maxUnavailable: 1`, B's D1 stand-in
+    is `Recreate`, the rqlite StatefulSets replace one member at a time, and a restarted pod reuses its slot.
+  - C's renderer is not in B's render. If it keeps the Deployment default (`maxSurge: 25%`, so 1 pod of 1 CPU /
+    1 GiB), a rollout needs 1 more pod, 1 more CPU and 1 GiB more than this. It needs `maxSurge: 0` or `Recreate`.
   - The two CronJobs run 30 min apart with `concurrencyPolicy: Forbid`, so they never need two slots.
 - **Network:** the backup pods reach DNS and the members' 4001; `rqlite-from-backup` lets the members accept
   it (policies add up, so `../manifests` is unchanged). NFS is mounted by the node, not the pod.
@@ -82,7 +90,7 @@ Local run (2026-12-05, L12 synthetic copies; `bash local-drill.sh <db> <file.sql
 | Tables / rows / raw size | 549 / 487 / 10.2 MB | 328 / 185 / 5.6 MB |
 | Result | ok, matches source | ok, matches source |
 
-Rerun at the 150m limit (delivery): backup 8.9 s, restore + verify 20.8 s, metrics files as above.
+Rerun at a 150m limit (delivery): backup 8.9 s, restore + verify 20.8 s, metrics files as above.
 Rerun on A's 571d3df9d image (current pin): ops and delivery both pass, restore + verify 18.5 s / 17.9 s.
 The drill waits for a leader, not `rq-ready.sh`: that script passes only after the first write (blocker
 for A, see ../manifests/README.md).

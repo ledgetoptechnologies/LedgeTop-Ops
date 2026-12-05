@@ -4,7 +4,8 @@
 # Alert on ltops_backup_last_success_timestamp_seconds{backup="<db>-rqlite"} (NAS textfile) or kube-state-metrics'
 # kube_cronjob_status_last_successful_time: a Job succeeds only after the copy, the checksum and the retention.
 #
-# Quota: a backup pod is a Job pod (limits 150m / 128Mi, requests 50m / 64Mi) with its own slot: pod quota 13.
+# Quota: a backup pod is a Job pod (limits 200m / 128Mi, requests 50m / 64Mi) with its own slot:
+# quota pods 13, CPU 6.5 (README).
 # It streams straight to the NAS: no emptyDir, no PVC. The NAS is an NFS volume, mounted by the node,
 # so no pod egress to it is needed. NAS server and export are placeholders: set them in the overlay.
 apiVersion: batch/v1
@@ -45,7 +46,7 @@ spec:
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
               resources:
                 requests: { cpu: 50m, memory: 64Mi }
-                limits: { cpu: 150m, memory: 128Mi }  # the last 150m of the 6-CPU limit quota
+                limits: { cpu: 200m, memory: 128Mi }
               volumeMounts:
                 - { name: scripts, mountPath: /scripts, readOnly: true }
                 - { name: nas, mountPath: /nas }
@@ -94,7 +95,7 @@ spec:
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
               resources:
                 requests: { cpu: 50m, memory: 64Mi }
-                limits: { cpu: 150m, memory: 128Mi }  # the last 150m of the 6-CPU limit quota
+                limits: { cpu: 200m, memory: 128Mi }
               volumeMounts:
                 - { name: scripts, mountPath: /scripts, readOnly: true }
                 - { name: nas, mountPath: /nas }
