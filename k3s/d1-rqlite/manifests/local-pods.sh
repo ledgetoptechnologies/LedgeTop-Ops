@@ -32,7 +32,7 @@ case $1 in
     app=$(pw) peer=$(pw) probe=$(pw) op=$(pw) bk=$(pw) rs=$(pw)
     printf '%s' "[{\"username\":\"app\",\"password\":\"$app\",\"perms\":[\"query\",\"execute\"]},
 {\"username\":\"peer\",\"password\":\"$peer\",\"perms\":[\"join\",\"status\",\"nodes\",\"ready\"]},
-{\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"ready\"]},
+{\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"status\",\"ready\"]},
 {\"username\":\"operator\",\"password\":\"$op\",\"perms\":[\"query\",\"execute\",\"nodes\",\"status\",\"ready\",\"remove\"]},
 {\"username\":\"backup\",\"password\":\"$bk\",\"perms\":[\"backup\",\"ready\"]},
 {\"username\":\"restore\",\"password\":\"$rs\",\"perms\":[\"load\",\"backup\",\"query\",\"nodes\",\"status\",\"ready\"]},

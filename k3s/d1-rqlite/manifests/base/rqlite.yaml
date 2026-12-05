@@ -11,8 +11,8 @@
 #   name as node id. Pods start in parallel: ordered start would wait for member 0 to be ready, which needs
 #   a quorum.
 # - Auth: Secret rqlite-ops-auth (synthetic, Hermes): key auth.json is rqlite's auth file (users app, peer,
-#   probe, operator; anonymous only `ready`), key probe-password is the probe user's password.
-# - Probes: A's rq-ready.sh (leader known AND rq_pin v4 in this member) for startup and readiness; liveness
+#   probe (query, status, ready), operator; anonymous only `ready`), key probe-password is the probe user's password.
+# - Probes: A's rq-ready.sh (leader known, log replayed, AND rq_pin v4 in this member) for startup and readiness; liveness
 #   is /readyz?noleader.
 # - rq_pin is copied into the data dir at start: the volume must not be mounted noexec.
 # rqlite-delivery below is the same with every rqlite-ops replaced.
@@ -44,7 +44,7 @@ spec:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
-          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
+          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
           args:
             - -bootstrap-expect=3
@@ -148,7 +148,7 @@ spec:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
-          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54@sha256:b448befaf8a278e215b9109e531d415f76639d138365e24d5028362dd815706d
+          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
           args:
             - -bootstrap-expect=3
