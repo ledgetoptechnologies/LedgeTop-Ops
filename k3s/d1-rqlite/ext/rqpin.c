@@ -6,9 +6,10 @@
  * randomblob() evaluated inside column DEFAULTs, triggers and views therefore differ per node; rqlite only
  * rewrites them in statement text. With this extension loaded on every node, the D1 adapter (pinClock) starts each
  * write request with  SELECT rq_pin(<unix ms>, '<64 hex: 256-bit key>')  — literals in the replicated Raft entry —
- * and turns rqlite's own rewriting off (norwtime, norwrandom). The adapter pins reads too (v4): every 'now' a request
- * sees then comes from one clock, the worker's, as on D1, where one host clock serves both. For the rest of that
- * transaction, on that connection only:
+ * and turns rqlite's own rewriting off (norwtime, norwrandom). The adapter pins reads too (v4): every 'now' one
+ * request sees comes from that caller's clock, so a caller's reads and writes agree (same-caller parity). Different
+ * callers (worker pods) still use different clocks; D1 used one. For the rest of that transaction, on that
+ * connection only:
  *   - every 'now' (statements, bound parameters, DEFAULTs, triggers, views, CURRENT_*) is the pinned time;
  *   - random() and randomblob(N) come from ChaCha20 keyed by the pin, so each row still gets its own value.
  * Every node replays the same entry, including after restarts, so every node computes the same values.
@@ -24,11 +25,13 @@
  *   - Read-only connection (rqlite opens its readers mode=ro with query_only, where even TEMP cannot be written, and
  *     a read transaction fires no commit/rollback hook): a statement trace hook (SQLITE_TRACE_STMT) runs before every
  *     statement; one that starts outside a transaction (BEGIN itself, or an autocommit statement) clears the pin.
- *     rq_pin on a reader is accepted only if the trace hook ran for the rq_pin statement itself.
+ *     rq_pin on a reader is refused if the trace hook has not run since the last pin on that connection (as when the
+ *     hook is replaced before any statement). That is a narrow check, not a guarantee: a hook replaced after a statement
+ *     inside a transaction leaves the flag set, so one untraced pin is accepted and a pin can outlive its transaction.
  * Hooks are installed once, when the extension loads. SQLite cannot chain hooks: loading REPLACES any hook already set
- * (that hook stops firing, and rq_pin then refuses every pin), and a hook installed later replaces ours (seen only when
- * a later rq_pin finds a pin still set). This is not fail-closed protection: rqlite CDC (commit/rollback hooks) and
- * rqlite query logging (trace hook) must stay off.
+ * (that hook stops firing; on the writer rq_pin then refuses pins, on a reader pins are still accepted), and a hook
+ * installed later replaces ours, which is detected only in some orders. None of this is fail-closed protection:
+ * rqlite CDC (commit/rollback hooks) and rqlite query logging (trace hook) must stay off.
  *
  * Clock time-values: 'now', and 'subsec'/'subsecond' (SQLite 3.42+: 'now' with fractional seconds).
  *

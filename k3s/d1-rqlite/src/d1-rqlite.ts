@@ -158,8 +158,8 @@ class Client {
     if (endpoint === "request") await this.checkParse(stmts.filter((s) => isWrite(s.sql) && hasReturning(s.sql)).map((s) => s.sql));
     const parts = stmts.map((s) => `[${[JSON.stringify(s.sql), ...s.values.map(jsonValue)].join(",")}]`);
     const writes = endpoint === "execute" || stmts.some((s) => isWrite(s.sql) || DDL.test(firstKeyword(s.sql)));
-    // Every request is pinned, reads too (rq_pin v4): its 'now' is this client's clock at dispatch, so a read compares
-    // against stored times on the same clock that wrote them, as on D1 (one host clock), not the rqlite node's.
+    // Every request is pinned, reads too (rq_pin v4): its 'now' is this client's clock at dispatch, not the rqlite
+    // node's, so this client's reads agree with its own writes. Another client's writes carry that client's clock.
     const pin = o.pinClock;
     // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
     // The key is 256 random bits per request; rq_pin feeds it to ChaCha20 for random()/randomblob().
