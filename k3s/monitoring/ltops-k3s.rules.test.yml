@@ -1,100 +1,159 @@
-# promtool test rules ltops-k3s.rules.test.yml  (injected series only). Not run where this was written (no
-# promtool; the expressions were parse-checked read-only on the NAS Prometheus); run it on the NAS before
-# loading the rules.
+# promtool test rules ltops-k3s.rules.test.yml  (injected series only). NOT RUN where this was written: no
+# promtool (blocked pending Beau). The expressions were parse-checked read-only on the NAS Prometheus. Run it
+# on the NAS before loading the rules.
+# Labels are the real scrape labels from prometheus-scrape.yml and the NAS config: job k3s-nodes carries
+# host/env/role, kube-state-metrics env testing/role k3s, nas-backups host nas/env production/role backups.
+# Evaluation every 1 m, as on the NAS.
 rule_files: [ltops-k3s.rules.yml]
-evaluation_interval: 30s
+evaluation_interval: 1m
 tests:
-  # rqlite and writer freshness. prod1/prod2 writers fresh, prod3 stale. rqlite-ops: member 1 lags, member 2
-  # is down. rqlite-delivery: no member sees a leader, member 2 has no series at all.
-  - interval: 30s
+  # 1. rqlite with mixed freshness. prod1/prod2 writers fresh, prod3 stale. rqlite-ops: ops-1 fails sync,
+  #    ops-2 does not answer. rqlite-delivery: both fresh members fail /readyz; delivery-2 still "passes" in
+  #    prod3's stale file, which must count neither as a passing peer nor as an observation.
+  - interval: 1m
     input_series:
-      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1"}', values: '0+30x20' }
-      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2"}', values: '0+30x20' }
-      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3"}', values: '0x20' }
-      - { series: 'ltops_rqlite_member_up{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x20' }
-      - { series: 'ltops_rqlite_leader_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x20' }
-      - { series: 'ltops_rqlite_sync_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x20' }
-      - { series: 'ltops_rqlite_member_up{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '1x20' }
-      - { series: 'ltops_rqlite_leader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '1x20' }
-      - { series: 'ltops_rqlite_sync_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '0x20' }
-      - { series: 'ltops_rqlite_member_up{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-ops",member="rqlite-ops-2",node="prod2"}', values: '0x20' }
-      - { series: 'ltops_rqlite_leader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-ops",member="rqlite-ops-2",node="prod2"}', values: '0x20' }
-      - { series: 'ltops_rqlite_member_up{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",cluster="rqlite-delivery",member="rqlite-delivery-0",node="prod1"}', values: '1x20' }
-      - { series: 'ltops_rqlite_leader_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",cluster="rqlite-delivery",member="rqlite-delivery-0",node="prod1"}', values: '0x20' }
-      - { series: 'ltops_rqlite_member_up{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-delivery",member="rqlite-delivery-1",node="prod2"}', values: '1x20' }
-      - { series: 'ltops_rqlite_leader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",cluster="rqlite-delivery",member="rqlite-delivery-1",node="prod2"}', values: '0x20' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s"}', values: '0+60x15' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s"}', values: '0+60x15' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3",env="testing",role="k3s"}', values: '0x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_sync_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_sync_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-1",node="prod2"}', values: '0x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-2",node="prod2"}', values: '0x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-0",node="prod1"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-0",node="prod1"}', values: '0x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-1",node="prod2"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-1",node="prod2"}', values: '0x15' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-2",node="prod3"}', values: '1x15' }
+      - { series: 'ltops_rqlite_readyz_ok{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3",env="testing",role="k3s",cluster="rqlite-delivery",member="rqlite-delivery-2",node="prod3"}', values: '1x15' }
     alert_rule_test:
-      - eval_time: 3m
-        alertname: RqliteNoLeader
+      - eval_time: 6m
+        alertname: RqliteClusterNotReady
         exp_alerts:
           - exp_labels: { severity: critical, cluster: rqlite-delivery }
-      - eval_time: 3m
-        alertname: RqliteRaftLag
-        exp_alerts:
-          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, cluster: rqlite-ops, member: rqlite-ops-1, node: prod2 }
-      - eval_time: 3m
-        alertname: RqliteMemberDown
-        exp_alerts:
-          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, cluster: rqlite-ops, member: rqlite-ops-2, node: prod2 }
-      # delivery members see no leader, but the whole cluster has none: RqliteNoLeader, not per member
-      - { eval_time: 3m, alertname: RqliteMemberNoLeader, exp_alerts: [] }
+            exp_annotations: { summary: "rqlite-delivery: 2 member(s) with a fresh result fail /readyz (leader contact or store) and none passes: writes probably fail. Members without a fresh result are not counted" }
+      # the only "passing" delivery peer is stale: no per-member claim of "another member passes"
+      - { eval_time: 6m, alertname: RqliteMemberNotReady, exp_alerts: [] }
       - eval_time: 6m
+        alertname: RqliteSyncNotReady
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, env: testing, role: k3s, cluster: rqlite-ops, member: rqlite-ops-1, node: prod2 }
+            exp_annotations: { summary: "rqlite-ops-1 on prod2: passes /readyz but not /readyz?sync within 2 s: its Raft commit index did not reach the leader's, or another sync check failed" }
+      - eval_time: 6m
+        alertname: RqliteMemberUnresponsive
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, env: testing, role: k3s, cluster: rqlite-ops, member: rqlite-ops-2, node: prod2 }
+            exp_annotations: { summary: "rqlite-ops-2 on prod2: pod not Running or /readyz?noleader not 200: the member does not serve (rqlite-ops quorum is 2 of 3)" }
+      # delivery-2 has series, but only in prod3's stale file (stale from 4m; for 5m)
+      - eval_time: 10m
         alertname: RqliteMemberMissing
         exp_alerts:
-          - exp_labels: { severity: critical, job: k3s-nodes, cluster: rqlite-delivery, member: rqlite-delivery-2 }
+          - exp_labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-2 }
+            exp_annotations: { summary: "rqlite-delivery-2: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" }
       - eval_time: 6m
         alertname: K3sMonitorStale
         exp_alerts:
-          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100", host: prod3 }
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100", host: prod3, env: testing, role: k3s }
+            exp_annotations: { summary: "prod3: K3s health observations over 3 min old: rqlite, Worker, renderer, PVC and cert state on this node is UNKNOWN" }
       - { eval_time: 6m, alertname: K3sMonitorWriterAbsent, exp_alerts: [] }
+      - { eval_time: 6m, alertname: K3sMonitorClockAhead, exp_alerts: [] }
 
-  # Workloads, with kube-state-metrics scraped through two node IPs (duplicate copies). prod2 not Ready, a pod
-  # crash-looping, the renderer Deployment at 0 of 1, Worker ops failing on both pods, no cloudflared at all,
-  # one backup 27.8 h old.
-  - interval: 30s
+  # 2. A future-dated writer and UNKNOWN probes. prod1's writer is 2 min ahead: its data is not used (no
+  #    stale, no member alert from it), and its passing renderer does not cancel prod2's failing one.
+  #    prod2: Worker ops UNKNOWN (-1), Clients passes, the renderer fails.
+  - interval: 1m
     input_series:
-      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1"}', values: '0+30x20' }
-      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2"}', values: '0+30x20' }
-      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",worker="ops",pod="w-a",node="prod1"}', values: '0x20' }
-      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",worker="ops",pod="w-b",node="prod2"}', values: '0x20' }
-      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",worker="clients",pod="w-a",node="prod1"}', values: '1x20' }
-      - { series: 'up{job="kube-state-metrics",instance="192.168.70.20:30880"}', values: '1x20' }
-      - { series: 'up{job="kube-state-metrics",instance="192.168.70.21:30880"}', values: '1x20' }
-      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",node="prod1",condition="Ready",status="true"}', values: '1x20' }
-      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.21:30880",node="prod1",condition="Ready",status="true"}', values: '1x20' }
-      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",node="prod2",condition="Ready",status="true"}', values: '0x20' }
-      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.21:30880",node="prod2",condition="Ready",status="true"}', values: '0x20' }
-      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",node="prod3",condition="Ready",status="true"}', values: '1x20' }
-      - { series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics",instance="192.168.70.20:30880",namespace="ltops-staging",pod="p1",container="c",reason="CrashLoopBackOff",uid="u1"}', values: '1x20' }
-      - { series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics",instance="192.168.70.21:30880",namespace="ltops-staging",pod="p1",container="c",reason="CrashLoopBackOff",uid="u1"}', values: '1x20' }
-      - { series: 'kube_deployment_spec_replicas{job="kube-state-metrics",instance="192.168.70.20:30880",namespace="ltops-staging",deployment="thumbnail-renderer"}', values: '1x20' }
-      - { series: 'kube_deployment_status_replicas_available{job="kube-state-metrics",instance="192.168.70.20:30880",namespace="ltops-staging",deployment="thumbnail-renderer"}', values: '0x20' }
-      - { series: 'ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"}', values: '-100000x20' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s"}', values: '120+60x10' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s"}', values: '0+60x10' }
+      - { series: 'ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",cluster="rqlite-ops",member="rqlite-ops-0",node="prod1"}', values: '0x10' }
+      - { series: 'ltops_renderer_health_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",pod="r-a",node="prod1"}', values: '1x10' }
+      - { series: 'ltops_renderer_health_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",pod="r-b",node="prod2"}', values: '0x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",worker="ops",pod="w-b",node="prod2"}', values: '-1x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",worker="clients",pod="w-b",node="prod2"}', values: '1x10' }
     alert_rule_test:
-      - eval_time: 3m
+      - eval_time: 6m
+        alertname: K3sMonitorClockAhead
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100", host: prod1, env: testing, role: k3s }
+            exp_annotations: { summary: "prod1: K3s health writer timestamp 2m 0s in the future (node clock ahead): its observations are not used, so this node's state is UNKNOWN" }
+      - { eval_time: 6m, alertname: K3sMonitorStale, exp_alerts: [] }
+      - { eval_time: 6m, alertname: RqliteMemberUnresponsive, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: K3sProbeUnknown
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", host: prod2, env: testing, role: k3s, worker: ops, pod: w-b, node: prod2, probe: worker_health_ok }
+            exp_annotations: { summary: "prod2: worker_health_ok for w-b got no complete HTTP response (curl failure, timeout or missing Host header): UNKNOWN, not healthy" }
+      # UNKNOWN is neither healthy nor "fails on every pod"
+      - { eval_time: 6m, alertname: WorkerUnhealthy, exp_alerts: [] }
+      - eval_time: 6m
+        alertname: WorkerHealthUnobserved
+        exp_alerts:
+          - exp_labels: { severity: critical, worker: ops }
+            exp_annotations: { summary: "Worker ops: no fresh, known /health result from any watched node: its state is UNKNOWN" }
+      - eval_time: 6m
+        alertname: RendererUnhealthy
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "Thumbnail renderer: /healthz fails on all 1 pod(s) with a fresh result and none passes: new thumbnails wait in the queue" }
+
+  # 3. Workloads. kube-state-metrics' one pod scraped through two node IPs (duplicate copies, real labels).
+  #    prod2 not Ready, a pod crash-looping, the renderer Deployment (name thumbnail-renderer, PR #900) at 0
+  #    of 2, Worker ops failing on both fresh pods while a stale file still says it passes, no cloudflared at
+  #    all, one backup 27.9 h old.
+  - interval: 1m
+    input_series:
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s"}', values: '0+60x10' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s"}', values: '0+60x10' }
+      - { series: 'ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3",env="testing",role="k3s"}', values: '0x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",worker="ops",pod="w-a",node="prod1"}', values: '0x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.21:9100",host="prod2",env="testing",role="k3s",worker="ops",pod="w-b",node="prod2"}', values: '0x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.22:9100",host="prod3",env="testing",role="k3s",worker="ops",pod="w-c",node="prod3"}', values: '1x10' }
+      - { series: 'ltops_worker_health_ok{job="k3s-nodes",instance="192.168.70.20:9100",host="prod1",env="testing",role="k3s",worker="clients",pod="w-a",node="prod1"}', values: '1x10' }
+      - { series: 'up{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s"}', values: '1x10' }
+      - { series: 'up{job="kube-state-metrics",instance="192.168.70.21:30880",env="testing",role="k3s"}', values: '1x10' }
+      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",node="prod1",condition="Ready",status="true"}', values: '1x10' }
+      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.21:30880",env="testing",role="k3s",node="prod1",condition="Ready",status="true"}', values: '1x10' }
+      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",node="prod2",condition="Ready",status="true"}', values: '0x10' }
+      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.21:30880",env="testing",role="k3s",node="prod2",condition="Ready",status="true"}', values: '0x10' }
+      - { series: 'kube_node_status_condition{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",node="prod3",condition="Ready",status="true"}', values: '1x10' }
+      - { series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",namespace="ltops-staging",pod="p1",container="c",reason="CrashLoopBackOff",uid="u1"}', values: '1x10' }
+      - { series: 'kube_pod_container_status_waiting_reason{job="kube-state-metrics",instance="192.168.70.21:30880",env="testing",role="k3s",namespace="ltops-staging",pod="p1",container="c",reason="CrashLoopBackOff",uid="u1"}', values: '1x10' }
+      - { series: 'kube_deployment_spec_replicas{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",namespace="ltops-staging",deployment="thumbnail-renderer"}', values: '2x10' }
+      - { series: 'kube_deployment_status_replicas_available{job="kube-state-metrics",instance="192.168.70.20:30880",env="testing",role="k3s",namespace="ltops-staging",deployment="thumbnail-renderer"}', values: '0x10' }
+      - { series: 'ltops_backup_last_success_timestamp_seconds{job="nas-backups",instance="192.168.50.80:9100",host="nas",env="production",role="backups",backup="ops-rqlite"}', values: '-100000x10' }
+    alert_rule_test:
+      - eval_time: 6m
         alertname: NodeNotReady
         exp_alerts:
-          - exp_labels: { severity: critical, job: kube-state-metrics, node: prod2, condition: Ready, status: "true" }
+          - exp_labels: { severity: critical, job: kube-state-metrics, env: testing, role: k3s, node: prod2, condition: Ready, status: "true" }
+            exp_annotations: { summary: "Kubernetes node prod2 is not Ready: its pods are being moved or are down" }
       - { eval_time: 6m, alertname: NodeMissing, exp_alerts: [] }
       - eval_time: 6m
         alertname: PodCrashLooping
         exp_alerts:
-          - exp_labels: { severity: warning, job: kube-state-metrics, namespace: ltops-staging, pod: p1, container: c, reason: CrashLoopBackOff, uid: u1 }
-      - eval_time: 3m
+          - exp_labels: { severity: warning, job: kube-state-metrics, env: testing, role: k3s, namespace: ltops-staging, pod: p1, container: c, reason: CrashLoopBackOff, uid: u1 }
+            exp_annotations: { summary: "ltops-staging/p1 (c): CrashLoopBackOff" }
+      - eval_time: 6m
         alertname: DeploymentDown
         exp_alerts:
-          - exp_labels: { severity: critical, job: kube-state-metrics, namespace: ltops-staging, deployment: thumbnail-renderer }
-      - eval_time: 3m
+          - exp_labels: { severity: critical, job: kube-state-metrics, env: testing, role: k3s, namespace: ltops-staging, deployment: thumbnail-renderer }
+            exp_annotations: { summary: "ltops-staging/thumbnail-renderer: no replica available" }
+      - eval_time: 6m
         alertname: WorkerUnhealthy
         exp_alerts:
           - exp_labels: { severity: critical, worker: ops }
+            exp_annotations: { summary: "Worker ops: /health fails on all 2 pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted" }
       - { eval_time: 6m, alertname: WorkerHealthUnobserved, exp_alerts: [] }
       - { eval_time: 6m, alertname: KubeStateMetricsDown, exp_alerts: [] }
-      - eval_time: 3m
+      - eval_time: 6m
         alertname: TunnelDown
         exp_alerts:
           - exp_labels: { severity: critical, job: cloudflared }
+            exp_annotations: { summary: "Cloudflare Tunnel: no connector has a connection to the edge: the Ops hostnames are unreachable" }
       - eval_time: 6m
         alertname: BackupMissing
         exp_alerts:
           - exp_labels: { severity: critical, backup: ops-rqlite }
+            exp_annotations: { summary: "Backup ops-rqlite: last verified success 1d 3h 52m 40s ago (over 26 h)" }

@@ -1,16 +1,21 @@
 # Prometheus rule file for the NAS Prometheus: K3s Ops workloads (task C2, for D's monitoring item).
 # Sources (prometheus-scrape.yml):
 #   job k3s-nodes           node-exporter :9100 on prod1-3, with k3s-textfile.sh's ltops_* metrics
-#   job kube-state-metrics  kube-state-metrics.yaml, three copies (one per node IP); rules take max without(instance)
+#   job kube-state-metrics  kube-state-metrics.yaml, one pod reached through three node IPs (three copies of
+#                           the same data, not three sources); rules take max without(instance)
 #   job cloudflared         Hermes's connectors (task D), one per node at most
 # Install: add to rule_files, then promtool check rules ltops-k3s.rules.yml && promtool test rules
 # ltops-k3s.rules.test.yml. What each alert means and the first fix: README.md.
-# Like A's ltops-clock.rules.yml: state alerts fire only on fresh writer data; stale, unreadable and missing
-# data have their own alerts, and every expected member and node has its own rule, so none goes quiet.
+# Like A's ltops-clock.rules.yml: state alerts use only fresh writer data (on both sides of any comparison
+# with peers); stale, future-dated, unreadable, unknown and missing data have their own alerts; every expected
+# member and node has its own rule, so none goes quiet. Writer probe values: 1 = HTTP 200, 0 = another HTTP
+# status or pod not Running, -1 = UNKNOWN (no complete HTTP response). Whole-service alerts count only fresh,
+# known results and say how many they saw; they never claim more than was observed.
 groups:
   - name: ltops-k3s-writer
     rules:
-      # Per node, present only while that node's writer is fresh (at most 180 s old: 30 s timer + 1 m scrape).
+      # Per node, present only while that node's writer is fresh (at most 180 s old: 30 s timer + 1 m scrape,
+      # and at most 30 s in the future).
       - record: ltops_k3s:fresh
         expr: >
           (time() - ltops_k3s_updated_timestamp_seconds{job="k3s-nodes"} <= 180)
@@ -21,12 +26,27 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "{{ $labels.host }}: K3s health observations over 3 min old: rqlite, Worker, renderer, PVC and cert state on this node is UNKNOWN"
+      - alert: K3sMonitorClockAhead
+        expr: ltops_k3s_updated_timestamp_seconds{job="k3s-nodes"} - time() > 30
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.host }}: K3s health writer timestamp {{ $value | humanizeDuration }} in the future (node clock ahead): its observations are not used, so this node's state is UNKNOWN"
       - alert: K3sMonitorReadFailed
         expr: ltops_k3s_read_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 5m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.host }}: the health writer could not read {{ $labels.source }}: that part of this node's state is UNKNOWN (not proven bad, not healthy)"
+          summary: "{{ $labels.host }}: the health writer could not read {{ $labels.source }} completely: that part of this node's state is UNKNOWN (not proven bad, not healthy)"
+      - alert: K3sProbeUnknown
+        expr: >
+          label_replace({__name__=~"ltops_(rqlite_readyz_noleader_ok|rqlite_readyz_ok|rqlite_readyz_sync_ok|worker_health_ok|renderer_health_ok)",job="k3s-nodes"},
+            "probe", "$1", "__name__", "ltops_(.+)") == -1
+          and on(instance) ltops_k3s:fresh
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.host }}: {{ $labels.probe }} for {{ $labels.member }}{{ $labels.pod }} got no complete HTTP response (curl failure, timeout or missing Host header): UNKNOWN, not healthy"
       - alert: K3sMonitorWriterAbsent
         expr: absent(ltops_k3s_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"})
         for: 3m
@@ -46,68 +66,76 @@ groups:
         annotations:
           summary: "prod3: no K3s health writer output in Prometheus (writer, textfile collector or scrape missing): this node's workloads are not watched"
 
+  # rqlite 10.6.6 readiness only (no /metrics). noleader = the HTTP service answers ready (not proof of Raft
+  # voter membership); readyz = composite readiness (leader contact, store); sync = also waits for the local
+  # Raft commit index to reach the leader's last-seen one (not SQLite apply). A 0 says which endpoint was not
+  # 200, not why.
   - name: ltops-rqlite
     rules:
-      - alert: RqliteNoLeader
-        expr: max by (cluster) (ltops_rqlite_leader_ok{job="k3s-nodes"} and on(instance) ltops_k3s:fresh) == 0
+      - alert: RqliteClusterNotReady
+        expr: >
+          count by (cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          unless on(cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 1m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.cluster }}: no member sees a leader: writes to this database fail"
-      - alert: RqliteMemberDown
-        expr: ltops_rqlite_member_up{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
+          summary: "{{ $labels.cluster }}: {{ $value }} member(s) with a fresh result fail /readyz (leader contact or store) and none passes: writes probably fail. Members without a fresh result are not counted"
+      - alert: RqliteMemberUnresponsive
+        expr: ltops_rqlite_readyz_noleader_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 2m
         labels: { severity: critical }
         annotations:
-          summary: "{{ $labels.member }} on {{ $labels.host }}: not answering /readyz: {{ $labels.cluster }} has lost a voter (quorum is 2 of 3)"
-      - alert: RqliteMemberNoLeader
+          summary: "{{ $labels.member }} on {{ $labels.host }}: pod not Running or /readyz?noleader not 200: the member does not serve ({{ $labels.cluster }} quorum is 2 of 3)"
+      - alert: RqliteMemberNotReady
         expr: >
-          (ltops_rqlite_leader_ok{job="k3s-nodes"} == 0
-           and on(instance, member) ltops_rqlite_member_up{job="k3s-nodes"} == 1
-           and on(instance) ltops_k3s:fresh)
-          unless on(cluster) (max by (cluster) (ltops_rqlite_leader_ok{job="k3s-nodes"}) == 0)
+          (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          and on(cluster) (ltops_rqlite_readyz_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 2m
         labels: { severity: warning }
         annotations:
-          summary: "{{ $labels.member }} on {{ $labels.host }}: running but sees no leader while the rest of {{ $labels.cluster }} does (cut off from the cluster)"
-      - alert: RqliteRaftLag
-        expr: ltops_rqlite_sync_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
+          summary: "{{ $labels.member }} on {{ $labels.host }}: answers but fails /readyz (leader contact or store) while another {{ $labels.cluster }} member passes"
+      - alert: RqliteSyncNotReady
+        expr: ltops_rqlite_readyz_sync_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 2m
         labels: { severity: warning }
         annotations:
-          summary: "{{ $labels.member }} on {{ $labels.host }}: cannot apply the leader's committed log within 2 s (raft lag)"
-      # one rule per expected member: a missing pod (pending, deleted, node gone) has no series at all
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-ops-0"})', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-0 }, annotations: { summary: "rqlite-ops-0: no member observation (pod not running on any watched node)" } }
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-ops-1"})', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-1 }, annotations: { summary: "rqlite-ops-1: no member observation (pod not running on any watched node)" } }
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-ops-2"})', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-2 }, annotations: { summary: "rqlite-ops-2: no member observation (pod not running on any watched node)" } }
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-delivery-0"})', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-0 }, annotations: { summary: "rqlite-delivery-0: no member observation (pod not running on any watched node)" } }
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-delivery-1"})', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-1 }, annotations: { summary: "rqlite-delivery-1: no member observation (pod not running on any watched node)" } }
-      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_member_up{job="k3s-nodes",member="rqlite-delivery-2"})', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-2 }, annotations: { summary: "rqlite-delivery-2: no member observation (pod not running on any watched node)" } }
+          summary: "{{ $labels.member }} on {{ $labels.host }}: passes /readyz but not /readyz?sync within 2 s: its Raft commit index did not reach the leader's, or another sync check failed"
+      # one rule per expected member, counting only fresh observations: a stale writer's last file must not hide it
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-ops-0"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-0 }, annotations: { summary: "rqlite-ops-0: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-ops-1"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-1 }, annotations: { summary: "rqlite-ops-1: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-ops-2"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-ops, member: rqlite-ops-2 }, annotations: { summary: "rqlite-ops-2: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-delivery-0"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-0 }, annotations: { summary: "rqlite-delivery-0: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-delivery-1"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-1 }, annotations: { summary: "rqlite-delivery-1: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
+      - { alert: RqliteMemberMissing, expr: 'absent(ltops_rqlite_readyz_noleader_ok{job="k3s-nodes",member="rqlite-delivery-2"} and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, cluster: rqlite-delivery, member: rqlite-delivery-2 }, annotations: { summary: "rqlite-delivery-2: no fresh observation (pod pending, deleted or on a node whose writer is stale or gone)" } }
 
   - name: ltops-workloads
     rules:
       # Workers: one workerd process serves Ops, Clients and Sync; Ops and Clients /health are probed per pod.
       - alert: WorkerUnhealthy
-        expr: max by (worker) (ltops_worker_health_ok{job="k3s-nodes"} and on(instance) ltops_k3s:fresh) == 0
+        expr: >
+          count by (worker) (ltops_worker_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          unless on(worker) (ltops_worker_health_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 2m
         labels: { severity: critical }
         annotations:
-          summary: "Worker {{ $labels.worker }}: /health fails on every pod: the Worker is down"
+          summary: "Worker {{ $labels.worker }}: /health fails on all {{ $value }} pod(s) with a fresh result and none passes. Pods without a fresh, known result are not counted"
       - alert: WorkerPodUnhealthy
         expr: ltops_worker_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "Worker {{ $labels.worker }} in {{ $labels.pod }} on {{ $labels.host }}: /health fails (other pods still serve)"
-      - { alert: WorkerHealthUnobserved, expr: 'absent(ltops_worker_health_ok{job="k3s-nodes",worker="ops"})', for: 5m, labels: { severity: critical, worker: ops }, annotations: { summary: "Worker ops: no health observation (no Workers pod running on a watched node)" } }
-      - { alert: WorkerHealthUnobserved, expr: 'absent(ltops_worker_health_ok{job="k3s-nodes",worker="clients"})', for: 5m, labels: { severity: critical, worker: clients }, annotations: { summary: "Worker clients: no health observation (no Workers pod running on a watched node)" } }
+          summary: "Worker {{ $labels.worker }} in {{ $labels.pod }} on {{ $labels.host }}: /health fails"
+      - { alert: WorkerHealthUnobserved, expr: 'absent(ltops_worker_health_ok{job="k3s-nodes",worker="ops"} >= 0 and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, worker: ops }, annotations: { summary: "Worker ops: no fresh, known /health result from any watched node: its state is UNKNOWN" } }
+      - { alert: WorkerHealthUnobserved, expr: 'absent(ltops_worker_health_ok{job="k3s-nodes",worker="clients"} >= 0 and on(instance) ltops_k3s:fresh)', for: 5m, labels: { severity: critical, worker: clients }, annotations: { summary: "Worker clients: no fresh, known /health result from any watched node: its state is UNKNOWN" } }
       - alert: RendererUnhealthy
-        expr: max(ltops_renderer_health_ok{job="k3s-nodes"} and on(instance) ltops_k3s:fresh) == 0
+        expr: >
+          count(ltops_renderer_health_ok{job="k3s-nodes"} == 0 and on(instance) ltops_k3s:fresh)
+          unless on() (ltops_renderer_health_ok{job="k3s-nodes"} == 1 and on(instance) ltops_k3s:fresh)
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "Thumbnail renderer: /healthz fails on every pod: new thumbnails wait in the queue"
-      - { alert: RendererHealthUnobserved, expr: 'absent(ltops_renderer_health_ok{job="k3s-nodes"})', for: 10m, labels: { severity: warning }, annotations: { summary: "Thumbnail renderer: no health observation (no renderer pod running on a watched node)" } }
+          summary: "Thumbnail renderer: /healthz fails on all {{ $value }} pod(s) with a fresh result and none passes: new thumbnails wait in the queue"
+      - { alert: RendererHealthUnobserved, expr: 'absent(ltops_renderer_health_ok{job="k3s-nodes"} >= 0 and on(instance) ltops_k3s:fresh)', for: 10m, labels: { severity: warning }, annotations: { summary: "Thumbnail renderer: no fresh, known /healthz result from any watched node: its state is UNKNOWN" } }
 
       - alert: KubeStateMetricsDown
         expr: sum(up{job="kube-state-metrics"}) == 0 or absent(up{job="kube-state-metrics"})

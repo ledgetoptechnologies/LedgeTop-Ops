@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 # Writes this node's K3s health as ltops_* metrics for node-exporter's textfile collector, which the NAS
 # Prometheus already scrapes (job k3s-nodes, :9100). Run as root every 30 s by k3s-textfile.timer.
-# What has no Prometheus endpoint of its own is read here, the same way kubelet's probes reach the pods:
-#   - rqlite members on this node: /readyz?noleader (member up), /readyz (leader known) and /readyz?sync
-#     (applied up to the leader's commit index within 2 s: raft lag). All anonymous `ready`: no credential;
-#   - Workers pods on this node: Ops and Clients /health, with the Host header from the pod's own probes
-#     (Sync's /health needs Access, so it is not probed; one workerd process serves all three);
-#   - the renderer pod on this node: /healthz;
-#   - PVC usage: this node's kubelet volume stats (kubelet_volume_stats_*), passed through unchanged;
-#   - Longhorn volumes attached to this node: size and actual size;
-#   - expiry of the K3s certificates on this node.
-# Each node reports only what runs on it, so every series appears once. A source that cannot be read is
-# reported as ltops_k3s_read_ok{source=...} 0 (UNKNOWN), never as healthy.
+# What has no Prometheus endpoint of its own is read here, the same way kubelet's probes reach the pods.
+# Each metric claims only what its probe measured:
+#   - rqlite members on this node (rqlite 10.6.6, anonymous `ready` permission, no credential):
+#       ltops_rqlite_readyz_noleader_ok  /readyz?noleader: the member's HTTP service answers ready, leader
+#                                        check skipped. It does not prove the member is still a Raft voter.
+#       ltops_rqlite_readyz_ok           /readyz: composite readiness (leader contact, store), probed only
+#                                        when noleader is 1. A 0 is not proof that no leader exists.
+#       ltops_rqlite_readyz_sync_ok      /readyz?sync&timeout=2s: also waits until the local Raft commit index
+#                                        reaches the last leader commit index it saw (not SQLite apply).
+#                                        Probed only when /readyz is 1. A 0 is any sync-readiness failure.
+#   - Workers pods: ltops_worker_health_ok, Ops and Clients /health with the Host header from the pod's own
+#     probes (Sync's /health needs Access, so it is not probed; one workerd process serves all three);
+#   - renderer pods (app.kubernetes.io/name=ltds-thumbnail-renderer, PR #900): ltops_renderer_health_ok, /healthz;
+#   - PVC usage: this node's kubelet volume stats, complete used/capacity pairs only;
+#   - Longhorn volumes attached to this node: size and actual size, complete rows only;
+#   - expiry of the K3s certificates on this node, subdirectories included.
+# Probe values: 1 = HTTP 200; 0 = another HTTP status, or the pod is not Running; -1 = UNKNOWN (curl failed,
+# timed out or the transfer was incomplete, or the probe's Host header is missing). Never 1 without a
+# complete 200.
+# ltops_k3s_read_ok{source} is 1 only when that source was read completely and every row was valid. On 0,
+# the valid rows are still written, and the source's state is partly UNKNOWN.
 set -uo pipefail
 NS=${LTOPS_NAMESPACE:-ltops-staging}
 NODE=${LTOPS_NODE:-$(hostname -s)}
@@ -24,61 +34,95 @@ OPENSSL=${OPENSSL:-openssl}
 tmp=$(mktemp "$OUT.XXXXXX") || exit 1
 trap 'rm -f "$tmp"' EXIT
 m() { printf '%s\n' "$*" >> "$tmp"; }
-# HTTP status of one GET, 000 if it could not be made. 3 s per call.
-http() { $CURL -s -o /dev/null -m 3 -w '%{http_code}' "$@" 2>/dev/null || true; }
-up() { [ "$(http "$@")" = 200 ] && echo 1 || echo 0; }
+# One GET, 3 s: 1 for a complete 200, 0 for another complete HTTP status, -1 when curl itself failed.
+probe() {
+  local code rc
+  code=$($CURL -s -o /dev/null -m 3 -w '%{http_code}' "$@" 2>/dev/null); rc=$?
+  if [ $rc -ne 0 ] || ! [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then echo -1
+  elif [ "$code" = 200 ]; then echo 1; else echo 0; fi
+}
 
 # ---- pods scheduled on this node ----
 # name, app.kubernetes.io/name, pod IP, phase, readiness Host header, liveness Host header
 if pods=$($KUBECTL get pods -n "$NS" --field-selector "spec.nodeName=$NODE" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.status.podIP}{"\t"}{.status.phase}{"\t"}{.spec.containers[0].readinessProbe.httpGet.httpHeaders[0].value}{"\t"}{.spec.containers[0].livenessProbe.httpGet.httpHeaders[0].value}{"\n"}{end}' 2>/dev/null)
 then m 'ltops_k3s_read_ok{source="pods"} 1'; else m 'ltops_k3s_read_ok{source="pods"} 0'; pods=; fi
-while IFS=$'\t' read -r pod app ip phase ready_host live_host; do
+# awk keeps empty tab-separated fields (bash `read` with IFS=tab would merge them and shift the columns)
+while IFS='|' read -r pod app ip phase ready_host live_host; do
   [ -n "$pod" ] || continue
   running=0; [ "$phase" = Running ] && [ -n "$ip" ] && running=1
   case "$app" in
     rqlite-ops|rqlite-delivery)
       l="cluster=\"$app\",member=\"$pod\",node=\"$NODE\""
-      member=0; leader=0
-      [ $running = 1 ] && member=$(up "http://$ip:4001/readyz?noleader")
-      [ $member = 1 ] && leader=$(up "http://$ip:4001/readyz")
-      m "ltops_rqlite_member_up{$l} $member"
-      m "ltops_rqlite_leader_ok{$l} $leader"
-      # sync only means something with a leader: without one, leader_ok 0 already says so
-      [ $leader = 1 ] && m "ltops_rqlite_sync_ok{$l} $(up "http://$ip:4001/readyz?sync&timeout=2s")" ;;
+      noleader=0; [ $running = 1 ] && noleader=$(probe "http://$ip:4001/readyz?noleader")
+      m "ltops_rqlite_readyz_noleader_ok{$l} $noleader"
+      if [ "$noleader" = 1 ]; then
+        ready=$(probe "http://$ip:4001/readyz"); m "ltops_rqlite_readyz_ok{$l} $ready"
+        [ "$ready" = 1 ] && m "ltops_rqlite_readyz_sync_ok{$l} $(probe "http://$ip:4001/readyz?sync&timeout=2s")"
+      fi ;;
     ltds-ops-workers) # ports per B's workers.yaml: ops 8080, clients 8081
       for w in "ops 8080 $ready_host" "clients 8081 $live_host"; do
         set -- $w; v=0
-        [ $running = 1 ] && [ -n "${3:-}" ] && v=$(up -H "Host: $3" "http://$ip:$2/health")
+        if [ $running = 1 ]; then v=-1; [ -n "${3:-}" ] && v=$(probe -H "Host: $3" "http://$ip:$2/health"); fi
         m "ltops_worker_health_ok{worker=\"$1\",pod=\"$pod\",node=\"$NODE\"} $v"
       done ;;
-    thumbnail-renderer)
-      v=0; [ $running = 1 ] && v=$(up "http://$ip:8080/healthz")
+    ltds-thumbnail-renderer)
+      v=0; [ $running = 1 ] && v=$(probe "http://$ip:8080/healthz")
       m "ltops_renderer_health_ok{pod=\"$pod\",node=\"$NODE\"} $v" ;;
   esac
-done <<< "$pods"
+done < <(awk -F'\t' 'NF { print $1 "|" $2 "|" $3 "|" $4 "|" $5 "|" $6 }' <<< "$pods")
 
-# ---- PVC usage, from this node's kubelet ----
-if vols=$($KUBECTL get --raw "/api/v1/nodes/$NODE/proxy/metrics" 2>/dev/null)
-then m 'ltops_k3s_read_ok{source="kubelet"} 1'; grep -E '^kubelet_volume_stats_(used|capacity)_bytes\{' <<< "$vols" >> "$tmp"
-else m 'ltops_k3s_read_ok{source="kubelet"} 0'; fi
+# ---- PVC usage, from this node's kubelet: complete, numeric used/capacity pairs only ----
+pvc_pairs() {
+  awk '
+    /^kubelet_volume_stats_(used|capacity)_bytes\{/ {
+      b = index($0, "{"); e = index($0, "} ")
+      if (!e) { bad = 1; next }
+      name = substr($0, 1, b - 1); lab = substr($0, b, e - b + 1); v = substr($0, e + 2)
+      if (v !~ /^[0-9]+(\.[0-9]+)?([eE][+]?[0-9]+)?$/) { bad = 1; next }
+      val[name, lab] = v; seen[lab] = 1
+    }
+    END {
+      u = "kubelet_volume_stats_used_bytes"; c = "kubelet_volume_stats_capacity_bytes"
+      for (l in seen) {
+        if (((u, l) in val) && ((c, l) in val) && val[c, l] + 0 > 0) {
+          print u l " " val[u, l]; print c l " " val[c, l]
+        } else bad = 1
+      }
+      exit bad
+    }'
+}
+if vols=$($KUBECTL get --raw "/api/v1/nodes/$NODE/proxy/metrics" 2>/dev/null) && pairs=$(pvc_pairs <<< "$vols")
+then ok=1; else ok=0; fi
+[ -n "${pairs:-}" ] && m "$pairs"
+m "ltops_k3s_read_ok{source=\"kubelet\"} $ok"
 
-# ---- Longhorn volumes attached to this node ----
-if lh=$($KUBECTL get volumes.longhorn.io -n longhorn-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.currentNodeID}{"\t"}{.spec.size}{"\t"}{.status.actualSize}{"\t"}{.status.kubernetesStatus.namespace}{"\t"}{.status.kubernetesStatus.pvcName}{"\n"}{end}' 2>/dev/null)
-then m 'ltops_k3s_read_ok{source="longhorn"} 1'; else m 'ltops_k3s_read_ok{source="longhorn"} 0'; lh=; fi
-while IFS=$'\t' read -r vol owner size actual pvcns pvc; do
-  [ -n "$vol" ] && [ "$owner" = "$NODE" ] || continue # detached volumes have no owner and do not grow
-  l="volume=\"$vol\",namespace=\"$pvcns\",persistentvolumeclaim=\"$pvc\",node=\"$NODE\""
-  m "ltops_longhorn_volume_size_bytes{$l} ${size:-0}"
-  m "ltops_longhorn_volume_actual_size_bytes{$l} ${actual:-0}"
-done <<< "$lh"
+# ---- Longhorn volumes attached to this node: complete rows only ----
+lh_rows() {
+  awk -F'\t' -v node="$NODE" '
+    NF == 0 { next }
+    NF != 6 { bad = 1; next }
+    $2 != node { next } # detached volumes (no owner) do not grow; other nodes report their own
+    $1 == "" || $3 !~ /^[0-9]+$/ || $3 + 0 == 0 || $4 !~ /^[0-9]+$/ || $5 == "" || $6 == "" { bad = 1; next }
+    {
+      l = "{volume=\"" $1 "\",namespace=\"" $5 "\",persistentvolumeclaim=\"" $6 "\",node=\"" node "\"}"
+      print "ltops_longhorn_volume_size_bytes" l " " $3; print "ltops_longhorn_volume_actual_size_bytes" l " " $4
+    }
+    END { exit bad }'
+}
+if lh=$($KUBECTL get volumes.longhorn.io -n longhorn-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.currentNodeID}{"\t"}{.spec.size}{"\t"}{.status.actualSize}{"\t"}{.status.kubernetesStatus.namespace}{"\t"}{.status.kubernetesStatus.pvcName}{"\n"}{end}' 2>/dev/null) \
+  && rows=$(lh_rows <<< "$lh")
+then ok=1; else ok=0; fi
+[ -n "${rows:-}" ] && m "$rows"
+m "ltops_k3s_read_ok{source=\"longhorn\"} $ok"
 
-# ---- K3s certificate expiry ----
+# ---- K3s certificate expiry, subdirectories included (server/tls/etcd) ----
 certs=1 n=0
-for f in $(for d in $CERT_DIRS; do ls "$d"/*.crt 2>/dev/null; done); do
+while IFS= read -r f; do
   n=$((n + 1))
-  end=$($OPENSSL x509 -noout -enddate -in "$f" 2>/dev/null | cut -d= -f2-)
-  if [ -n "$end" ] && t=$(date -u -d "$end" +%s 2>/dev/null); then m "ltops_cert_not_after_timestamp_seconds{path=\"$f\"} $t"; else certs=0; fi
-done
+  if out=$($OPENSSL x509 -noout -enddate -in "$f" 2>/dev/null) && [[ $out == notAfter=* ]] \
+    && t=$(date -u -d "${out#notAfter=}" +%s 2>/dev/null) && [[ $t =~ ^[0-9]+$ ]]
+  then m "ltops_cert_not_after_timestamp_seconds{path=\"$f\"} $t"; else certs=0; fi
+done < <(for d in $CERT_DIRS; do [ -d "$d" ] && find "$d" -type f -name '*.crt' 2>/dev/null; done | sort)
 [ $n -gt 0 ] || certs=0 # no certificate found is not "all fine"
 m "ltops_k3s_read_ok{source=\"certs\"} $certs"
 

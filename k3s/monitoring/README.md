@@ -8,12 +8,12 @@ PrometheusRule CRD and no second Prometheus.
 ## How each thing is watched
 | What | Source | Why this way |
 |---|---|---|
-| rqlite members, both clusters | `k3s-textfile.sh` → node-exporter textfile → job `k3s-nodes` | rqlite 10.6.6 has no Prometheus endpoint (`/metrics` is 404; `/status` and `/debug/vars` are JSON). `/readyz` is open to anonymous `ready` in A's auth file, so no credential is needed. `/readyz?noleader` = member up, `/readyz` = leader known, `/readyz?sync&timeout=2s` = applied up to the leader's commit index (raft lag). |
+| rqlite members, both clusters | `k3s-textfile.sh` → node-exporter textfile → job `k3s-nodes` | rqlite 10.6.6 has no Prometheus endpoint (`/metrics` is 404; `/status` and `/debug/vars` are JSON). `/readyz` is open to anonymous `ready` in A's auth file, so no credential is needed. Each metric claims only what its endpoint answers (checked against rqlite 10.6.6 source by Hermes): `ltops_rqlite_readyz_noleader_ok` = the HTTP service answers ready with the leader check skipped (not proof of Raft voter membership); `ltops_rqlite_readyz_ok` = composite readiness, leader contact and store; `ltops_rqlite_readyz_sync_ok` = also waits until the local Raft commit index reaches the leader's last-seen one within 2 s (not SQLite apply). A 0 says which endpoint was not 200, not why. |
 | Worker health, per Worker | same writer: Ops `/health` (:8080) and Clients `/health` (:8081) in each Workers pod, with the Host header from the pod's own probes | Sync's `/health` needs Access, so it is not probed. One workerd process serves all three Workers, so Ops/Clients health also covers Sync's process. |
-| Renderer | same writer: `/healthz` | |
-| PVC usage | same writer: this node's kubelet `kubelet_volume_stats_*` | No kubelet credential on the NAS. |
-| Longhorn volumes | same writer: `volumes.longhorn.io` size and actual size, attached volumes only | |
-| K3s certificates | same writer: `openssl` on `/var/lib/rancher/k3s/{server/tls,agent}/*.crt` | |
+| Renderer | same writer: `/healthz` on pods labelled `app.kubernetes.io/name=ltds-thumbnail-renderer` (PR #900's label; the Deployment is `thumbnail-renderer`) | |
+| PVC usage | same writer: this node's kubelet `kubelet_volume_stats_*`, complete numeric used/capacity pairs only | No kubelet credential on the NAS. |
+| Longhorn volumes | same writer: `volumes.longhorn.io` size and actual size, attached volumes only, complete rows only | |
+| K3s certificates | same writer: `openssl` on every `*.crt` under `/var/lib/rancher/k3s/server/tls` and `/var/lib/rancher/k3s/agent`, subdirectories included (`tls/etcd`) | A failed `openssl` is a failed read, even if it printed a date. |
 | Pods, restarts, crash loops, Deployments, nodes | `kube-state-metrics.yaml` → job `kube-state-metrics` | Not present before (no such target on 2026-12-05). |
 | Node disks (Beau's 80% budget) | node-exporter, job `k3s-nodes` (already scraped) | |
 | Tunnel and Worker 5xx | cloudflared `--metrics`, job `cloudflared` (Hermes's connectors) | |
@@ -21,9 +21,18 @@ PrometheusRule CRD and no second Prometheus.
 | Backups, second view | kube-state-metrics `kube_cronjob_status_last_successful_time` for `rqlite-ops-backup` / `rqlite-delivery-backup` | Works before the NAS collector exists. |
 
 The writer runs on each node every 30 s and reports only what runs on that node, so each series appears
-once. It probes pods the same way kubelet's own probes reach them, from the node. **Check at install** that a
-node can reach its local pods' ports under the namespace's default-deny policy, as kubelet does. If it can't,
-`ltops_*_health_ok` and `ltops_rqlite_member_up` read 0, and the alerts say so.
+once. It probes pods the same way kubelet's own probes reach them, from the node.
+- Probe values: `1` = a complete HTTP 200; `0` = another HTTP status, or the pod is not Running; `-1` =
+  **UNKNOWN**: curl failed (refused, timeout, incomplete transfer such as exit 18 with a 200) or the probe's Host
+  header is missing. A curl failure is never read as healthy.
+- `ltops_k3s_read_ok{source}` is 1 only when that source was read completely with every row valid. A partial
+  PVC pair, a Longhorn row with a blank column, a non-numeric value or a failed `openssl` makes it 0; the valid
+  rows are still written, the bad ones are dropped, never written as 0 or with shifted columns.
+- Rules use a node's data only while its writer is fresh (at most 3 min old and at most 30 s in the future),
+  on both sides of any comparison between members or pods. Whole-service alerts count only fresh, known results
+  and state how many they saw.
+- **Check at install** that a node can reach its local pods' ports under the namespace's default-deny policy,
+  as kubelet does. If it can't, the probes read `-1` and `K3sProbeUnknown` fires.
 
 ## Files
 | File | What |
@@ -31,8 +40,8 @@ node can reach its local pods' ports under the namespace's default-deny policy, 
 | `prometheus-scrape.yml` | Additions to `/config/prometheus.yml`: `rule_files`, plus jobs `kube-state-metrics` and `cloudflared`. Job `k3s-nodes` is unchanged. |
 | `ltops-k3s.rules.yml`, `ltops-k3s.rules.test.yml` | The rules and their promtool unit tests (injected series). |
 | `k3s-textfile.sh`, `.service`, `.timer` | The per-node writer, run as root every 30 s. |
-| `k3s-textfile.test.sh` | Offline test of the writer, with fake kubectl, curl and openssl. |
-| `kube-state-metrics.yaml` | Namespace `ltops-monitoring`. Reads pods, nodes, deployments and statefulsets only. NodePort 30880. |
+| `k3s-textfile.test.sh` | Offline test of the writer, with fake kubectl, curl and openssl, including Hermes's 908c repros. |
+| `kube-state-metrics.yaml` | Namespace `ltops-monitoring`. Reads pods, nodes, deployments, statefulsets and cronjobs only. NodePort 30880. |
 | `validate-rules.py` | Read-only check of every expression against the NAS Prometheus query API. Use it until promtool is there. |
 
 ## Install (Hermes, with the staging deploy)
@@ -86,6 +95,13 @@ e-mailer inside the cluster it watches.
 - **Backups through the NAS collector** need node-exporter's textfile collector on the NAS (a NAS host change).
   Until then `BackupMetricAbsent` fires, and `BackupCronJobNotSucceeding` is the working view.
 - **Detached Longhorn volumes** are not reported: a volume with no owner node does not grow.
+- **Storage ratios are not a physical-disk inventory.** `NodeDiskUsageHigh` is the root filesystem only;
+  `PvcUsageHigh` and `LonghornVolumeUsageHigh` are per volume. None of them measures each physical SSD or where
+  Longhorn places replicas, so Beau's 80% budget is covered only where replicas live on `/`.
+- **kube-state-metrics is one pod.** Its three NodePort targets are three paths to the same pod, not three
+  independent sources.
+- **rqlite Raft voter membership is not measured.** The readiness endpoints cannot show it; `/status` (JSON)
+  could, with a credential, and is not read.
 
 ## Alerts: what each means and the first fix
 Severity `critical`: act now. `warning`: act today.
@@ -95,30 +111,34 @@ Severity `critical`: act now. `warning`: act today.
   - **First fix:** `systemctl status k3s-textfile.timer`, then `node_exporter`'s textfile flag. Also check A's `NodeExporterDown`.
 - `K3sMonitorStale`: output over 3 min old.
   - **First fix:** `journalctl -u k3s-textfile.service`. A run stuck on curl timeouts is capped at 60 s.
-- `K3sMonitorReadFailed`: `source` = pods, kubelet, longhorn or certs could not be read (the API server is down, or a permission or path changed). That part of the node's state is **unknown**.
+- `K3sMonitorClockAhead`: the writer's timestamp is over 30 s in the future, so its data is not used and the node's state is **unknown**.
+  - **First fix:** check that node's clock (A's clock alerts, `chronyc tracking`).
+- `K3sMonitorReadFailed`: `source` = pods, kubelet, longhorn or certs could not be read completely (the API server is down, a permission or path changed, a row was incomplete, or `openssl` failed). That part of the node's state is **unknown**; valid rows are still reported.
   - **First fix:** run the script by hand as root and read its stderr: `bash -x /usr/local/lib/ltops-monitoring/k3s-textfile.sh`.
+- `K3sProbeUnknown` (warning): one probe (`probe` label) got no complete HTTP response. That member or pod is **unknown**, not healthy and not counted by the whole-service alerts.
+  - **First fix:** from the node, `curl -v` the pod IP and port; check the namespace NetworkPolicy and the pod's probe Host header.
 
-**rqlite** (`cluster` = rqlite-ops or rqlite-delivery):
-- `RqliteNoLeader`: no member sees a leader, so writes fail.
+**rqlite** (`cluster` = rqlite-ops or rqlite-delivery). The alerts name the endpoint that failed, not a cause:
+- `RqliteClusterNotReady`: every member with a fresh result fails `/readyz` (leader contact or store) and none passes. `$value` is how many were seen; members without a fresh result have their own alerts. Writes probably fail.
   - **First fix:** `kubectl -n ltops-staging get pods -l app.kubernetes.io/name=<cluster> -o wide`. If fewer than 2 run, bring members back; quorum is 2 of 3.
-  - Then look at `rqlite-<cluster>-N` logs for election errors.
+  - Then look at `rqlite-<cluster>-N` logs for election or store errors.
   - Do not delete PVCs.
-- `RqliteMemberDown`: the member is not answering `/readyz?noleader`, so the cluster has lost a voter.
+- `RqliteMemberUnresponsive`: the pod is not Running, or `/readyz?noleader` is not 200, so the member does not serve.
   - **First fix:** `kubectl describe pod` and the logs. Liveness restarts it. If it is stuck on its volume, check Longhorn.
-- `RqliteMemberNoLeader` (warning): the member runs but is cut off while the others have a leader.
-  - **First fix:** check that node's network, and A's clock alerts.
-- `RqliteRaftLag` (warning): the member cannot apply the leader's committed log within 2 s.
-  - **First fix:** check node load, disk latency and Longhorn volume health.
-- `RqliteMemberMissing` (one per member): the member's pod is not running on any watched node (pending, deleted, or its node is gone).
-  - **First fix:** `kubectl get pod <member> -o wide`; for a pending pod, `kubectl describe` (quota, PVC attach, anti-affinity).
+- `RqliteMemberNotReady` (warning): the member answers but fails `/readyz` while another fresh member of the cluster passes.
+  - **First fix:** check that node's network to the other members, and A's clock alerts.
+- `RqliteSyncNotReady` (warning): the member passes `/readyz` but not `/readyz?sync&timeout=2s`: its Raft commit index did not reach the leader's within 2 s, or another sync check failed. It is not a measure of SQLite apply.
+  - **First fix:** check node load, disk latency and Longhorn volume health, then the member's log.
+- `RqliteMemberMissing` (one per member): no fresh observation of the member: its pod is pending or deleted, or it runs on a node whose writer is stale or gone.
+  - **First fix:** `kubectl get pod <member> -o wide`; for a pending pod, `kubectl describe` (quota, PVC attach, anti-affinity). If the pod runs, see the writer alerts for its node.
 
 **Workers, renderer and Kubernetes:**
-- `WorkerUnhealthy` (`worker` = ops or clients): `/health` fails on every pod, so the Worker is down.
+- `WorkerUnhealthy` (`worker` = ops or clients): `/health` fails on every pod with a fresh, known result and none passes, so the Worker is probably down. `$value` is how many pods were seen.
   - **First fix:** `kubectl -n ltops-staging logs deploy/ltds-ops-workers`. The usual causes are config/secret changes and D1/rqlite reachability. Roll back with B's `rollback-staging.sh`.
-- `WorkerPodUnhealthy` (warning): one pod fails while the others serve.
+- `WorkerPodUnhealthy` (warning): `/health` fails on that pod.
   - **First fix:** delete that pod and watch its replacement.
-- `WorkerHealthUnobserved`: no Workers pod is running on a watched node. Check `DeploymentDown` and `NodeNotReady`.
-- `RendererUnhealthy` / `RendererHealthUnobserved` (warning): new thumbnails wait; nothing is lost, because the queue retries.
+- `WorkerHealthUnobserved`: no fresh, known `/health` result from any node: no Workers pod runs on a node with a fresh writer, or every probe is unknown. Check `DeploymentDown`, `NodeNotReady` and `K3sProbeUnknown`.
+- `RendererUnhealthy` / `RendererHealthUnobserved` (warning): `/healthz` fails on every pod with a fresh result, or there is no fresh, known result at all. New thumbnails wait; nothing is lost, because the queue retries.
   - **First fix:** `kubectl logs deploy/thumbnail-renderer`. Check that the image digest is imported on the node.
 - `KubeStateMetricsDown`: the pod, Deployment and node alerts are blind.
   - **First fix:** `kubectl -n ltops-monitoring get pods`, and NodePort 30880 from the NAS.
@@ -158,11 +178,10 @@ Severity `critical`: act now. `warning`: act today.
 - `BackupCronJobNotSucceeding`: the CronJob's last successful Job is over 26 h old. This is the cluster's view, independent of the NAS collector. **First fix:** as for `BackupMissing`.
 
 ## Checks run
-- `bash k3s/monitoring/k3s-textfile.test.sh`: 27 checks.
-  - Healthy members, a member without a leader, a pending member, Ops healthy and Clients 503, renderer, kubelet volume pass-through, Longhorn ownership, certs.
-  - Every read failing, which shows UNKNOWN, not healthy.
-  - Well-formed exposition lines.
-- `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 43 expressions parse on the NAS Prometheus (GET only).
-  - The negative control, a `rate()` of an instant vector, is rejected.
-  - With the threshold lowered to 20%, `NodeDiskUsageHigh` selects prod1–3 `/` (21.8–23.9% used).
-- **Not run:** `promtool test rules` (no promtool here) and anything on the cluster or the NAS config.
+- `bash k3s/monitoring/k3s-textfile.test.sh`: 78 checks pass. The 908c writer fails 31 of them.
+  - Baseline: a ready and synced member, a member failing `/readyz`, a pending member, Ops healthy and Clients 503, renderer, a complete PVC pair, Longhorn ownership, nested certs.
+  - Hermes's 908c repros, each now a test: the renderer label (only `ltds-thumbnail-renderer` is probed); a partial PVC pair, blank Longhorn columns and a failing `openssl` (dropped, source 0, valid rows kept, nested cert read); `/readyz?sync` 503 (sync 0 only); curl exit 18 with a 200 (UNKNOWN `-1`); a timeout on the first probe (UNKNOWN, nothing further probed); every read failing (all sources 0, no probe).
+  - Every run's output is well-formed exposition text.
+- `python -I k3s/monitoring/validate-rules.py k3s/monitoring/ltops-k3s.rules.yml`: all 45 expressions parse on the NAS Prometheus (GET only).
+- `ltops-k3s.rules.test.yml`: 3 scenarios, 24 assertions, 15 expected firing alerts, each with its labels and rendered summary. They cover mixed freshness (a stale "passing" peer), a future-dated writer, UNKNOWN probes, the real scrape labels and 1 min evaluation.
+- **Not run:** `promtool check rules` / `promtool test rules` (blocked pending Beau), and anything on the cluster or the NAS config.
