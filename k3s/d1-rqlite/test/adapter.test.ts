@@ -55,7 +55,7 @@ test("exec skips blank lines like D1 (rqlite returns no result for an empty stat
   const fetch = async (_u: string | URL | Request, i?: RequestInit) => { sent = JSON.parse(String(i?.body)); return new Response(JSON.stringify({ results: sent.map(() => ({})) })); };
   const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
   assert.equal((await db.exec("\n  CREATE TABLE a(x);\n\n  CREATE TABLE b(x);\n    ")).count, 2);
-  assert.equal(sent.filter((st: any) => !String(st[0]).includes("_cf_rq_write_outcome")).length, 2);
+  assert.equal(sent.filter((st: any) => !String(st[0]).includes("_cf_KV")).length, 2);
   await assert.rejects(db.exec("\n  \n"), /^Error: D1_EXEC_ERROR: Error in line 1: : No SQL statements detected\./);
 });
 
@@ -94,8 +94,8 @@ function fakeCluster(script: Script) {
       return new Response("[+]leader ok", { status: 200 });
     }
     const stmts = JSON.parse(String(i?.body)) as any[][];
-    const fence = stmts.find((st) => /^INSERT OR IGNORE INTO _cf_rq_write_outcome/.test(st[0]));
-    const mark = stmts.find((st) => /^INSERT INTO _cf_rq_write_outcome/.test(st[0]));
+    const fence = stmts.find((st) => /^INSERT OR IGNORE INTO _cf_KV/.test(st[0]));
+    const mark = stmts.find((st) => /^INSERT INTO _cf_KV/.test(st[0]));
     const kind = url.includes("/db/sql") ? "sql" : fence ? "fence" : mark ? "write" : "read";
     calls.push({ url: url.replace(/\/db.*/, ""), kind });
     const what = script({ url, stmts, n: n++ });
@@ -157,7 +157,7 @@ test("when no member can be asked, a lost write stays outcome-unknown; when the 
     const db = new RqliteD1Database({ url: urls, pinClock: false, timeoutMs: 400, fetch: down.fetch });
     await assert.rejects(db.prepare("DELETE FROM t").run(), (e: any) => e.code === "RQLITE_WRITE_OUTCOME_UNKNOWN" && /outcome unknown/.test(e.message));
     // Every write attempt is lost before commit, every fence answers: the caller gets the app's retryable error.
-    const flaky = fakeCluster(({ stmts }) => (stmts.some((st) => /^INSERT INTO _cf_rq/.test(st[0])) ? "drop-before" : undefined));
+    const flaky = fakeCluster(({ stmts }) => (stmts.some((st) => /^INSERT INTO _cf_KV/.test(st[0])) ? "drop-before" : undefined));
     const db2 = new RqliteD1Database({ url: urls, pinClock: false, timeoutMs: 400, attemptTimeoutMs: 50, fetch: flaky.fetch });
     await assert.rejects(db2.prepare("DELETE FROM t").run(), (e: any) => e.code === "RQLITE_WRITE_NOT_APPLIED" && /^D1_ERROR: Network connection lost\. \(rqlite write not applied: fetch failed\)/.test(e.message));
     assert.equal(flaky.applied.length, 0);

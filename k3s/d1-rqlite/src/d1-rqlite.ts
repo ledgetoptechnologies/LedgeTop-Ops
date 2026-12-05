@@ -139,8 +139,11 @@ function hasReturning(sql: string): boolean { for (const t of tokens(sql)) if (t
 // id: if the write's did, it committed (fenced reads 0); if the fence's did, the write did not commit and never can,
 // because its own insert would now fail and roll it back. The `_cf_` prefix is D1's reserved prefix, which the app's
 // schema checks already skip.
-const OUTCOME = "_cf_rq_write_outcome";
-const OUTCOME_DDL = `CREATE TABLE IF NOT EXISTS ${OUTCOME}(id TEXT PRIMARY KEY, at INTEGER NOT NULL, fenced INTEGER NOT NULL DEFAULT 0)`;
+// Write-outcome markers live in D1's own internal table, in D1's shape: the app's schema snapshots and checks skip
+// _cf_KV by name (scripts/native-staff-bootstrap-d1.mjs counts every other object), so the markers add no schema
+// object. Key "d1rq.wo.<id>"; value = the write's ms timestamp, negated for a fence.
+const OUTCOME = "_cf_KV", OUTCOME_KEY = "d1rq.wo.";
+const OUTCOME_DDL = `CREATE TABLE IF NOT EXISTS ${OUTCOME}(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID`;
 const OUTCOME_KEEP_MS = 86_400_000; // a fence must be written within a day of its write; it is written within seconds
 const hex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, "0")).join("");
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
@@ -238,7 +241,7 @@ class Client {
   }
   /** Resolves a write whose answer was lost: "applied", "not applied", or undefined if no member could be asked. */
   private async fence(id: string, deadline: number): Promise<"applied" | "not applied" | undefined> {
-    const body = JSON.stringify([[OUTCOME_DDL], [`INSERT OR IGNORE INTO ${OUTCOME}(id, at, fenced) VALUES (?, ?, 1)`, id, Date.now()], [`SELECT fenced FROM ${OUTCOME} WHERE id = ?`, id]]);
+    const body = JSON.stringify([[OUTCOME_DDL], [`INSERT OR IGNORE INTO ${OUTCOME}(key, value) VALUES (?, ?)`, OUTCOME_KEY + id, -Date.now()], [`SELECT value < 0 FROM ${OUTCOME} WHERE key = ?`, OUTCOME_KEY + id]]);
     const a = await this.retrying(deadline, async (ms) => {
       const sent = await this.post(`/db/request?transaction&level=${this._o.readConsistency}&errors=v2&raft_index`, body, ms);
       if (!sent.ok || sent.status !== 200) return { retry: sent.ok ? `HTTP ${sent.status}` : sent.why, readMsg: "" };
@@ -270,8 +273,8 @@ class Client {
       if (pin) all.unshift(`["SELECT rq_pin(?, ?)",${Date.now()},"${hex(32)}"]`);
       if (writes) {
         id = hex(16); // a new id per attempt: an earlier attempt's id may be fenced
-        all.push(JSON.stringify([OUTCOME_DDL]), JSON.stringify([`INSERT INTO ${OUTCOME}(id, at) VALUES (?, ?)`, id, Date.now()]));
-        if (Math.random() < 1 / 64) all.push(JSON.stringify([`DELETE FROM ${OUTCOME} WHERE at < ?`, Date.now() - OUTCOME_KEEP_MS]));
+        all.push(JSON.stringify([OUTCOME_DDL]), JSON.stringify([`INSERT INTO ${OUTCOME}(key, value) VALUES (?, ?)`, OUTCOME_KEY + id, Date.now()]));
+        if (Math.random() < 1 / 64) all.push(JSON.stringify([`DELETE FROM ${OUTCOME} WHERE key >= ? AND key < ? AND abs(value) < ?`, OUTCOME_KEY, OUTCOME_KEY.slice(0, -1) + "/", Date.now() - OUTCOME_KEEP_MS]));
       }
       const sent = await this.post(`/db/${endpoint}?${query}`, `[${all.join(",")}]`, ms);
       // Once a request that writes is sent, anything short of a well-formed rqlite answer (lost or cut-off response, a

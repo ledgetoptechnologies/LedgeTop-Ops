@@ -27,7 +27,7 @@ const L = await leader();
 if (L < 0) { console.error("no leader"); process.exit(2); }
 // FAILOVER_TRACE=1 logs every HTTP attempt that failed or took over a second.
 const traced = async (u, i) => {
-  const s0 = Date.now(), kind = /OR IGNORE INTO _cf_rq/.test(String(i?.body)) ? "fence" : /INTO _cf_rq/.test(String(i?.body)) ? "write" : "read";
+  const s0 = Date.now(), kind = /OR IGNORE INTO _cf_KV/.test(String(i?.body)) ? "fence" : /INTO _cf_KV/.test(String(i?.body)) ? "write" : "read";
   try { const r = await fetch(u, i); const t = await r.clone().text(); if (Date.now() - s0 > 1000 || r.status !== 200 || /"error"/.test(t)) console.log(`+${s0 - t0} ${kind} ${String(u).slice(17, 21)} ${Date.now() - s0}ms HTTP ${r.status} ${t.slice(0, 160)}`); return r; }
   catch (e) { console.log(`+${s0 - t0} ${kind} ${String(u).slice(17, 21)} ${Date.now() - s0}ms ${e.name} ${e.cause?.code ?? e.message}`); throw e; }
 };
