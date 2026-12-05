@@ -47,10 +47,10 @@ The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold o
 | `rqlite-delivery-auth` | `auth.json`, `probe-password` | RQLITE_DELIVERY_{APP,PEER,PROBE,OPERATOR}_PASSWORD | new |
 | `ltds-rqlite-auth` | `ops`, `delivery` | `Basic base64(app:<APP password>)` for each cluster | derived, so it always matches `auth.json` |
 
-`auth.json` follows stream E's format (`k3s/d1-rqlite/manifests/local-pods.sh` @8375d2e7b):
+`auth.json` follows stream E's format (`k3s/d1-rqlite/manifests/local-pods.sh` @9eefd1d3b):
 - `app`: query, execute (used by the Workers);
 - `peer`: join, status, nodes, ready (raft join);
-- `probe`: query, ready;
+- `probe`: query, status, ready (A's rq-ready.sh reads `/status`);
 - `operator`: query, execute, nodes, status, ready, remove;
 - anonymous: ready only.
 

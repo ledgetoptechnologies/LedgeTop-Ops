@@ -47,11 +47,11 @@ for wp in ledgetop-ops:OPS ledgetop-clients:CLIENTS ledgetop-ops-sync:SYNC; do
   check "$w: values are exactly the ${p}__ env values" \
     '( . "$T/env.sh"; for f in "$T/cap/$w-secrets"/*; do v="${p}__$(basename "$f")"; [ "$(cat "$f")" = "${!v}" ] || exit 1; done )'
 done
-check "rqlite auth.json: E's 4 users plus anonymous ready, passwords as given; probe-password matches" '( . "$T/env.sh"; "$PY" -I -c "
+check "rqlite auth.json: E's 4 users and permissions @9eefd1d3b plus anonymous ready, passwords as given; probe-password matches" '( . "$T/env.sh"; "$PY" -I -c "
 import json, os, sys
 for c in (\"ops\", \"delivery\"):
     u = {x[\"username\"]: x for x in json.load(open(sys.argv[1] + f\"/rqlite-{c}-auth/auth.json\"))}
-    assert sorted(u) == [\"*\", \"app\", \"operator\", \"peer\", \"probe\"] and u[\"*\"][\"perms\"] == [\"ready\"]
+    assert {n: x[\"perms\"] for n, x in u.items()} == {\"app\": [\"query\", \"execute\"], \"peer\": [\"join\", \"status\", \"nodes\", \"ready\"], \"probe\": [\"query\", \"status\", \"ready\"], \"operator\": [\"query\", \"execute\", \"nodes\", \"status\", \"ready\", \"remove\"], \"*\": [\"ready\"]}
     for n in (\"app\", \"peer\", \"probe\", \"operator\"): assert u[n][\"password\"] == os.environ[f\"RQLITE_{c.upper()}_{n.upper()}_PASSWORD\"]
     assert open(sys.argv[1] + f\"/rqlite-{c}-auth/probe-password\").read() == u[\"probe\"][\"password\"]
 " "$T/cap" )'

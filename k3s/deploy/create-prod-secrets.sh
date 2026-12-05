@@ -67,11 +67,11 @@ mkdir -p "$T/s/ltops-cloudflared"; value CLOUDFLARED_TUNNEL_TOKEN "$T/s/ltops-cl
 
 mkdir -p "$T/s/ltds-rqlite-auth"
 for c in ops delivery; do
-  # The auth file in stream E's shape (k3s/d1-rqlite/manifests/local-pods.sh); passwords go by file, never argv.
+  # The auth file in stream E's shape (k3s/d1-rqlite/manifests/local-pods.sh @9eefd1d3b: rq-ready.sh reads /status); passwords go by file, never argv.
   "$PY" -I -c '
 import json, sys
 d = sys.argv[1]; pw = lambda u: open(f"{d}/{u}", encoding="utf-8").read()
-perms = {"app": ["query", "execute"], "peer": ["join", "status", "nodes", "ready"], "probe": ["query", "ready"],
+perms = {"app": ["query", "execute"], "peer": ["join", "status", "nodes", "ready"], "probe": ["query", "status", "ready"],
          "operator": ["query", "execute", "nodes", "status", "ready", "remove"]}
 users = [{"username": u, "password": pw(u), "perms": p} for u, p in perms.items()] + [{"username": "*", "perms": ["ready"]}]
 open(sys.argv[2], "w", encoding="utf-8", newline="").write(json.dumps(users))' "$T/in/$c" "$T/s/rqlite-$c-auth/auth.json"
