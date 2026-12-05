@@ -10,7 +10,8 @@ ARG DEBIAN_SNAPSHOT=20261201T000000Z
 ARG SOURCE_DATE_EPOCH
 # Plain http: slim has no CA bundle; apt still verifies the archive signatures. Snapshot Release
 # files are past their Valid-Until, hence Check-Valid-Until=false. SOURCE_DATE_EPOCH pins useradd's
-# password-change date; the logs and caches removed last are files apt stamps with the build time.
+# password-change date; the logs and caches removed last are files apt stamps with the build time
+# (fontconfig.log lists stale cache files in the builder filesystem's readdir order).
 RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: bookworm bookworm-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: bookworm-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
     "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources \
   && apt-get -o Acquire::Check-Valid-Until=false update \
@@ -22,7 +23,7 @@ RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuit
     tini \
   && useradd --system --uid 10001 --create-home --home-dir /home/renderer renderer \
   && install -d -m 0755 -o root -g root /app \
-  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/log/fontconfig.log \
     /var/cache/ldconfig/aux-cache /var/lib/dpkg/*-old /var/cache/debconf/*-old
 
 WORKDIR /app
