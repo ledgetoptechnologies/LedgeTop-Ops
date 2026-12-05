@@ -10,8 +10,12 @@ go, after Hermes's clock gate.
 | `staging/` | Namespace `ltops-staging`. Apply this **before** B's Workers overlay; B's rollback never touches it. |
 | `local-pods.sh` | Docker stand-in for one cluster with the same image, args and names (test only). |
 
-- **Image:** A's `ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54`, pinned by digest `sha256:b448befa…`.
+- **Image:** A's `ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e`, pinned by digest `sha256:62325bae…`
+  (A's 571d3df9d with the rq-ready fix; three byte-identical builds).
   Import it on every node with `k3s ctr images import`; there is no registry.
+  - **Blocker (A):** this image's `rq-ready.sh` never passes on a fresh cluster. `db_applied_index` stays 0
+    until the first write while `commit_index` is 2, so the startup probe would restart every member after
+    5 min. `rqlite-load` needs an empty cluster, so a warm-up write is not a way round it. Do not apply until A fixes it.
 - **Names:** pods carry `app.kubernetes.io/name: rqlite-ops` or `rqlite-delivery` (B's egress policy
   selects them on 4001). Each member is `rqlite-ops-N.rqlite-ops:4001` (A's per-member URL list).
   - The headless Service publishes members before they are ready, because they need each other's names to
@@ -25,13 +29,15 @@ go, after Hermes's clock gate.
   - Pods start in parallel.
   - A member with existing state rejoins under its own id.
 - **Probes:**
-  - startup and readiness: A's `rq-ready.sh` (leader known AND `rq_pin_version()` = 4), as user `probe`;
+  - startup and readiness: A's `rq-ready.sh` (leader known, log replayed up to the commit index, AND
+    `rq_pin_version()` = 4), as user `probe`;
     startup allows 5 min
   - liveness: `/readyz?noleader`
 - **Auth:** Secret `rqlite-ops-auth` / `rqlite-delivery-auth`, created by Hermes with synthetic values
   before the apply. It has two keys:
   - `auth.json` is rqlite's auth file: `app` (query, execute), `peer` (join, status, nodes, ready),
-    `probe` (query, ready), `operator` (query, execute, nodes, status, ready, remove), and `*` (ready only).
+    `probe` (query, status, ready; the 571d3df9d `rq-ready.sh` reads `/status`), `operator` (query, execute,
+    nodes, status, ready, remove), and `*` (ready only).
   - `probe-password` is the probe user's password.
 - **Quota:** each member has limits 400m / 448Mi, requests 100m / 192Mi and `GOMEMLIMIT=320MiB`, plus a
   1 GiB Longhorn PVC.

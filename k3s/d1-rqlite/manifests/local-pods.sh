@@ -30,7 +30,7 @@ case $1 in
     app=$(pw) peer=$(pw) probe=$(pw) op=$(pw)
     printf '%s' "[{\"username\":\"app\",\"password\":\"$app\",\"perms\":[\"query\",\"execute\"]},
 {\"username\":\"peer\",\"password\":\"$peer\",\"perms\":[\"join\",\"status\",\"nodes\",\"ready\"]},
-{\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"ready\"]},
+{\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"status\",\"ready\"]},
 {\"username\":\"operator\",\"password\":\"$op\",\"perms\":[\"query\",\"execute\",\"nodes\",\"status\",\"ready\",\"remove\"]},
 {\"username\":\"*\",\"perms\":[\"ready\"]}]" |
       docker run --rm -i --user 0 -v "$AUTH:/a" --entrypoint sh "$IMG" -c \
