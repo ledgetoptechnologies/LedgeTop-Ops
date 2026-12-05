@@ -1,0 +1,41 @@
+# Prometheus rule file for the NAS Prometheus (job k3s-nodes scrapes node-exporter :9100 on the 3 staging nodes).
+# Hub decision dbf5847a. Metrics: ltops_clock_* from clock-textfile.sh via node-exporter's textfile collector.
+# Add to rule_files, then: promtool check rules ltops-clock.rules.yml && promtool test rules ltops-clock.rules.test.yml
+groups:
+  - name: ltops-clock
+    rules:
+      - alert: NodeClockUnsynchronised
+        expr: ltops_clock_synced{job="k3s-nodes"} != 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: chrony not synchronised (or chronyd down)"
+      - alert: NodeClockMetricsStale
+        expr: time() - ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} > 120
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: clock observations not written for over 2 min"
+      # Node-to-node skew bound: |offset| + chrony's error estimate, per measured pair, must stay <= 10 ms.
+      - alert: NodePairSkewOverBound
+        expr: >
+          (abs(ltops_clock_peer_offset_seconds{job="k3s-nodes"}) + on(instance, job, peer) ltops_clock_peer_error_seconds{job="k3s-nodes"}) > 0.010
+          and on(instance, job, peer) ltops_clock_peer_age_seconds{job="k3s-nodes"} <= 300
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} vs {{ $labels.peer }}: clock skew bound {{ $value | humanize }}s over 10 ms (|offset| + error)"
+      - alert: NodePairSkewUnmeasured
+        expr: >
+          ltops_clock_peer_up{job="k3s-nodes"} == 0
+          or on(instance, job, peer) ltops_clock_peer_age_seconds{job="k3s-nodes"} > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has no fresh clock measurement of {{ $labels.peer }}: node-to-node skew is not being watched"
+      - alert: NodeClockMetricsAbsent
+        expr: count(ltops_clock_synced{job="k3s-nodes"}) < 3 or absent(ltops_clock_synced{job="k3s-nodes"})
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Clock observations missing for some staging nodes: the clock bound is not being watched"

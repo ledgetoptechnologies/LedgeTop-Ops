@@ -55,7 +55,7 @@ spec:
               image: node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c
               command: [node, /clock/clock-cordon.mjs]
               env:
-                - { name: CLOCK_BOUND_SECONDS, value: "0.005" }
+                - { name: PROMETHEUS_URL, value: "http://192.168.50.80:30104" } # existing NAS Prometheus, job k3s-nodes
                 - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
               resources:
                 requests: { cpu: 20m, memory: 48Mi }
@@ -67,8 +67,8 @@ spec:
               volumeMounts: [{ name: script, mountPath: /clock, readOnly: true }]
           volumes: [{ name: script, configMap: { name: clock-cordon } }]
 ---
-# Egress only: DNS, the API server, and node-exporter on every node. Adjust the API CIDR/port to the cluster's
-# (K3s default: the node IPs on 6443).
+# Egress only: the API server (K3s: the server nodes' 6443, reached after the kubernetes Service is translated) and a
+# read-only query to the NAS Prometheus. No DNS (both are IPs), no node-exporter, no other host. No ingress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: clock-cordon, namespace: ltops-clock }
@@ -76,7 +76,10 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: clock-cordon } }
   policyTypes: [Ingress, Egress]
   egress:
-    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
-      to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
-    - ports: [{ port: 6443, protocol: TCP }, { port: 443, protocol: TCP }, { port: 9100, protocol: TCP }]
-      to: [{ ipBlock: { cidr: NODE_CIDR } }]
+    - ports: [{ port: 6443, protocol: TCP }]
+      to:
+        - { ipBlock: { cidr: 192.168.70.20/32 } }
+        - { ipBlock: { cidr: 192.168.70.21/32 } }
+        - { ipBlock: { cidr: 192.168.70.22/32 } }
+    - ports: [{ port: 30104, protocol: TCP }]
+      to: [{ ipBlock: { cidr: 192.168.50.80/32 } }]

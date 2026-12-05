@@ -1,0 +1,44 @@
+# promtool test rules ltops-clock.rules.test.yml  (injected series; no host clock is touched)
+rule_files: [ltops-clock.rules.yml]
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      # .20 is 12 ms ahead of .21 and .22 (bound used 12.3 ms); .21 and .22 agree.
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x10' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x10' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0x10' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0+30x10' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0+30x10' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0x10' }
+      - { series: 'ltops_clock_peer_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.012x10' }
+      - { series: 'ltops_clock_peer_error_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.0003x10' }
+      - { series: 'ltops_clock_peer_age_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '20x10' }
+      - { series: 'ltops_clock_peer_offset_seconds{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.22"}', values: '-0.0004x10' }
+      - { series: 'ltops_clock_peer_error_seconds{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.22"}', values: '0.0003x10' }
+      - { series: 'ltops_clock_peer_age_seconds{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.22"}', values: '20x10' }
+      - { series: 'ltops_clock_peer_up{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.20"}', values: '0x10' }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodePairSkewOverBound
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100", peer: "192.168.70.21" }
+            exp_annotations: { summary: "192.168.70.20:9100 vs 192.168.70.21: clock skew bound 12.3ms over 10 ms (|offset| + error)" }
+      - eval_time: 3m
+        alertname: NodeClockUnsynchronised
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
+            exp_annotations: { summary: "192.168.70.22:9100: chrony not synchronised (or chronyd down)" }
+      - eval_time: 4m
+        alertname: NodeClockMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
+            exp_annotations: { summary: "192.168.70.22:9100: clock observations not written for over 2 min" }
+      - eval_time: 6m
+        alertname: NodePairSkewUnmeasured
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", peer: "192.168.70.20" }
+            exp_annotations: { summary: "192.168.70.21:9100 has no fresh clock measurement of 192.168.70.20: node-to-node skew is not being watched" }
+      - eval_time: 3m
+        alertname: NodeClockMetricsAbsent
+        exp_alerts: []

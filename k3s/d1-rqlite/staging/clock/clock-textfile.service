@@ -1,7 +1,8 @@
 [Unit]
-Description=Write chrony tracking for node-exporter (ltops clock bound, Hub dbf5847a)
+Description=Write chrony clock observations for node-exporter (ltops clock bound, Hub dbf5847a)
 After=chrony.service
 
 [Service]
 Type=oneshot
+Environment="LTOPS_CLOCK_NODES=192.168.70.20 192.168.70.21 192.168.70.22"
 ExecStart=/bin/sh /usr/local/lib/ltops-clock/clock-textfile.sh /var/lib/node_exporter/textfile_collector
