@@ -16,8 +16,7 @@ NAS=rqm-nas-drill
 work=$(mktemp -d)
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
-ready() {  # ready <base port>: all three members see a leader. Not rq-ready.sh: A's 571d3df9d version passes
-  # only after the first write, and a restore needs an empty cluster.
+ready() {  # ready <base port>: all three members see a leader (the empty restore cluster also runs rq-ready.sh)
   for _ in $(seq 120); do
     n=0; for i in 0 10 20; do curl -sf "localhost:$(($1 + i))/readyz" >/dev/null && n=$((n + 1)); done
     [ $n = 3 ] && return 0; sleep 1
@@ -48,7 +47,12 @@ docker run --rm -v $NAS:/nas --entrypoint tar "$IMG" -C /nas -cf - "$db" metrics
 cat "$work/metrics/$db-rqlite.prom" "$work/metrics/$db-rqlite-attempt.prom" | grep -v "^#"
 bk=$(ls "$work/$db"/*.sqlite.gz)
 
-t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready 4401; step "fresh cluster up" "$t"
+t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready 4401
+for i in 0 1 2; do  # the startup probe on an empty cluster (A's 275b3b938 fix): must pass with zero writes
+  for _ in $(seq 120); do docker exec rqm-rqlite-drill-$i /usr/local/bin/rq-ready.sh >/dev/null 2>&1 && break; sleep 1; done
+  docker exec rqm-rqlite-drill-$i /usr/local/bin/rq-ready.sh >/dev/null || { echo "rqlite-drill-$i: rq-ready fails while empty" >&2; exit 1; }
+done
+step "fresh cluster up (rq-ready)" "$t"
 t=$(now)
 RQLITE_USER=restore RQLITE_PASSWORD="$(SVC=rqlite-drill bash "$pods" secret restore-password)" \
   "$py" -I "$(cygpath -w "$here/restore-drill.py")" "$(cygpath -w "$bk")" localhost:4401,localhost:4411,localhost:4421 --source "$(cygpath -w "$src")"

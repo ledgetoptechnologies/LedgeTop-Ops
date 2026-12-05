@@ -29,16 +29,17 @@ case $1 in
   up)
     docker network inspect $NET >/dev/null 2>&1 || docker network create $NET >/dev/null  # shared by both clusters
     pw() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
-    app=$(pw) peer=$(pw) probe=$(pw) op=$(pw) bk=$(pw) rs=$(pw)
+    app=$(pw) peer=$(pw) probe=$(pw) op=$(pw) bk=$(pw) rs=$(pw) fs=$(pw)
     printf '%s' "[{\"username\":\"app\",\"password\":\"$app\",\"perms\":[\"query\",\"execute\"]},
 {\"username\":\"peer\",\"password\":\"$peer\",\"perms\":[\"join\",\"status\",\"nodes\",\"ready\"]},
 {\"username\":\"probe\",\"password\":\"$probe\",\"perms\":[\"query\",\"status\",\"ready\"]},
 {\"username\":\"operator\",\"password\":\"$op\",\"perms\":[\"query\",\"execute\",\"nodes\",\"status\",\"ready\",\"remove\"]},
 {\"username\":\"backup\",\"password\":\"$bk\",\"perms\":[\"backup\",\"ready\"]},
 {\"username\":\"restore\",\"password\":\"$rs\",\"perms\":[\"load\",\"backup\",\"query\",\"nodes\",\"status\",\"ready\"]},
+{\"username\":\"files-sync\",\"password\":\"$fs\",\"perms\":[\"query\"]},
 {\"username\":\"*\",\"perms\":[\"ready\"]}]" |
       docker run --rm -i --user 0 -v "$AUTH:/a" --entrypoint sh "$IMG" -c \
-        "cat > /a/auth.json; printf %s $probe > /a/probe-password; printf %s $op > /a/operator-password; printf %s $app > /a/app-password; printf %s $bk > /a/backup-password; printf %s $rs > /a/restore-password; chown -R 0:1000 /a; chmod 0440 /a/*"
+        "cat > /a/auth.json; printf %s $probe > /a/probe-password; printf %s $op > /a/operator-password; printf %s $app > /a/app-password; printf %s $bk > /a/backup-password; printf %s $rs > /a/restore-password; printf %s $fs > /a/files-sync-password; chown -R 0:1000 /a; chmod 0440 /a/*"
     for i in 0 1 2; do  # named volumes start root-owned; fsGroup 1000 does this in Kubernetes
       docker run --rm --user 0 -v "rqm-data-$SVC-$i:/rqlite/file" --entrypoint chown "$IMG" 1000:1000 /rqlite/file
     done

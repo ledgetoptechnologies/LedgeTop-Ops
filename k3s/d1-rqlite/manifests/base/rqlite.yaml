@@ -11,11 +11,12 @@
 #   name as node id. Pods start in parallel: ordered start would wait for member 0 to be ready, which needs
 #   a quorum.
 # - Auth: Secret rqlite-ops-auth (synthetic, Hermes): key auth.json is rqlite's auth file (users app, peer,
-#   probe (query, status, ready), operator; anonymous only `ready`), key probe-password is the probe user's password.
-# - Probes: A's rq-ready.sh (leader known, log replayed, AND rq_pin v4 in this member) for startup and readiness; liveness
-#   is /readyz?noleader.
+#   probe (query, status, ready), operator, backup, restore, files-sync (query only); anonymous only `ready`),
+#   key probe-password is the probe user's password.
+# - Probes: A's rq-ready.sh (leader known, log replayed, AND rq_pin v4 in this member) for startup and readiness;
+#   liveness is /readyz?noleader.
 # - rq_pin is copied into the data dir at start: the volume must not be mounted noexec.
-# rqlite-delivery below is the same with every rqlite-ops replaced.
+# rqlite-delivery below is the same with every rqlite-ops replaced, except that only rqlite-ops admits files-sync.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -44,7 +45,7 @@ spec:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
-          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
+          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-275b3b938dcb@sha256:5b461119b55143bc02f445b928e2e621fbca32720b07c9a06876eb1a9a7a1d17
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
           args:
             - -bootstrap-expect=3
@@ -109,7 +110,8 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } }
   policyTypes: [Ingress, Egress]
   ingress:
-    - from: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [ltds-ops-workers, rqlite-verify] }] } }]
+    # files-sync (#907): staff directory reads as rqlite user files-sync (perm query only), ops cluster only.
+    - from: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [ltds-ops-workers, rqlite-verify, files-sync] }] } }]
       ports: [{ protocol: TCP, port: 4001 }]
     - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }]
       ports: [{ protocol: TCP, port: 4002 }]
@@ -119,7 +121,7 @@ spec:
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-ops } } }]
       ports: [{ protocol: TCP, port: 4002 }]
 ---
-# rqlite-delivery: client-data. Identical to rqlite-ops apart from the name.
+# rqlite-delivery: client-data. Identical to rqlite-ops apart from the name and files-sync's ingress.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -148,7 +150,7 @@ spec:
         { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: rqlite
-          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-571d3df9df9e@sha256:62325bae6e18d873f92be163e6f416546f9c8f43c144332a533a805bfdb3136f
+          image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-275b3b938dcb@sha256:5b461119b55143bc02f445b928e2e621fbca32720b07c9a06876eb1a9a7a1d17
           imagePullPolicy: IfNotPresent # imported with `k3s ctr images import`, no registry
           args:
             - -bootstrap-expect=3

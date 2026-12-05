@@ -1,6 +1,6 @@
 # ltops-staging: rqlite-ops and rqlite-delivery, 3 members each (6 pods, 6 PVCs, 2 Services, limits 2.4 CPU /
 # 2688 MiB in all). Apply and verify this before B's Workers overlay; a Workers rollback never touches it.
-# Image: A's reproducible build, rq_pin v4 (k3s/d1-rqlite/staging/build-image.sh at 571d3df9df9e, with the rq-ready fix), imported
+# Image: A's reproducible build, rq_pin v4 (k3s/d1-rqlite/staging/build-image.sh at 275b3b938dcb, with both rq-ready fixes), imported
 # on every node with `k3s ctr images import`; pinned by digest in ../base.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
