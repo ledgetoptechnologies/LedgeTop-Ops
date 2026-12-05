@@ -66,6 +66,8 @@ public sealed class FilesApi : IDisposable
         for (var attempt = 0; ; attempt++) {
             var request = make();
             request.Headers.TryAddWithoutValidation(header, await token(attempt > 0, cancel));
+            // files-sync refuses changes without it: a cross-site form can't send a custom header.
+            if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) request.Headers.TryAddWithoutValidation("X-Files-Client", "1");
             var response = await http.SendAsync(request, completion, cancel);
             if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0) { response.Dispose(); continue; }
             if (response.IsSuccessStatusCode) return response;

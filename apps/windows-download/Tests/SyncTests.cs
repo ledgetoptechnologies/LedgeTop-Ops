@@ -68,6 +68,8 @@ internal static class SyncTests {
         using var body = new MemoryStream("abc"u8.ToArray());
         Assert(await api.PutAsync("A/x.txt", body, 3, null) == "\"3-9\"", "New etag lost.");
         Assert(handler.Requests[^1].Headers.GetValues("If-None-Match").Single() == "*" && !handler.Requests[^1].Headers.Contains("If-Match"), "New upload precondition wrong.");
+        Assert(handler.Requests[^1].Headers.GetValues("X-Files-Client").Single() == "1", "Upload lacks the X-Files-Client header files-sync requires on changes.");
+        Assert(!request.Headers.Contains("X-Files-Client"), "Reads should not send X-Files-Client.");
         Assert(handler.Bodies[^1] == "abc", "Upload body wrong.");
         await api.PutAsync("A/x.txt", body, 3, "\"3-5\"");
         Assert(handler.Requests[^1].Headers.GetValues("If-Match").Single() == "\"3-5\"" && !handler.Requests[^1].Headers.Contains("If-None-Match"), "Change precondition wrong.");
