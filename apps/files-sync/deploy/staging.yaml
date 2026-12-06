@@ -23,9 +23,9 @@ spec:
         - name: files-sync
           image: docker.io/library/files-sync:TAG  # TAG from build.sh; loaded on each node, never pulled
           imagePullPolicy: Never
-          ports: [{containerPort: 8080}]
-          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
-          livenessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 20, failureThreshold: 3}
+          ports: [{containerPort: 8080}, {containerPort: 8081, name: health}]  # 8081: probes only, not in the Service
+          readinessProbe: {httpGet: {path: /health, port: 8081}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /health, port: 8081}, periodSeconds: 20, failureThreshold: 3}
           resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 250m, memory: 256Mi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts:

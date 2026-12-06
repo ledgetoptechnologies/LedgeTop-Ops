@@ -4,6 +4,7 @@ Config (no secrets inline): {"listen": "0.0.0.0:8080", "dataRoot": "/data", "iss
 "audience": "<Access AUD>", "jwksUrl": "<issuer>/cdn-cgi/access/certs", "rqliteUrl": "http://rqlite-ops:4001",
 "rqliteAuthFile": "/secrets/rqlite-auth", "ownerStaffIds": ["<Beau's staff id>"]}
 Isolated staging, which has no reachable JWKS URL: "jwksFile": "/issuer/jwks" instead of "jwksUrl".
+kubelet probes use "healthListen" (default 0.0.0.0:8081), apart from the API's connection cap.
 """
 import argparse
 import json
@@ -35,7 +36,8 @@ def main():
     app = App(Store(config["dataRoot"]), Grants(os.path.join(config["dataRoot"], RESERVED, "grants.json"), owners),
               StaffDirectory(config["rqliteUrl"], authorization), jwks(config), config["issuer"], config["audience"])
     host, port = config.get("listen", "0.0.0.0:8080").rsplit(":", 1)
-    serve(app, host, int(port))
+    health_host, health_port = config.get("healthListen", "0.0.0.0:8081").rsplit(":", 1)
+    serve(app, host, int(port), health=(health_host, int(health_port)))
 
 
 main()

@@ -15,7 +15,7 @@ from http.server import ThreadingHTTPServer
 
 from files_sync.auth import AuthError, Jwks, Staff, StaffDirectory, verify_access_jwt
 from files_sync.grants import EDIT, TRAVERSE, Grants
-from files_sync.server import App, Handler
+from files_sync.server import App, BoundedServer, Handler, health_server
 from files_sync import store as store_module
 from files_sync.store import Store, StoreError, parts_of
 from tests.helpers import AUDIENCE, ISSUER, KEY, jwks_document, keypair, sign, token
@@ -452,6 +452,29 @@ class ServerTests(unittest.TestCase):
         with mock.patch.object(Store, "list", side_effect=RuntimeError("secret detail /data/Clients")):
             status, body, _ = self.call("GET", "/v1/list?path=Clients/A/Proj")
         self.assertEqual((status, json.loads(body)), (500, {"error": "internal"}))
+
+    def test_probes_answer_while_the_api_is_full(self):
+        api = BoundedServer(("127.0.0.1", 0), type("H", (Handler,), {"app": self.app}))
+        api.daemon_threads = True
+        api.slots = threading.BoundedSemaphore(1)
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        probes = health_server("127.0.0.1", 0)
+        try:
+            with socket.create_connection(("127.0.0.1", api.server_port), timeout=3) as idle:
+                idle.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                self.assertIn(b"200", idle.recv(4096))  # kept alive, holding the only slot
+                with socket.create_connection(("127.0.0.1", api.server_port), timeout=3) as extra:
+                    extra.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                    self.assertEqual(extra.recv(4096), b"")  # the API is full
+                with urllib.request.urlopen(f"http://127.0.0.1:{probes.server_port}/health", timeout=3) as response:
+                    self.assertEqual((response.status, json.loads(response.read())), (200, {"ok": True}))
+                    self.assertEqual(response.headers["Server"], "files-sync")
+        finally:
+            api.shutdown()
+            api.server_close()
+            probes.shutdown()
+            probes.server_close()
+        self.assertEqual(self.call("GET", "/health", who=None)[2]["Server"], "files-sync")  # no Python version
 
     def test_owner_grant_page(self):
         admin = {"X-Files-Admin": "1"}

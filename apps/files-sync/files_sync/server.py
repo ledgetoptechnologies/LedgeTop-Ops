@@ -94,6 +94,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "files-sync"
     timeout = 120  # seconds of socket silence before a connection is dropped
 
+    def version_string(self):  # no Python version in the Server header
+        return self.server_version
+
     def send_response(self, *args, **kwargs):
         self.started = True
         super().send_response(*args, **kwargs)
@@ -280,7 +283,37 @@ class BoundedServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def serve(app: App, host: str, port: int):
+class HealthHandler(BaseHTTPRequestHandler):
+    """kubelet probes only, on their own port: idle proxy connections filling the API's slots can't fail them."""
+    server_version = "files-sync"
+    timeout = 5
+
+    def version_string(self):
+        return self.server_version
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        ok = self.path == "/health"
+        data = b'{"ok": true}' if ok else b""
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def health_server(host: str, port: int) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), HealthHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def serve(app: App, host: str, port: int, health=None):
+    if health:
+        health_server(*health)
     handler = type("BoundHandler", (Handler,), {"app": app})
     server = BoundedServer((host, port), handler)
     server.daemon_threads = True
