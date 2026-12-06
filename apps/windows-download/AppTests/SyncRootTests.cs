@@ -36,7 +36,8 @@ internal static class SyncRootTests
         ("real root: an odd-sized file downloads to its last byte; a body failing after the first chunk fails only the rest, and a reopen finishes it", FetchFailures),
         ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and is marked filled only once the name shows the server's item", PopulationCollision),
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
-        ("real root: a program saving through temporary names (Word's ~WRL files) replaces the server version, with no conflict copy and no server rename", TemporarySave),
+        ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
+        ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
@@ -187,21 +188,65 @@ internal static class SyncRootTests
 
     private static async Task TemporarySave()
     {
-        var f = await Fixture.StartAsync(s => s.Put("doc.docx", "version 1"));
+        // A plain new file taking the name gets no callback, so nothing proves it replaces the version that stepped aside
+        // (an abandoned aside followed by an unrelated file looks the same): it is kept as a conflict copy, nothing is lost.
+        var f = await Fixture.StartAsync(s => { s.Put("doc.docx", "version 1"); s.Put("later.docx", "later v1"); });
         await List(f.Root);
         var doc = f.Local("doc.docx");
         Assert(await Read(doc) == "version 1", "The document didn't download.");
         await Child.Run("new", f.Local("~WRL0001.tmp"), "version 2");             // the new contents, under a temporary name
         await Child.Run("move", doc, f.Local("~WRL0002.tmp"));                    // the original steps aside
-        await f.Engine!.PollAsync(default);                                        // a check in the middle of the save
+        Assert(!await f.Engine!.PollAsync(default), "A check held back by a save in progress counted as finished.");
         Assert(!File.Exists(doc), "A check during the save put the server's file back at the name the save is about to use. " + f.Why());
-        await Child.Run("move", f.Local("~WRL0001.tmp"), doc);                    // the new file takes the name
-        await Child.Run("delete", f.Local("~WRL0002.tmp"));                       // the old one goes
+        Assert(f.Engine.State().Text != "Up to date", "A held-back check showed \"Up to date\".");
+        await Child.Run("move", f.Local("~WRL0001.tmp"), doc);                    // a new file takes the name
+        await Child.Run("delete", f.Local("~WRL0002.tmp"));
         await f.Engine.ReconcileAsync(doc, default);
-        Assert(f.Server.Text("doc.docx") == "version 2", "The saved version didn't reach the server: " + f.Server.Text("doc.docx") + " " + f.Why());
-        Assert(f.Server.Changes.SequenceEqual(["PUT doc.docx"]), "The save changed more than the file: " + string.Join(", ", f.Server.Changes));
-        Assert((await List(f.Root)).SequenceEqual(["doc.docx"]), "A temporary name or conflict copy was left: " + string.Join(", ", await List(f.Root)));
-        using (var handle = Open(doc, f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["doc.docx"], "The saved file isn't the in-sync server version.");
+        var copies = Directory.GetFiles(f.Root, "doc (conflict*");
+        Assert(f.Server.Text("doc.docx") == "version 1" && copies.Length == 1 && await Read(copies[0]) == "version 2" && await Read(doc) == "version 1",
+            "An unidentified file at the name overwrote the server, or its bytes weren't kept: " + f.Server.Text("doc.docx") + " " + f.Why());
+        Assert(f.Server.Changes.All(c => c.StartsWith("PUT doc (conflict", StringComparison.Ordinal)) && f.Server.Changes.Count == 1, "Server changes: " + string.Join(", ", f.Server.Changes));
+        // The same after a restart: the saved step-aside record never lends its version to whatever arrives.
+        var later = f.Local("later.docx");
+        Assert(await Read(later) == "later v1", "The second document didn't download.");
+        await Child.Run("move", later, f.Local("~WRL0003.tmp"));
+        f.Engine.Dispose();
+        Assert(f.Engine.Stopped && f.Engine.Records.Base("later.docx") is not null, "The engine didn't stop, or the step-aside wasn't recorded. " + f.Why());
+        f.StartEngine();
+        await Child.Run("new", later, "unrelated bytes");
+        await f.Engine!.ReconcileAsync(later, default);
+        Assert(f.Server.Text("later.docx") == "later v1" && Directory.GetFiles(f.Root, "later (conflict*").Length == 1,
+            "After a restart an unrelated file overwrote the server through a step-aside record. " + f.Why());
+    }
+
+    private static async Task AckPending()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("D"); s.Put("D/d.txt", "d"); s.Put("report.txt", "r1"); s.Dir("A"); s.Put("gone.txt", "g"); });
+        await List(f.Root); await List(f.Local("D"));
+        Assert(f.Engine!.Records.IsPopulated("D"), "Setup: D wasn't filled.");
+        // Windows took the ACK: the records still show D until a check sees it gone here.
+        await Child.Run("delete", f.Local("gone.txt"));
+        await Child.Run("rmdir", f.Local("D"));
+        Assert(f.Server.Changes.Contains("DELETE D") && f.Engine.Records.IsPopulated("D") && f.Engine.Records.UnsettledAt("") != 0,
+            "An accepted ACK changed the records before a check saw it, or left nothing unsettled. " + f.Why());
+        // The server changes a file's capitals and its version: the pass that only fixes the spelling doesn't settle the root.
+        f.Server.Remove("report.txt"); f.Server.Put("Report.txt", "r2");
+        Assert(!await f.Engine.PollAsync(default) && f.Engine.Records.UnsettledAt("") != 0, "A spelling-only pass settled the root. " + f.Why());
+        Assert(!f.Engine.Records.IsPopulated("D"), "A check that saw D gone kept it.");
+        var passed = await f.Engine.PollAsync(default);
+        Assert(passed && f.Engine.Records.UnsettledAt("") == 0, $"The next pass didn't settle the root (poll {passed}, unsettled: {string.Join(",", f.Engine.Records.Unsettled())}, state: {f.Engine.State().Text}, here: {string.Join(",", Directory.GetFileSystemEntries(f.Root).Select(Path.GetFileName))}). " + f.Why());
+        Assert(await Read(f.Local("Report.txt")) == "r2", "The new version wasn't followed.");
+        // A recorded change in a folder missing here (its placeholder can't be made yet; looking it up fills its parent):
+        // settled only once the server lacks it too, or it is here.
+        f.Server.Dir("A/M");
+        f.Engine.FailCreate = name => name == "M";
+        f.Engine.Records.Unsettle("A/M"); f.Engine.Records.Unsettle("Z");
+        passed = await f.Engine.PollAsync(default);
+        Assert(!passed && f.Engine.Records.UnsettledAt("A/M") != 0 && f.Engine.Records.UnsettledAt("Z") == 0,
+            $"A folder missing here settled while the server has it, or one gone on both sides stayed (poll {passed}, unsettled [{string.Join("|", f.Engine.Records.Unsettled())}], filled [{string.Join("|", f.Engine.Records.Populated())}], A/M here {Directory.Exists(f.Local("A/M"))}). " + f.Why());
+        f.Engine.FailCreate = null;
+        await f.Engine.PollAsync(default); await f.Engine.PollAsync(default);
+        Assert(Directory.Exists(f.Local("A/M")) && f.Engine.Records.Unsettled().Count == 0, "Once here, the folder didn't settle: " + string.Join("|", f.Engine.Records.Unsettled()) + " " + f.Why());
     }
 
     private static async Task CaseAndType()
@@ -598,8 +643,13 @@ internal static class SyncRootTests
         var reader = Child.Start("sha", f.Local("slow.bin"));
         await Until(() => f.Server.ReadsStarted > 0, "the download to start");
 
+        // An unrelated error is showing.
+        f.Server.Put("x.txt", "x");
+        f.Engine!.FailCreate = name => name == "x.txt";
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.State().Text.StartsWith("Error"), "Setup: no error shown. " + f.Engine.State().Text);
         // Stopping begins: new callbacks are answered "cancelled" at once and never reach the server; the accepted one runs on.
-        f.Engine!.CloseAdmission();
+        f.Engine.CloseAdmission();
         var reads = f.Server.ReadsStarted;
         async Task<string> Late() { try { return await Child.Run("read", f.Local("after.txt")); } catch (IOException) { return "refused"; } }
         var clock = Stopwatch.StartNew();
@@ -619,7 +669,7 @@ internal static class SyncRootTests
         await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         var outcome = await reader.StandardOutput.ReadToEndAsync();
         Assert(reader.ExitCode != 0 && f.Server.ReadsCancelled > 0, "The in-flight download wasn't cancelled: " + outcome);
-        Assert(!f.Engine.Stopped && f.Statuses.Any(text => text.Contains("couldn't disconnect")), "A refused disconnect counted as stopped. " + f.Why());
+        Assert(!f.Engine.Stopped && f.Engine.State().Text.Contains("couldn't disconnect"), "A refused disconnect counted as stopped, or an older error hid it: " + f.Engine.State().Text);
         clock.Restart();
         Assert(await Late() == "refused" && f.Server.ReadsStarted == reads && clock.Elapsed < TimeSpan.FromSeconds(20), "After a refused disconnect a callback wasn't answered.");
 
@@ -639,7 +689,7 @@ internal static class SyncRootTests
     private static async Task FetchFailures()
     {
         var bytes = RandomBytes(3 * (1 << 20) + 123); // not a whole number of pages: the last transfer ends at the file's end
-        var f = await Fixture.StartAsync(s => s.PutBytes("odd.bin", bytes));
+        var f = await Fixture.StartAsync(s => { s.PutBytes("odd.bin", bytes); s.PutBytes("two.bin", RandomBytes(1 << 20)); });
         f.Server.FailBodyAfter = p => p == "odd.bin" ? (1 << 20) + 5000 : -1; // the first 1 MiB chunk goes through, then the body breaks
         var submitted = new ConcurrentQueue<(long Offset, long Length, int Result)>();
         f.Engine!.Submitted = (offset, length, result) => submitted.Enqueue((offset, length, result));
@@ -654,6 +704,20 @@ internal static class SyncRootTests
         // Every range sent to Windows, data or failure, starts on a page and is whole pages long unless it ends at the file's end.
         var odd = submitted.Where(s => s.Offset % 4096 != 0 || (s.Length % 4096 != 0 && s.Offset + s.Length != bytes.Length)).ToList();
         Assert(submitted.Count > 0 && odd.Count == 0 && submitted.All(s => s.Result >= 0), $"{submitted.Count} ranges sent; not page-aligned or refused: " + string.Join(", ", odd));
+
+        // The request is live but Windows refuses the failure answer once (sent on a key it doesn't know): it is answered again,
+        // so the reader gets the failure now instead of after Windows' 60-second timeout.
+        submitted.Clear();
+        f.Server.FailBodyAfter = p => p == "two.bin" ? 0 : -1;
+        var once = 1;
+        f.Engine.FailHook = c => Interlocked.Exchange(ref once, 0) == 1 ? c with { Connection = c.Connection ^ 0x5A5A5A5A } : c;
+        var clock = Stopwatch.StartNew();
+        try { await Child.Run("sha", f.Local("two.bin")); throw new Exception("A failed download was read."); } catch (IOException) { }
+        f.Engine.FailHook = null;
+        var answers = submitted.ToList();
+        Assert(clock.Elapsed < TimeSpan.FromSeconds(30) && answers.Count >= 2 && answers[0].Result < 0 && answers.Skip(1).All(a => a.Result >= 0)
+            && answers[1].Offset == answers[0].Offset && answers[1].Length == answers[0].Length,
+            $"A refused failure answer wasn't answered again once ({clock.Elapsed.TotalSeconds:0.0} s): " + string.Join(", ", answers));
     }
 
     private static async Task PopulationCollision()
@@ -777,6 +841,20 @@ internal static class SyncRootTests
         f.Engine.FailCreate = null;
         await f.Engine.PollAsync(default);
         Assert((await List(f.Root)).SequenceEqual(["a.txt", "new.txt"]) && !f.Engine.State().Text.StartsWith("Error"), "The item didn't show once it could: " + f.Engine.State().Text);
+
+        // The same at a cold root's first listing: the client retries on its own (nothing lists the root again meanwhile).
+        var g = await Fixture.StartAsync(s => { s.Put("a.txt", "a"); s.Put("new.txt", "new"); });
+        g.Engine!.FailCreate = name => name == "new.txt";
+        Assert((await List(g.Root)).SequenceEqual(["a.txt"]), "Setup: the failed item showed.");
+        var lists = g.Server.Lists.GetValueOrDefault("");
+        g.Engine.HoldBackground = false;
+        await Task.Delay(TimeSpan.FromSeconds(8)); // a background retry that still fails
+        Assert(g.Engine.State().Text.StartsWith("Error") && g.Server.Lists.GetValueOrDefault("") > lists,
+            "The cold root wasn't retried in the background, or its error cleared: " + g.Engine.State().Text);
+        g.Engine.FailCreate = null;
+        await Until(() => g.Engine.Records.IsPopulated("") && !g.Engine.State().Text.StartsWith("Error"), "the cold root to fill on its own", 60);
+        g.Engine.HoldBackground = true;
+        Assert((await List(g.Root)).SequenceEqual(["a.txt", "new.txt"]), "The retried item isn't here.");
     }
 
     private static async Task BusyRefresh()

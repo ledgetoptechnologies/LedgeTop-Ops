@@ -21,6 +21,7 @@ internal static class Child
                 case "delete": File.Delete(args[2]); return File.Exists(args[2]) ? 3 : 0;
                 case "new": await File.WriteAllTextAsync(args[2], args[3]); return 0; // a new plain file (a program's temporary save)
                 case "move": File.Move(args[2], args[3]); return 0;
+                case "rmdir": Directory.Delete(args[2], recursive: true); return 0;
                 case "replace": File.Move(args[2], args[3], overwrite: true); return 0; // a save straight over the original
                 case "sha": Console.Write(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(args[2])))); return 0;
                 case "write": { // an in-place save: the same file (File.WriteAllText would supersede it with a new plain file)

@@ -15,7 +15,7 @@ internal static class SyncTests {
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
         ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
         ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
-        ("sync a download owes exactly the bytes asked for; only an accepted answer settles a part; a cancel mid-handover waits for it", FetchLedger),
+        ("sync a download owes exactly the bytes asked for; only an accepted answer settles a part; a cancel mid-handover waits for it; no data after stop; a refused failure is tried once more, then gone", FetchLedger),
         ("sync records: a check that began before a newer delete/move can't settle it; lifted pins and change numbers survive a restart; abandoned save bases lapse", StateRecords),
         ("sync retries back off from 5 seconds to at most 10 minutes", Backoff),
         ("sync an upload whose body stops moving fails as a network error instead of hanging", UploadStall),
@@ -244,6 +244,13 @@ internal static class SyncTests {
         // A cancel while a part is being handed over: the fetch ends only after that part is answered.
         Assert(!f.Drop(0, 16384), "A cancel ended a fetch with a part still being handed over.");
         Assert(f.Commit((8192, 16384), unchecked((int)0x8007018E)) && f.Owed(0, 16384).Count == 0, "After the cancel something was still owed.");
+        // Stop (or Windows' cancel) before the claim: no data part is handed over any more, the failure answer still is.
+        f = Make(0, 8192, 8192);
+        f.Cancel.Cancel();
+        Assert(f.Reserve(0, 8192) is null && f.Reserve(0, 8192, data: false) == (0, 8192), "Data was claimed after stop, or the failure answer wasn't.");
+        // A refused failure answer is owed still and tried once more; refused again, the request is gone (not owed debt).
+        Assert(!f.Commit((0, 8192), unchecked((int)0x8007018E), failure: true) && !f.Gone && f.Reserve(0, 8192, data: false) == (0, 8192), "A refused failure answer wasn't tried again.");
+        Assert(f.Commit((0, 8192), unchecked((int)0x8007018E), failure: true) && f.Gone && f.Reserve(0, 8192, data: false) is null, "A twice-refused request was retried again.");
         return Task.CompletedTask;
     }
 
