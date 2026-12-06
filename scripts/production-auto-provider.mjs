@@ -58,7 +58,12 @@ function retryableVerifierResponse(response, method) {
   const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   const unmarkedHtml = type === 'text/html' && !response.headers.has('X-Ops-Static-Check')
     && !response.headers.has('X-Ops-Upstream-Status');
-  return unmarkedHtml && (response.status === 404 || [500, 502, 503, 504].includes(response.status));
+  if (unmarkedHtml && (response.status === 404 || [500, 502, 503, 504].includes(response.status))) return true;
+  // The verifier's own marked upstream transients (a 404/5xx or an exception reading the source version) are reads
+  // whose bytes are still hash-checked, so they get the same bounded retry. Byte, length and MIME refusals never do.
+  const stage = response.headers.get('X-Ops-Static-Check'), upstream = response.headers.get('X-Ops-Upstream-Status') ?? '';
+  return response.status === 502
+    && (stage === 'upstream-exception' || (stage === 'upstream-status' && /^(?:404|5[0-9]{2})$/u.test(upstream)));
 }
 function abortablePause(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -493,6 +498,8 @@ export class ProductionCloudflareProvider {
       && owned.entries.some(entry => entry.path === path) && typeof bearer === "string" && /^[A-Za-z0-9_-]{43}$/u.test(bearer)
       && hash(bearer) === owned.nonceHash && !signal?.aborted);
     const deadline = performance.now() + VERIFIER_READINESS_MAX_MS;
+    // A refusal keeps only the fixed method, endpoint name and the last verifier status (never path or body).
+    let lastStatus = null, timedOut = false;
     try {
       for (let attempt = 0; attempt < VERIFIER_READINESS_ATTEMPTS; attempt++) {
         need(!signal?.aborted);
@@ -501,7 +508,7 @@ export class ProductionCloudflareProvider {
         const providerTimeout = AbortSignal.timeout(this.#timeout);
         const requestSignal = AbortSignal.any([...(signal ? [signal] : []), providerTimeout, attemptController.signal]);
         let readinessTimer, rejectAbort;
-        let response;
+        let response = null, transportFailed = false;
         const aborted = new Promise((_, reject) => { rejectAbort = reject; });
         const onAbort = () => rejectAbort(Error('verifier_fetch_aborted'));
         requestSignal.addEventListener('abort', onAbort, { once: true });
@@ -511,20 +518,28 @@ export class ProductionCloudflareProvider {
           // injected fetch implementations that ignore it; such a custom
           // transport promise may remain pending, which production fetch does not.
           const readinessExpired = new Promise((_, reject) => {
-            readinessTimer = setTimeout(() => { attemptController.abort(); reject(Error('verifier_readiness_timeout')); }, remaining);
+            readinessTimer = setTimeout(() => { timedOut = true; attemptController.abort(); reject(Error('verifier_readiness_timeout')); }, remaining);
           });
           response = await Promise.race([this.#fetch(owned.origin + path, { method, redirect: "error", cache: "no-store",
-            headers: { Authorization: "Bearer " + bearer, "Accept-Encoding": "identity" }, signal: requestSignal }), readinessExpired, aborted]);
+            headers: { Authorization: "Bearer " + bearer, "Accept-Encoding": "identity" }, signal: requestSignal })
+            .catch(error => { transportFailed = true; throw error; }), readinessExpired, aborted]);
+        } catch (error) {
+          // A network failure of this read is retried like a platform 5xx; the caller's abort and the deadline are not.
+          if (!transportFailed || timedOut || signal?.aborted) throw error;
+          lastStatus = null;
         } finally { clearTimeout(readinessTimer); requestSignal.removeEventListener('abort', onAbort); }
-        if (!retryableVerifierResponse(response, method)) return response;
-        await cancelVerifierRetryBody(response, signal, deadline - performance.now(), () => attemptController.abort());
+        if (response) {
+          lastStatus = response.status;
+          if (!retryableVerifierResponse(response, method)) return response;
+          await cancelVerifierRetryBody(response, signal, deadline - performance.now(), () => attemptController.abort());
+        }
         if (attempt + 1 >= VERIFIER_READINESS_ATTEMPTS) fail();
         const delay = Math.min(VERIFIER_READINESS_BACKOFF_MS[attempt], deadline - performance.now());
         need(delay > 0);
         await this.#verifierPause(delay, signal);
       }
       fail();
-    } catch { fail(); }
+    } catch { fail(null, { method, endpoint: 'verifier_asset', status: lastStatus, timedOut }); }
   }
   async removeVerifier(name) {
     need(TEMP.test(name) && this.#temporary.has(name) && !this.#temporary.get(name).deleteAttempted);
