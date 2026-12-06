@@ -1,0 +1,137 @@
+# rqlite backups: one CronJob per cluster, every 6 h, 30 min apart. Each Job ends within 25 min of its slot
+# (startingDeadlineSeconds 600 + activeDeadlineSeconds 900): a nominal 5 min margin, not a guarantee (controller
+# and pod termination can lag), so the two may rarely overlap. concurrencyPolicy
+# Forbid applies per CronJob only. A run the quota refuses for longer than that is missed, not delayed: the
+# success metric then goes stale and C's alert fires.
+# Each run: consistent backup from the leader (GET /db/backup as user `backup`, perm `backup`) -> gzip -> sha256
+# -> NAS, retention 7 daily + 4 weekly (backup.sh), then the metrics in <export>/metrics/.
+# Alert on ltops_backup_last_success_timestamp_seconds{backup="<db>-rqlite"} (NAS textfile) or kube-state-metrics'
+# kube_cronjob_status_last_successful_time: a Job succeeds only after the copy, the checksum and the retention.
+#
+# Quota: a backup pod is a Job pod (limits 200m / 128Mi, requests 50m / 64Mi) with its own slot (README).
+# It streams straight to the NAS through PVC rqlite-backup-nas: the overlay binds it to one static NFS
+# PersistentVolume (the Restricted Pod Security level forbids inline nfs volumes). The node mounts the NFS
+# export, so no pod egress to the NAS is needed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rqlite-ops-backup
+  labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  schedule: "17 */6 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600 # with activeDeadlineSeconds 900: done by :42, before delivery's :47
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+          containers:
+            - name: backup
+              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-275b3b938dcb@sha256:5b461119b55143bc02f445b928e2e621fbca32720b07c9a06876eb1a9a7a1d17
+              imagePullPolicy: IfNotPresent # the members' image: already on every node, busybox has all it needs
+              command: [sh, /scripts/backup.sh]
+              env:
+                - { name: DB, value: ops }
+                - { name: MEMBERS, value: "http://rqlite-ops-0.rqlite-ops:4001 http://rqlite-ops-1.rqlite-ops:4001 http://rqlite-ops-2.rqlite-ops:4001" }
+                - { name: DEST, value: /nas }
+                - { name: RQ_USER, value: backup }
+                - { name: RQ_PASSWORD, valueFrom: { secretKeyRef: { name: rqlite-ops-auth, key: backup-password } } }
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: nas, mountPath: /nas }
+          volumes:
+            - name: scripts
+              configMap: { name: rqlite-backup-script, defaultMode: 0444 }
+            - name: nas
+              persistentVolumeClaim: { claimName: rqlite-backup-nas }
+---
+# rqlite-delivery: the same, 30 minutes later.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rqlite-delivery-backup
+  labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  schedule: "47 */6 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+          containers:
+            - name: backup
+              image: docker.io/ltops-staging/rqlite:10.6.6-rqpin4-275b3b938dcb@sha256:5b461119b55143bc02f445b928e2e621fbca32720b07c9a06876eb1a9a7a1d17
+              imagePullPolicy: IfNotPresent
+              command: [sh, /scripts/backup.sh]
+              env:
+                - { name: DB, value: delivery }
+                - { name: MEMBERS, value: "http://rqlite-delivery-0.rqlite-delivery:4001 http://rqlite-delivery-1.rqlite-delivery:4001 http://rqlite-delivery-2.rqlite-delivery:4001" }
+                - { name: DEST, value: /nas }
+                - { name: RQ_USER, value: backup }
+                - { name: RQ_PASSWORD, valueFrom: { secretKeyRef: { name: rqlite-delivery-auth, key: backup-password } } }
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: nas, mountPath: /nas }
+          volumes:
+            - name: scripts
+              configMap: { name: rqlite-backup-script, defaultMode: 0444 }
+            - name: nas
+              persistentVolumeClaim: { claimName: rqlite-backup-nas }
+---
+# Backup pods reach the members on 4001 and DNS; nothing reaches them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rqlite-backup
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-backup } }
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [rqlite-ops, rqlite-delivery] }] } }]
+      ports: [{ protocol: TCP, port: 4001 }]
+---
+# The members' side of that flow. Policies add up, so this leaves ../../manifests unchanged.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rqlite-from-backup
+spec:
+  podSelector: { matchExpressions: [{ key: app.kubernetes.io/name, operator: In, values: [rqlite-ops, rqlite-delivery] }] }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: rqlite-backup } } }]
+      ports: [{ protocol: TCP, port: 4001 }]

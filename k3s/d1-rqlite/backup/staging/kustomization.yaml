@@ -1,0 +1,9 @@
+# ltops-staging backups. Apply after ../../manifests/staging.
+# The NAS (Lead's decision: one static NFS PersistentVolume plus this named PVC; no inline nfs, since the
+# namespace enforces Restricted Pod Security). The PV is cluster-scoped and names the NAS export, so it is not
+# in this overlay: nas-pv.yaml is applied in the host step under Beau's staging decision 9250027b (../README.md,
+# "NAS export"). Until that PV exists the PVC stays Pending, the Jobs cannot start, and nothing is written.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging
+resources: [../base, nas-pvc.yaml]

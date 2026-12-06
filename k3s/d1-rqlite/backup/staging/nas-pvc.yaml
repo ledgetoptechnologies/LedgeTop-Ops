@@ -1,0 +1,12 @@
+# The backups' NAS directory, bound only to the static PV rqlite-backup-nas-ltops-staging (nas-pv.yaml).
+# Counts as one PVC in the namespace quota. The size is nominal: NFS does not enforce it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rqlite-backup-nas
+  labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""          # no dynamic provisioning: static PV only
+  volumeName: rqlite-backup-nas-ltops-staging
+  resources: { requests: { storage: 1Gi } }

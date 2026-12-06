@@ -33,9 +33,12 @@ go, after Hermes's clock gate.
 - **Auth:** Secret `rqlite-ops-auth` / `rqlite-delivery-auth`, created by Hermes with synthetic values
   before the apply. It has these keys:
   - `auth.json` is rqlite's auth file: `app` (query, execute), `peer` (join, status, nodes, ready),
-    `probe` (query, status, ready; the 571d3df9d `rq-ready.sh` reads `/status`), `operator` (query, execute,
-    nodes, status, ready, remove), and `*` (ready only).
+    `probe` (query, status, ready; `rq-ready.sh` reads `/status`), `operator` (query, execute,
+    nodes, status, ready, remove), `backup` (backup, ready), `restore` (load, backup, query, nodes, status,
+    ready), `files-sync` (query; rqlite-ops only), and `*` (ready only).
   - `probe-password` is the probe user's password.
+  - `backup-password` is the backup user's, read by the backup CronJobs (`../backup`).
+  - `restore-password` is the restore user's, for a restore or its drill only; no workload mounts it.
   - `app-header` is `Basic base64(app:<app password>)`, the Workers' rqlite header (B's #901 reads it by key;
     no separate `ltds-rqlite-auth`). Derive it from the same app password as `auth.json`. rqlite never mounts
     it: the pods take only `auth.json` (volume item) and `probe-password` (env).
