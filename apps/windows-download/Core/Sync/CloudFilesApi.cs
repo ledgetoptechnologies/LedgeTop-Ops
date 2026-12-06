@@ -29,8 +29,9 @@ internal static class CloudFilesApi
     internal const int NetworkUnavailable = unchecked((int)0xC000CF11), Unsuccessful = unchecked((int)0xC000CF12),
         AccessDenied = unchecked((int)0xC000CF18), Canceled = unchecked((int)0xC000CF1B);
     internal const FileAttributes Pinned = (FileAttributes)0x80000, Unpinned = (FileAttributes)0x100000,
-        Dehydrated = (FileAttributes)0x400000, // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the bytes are not on this PC
-        RecallOnOpen = (FileAttributes)0x40000; // FILE_ATTRIBUTE_RECALL_ON_OPEN: a folder Windows hasn't filled yet
+        // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: a file's bytes, or a folder's contents, are not on this PC. Measured: Windows
+        // clears it on a folder once it is filled; RECALL_ON_OPEN is never set on our folders.
+        Dehydrated = (FileAttributes)0x400000;
     internal const int UnspecifiedState = 0, PinnedState = 1; // CF_PIN_STATE
     private const int NotACloudFile = unchecked((int)0x80070178), AlreadyExists = unchecked((int)0x800700B7);
 

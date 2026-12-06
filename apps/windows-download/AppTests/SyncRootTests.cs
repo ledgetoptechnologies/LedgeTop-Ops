@@ -23,7 +23,7 @@ using static LedgeTop.WindowsDownload.Sync.CloudFilesApi;
 internal static class SyncRootTests
 {
     public static IEnumerable<(string Name, Func<Task> Run)> Groups => [
-        ("real root: folders fill once (population flag) and files download their exact bytes", Population),
+        ("real root: folders fill once (population flag), only when opened (never by the client's checks), and files download their exact bytes", Population),
         ("real root: links inside the root, at the root and at the control files are refused and never followed", Links),
         ("real root: a path through a junction, a second name (hard link) or a control file is refused; the root can't be renamed while syncing", Aliases),
         ("real root: an item replaced by a folder just before its upload is decided again on its own handle", Replacement),
@@ -39,7 +39,7 @@ internal static class SyncRootTests
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
         ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
         ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
-        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back (also of a folder never opened), also with the later step checked first; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
+        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back (also of a folder never opened, and keeping the newest use), also with the later step checked first; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
@@ -175,6 +175,10 @@ internal static class SyncRootTests
     private static async Task Population()
     {
         var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Dir("A/Sub"); s.Put("A/x.txt", "x in A"); s.Put("top.txt", "top bytes"); });
+        // A root nobody opened yet: the client's checks don't list it either.
+        Console.WriteLine($"  root before it is opened: attributes 0x{(int)File.GetAttributes(f.Root):X}, filled {f.Engine!.Records.IsPopulated("")}");
+        await f.Engine.PollAsync(default); await f.Engine.PollAsync(default);
+        Assert(f.Server.Lists.GetValueOrDefault("") == 0 && !f.Engine.Records.IsPopulated(""), "The client's checks listed or filled the root nobody opened.");
         var names = await List(f.Root);
         Assert(names.SequenceEqual(["A", "top.txt"]), "Root listing wrong: " + string.Join(",", names) + " " + f.Why());
         await List(f.Root); await List(f.Root);
@@ -182,6 +186,8 @@ internal static class SyncRootTests
         Assert((await List(f.Local("A"))).SequenceEqual(["Sub", "x.txt"]) && f.Server.Lists.GetValueOrDefault("A") == 1, "Folder A filled wrongly.");
         await List(f.Local("A"));
         Assert(f.Server.Lists.GetValueOrDefault("A") == 1, "A filled folder asked again.");
+        await f.Engine!.PollAsync(default); await f.Engine.PollAsync(default);
+        Assert(f.Server.Lists.GetValueOrDefault("A/Sub") == 0 && !f.Engine.Records.IsPopulated("A/Sub"), "The client's checks listed or filled a folder nobody opened.");
         Assert(IsDehydrated(f.Local("top.txt")), "A new placeholder already had its bytes.");
         Assert(await Read(f.Local("top.txt")) == "top bytes" && !IsDehydrated(f.Local("top.txt")), "Downloaded bytes wrong.");
         using (var handle = Open(f.Local("top.txt"), f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["top.txt"], "Downloaded file not in sync.");
@@ -270,26 +276,29 @@ internal static class SyncRootTests
         Assert(f.Engine.Records.IsPopulated("C/P") && f.Engine.Records.IsPopulated("C/P/Q") && !f.Engine.Records.IsPopulated("A/P") && !f.Engine.Records.IsPopulated("B/P")
             && f.Engine.Records.LastActivity("C/P") == used,
             $"The moved folder's records didn't follow it (its keep-offline clock would restart): filled [{string.Join("|", f.Engine.Records.Populated())}]. " + f.Why());
-        // There and back (C/P to B/P to C/P): no hint is left behind, so a later delete on the server still removes it here.
+        // There and back (C/P to B/P to C/P), used at each name before a check: no hint is left behind, so a later delete
+        // on the server still removes it here, and the newest use is kept.
         await Child.Run("movedir", f.Local("C/P"), f.Local("B/P"));
+        f.Engine.Records.Touch("B/P", DateTimeOffset.UtcNow.AddDays(-2));
         await Child.Run("movedir", f.Local("B/P"), f.Local("C/P"));
+        var newest = DateTimeOffset.UtcNow.AddDays(-1);
+        f.Engine.Records.Touch("C/P", newest);
         await f.Engine.PollAsync(default);
-        Assert(f.Engine.Records.IsPopulated("C/P") && f.Engine.Records.IsPopulated("C/P/Q") && f.Engine.Records.LastActivity("C/P") == used,
-            "A folder moved there and back lost its records: " + f.Why());
+        Assert(f.Engine.Records.IsPopulated("C/P") && f.Engine.Records.IsPopulated("C/P/Q") && f.Engine.Records.LastActivity("C/P") == newest,
+            $"A folder moved there and back lost its records or its newest use (activity {f.Engine.Records.LastActivity("C/P")}): " + f.Why());
         foreach (var key in f.Server.Files.Keys.Where(k => k.StartsWith("C/P/")).ToList()) f.Server.Remove(key);
         foreach (var key in f.Server.Dirs.Keys.Where(k => k == "C/P" || k.StartsWith("C/P/")).ToList()) f.Server.Dirs.TryRemove(key, out _);
         for (var i = 0; i < 3 && Directory.Exists(f.Local("C/P")); i++) await f.Engine.PollAsync(default);
         Assert(!Directory.Exists(f.Local("C/P")) && !f.Engine.Records.IsPopulated("C/P"),
             "A server delete of a folder moved there and back was never applied here (a hint left behind vetoes it): " + f.Why());
         // The same, for a folder never opened (no check of its own): R/P to R2/P to R/P, then deleted on the server.
-        // Never opened, but a parent's check marks it filled: Windows shows this folder without RECALL_ON_OPEN (measured).
-        Console.WriteLine($"  never-opened R/P before the round trip: attributes 0x{(int)File.GetAttributes(f.Local("R/P")):X}, marked filled {f.Engine.Records.IsPopulated("R/P")}");
+        Assert(!f.Engine.Records.IsPopulated("R/P") && f.Server.Lists.GetValueOrDefault("R/P") == 0, "A never-opened folder was filled by the client's checks.");
         await Child.Run("movedir", f.Local("R/P"), f.Local("R2/P"));
         await Child.Run("movedir", f.Local("R2/P"), f.Local("R/P"));
         await f.Engine.PollAsync(default);
         f.Server.Remove("R/P/r.txt"); f.Server.Dirs.TryRemove("R/P", out _);
         for (var i = 0; i < 3 && Directory.Exists(f.Local("R/P")); i++) await f.Engine.PollAsync(default);
-        Assert(!Directory.Exists(f.Local("R/P")), "A server delete of a never-opened folder moved there and back was never applied here: " + f.Why());
+        Assert(!Directory.Exists(f.Local("R/P")) && f.Server.Lists.GetValueOrDefault("R/P") == 0, "A server delete of a never-opened folder moved there and back was never applied here (or it was listed): " + f.Why());
         // W/P to D/P, where a due check of D finds it filled (records at D/P too), then D/P to F/P. The poll reaches the
         // later step (D/P) first: W/P's records and clock follow to F/P as well.
         var usedW = DateTimeOffset.UtcNow.AddDays(-4);
@@ -404,7 +413,7 @@ internal static class SyncRootTests
 
     private static async Task AckPending()
     {
-        var f = await Fixture.StartAsync(s => { s.Dir("D"); s.Put("D/d.txt", "d"); s.Put("report.txt", "r1"); s.Dir("A"); s.Put("gone.txt", "g"); });
+        var f = await Fixture.StartAsync(s => { s.Dir("D"); s.Put("D/d.txt", "d"); s.Put("report.txt", "r1"); s.Dir("A"); s.Dir("C"); s.Put("gone.txt", "g"); });
         await List(f.Root); await List(f.Local("D"));
         Assert(f.Engine!.Records.IsPopulated("D"), "Setup: D wasn't filled.");
         // Windows took the ACK: the records still show D until a check sees it gone here.
@@ -419,15 +428,18 @@ internal static class SyncRootTests
         var passed = await f.Engine.PollAsync(default);
         Assert(passed && f.Engine.Records.UnsettledAt("") == 0, $"The next pass didn't settle the root (poll {passed}, unsettled: {string.Join(",", f.Engine.Records.Unsettled())}, state: {f.Engine.State().Text}, here: {string.Join(",", Directory.GetFileSystemEntries(f.Root).Select(Path.GetFileName))}). " + f.Why());
         Assert(await Read(f.Local("Report.txt")) == "r2", "The new version wasn't followed.");
-        // A recorded change in a folder missing here (its placeholder can't be made yet; looking it up fills its parent):
-        // settled only once the server lacks it too, or it is here.
-        f.Server.Dir("A/M");
+        // A recorded change in a folder missing here (its placeholder can't be made yet in the opened A): settled only once
+        // the server lacks it too, or it is here. Under C, never opened, nothing here waits for it: C isn't filled.
+        f.Server.Dir("A/M"); f.Server.Dir("C/N");
         f.Engine.FailCreate = name => name == "M";
-        f.Engine.Records.Unsettle("A/M"); f.Engine.Records.Unsettle("Z");
+        await List(f.Local("A"));
+        f.Engine.Records.Unsettle("A/M"); f.Engine.Records.Unsettle("Z"); f.Engine.Records.Unsettle("C/N");
         passed = await f.Engine.PollAsync(default);
-        Assert(!passed && f.Engine.Records.UnsettledAt("A/M") != 0 && f.Engine.Records.UnsettledAt("Z") == 0,
+        Assert(!passed && f.Engine.Records.UnsettledAt("A/M") != 0 && f.Engine.Records.UnsettledAt("Z") == 0
+            && f.Engine.Records.UnsettledAt("C/N") == 0 && !f.Engine.Records.IsPopulated("C") && (File.GetAttributes(f.Local("C")) & Dehydrated) != 0,
             $"A folder missing here settled while the server has it, or one gone on both sides stayed (poll {passed}, unsettled [{string.Join("|", f.Engine.Records.Unsettled())}], filled [{string.Join("|", f.Engine.Records.Populated())}], A/M here {Directory.Exists(f.Local("A/M"))}). " + f.Why());
         f.Engine.FailCreate = null;
+        await f.Engine.ReconcileAsync(f.Local("A"), default); // the client's own retry of A's fill
         await f.Engine.PollAsync(default); await f.Engine.PollAsync(default);
         Assert(Directory.Exists(f.Local("A/M")) && f.Engine.Records.Unsettled().Count == 0, "Once here, the folder didn't settle: " + string.Join("|", f.Engine.Records.Unsettled()) + " " + f.Why());
     }

@@ -1255,11 +1255,15 @@ public sealed class SyncEngine : IDisposable
         var path = SyncRules.ToLocal(root, folder);
         if (!Directory.Exists(path)) {
             // A delete or move recorded here isn't settled by the folder being missing here: only once the server lacks it too.
+            // Still on the server under a folder never opened here (and not being filled): nothing here waits for it, since
+            // Windows lists that folder afresh when it is opened.
             if (state.UnsettledAt(folder) != 0) {
+                var parent = Path.GetDirectoryName(path)!;
                 var present = new IOException($"\"{Path.GetFileName(path)}\" isn't here yet");
                 var outcome = await GoneAsync(path, true, present, token);
-                if (outcome == present) { Touch(Path.GetDirectoryName(path)!, 0); return (true, false); }
-                if (outcome is not null) throw outcome;
+                var unopened = Directory.Exists(parent) && (File.GetAttributes(parent) & Dehydrated) != 0 && !filling.ContainsKey(parent);
+                if (outcome == present && !unopened) { Touch(parent, 0); return (true, false); }
+                if (outcome is not null && outcome != present) throw outcome;
             }
             // Inside a moved folder: that folder's own check carries it.
             if (moves.Keys.Any(k => !k.Equals(folder, StringComparison.OrdinalIgnoreCase) && SyncState.Under(folder, k))) return (true, true);
@@ -1322,8 +1326,8 @@ public sealed class SyncEngine : IDisposable
                     case SyncAction.ConflictCopy: await KeepConflictAsync(child, remote, placeholder: true, token); break;
                     case SyncAction.Upload: Touch(child, 0); done = false; break;
                     case SyncAction.None when item is { Placeholder: true, InSync: true, Dir: false } && NeedsAvailabilityChange(child): Touch(child, 0); break;
-                    // Filled before (records lost or from an older run): compared from now on.
-                    case SyncAction.None when item is { Placeholder: true, Dir: true } && !state.IsPopulated(remote) && (File.GetAttributes(child) & RecallOnOpen) == 0:
+                    // Filled before (records lost or from an older run): compared from now on. One never opened stays as it is.
+                    case SyncAction.None when item is { Placeholder: true, Dir: true } && !state.IsPopulated(remote) && (File.GetAttributes(child) & Dehydrated) == 0:
                         state.Populate(remote); Touch(child, 0); break;
                     case SyncAction.None when item is { Placeholder: true, Dir: true } && !state.IsPopulated(remote) && WantsOffline(child): Touch(child, 0); break;
                 }
@@ -1408,7 +1412,7 @@ public sealed class SyncEngine : IDisposable
     internal async Task<bool> PollAsync(CancellationToken token)
     {
         bool clean = true, unfinished = false;
-        if (!state.IsPopulated("") && (File.GetAttributes(root) & RecallOnOpen) == 0) state.Populate(""); // records lost: the root was filled before
+        if (!state.IsPopulated("") && (File.GetAttributes(root) & Dehydrated) == 0) state.Populate(""); // records lost: the root was filled before
         // Moved folders seen at their target, also ones never opened (no check of their own reaches them).
         await work.WaitAsync(token);
         try { foreach (var key in moves.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList()) Moved(key); } finally { work.Release(); }
@@ -1675,7 +1679,11 @@ internal sealed class SyncState
             var moved = populated.Where(f => Under(f, from)).ToList();
             populated.ExceptWith(moved);
             populated.UnionWith(moved.Select(f => to + f[from.Length..]));
-            foreach (var key in activity.Keys.Where(f => Under(f, from)).ToList()) { var when = activity[key]; activity.Remove(key); activity[to + key[from.Length..]] = when; }
+            foreach (var key in activity.Keys.Where(f => Under(f, from)).ToList()) {
+                var when = activity[key]; activity.Remove(key);
+                var at = to + key[from.Length..];
+                if (!activity.TryGetValue(at, out var there) || there < when) activity[at] = when; // the newest use wins
+            }
         }
     }
 
