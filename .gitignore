@@ -27,3 +27,5 @@ apps/*/wrangler.production.native-authority.*.json
 apps/*/.production-native-authority/
 apps/*/.windows-files-staging/
 apps/*/.windows-files-source-preparation/
+
+__pycache__/
