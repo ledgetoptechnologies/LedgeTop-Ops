@@ -1,4 +1,4 @@
-// Vendored from stream A: PR #902 @ 692a5416f, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 d405e3db…b545a7).
+// Vendored from stream A: PR #902 @ 40842e17d, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 27fc6864…53513d).
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -66,6 +66,8 @@ function sqliteError(r: RqResult): Error {
   return d1Error(`${msg}: ${primary}${extended}`);
 }
 
+const isRaftIndex = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
 // The fields this adapter reads from a result, checked before use; a result that fails is not evidence of the outcome.
 function badResult(r: unknown): string | undefined {
   if (r === null || typeof r !== "object" || Array.isArray(r)) return "result not an object";
@@ -73,7 +75,9 @@ function badResult(r: unknown): string | undefined {
   if (x.error !== undefined && typeof x.error !== "string") return "non-string error";
   if (v2 !== undefined && (v2 === null || typeof v2 !== "object" || typeof v2.message !== "string" || (v2.sqlite !== undefined
     && (v2.sqlite === null || typeof v2.sqlite.code !== "number" || !["number", "undefined"].includes(typeof v2.sqlite.extended_code))))) return "malformed error_v2";
-  for (const k of ["rows_affected", "last_insert_id"]) if (x[k] !== undefined && typeof x[k] !== "number") return `non-numeric ${k}`;
+  // JSON numbers parse to doubles: 1e309 is Infinity, 2^53+1 is not exact. Only exact integers are evidence.
+  if (x.rows_affected !== undefined && !(Number.isSafeInteger(x.rows_affected) && (x.rows_affected as number) >= 0)) return "rows_affected not a count";
+  if (x.last_insert_id !== undefined && !Number.isSafeInteger(x.last_insert_id)) return "last_insert_id not an exact integer";
   const cols = x.columns, vals = x.values;
   if (cols !== undefined && (!Array.isArray(cols) || cols.some((c) => typeof c !== "string"))) return "columns not names";
   if (vals !== undefined && (!Array.isArray(vals) || vals.some((row) => !Array.isArray(row) || row.length !== (cols as unknown[] | undefined)?.length))) return "values not rows of the columns";
@@ -270,7 +274,8 @@ class Client {
         const rows = ok ? r[2].values : undefined;
         const v = Array.isArray(rows) && rows.length === 1 && Array.isArray(rows[0]) && rows[0].length === 1 ? rows[0][0] : undefined;
         if (v !== 0 && v !== 1) return { retry: "malformed fence answer", readMsg: "" };
-        if (typeof b.raft_index === "number") this.lastRaftIndex = Math.max(this.lastRaftIndex, b.raft_index);
+        if (b.raft_index !== undefined && !isRaftIndex(b.raft_index)) return { retry: "malformed fence raft_index", readMsg: "" };
+        if (isRaftIndex(b.raft_index)) this.lastRaftIndex = Math.max(this.lastRaftIndex, b.raft_index);
         return { done: { results: [{ values: [[v]] }], duration: 0 } };
       } catch { return { retry: "invalid JSON", readMsg: "" }; }
     });
@@ -313,32 +318,45 @@ class Client {
       const malformed = (why: string): Attempt => ({ retry: `malformed response: ${why}`, readMsg: `rqlite returned a malformed response (${why})` });
       if (body === null || typeof body !== "object" || Array.isArray(body)) return malformed(text.slice(0, 200));
       if (body.error !== undefined && typeof body.error !== "string") return malformed("non-string error");
-      if (body.raft_index !== undefined && typeof body.raft_index !== "number") return malformed("non-numeric raft_index");
+      if (body.raft_index !== undefined && !isRaftIndex(body.raft_index)) return malformed("raft_index not an exact index");
+      // An envelope error is a refusal before anything ran; with results beside it, the answer contradicts itself.
+      if (body.error !== undefined && body.results !== undefined && !(Array.isArray(body.results) && body.results.length === 0)) return malformed("error and results together");
       if (body.error) return NO_LEADER.test(body.error) ? { retry: body.error, readMsg: `rqlite unavailable: ${body.error}` } : { fail: d1Error(body.error) };
-      if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
       if (!Array.isArray(body.results)) return malformed("no results array");
       const bad = body.results.map(badResult).find((why) => why);
       if (bad) return malformed(bad);
       let results = body.results;
-      // A statement error means the whole transaction rolled back (rqlite stops at the first error): that outcome is known.
-      if (pin && (results[0]?.error || results[0]?.error_v2)) return { fail: sqliteError(results[0]) };
-      for (let i = pin ? 1 : 0; i < results.length; i++) {
-        const r = results[i];
-        if (r.error !== undefined || r.error_v2 !== undefined) return { fail: Object.assign(sqliteError(r), { statementIndex: i - (pin ? 1 : 0) }) };
+      const want = (pin ? 1 : 0) + stmts.length + (writes ? 2 + (prune ? 1 : 0) : 0);
+      // The bookmark moves only on an answer that passed every check above and below.
+      const advance = () => { if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index); };
+      // A statement error means the whole transaction rolled back: rqlite stops at the first error, so a genuine one is
+      // the last result, within the statements sent. Anything after it contradicts that, and is not evidence.
+      const e = results.findIndex((r) => r.error !== undefined || r.error_v2 !== undefined);
+      if (e >= 0) {
+        if (e !== results.length - 1 || results.length > want) return malformed(`result after a statement error (${e + 1} of ${results.length})`);
+        advance();
+        return { fail: pin && e === 0 ? sqliteError(results[0]) : Object.assign(sqliteError(results[e]), { statementIndex: e - (pin ? 1 : 0) }) };
       }
       // Without an error, exactly one result per statement sent, the outcome marker's insert among them, or it is unknown.
-      const want = (pin ? 1 : 0) + stmts.length + (writes ? 2 + (prune ? 1 : 0) : 0);
       if (results.length !== want) return malformed(`${results.length} results for ${want} statements`);
       if (writes && results[want - (prune ? 2 : 1)].rows_affected !== 1) return malformed("no outcome marker result");
       if (pin) {
         // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
         // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
-        if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
-          return { fail: d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
-            : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)") };
+        // The pin cell must be one number; anything else is not evidence. A number other than 1 is a known unpinned run.
+        if (endpoint === "request") {
+          const pv = results[0].values;
+          if (!(Array.isArray(pv) && pv.length === 1 && pv[0].length === 1 && typeof pv[0][0] === "number" && Number.isFinite(pv[0][0]))) return malformed("rq_pin result not one number");
+          if (pv[0][0] !== 1) {
+            advance();
+            return { fail: d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
+              : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)") };
+          }
+        }
         results = results.slice(1);
       }
       results = results.slice(0, stmts.length); // drop the outcome marker's results
+      advance();
       return { done: { results, duration: Date.now() - started } };
     };
     for (;;) {
