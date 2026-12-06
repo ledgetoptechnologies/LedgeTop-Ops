@@ -31,13 +31,23 @@ def objs(path):
 
 
 def write(o):
-    k = key(o)
-    o = json.loads(json.dumps(o))
-    n = state.get(k, {}).get("writes", 0) + 1
-    o["metadata"].update(resourceVersion=str(n), uid=f"uid-{k}")
+    """A write: a new object gets a new UID (each incarnation its own); every write a new resourceVersion; a
+    Deployment's generation moves only when its spec does. A body carrying uid/resourceVersion is a precondition."""
+    k, o, cur = key(o), json.loads(json.dumps(o)), state.get(key(o))
+    m = o["metadata"]
+    if cur and m.get("uid") not in (None, cur["obj"]["metadata"]["uid"]):
+        sys.exit(f"conflict: {k} uid precondition")
+    if cur and m.get("resourceVersion") not in (None, cur["obj"]["metadata"]["resourceVersion"]):
+        sys.exit(f"conflict: {k} resourceVersion precondition")
+    state["_rv"] = state.get("_rv", 0) + 1
+    for f in ("uid", "resourceVersion", "generation"):
+        m.pop(f, None)
+    m.update(uid=cur["obj"]["metadata"]["uid"] if cur else f"uid-{state['_rv']}", resourceVersion=str(state["_rv"]))
     if o["kind"] == "Deployment":
-        o["metadata"].setdefault("annotations", {})["deployment.kubernetes.io/revision"] = str(n)
-    state[k] = {"obj": o, "writes": n}
+        g = cur["obj"]["metadata"]["generation"] if cur else 0
+        m["generation"] = g + (0 if cur and cur["obj"].get("spec") == o.get("spec") else 1)
+        m.setdefault("annotations", {})["deployment.kubernetes.io/revision"] = str(m["generation"])
+    state[k] = {"obj": o, "writes": (cur or {}).get("writes", 0) + 1}
 
 
 def save():
@@ -70,6 +80,11 @@ elif verb == "create" and f_path:
         write(o)
     save()
 elif args[:1] == ["-n"] and args[2:4] == ["rollout", "status"]:
-    pass
+    if os.environ.get("FAKE_UNHEALTHY"):
+        sys.exit(9)
+elif verb == "_status":  # a controller's status update: resourceVersion moves, generation does not
+    state["_rv"] = state.get("_rv", 0) + 1
+    state[args[1]]["obj"]["metadata"]["resourceVersion"] = str(state["_rv"])
+    save()
 else:
     sys.exit(f"fake kubectl: unsupported call: {' '.join(args)}")

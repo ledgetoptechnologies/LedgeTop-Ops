@@ -30,12 +30,13 @@ calls_are() { # name expected-calls (newline separated)
 good() { prom prod1 1 0.0001; prom prod2 1 -0.0049; prom prod3 1 0.0012; }
 
 fresh; good;                            run "all checks pass, all nodes within 5 ms: apply runs" 0 yes
-calls_are "pre-apply state read, server dry run, then the apply, nothing else, all of the verified snapshot" "get -o json --ignore-not-found -f SNAP/staging.yaml
+calls_are "pre-apply state read, server dry run, the apply, then the effects read, all of the verified snapshot" "get -o json --ignore-not-found -f SNAP/staging.yaml
 apply --dry-run=server -f SNAP/staging.yaml
-apply -f SNAP/staging.yaml"
+apply -f SNAP/staging.yaml
+get -o json --ignore-not-found -f SNAP/staging.yaml"
 [ "$(sort "$T/kustomize.calls")" = "$(printf '%s
 ' "$D/cloudflared" "$D/staging")" ] && echo "ok:   ...each overlay rendered once: the denylist, every check and the apply read the same snapshot" || { echo "FAIL: overlays rendered more than once"; cat "$T/kustomize.calls"; fail=1; }
-grep -q '"pre": null' "$T/rollback.json" && echo "ok:   ...the rollback record names the snapshot's objects (none exist yet)" || { echo "FAIL: no rollback record"; fail=1; }
+grep -q '"pre": null' "$T/rollback.json" && grep -q '"effect": "none"' "$T/rollback.json" && echo "ok:   ...the rollback record names the snapshot's objects and the attempt's effects" || { echo "FAIL: no rollback record"; fail=1; }
 [ "$(sort -u "$T/files.sha")" = "$(grep '  staging$' "$SRC/composition.sha256")" ] && echo "ok:   ...the file applied is the pinned staging render"   || { echo "FAIL: applied file is not the pinned render"; cat "$T/files.sha"; fail=1; }
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
@@ -113,7 +114,9 @@ get -o json --ignore-not-found -f SNAP/cloudflared.yaml
 apply --dry-run=server -f SNAP/staging.yaml
 apply --dry-run=server -f SNAP/cloudflared.yaml
 apply -f SNAP/staging.yaml
-apply -f SNAP/cloudflared.yaml"
+apply -f SNAP/cloudflared.yaml
+get -o json --ignore-not-found -f SNAP/staging.yaml
+get -o json --ignore-not-found -f SNAP/cloudflared.yaml"
 KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudflared
 calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
 good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
@@ -185,44 +188,79 @@ kubectl kustomize "$D/cloudflared" > "$T/cf.yaml"
 grep -q "is allowed only on cloudflared's policy (the add-on input)" "$T/out" && grep -q 'Service/cloudflared-metrics: type NodePort: only the cloudflared add-on may' "$T/out" \
   && echo "ok: the add-on's objects given as composition input are refused (its label does not make it the add-on)" || { echo "FAIL: addon-by-label"; cat "$T/out"; fail=1; }
 
-# Rollback (rollback-record.py, rollback-staging.sh) on a record-only fake cluster (fake-kubectl.py; not real
-# Kubernetes): exactly the attempted inventory returns to its captured pre-apply state, and nothing else is touched.
+# Rollback (rollback-record.py, rollback-staging.sh) on a record-only fake cluster (fake-kubectl.py: UIDs per
+# incarnation, resourceVersions, generations, write preconditions; not real Kubernetes): only what this attempt did
+# is undone, only while each object is still what the attempt left; anything else refuses before any write.
 fresh; PY=${PYTHON:-python3}; mkdir -p "$T/fbin"
 printf '#!/bin/sh\nexec "%s" -I "%s/fake-kubectl.py" "%s/state.json" "%s/fcalls" "$@"\n' "$PY" "$D" "$T" "$T" > "$T/fbin/kubectl"; chmod +x "$T/fbin/kubectl"
 fk() { PATH="$T/fbin:$PATH" kubectl "$@"; }
-seed() { echo '{}' > "$T/state.json"; for f; do fk apply -f "$f" > /dev/null; done; rm -f "$T/fcalls"; }
-capture() { local p=(); for f; do fk get -o json --ignore-not-found -f "$f" > "$f.live"; p+=("$f" "$f.live"); done; "$PY" -I "$D/rollback-record.py" capture "$T/rec.json" "${p[@]}" > "$T/out" 2>&1; }
+seed() { echo '{}' > "$T/state.json"; for f; do fk apply -f "$f" > /dev/null; done; rm -f "$T/fcalls" "$T/rec.json"; }
+rec() { local v=$1 p=(); shift; for f; do fk get -o json --ignore-not-found -f "$f" > "$f.$v"; p+=("$f" "$f.$v"); done; "$PY" -I "$D/rollback-record.py" "$v" "$T/rec.json" "${p[@]}" > "$T/out" 2>&1; }
+attempt() { # "snapshots" files-the-attempt-applies...: capture, apply, effects (as apply-staging.sh does)
+  local snaps=$1; shift; rec capture $snaps; for f; do fk apply -f "$f" > /dev/null; done; rec effects $snaps; }
 rollback() { rm -f "$T/fcalls"; PATH="$T/fbin:$PATH" bash "$D/rollback-staging.sh" "$@" > "$T/out" 2>&1; }
 obj() { "$PY" -I -c 'import json,sys; s=json.load(open(sys.argv[1])); o=s.get(sys.argv[2]); print("absent" if o is None else "%s writes=%d" % (o["obj"]["spec"]["template"]["spec"]["containers"][0]["image"] if o["obj"]["kind"] == "Deployment" else "present", o["writes"]))' "$T/state.json" "$1"; }
+keys() { "$PY" -I -c 'import json,sys; print(sorted(k for k in json.load(open(sys.argv[1])) if not k.startswith("_")))' "$T/state.json"; }
+writes() { grep -c -E '^(replace|delete|create|apply) ' "$T/fcalls"; }
 check() { if [ "$2" = "$3" ]; then echo "ok:   ...$1"; else echo "FAIL: $1: got '$2', want '$3'"; cat "$T/out"; fail=1; fi; }
 kubectl kustomize "$D/staging" > "$T/snap.yaml"; kubectl kustomize "$D/cloudflared" > "$T/snapcf.yaml"
 NEW=$(grep -o 'ltds-ops-workers:[0-9a-f]*-[0-9a-f]*' "$T/snap.yaml" | head -1 | cut -d: -f2)
 sed "s|:$NEW|:pre000000000-pre0000000|g" "$T/snap.yaml" > "$T/pre.yaml"
-"$PY" -I -c 'import sys,yaml; print(yaml.safe_dump([d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "Deployment" and d["metadata"]["name"] == "ltds-ops-workers"][0]))' "$T/snap.yaml" > "$T/workers-only.yaml"
+wonly() { "$PY" -I -c 'import sys,yaml; print(yaml.safe_dump([d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "Deployment" and d["metadata"]["name"] == "ltds-ops-workers"][0]))' "$1"; }
+wonly "$T/snap.yaml" > "$T/workers-only.yaml"; sed "s|:$NEW|:third00000000-third000000|" "$T/workers-only.yaml" > "$T/workers-third.yaml"
 printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: unrelated, namespace: ltops-staging }\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: cloudflared-config-older, namespace: ltops-staging, labels: { app.kubernetes.io/name: cloudflared } }\n' > "$T/unrelated.yaml"
 W=Deployment/ltops-staging/ltds-ops-workers; SI=Deployment/ltops-staging/ltds-d1-standin
-# Hermes's model (pre Workers 3 / stand-in 7, partial Workers 4 / stand-in 7): only the Workers changed.
-seed "$T/pre.yaml" "$T/unrelated.yaml"; capture "$T/snap.yaml"; fk apply -f "$T/workers-only.yaml" > /dev/null
+# Hermes's model (pre Workers 3 / stand-in 7, partial Workers 4 / stand-in 7): only the Workers changed. Status
+# updates afterwards move resourceVersions but not generations: they are not a later write.
+seed "$T/pre.yaml" "$T/unrelated.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"; fk _status $W; fk _status $SI
 rollback "$T/rec.json"; check "partial apply (only the Workers changed): rollback exits 0" "$?" 0
 check "the Workers are back to the recorded template" "$(obj $W)" "ltds-ops-workers:pre000000000-pre0000000 writes=3"
-check "the unchanged stand-in is never written" "$(obj $SI)" "ltds-ops-standin:pre000000000-pre0000000 writes=1"
-check "kubectl calls: read, replace the Workers alone, re-read, wait for the Workers" "$(sed 's|-f [^ ]*/|-f W/|' "$T/fcalls")" "get -o json --ignore-not-found -f W/inventory.json
+check "the stand-in, untouched by the attempt, is never written" "$(obj $SI)" "ltds-ops-standin:pre000000000-pre0000000 writes=1"
+check "kubectl calls: read, replace the Workers alone (fenced), re-read, health of the Workers" "$(sed 's|-f [^ ]*/|-f W/|' "$T/fcalls")" "get -o json --ignore-not-found -f W/inventory.json
 replace -f W/replace.json
 get -o json --ignore-not-found -f W/inventory.json
 -n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s"
 check "objects outside the inventory are untouched" "$(obj ConfigMap/ltops-staging/unrelated) $(obj ConfigMap/ltops-staging/cloudflared-config-older)" "present writes=1 present writes=1"
-rollback "$T/rec.json"; check "a second rollback finds nothing to change" "$?:$(grep -c -E '^(replace|delete|create)' "$T/fcalls")" "0:0"
-# First deploy, with the add-on: everything in the inventory was new, so it is deleted, by name, and nothing else.
-seed "$T/unrelated.yaml"; capture "$T/snap.yaml" "$T/snapcf.yaml"; fk apply -f "$T/snap.yaml" > /dev/null; fk apply -f "$T/snapcf.yaml" > /dev/null
+# Health: a retry keeps the restored targets and checks their health again (Hermes: 1 health call, retry exit 0).
+seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"
+FAKE_UNHEALTHY=1 rollback "$T/rec.json"; check "restored but unhealthy: rollback fails" "$?:$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "1:1"
+FAKE_UNHEALTHY=1 rollback "$T/rec.json"; check "retry, still unhealthy: no write, the same target checked again, still fails" "$?:$(writes):$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "1:0:1"
+grep -q "already restored: $W" "$T/out" && echo "ok:   ...reports the Workers as already restored" || { echo "FAIL: already restored not reported"; cat "$T/out"; fail=1; }
+rollback "$T/rec.json"; check "retry, healthy: no write, health checked, exit 0" "$?:$(writes):$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "0:0:1"
+# An attempt that wrote nothing, then a later deploy of the same names: none of it is this attempt's.
+seed; attempt "$T/snap.yaml"; fk apply -f "$T/snap.yaml" > /dev/null
+rollback "$T/rec.json"; check "no-write attempt, later objects with the same names: exit 0, nothing written" "$?:$(writes)" "0:0"
+check "the later objects stay" "$(obj $W)" "ltds-ops-workers:$NEW writes=1"
+# Identity changed after the attempt: refuse the whole rollback before any write, with a report.
+seed; attempt "$T/snap.yaml" "$T/snap.yaml"; fk delete -f "$T/workers-only.yaml" > /dev/null; fk apply -f "$T/workers-only.yaml" > /dev/null
+rollback "$T/rec.json"; check "created by the attempt, then recreated (another UID): refused, nothing written" "$?:$(writes)" "1:0"
+grep -q "REFUSED before any write" "$T/out" && grep -q "$W: created by this attempt as uid" "$T/out" && echo "ok:   ...the reconciliation report names it" || { echo "FAIL: report"; cat "$T/out"; fail=1; }
+seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"; fk apply -f "$T/workers-third.yaml" > /dev/null
+rollback "$T/rec.json"; check "changed by the attempt, then written again: refused, nothing written" "$?:$(writes)" "1:0"
+grep -q "$W: changed again since the attempt" "$T/out" && echo "ok:   ...the report names the later write" || { echo "FAIL: report"; cat "$T/out"; fail=1; }
+check "the later write stays" "$(obj $W)" "ltds-ops-workers:third00000000-third000000 writes=3"
+# First deploy, with the add-on: everything it created is deleted, by name and fenced UID, and nothing else.
+seed "$T/unrelated.yaml"; attempt "$T/snap.yaml $T/snapcf.yaml" "$T/snap.yaml" "$T/snapcf.yaml"
 rollback "$T/rec.json"; check "first deploy: rollback exits 0" "$?" 0
-check "only the two unrelated ConfigMaps are left" "$("$PY" -I -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$T/state.json")" "['ConfigMap/ltops-staging/cloudflared-config-older', 'ConfigMap/ltops-staging/unrelated']"
-check "one delete of the recorded inventory; no -k, no label selector, no rollout undo" "$(grep -c -E ' -k | -l |rollout undo' "$T/fcalls"):$(grep -c '^delete ' "$T/fcalls")" "0:1"
+check "only the two unrelated ConfigMaps are left" "$(keys)" "['ConfigMap/ltops-staging/cloudflared-config-older', 'ConfigMap/ltops-staging/unrelated']"
+check "one delete of exactly the created objects; no -k, no label selector, no rollout undo" "$(grep -c -E ' -k | -l |rollout undo' "$T/fcalls"):$(grep -c '^delete ' "$T/fcalls")" "0:1"
 # A restore that does not take is reported, not passed.
-seed "$T/pre.yaml"; capture "$T/snap.yaml"; fk apply -f "$T/workers-only.yaml" > /dev/null
+seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"
 FAKE_REPLACE_NOOP=1 rollback "$T/rec.json"; check "a replace that changes nothing: rollback fails" "$?" 1
 grep -q "NOT restored: $W does not match its record" "$T/out" && echo "ok:   ...names the object" || { echo "FAIL: unrestored object not named"; cat "$T/out"; fail=1; }
+# PVCs are never deleted or recreated: reported, exit 4.
+printf 'apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: { name: data, namespace: ltops-staging }\nspec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }\n' > "$T/pvc.yaml"
+seed; attempt "$T/pvc.yaml" "$T/pvc.yaml"; rollback "$T/rec.json"
+check "a PVC the attempt created: left, reported, exit 4" "$?:$(writes):$(obj PersistentVolumeClaim/ltops-staging/data)" "4:0:present writes=1"
+grep -q "rollback never deletes or replaces a PVC" "$T/out" && echo "ok:   ...the PVC is in the report" || { echo "FAIL: PVC report"; cat "$T/out"; fail=1; }
+# Records: one per attempt, effects once, bound to the snapshot bytes; no effects means refuse.
+seed; rec capture "$T/snap.yaml"; rollback "$T/rec.json"; check "no effects recorded: refused, nothing written" "$?:$(writes)" "1:0"
+grep -q "the record has no effects" "$T/out" && echo "ok:   ...says why" || { echo "FAIL: no-effects reason"; cat "$T/out"; fail=1; }
+rec capture "$T/snap.yaml"; check "a second capture onto the same record: refused" "$?:$(grep -c 'already exists' "$T/out")" "1:1"
+rec effects "$T/snapcf.yaml"; check "effects for other snapshot bytes: refused" "$?:$(grep -c 'not the ones' "$T/out")" "1:1"
+rec effects "$T/snap.yaml"; rec effects "$T/snap.yaml"; check "effects recorded twice: refused" "$?:$(grep -c 'already has its effects' "$T/out")" "1:1"
 printf 'apiVersion: v1\nkind: Secret\nmetadata: { name: s, namespace: ltops-staging }\n' > "$T/secret.yaml"; seed
-capture "$T/secret.yaml"; check "a Secret in the inventory: capture refused (the record never holds Secret content)" "$?:$(grep -c 'never holds Secret content' "$T/out")" "1:1"
+rec capture "$T/secret.yaml"; check "a Secret in the inventory: capture refused (the record never holds Secret content)" "$?:$(grep -c 'never holds Secret content' "$T/out")" "1:1"
 rollback; check "rollback without a record: usage" "$?" 2
 rollback "$T/no-such.json"; check "rollback with a missing record: usage" "$?" 2
 exit $fail

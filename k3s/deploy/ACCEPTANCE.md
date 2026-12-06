@@ -136,12 +136,16 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 ```sh
 k3s/deploy/rollback-staging.sh RECORD   # RECORD: the rollback record apply-staging.sh printed (ROLLBACK_RECORD)
 ```
-Just before the gate, apply-staging.sh records the live state of every object in the snapshots it is about to apply
-(the exact inventory; a Secret is refused). The rollback returns exactly those objects to that state: one the attempt
-created is deleted, one it changed is replaced by its recorded state (a Deployment by its recorded pod template, so
-its recorded `cloudflared-config-<hash>` too), one it never reached is left alone. It then re-reads every object,
-fails unless each matches the record, and waits for each restored Deployment. No relative `rollout undo`, no
-`delete -k`, no label-wide delete; the add-on is in the inventory only if `--cloudflared` applied it. Not atomic: it
-stops at the first failure, and running it again continues from wherever the cluster is. It does not wait for the
+Just before the gate, apply-staging.sh records the state and identity (UID; generation, else resourceVersion) of
+every object in the snapshots it is about to apply, in a new record bound to their sha256 (a Secret is refused); after
+the attempt, whatever its outcome, it records each object's identity then, so each is created, changed, untouched or
+unknown. The rollback acts only on what the attempt did and only while the live identity is still what the attempt
+left: a created object is deleted; a changed one is replaced by its recorded state (a Deployment by its recorded pod
+template, so its recorded `cloudflared-config-<hash>` too), the write fenced by its live UID and resourceVersion.
+Anything unknown, recreated, written again or terminating refuses the whole rollback before any write, with a
+reconciliation report. PVCs are never deleted or replaced, only reported (exit 4). It re-reads every object, fails
+unless each matches the record, then checks every Deployment the attempt changed with `rollout status`, on every run,
+so a retry re-checks the same targets. No relative `rollout undo`, no `delete -k`, no label-wide delete. Not atomic:
+it stops at the first failure, and running it again continues from wherever the cluster is. It does not wait for the
 clock gate, because it writes no data. It never touches the namespace, Secrets, rqlite (A) or the renderer (C). If the seeded tester row must go too, ask stream A for a pinned delete as user
 `operator`.

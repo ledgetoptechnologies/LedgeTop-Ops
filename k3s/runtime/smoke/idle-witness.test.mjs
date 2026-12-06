@@ -61,6 +61,8 @@ for (const [name, res, why] of [
   ["Transfer-Encoding: notchunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\nContent-Length: 2\r\n\r\nok", /unsupported Transfer-Encoding/],
   ["Content-Length with chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n", /both Content-Length/],
   ["header line without colon", "HTTP/1.1 200 OK\r\nContent-Length 2\r\n\r\nok", /malformed header line/],
+  ["space before the colon", "HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\nok", /malformed header line/],
+  ["malformed trailer (not a field)", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nnot-a-header\r\n\r\n", /malformed trailer line/],
 ]) test(`malformed framing (${name}), left open: fails`, async () => { await assert.rejects(witness((c) => c.write(res)), why); });
 
 test("extra bytes in the same write as the response: fails (not idle)", async () => {

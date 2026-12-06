@@ -15,6 +15,14 @@ export const MIN_IDLE_S = 4.9; // workerd's close is 5 s; anything under 4.9 s l
 export const HOLD_S = 6;
 export const RESPONSE_S = 5;
 
+// One header or trailer field line, "token: value" (RFC 9110 field syntax; no space before the colon, no obs-fold).
+const FIELD = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x21-\x7e\x80-\xff](?:[ \t\x21-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?)?[ \t]*$/;
+function field(line, what) {
+  const m = FIELD.exec(line);
+  if (!m) throw new Error(`malformed ${what} line: ${JSON.stringify(line.slice(0, 80))}`);
+  return [m[1].toLowerCase(), m[2] ?? ""];
+}
+
 // The end of one complete HTTP/1.1 response in buf, or -1 if it is not complete yet. Throws on malformed framing.
 export function responseEnd(buf) {
   const head = buf.indexOf("\r\n\r\n");
@@ -24,11 +32,9 @@ export function responseEnd(buf) {
   if (!m) throw new Error(`not an HTTP/1.1 status line: ${JSON.stringify(lines[0].slice(0, 80))}`);
   const h = {};
   for (const l of lines.slice(1)) {
-    const c = l.indexOf(":");
-    if (c < 1) throw new Error(`malformed header line: ${JSON.stringify(l.slice(0, 80))}`);
-    const k = l.slice(0, c).trim().toLowerCase();
+    const [k, v] = field(l, "header");
     if (k in h && (k === "content-length" || k === "transfer-encoding")) throw new Error(`duplicate ${k}`);
-    h[k] = l.slice(c + 1).trim();
+    h[k] = v;
   }
   let at = head + 4;
   if ("transfer-encoding" in h) {
@@ -40,7 +46,15 @@ export function responseEnd(buf) {
       const m = /^([0-9A-Fa-f]{1,8})(;[^\r\n]*)?$/.exec(buf.subarray(at, eol).toString("latin1"));
       if (!m) throw new Error("bad chunk size line");
       const size = parseInt(m[1], 16);
-      if (size === 0) { const end = buf.indexOf("\r\n\r\n", eol); return end < 0 ? -1 : end + 4; } // "0\r\n", any trailers, "\r\n"
+      if (size === 0) { // "0\r\n", then trailer fields ("name: value\r\n", each validated), then "\r\n"
+        for (let t = eol + 2; ; ) {
+          const e = buf.indexOf("\r\n", t);
+          if (e < 0) return -1;
+          if (e === t) return e + 2;
+          field(buf.subarray(t, e).toString("latin1"), "trailer");
+          t = e + 2;
+        }
+      }
       at = eol + 2 + size;
       if (at + 2 > buf.length) return -1;
       if (buf[at] !== 13 || buf[at + 1] !== 10) throw new Error("chunk data not followed by CRLF");
