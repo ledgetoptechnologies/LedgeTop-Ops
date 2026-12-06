@@ -5,6 +5,13 @@ namespace: ltops-staging
 resources: [../base]
 replicas:
   - { name: thumbnail-renderer, count: 1 }
+# Rollouts never surge: the default RollingUpdate would run a 2nd 1 CPU / 1 GiB pod during each rollout, past
+# E's proposed ltops-staging quota (Hermes, bus 54551a85). maxSurge 0 stops the one pod first, like B's Workers
+# (COMPOSITION.md), so the renderer is briefly down while it rolls. ../check-render.py enforces this.
+patches:
+  - target: { kind: Deployment, name: thumbnail-renderer }
+    patch: |-
+      - { op: add, path: /spec/strategy, value: { type: RollingUpdate, rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } } }
 # Renderer image built reproducibly by thumbnail-renderer/build.sh at commit 7a51a77a175d (OCI tarball
 # sha256 bacd41bd317dab5986297df3e1e65e3c72499088be9780edb490db8464001997, imported with
 # `k3s ctr images import`). Pinned by manifest digest, so the node never pulls from a registry.
