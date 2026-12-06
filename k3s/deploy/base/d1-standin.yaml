@@ -1,0 +1,65 @@
+# STAGING STAND-IN ONLY: D1 (both databases) and the shared rate-limit counters in one
+# SQLite-backed pod. Single replica on one RWO volume, so it is NOT highly available.
+# Replaced by stream A's rqlite adapter (D1) and stream C (rate limits) at the same HTTP
+# protocol and the same Service name; the Workers image does not change.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ltds-d1-standin
+  labels: { app.kubernetes.io/name: ltds-d1-standin, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # one writer on the volume, never two
+  selector:
+    matchLabels: { app.kubernetes.io/name: ltds-d1-standin }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ltds-d1-standin, app.kubernetes.io/part-of: ltds-ops }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: standin
+          image: ltds-ops-standin
+          imagePullPolicy: Never # imported on each node from the pinned tarball; never pulled
+          ports: [{ name: http, containerPort: 8787 }]
+          env: [{ name: STANDIN_APPLY_MIGRATIONS, value: "true" }] # components/d1-rqlite sets false
+          volumeMounts: [{ name: data, mountPath: /data }]
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 250m, memory: 256Mi } # ~70 MiB measured
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: ltds-d1-standin }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: ltds-d1-standin }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn
+  resources: { requests: { storage: 1Gi } } # rate-limit counters (and D1 only in standin mode)
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ltds-d1-standin }
+spec:
+  selector: { app.kubernetes.io/name: ltds-d1-standin }
+  ports: [{ name: http, port: 8787, targetPort: http }]
