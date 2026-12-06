@@ -5,24 +5,31 @@
 # 2. backup.sh runs as in the CronJob (same image, uid 1000, read-only root) with a Docker volume as the NAS.
 # 3. A fresh cluster (SVC=rqlite-drill) gets that backup through restore-drill.py, which checks every member
 #    against the backup, and the backup against the synthetic source.
-# Prints each step's seconds. It refuses to start if any container, volume or network it would use already
-# exists, so its cleanup removes only what this run created. It never pulls: the pinned image must be local.
+# Prints each step's seconds. Every name it uses has this run's random prefix; it refuses to start if any of
+# them exists, and its cleanup removes only what carries this run's label (what it acquired). It never pulls:
+# the pinned image must be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 db=$1 src=$2 py=${3:-C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe}
 here=$(cd "$(dirname "$0")" && pwd)
 pods=$here/../manifests/local-pods.sh
 IMG=$(sed -n "s|^ *image: ||p" "$here/../manifests/base/rqlite.yaml" | head -1)
-export PFX="rqd$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"  # this run's own name prefix (local-pods.sh)
+rnd=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+[[ $rnd =~ ^[0-9a-f]{8}$ ]] || { echo "no random prefix" >&2; exit 1; }
+export PFX=rqd$rnd  # this run's own name prefix and label value (local-pods.sh)
 NAS=$PFX-nas
 work=$(mktemp -d)
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
 ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within 180 s overall
-  local end=$((SECONDS + 180)) i
+  local end=$((SECONDS + 180)) i t
   for i in 0 1 2; do
-    until timeout 10 docker exec "$PFX-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; do
-      [ $SECONDS -lt $end ] || { echo "$1-$i not ready after 180 s" >&2; return 1; }
+    while :; do  # the budget is checked before each attempt, caps it, and is checked again after a success
+      t=$((end - SECONDS)); [ $t -gt 0 ] || { echo "$1-$i not ready after 180 s" >&2; return 1; }
+      if timeout $((t < 10 ? t : 10)) docker exec "$PFX-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; then
+        [ $SECONDS -lt $end ] || { echo "$1-$i ready only after 180 s" >&2; return 1; }
+        break
+      fi
       sleep 1
     done
   done
@@ -39,20 +46,24 @@ for s in "rqlite-$db" rqlite-drill; do
 done
 ! docker volume inspect $NAS >/dev/null 2>&1 || { echo "volume $NAS exists" >&2; exit 1; }
 ! docker network inspect "$PFX-ltops-staging" >/dev/null 2>&1 || { echo "network $PFX-ltops-staging exists" >&2; exit 1; }
-cleanup() {
-  SVC=rqlite-drill bash "$pods" down; SVC=rqlite-$db PORT=4501 bash "$pods" down
-  docker volume rm $NAS >/dev/null 2>&1 || true; rm -rf "$work"
+cleanup() {  # only what this run acquired: everything labelled with its prefix
+  local ids f="label=ltops.run=$PFX"
+  ids=$(docker ps -aq --filter "$f") && [ -z "$ids" ] || docker rm -f $ids >/dev/null || true
+  ids=$(docker volume ls -q --filter "$f") && [ -z "$ids" ] || docker volume rm $ids >/dev/null || true
+  ids=$(docker network ls -q --filter "$f") && [ -z "$ids" ] || docker network rm $ids >/dev/null || true
+  rm -rf "$work"
 }
 trap cleanup EXIT
 
 t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready "rqlite-$db"; step "source cluster up" "$t"
 t=$(now)
-curl -sf --max-time 120 -u "restore:$(SVC=rqlite-$db bash "$pods" secret restore-password)" -H 'Content-Type: application/octet-stream' \
+curl -sf --noproxy '*' --max-time 120 -u "restore:$(SVC=rqlite-$db bash "$pods" secret restore-password)" -H 'Content-Type: application/octet-stream' \
   --data-binary "@$src" localhost:4501/db/load >/dev/null
 step "source loaded" "$t"
 
 t=$(now)
-docker volume create $NAS >/dev/null
+docker volume create --label "ltops.run=$PFX" $NAS >/dev/null
+[ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' $NAS)" = "$PFX" ] || { echo "volume $NAS is not this run's" >&2; exit 1; }
 docker run --rm --pull never --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
 docker run --rm --pull never --network "$PFX-ltops-staging" --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
   --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \

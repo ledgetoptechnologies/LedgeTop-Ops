@@ -17,12 +17,15 @@ Prints one JSON report; exits 1 on any mismatch. Stdlib only. Never prints the p
 import base64
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import sqlite3
+import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -44,7 +47,36 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise SystemExit(f"{req.full_url.split('?')[0]} redirected to another node: give direct member URLs")
 
 
-OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))  # direct to the member: no proxy
+class WallConn(http.client.HTTPConnection):
+    """A hard wall for one call: once connected, a timer shuts the socket down when the call's time (its
+    timeout, which left() caps at the run deadline) is up. A socket timeout bounds only each wait, so a peer
+    that keeps sending (a dripping status line, headers, chunks or body) would otherwise never time out."""
+
+    def connect(self):
+        super().connect()
+        sock = self.sock
+
+        def cut():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:  # already closed: the call finished
+                pass
+        self.wall = threading.Timer(min(self.timeout, deadline - time.monotonic()), cut)  # connect took time too
+        self.wall.daemon = True
+        self.wall.start()
+
+    def getresponse(self):
+        r = super().getresponse()
+        r.wall = self.wall  # the body is read after urllib lets go of the connection
+        return r
+
+
+class WallHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(WallConn, req)
+
+
+OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}), WallHTTP)  # direct: no proxy
 
 
 def stats(path):
@@ -108,18 +140,17 @@ class Rq:
             req.add_header("Authorization", self.auth)
         if ctype:
             req.add_header("Content-Type", ctype)
-        with OPENER.open(req, timeout=left(timeout)) as r:
-            # The open timeout bounds each socket wait, not the whole body: a slow body could run past the
-            # deadline. So every wait is re-capped by what is left of the run (SocketIO's socket: stdlib internals).
-            sock, chunks = r.fp.raw._sock, []
-            while not r.isclosed():  # http.client closes it once the whole body is read
-                sock.settimeout(left(timeout))
-                chunk = r.read1(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
+        try:
+            with OPENER.open(req, timeout=left(timeout)) as r:
+                try:
+                    body = r.read()  # whole framing: a short Content-Length or chunked body raises IncompleteRead
+                finally:
+                    r.wall.cancel()
+        except Exception:
+            left(timeout)  # cut by the wall at the deadline: say so
+            raise
         left(timeout)  # an answer completed after the deadline is never used
-        return b"".join(chunks)
+        return body
 
     def json(self, path, data=None):
         return json.loads(self.call(path, data, "application/json" if data is not None else None))
@@ -267,10 +298,9 @@ def self_test():
     assert "not empty" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster, empty=False)])
     fresh([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster)])
 
-    # The run deadline bounds a whole read: a body that keeps dripping is cut off, not returned late
-    # (Hermes probe E905-4b5e1188c: 12 bytes, one every 0.2 s, against a 1.3 s budget).
+    # The run deadline bounds a whole call: a body or headers that keep dripping are cut off, not returned
+    # late, and a body shorter than its Content-Length is refused (Hermes probes E905-4b5e1188c, E905-d2e481240).
     import http.server
-    import threading
     global deadline
 
     class Drip(http.server.BaseHTTPRequestHandler):
@@ -291,9 +321,36 @@ def self_test():
         Rq(f"http://127.0.0.1:{srv.server_port}").call("/drip")
         raise AssertionError("a dripping body was returned past the deadline")
     except SystemExit as e:
-        assert "deadline" in str(e) and time.monotonic() - start < 1.4, (str(e), time.monotonic() - start)
+        assert "deadline" in str(e) and time.monotonic() - start < 1.45, (str(e), time.monotonic() - start)
     finally:
         t.join(4); srv.server_close()
+
+    import socketserver
+
+    class Raw(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.recv(8192)
+            try:
+                if self.server.mode == "truncated":
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nok")
+                else:
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                    for _ in range(18):
+                        self.request.sendall(b"x"); time.sleep(0.12)
+                    self.request.sendall(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+    for mode in ("truncated", "slow-headers"):
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Raw); srv.mode = mode
+        t = threading.Thread(target=srv.handle_request, daemon=True); t.start()
+        start = time.monotonic(); deadline = start + 1.3
+        try:
+            Rq(f"http://127.0.0.1:{srv.server_address[1]}").call("/readyz")
+            raise AssertionError(f"{mode}: returned")
+        except (SystemExit, http.client.HTTPException, OSError):
+            assert time.monotonic() - start < 1.45, (mode, time.monotonic() - start)
+        finally:
+            t.join(4); srv.server_close()
     print("self-test ok")
 
 

@@ -52,5 +52,17 @@ printf '%064d  %s\n' 0 "$b.sqlite.gz" > "$D/$b/$b.sqlite.gz.sha256"
 run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with invalid generations"
 [ -d "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") && [ -d "$D/$e" ] && [ -d "$D/$b" ] ||
   fail "an invalid newer generation displaced the valid one or was deleted: $(ls -A "$D")"
+
+# 7. Linked generations (Hermes d2e4 probe): a newer generation whose gzip is a symlink to the valid pair's gzip
+#    (same checksum), and a newer generation that is itself a symlink to it, are never ranked: the valid pair
+#    they point at is kept and stays readable.
+l=2025-12-10T0000Z.2025-W50; s=2025-12-11T0000Z.2025-W50
+mkdir "$D/$l"; ln -s "../$n2/$n2.sqlite.gz" "$D/$l/$l.sqlite.gz"
+printf '%s  %s\n' "$(cut -d' ' -f1 "$D/$n2/$n2.sqlite.gz.sha256")" "$l.sqlite.gz" > "$D/$l/$l.sqlite.gz.sha256"
+(cd "$D/$l" && sha256sum -c -s "$l.sqlite.gz.sha256") || fail "fixture: the linked pair should verify by itself"
+ln -s "$n2" "$D/$s"
+run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with linked generations"
+[ -d "$D/$n2" ] && [ ! -L "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") &&
+  [ -e "$D/$l/$l.sqlite.gz" ] && [ -L "$D/$s" ] || fail "a linked generation evicted its backing pair: $(ls -A "$D")"
 rm -rf "$W"
 echo ok
