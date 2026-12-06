@@ -387,6 +387,13 @@ with tempfile.TemporaryDirectory() as d:
     clock[0] = now; receipt(now + 60); assert load()[0] == 0 and posted  # within the skew limit
     clock[0] = now; receipt(now - 1799); rc, r = load(); assert rc == 1 and "min old" in r["error"] and not posted
     clock[0] = now; receipt(now - 1860); assert load("--max-age-min", "40")[0] == 0 and posted
+    # The deadline and the abort marker are checked last, immediately before the POST: a preflight
+    # that runs past the deadline (the voter check takes 5 s here) sends no load.
+    clock[0] = now; receipt(now - 60); rc, r = load("--deadline", str(now + 3)); assert rc == 1 and "deadline" in r["error"] and not posted
+    open(j("STOP"), "w").close()
+    clock[0] = now; receipt(now - 60); rc, r = load("--stop-file", j("STOP")); assert rc == 1 and "STOP" in r["error"] and not posted
+    os.remove(j("STOP"))
+    clock[0] = now; receipt(now - 60); assert load("--deadline", str(now + 60), "--stop-file", j("STOP"))[0] == 0 and posted
 
     # d1-import checks every part before importing any, into an empty target only.
     RB = ("--db", "rb-staging", "--database-id", "33333333-3333-4333-8333-333333333333", "--source", j("fk.sqlite"))
@@ -461,7 +468,8 @@ with tempfile.TemporaryDirectory() as d:
 
     # A bad --wrangler or a missing executable across many batches: exactly one JSON error,
     # from the caller, not one per worker.
-    for spec, want in (("wrangler.cmd", "node directly"), ('"' + j("no-such-node.exe") + '" w.js', "cannot run")):
+    for spec, want in (("wrangler.cmd", "node directly"), ('"' + j("no-such-node.exe") + '" w.js', "cannot run"),
+                       ('"node w.js', "cannot be parsed")):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             try:

@@ -11,6 +11,7 @@
 # Compose projects are cut-<run-id>-ops / -delivery: this script only ever creates and
 # removes its own run's projects. Ports: BASE (default 4201) and BASE+100.
 set -euo pipefail
+unset RQLITE_USER RQLITE_PASSWORD  # the rehearsal clusters run without auth: no restore pair here
 WORK=${1:?workdir}; RUN=${2:?run-id}
 RID=$(printf %s "$RUN" | tr "A-Z" "a-z" | tr -c "a-z0-9\n" "-")  # names: lowercase only
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -103,9 +104,10 @@ copy_db() {  # copy_db <name> <port>
   step "$name export A"      d1-export "${D1[@]}" --out "$name-a.sql"
   sleep "$GAP" & gap=$!  # the gap starts when A has completed; sleep counts elapsed time, not the wall clock
   step "$name build A"       build "$name-a.sql" "$name-a.sqlite"
-  # Live rowids are read inside the gap: D1 is frozen, and export B must equal A, so they hold for B too.
+  # Live rowids are read inside the gap against A's copy; B must equal A, so they hold for B too. In
+  # production D1 is fenced; here (SOURCE=remote) the staging Workers are NOT, so equal exports only check the procedure.
   step "$name d1 rowids"     d1-rowids "${D1[@]}" --copy "$name-a.sqlite" --out "$name-rowids.json"
-  wait $gap
+  wait $gap || { echo "$name gap wait failed" | tee -a "$LOG"; exit 1; }  # never start B without the full gap
   step "$name export B"      d1-export "${D1[@]}" --out "$name-b.sql"
   step "$name build B"       build "$name-b.sql" "$name-b.sqlite"
   step "$name exports equal" compare "$name-a.sqlite.manifest.json" "$name-b.sqlite.manifest.json"
@@ -125,10 +127,11 @@ rollback_db() {  # rollback_db <name> <rollback id suffix> <port>
   local res
   res=$(curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \
     -d "[[\"INSERT INTO d1_migrations(name, applied_at) VALUES(?, ?)\", \"9999_k3s_rehearsal_$RID.sql\", \"2026-12-04 00:00:00\"]]") || res=
-  case $res in  # exactly one row written, or the reconcile list below proves nothing
-    *'"rows_affected":1'*) ;;
-    *) echo "$name simulated K3s write failed: $res" | tee -a "$LOG"; exit 1 ;;
-  esac
+  # Exactly one statement result, no error, rows_affected the integer 1; else the reconcile list proves nothing.
+  "$PY" -I -c 'import json, sys
+r = json.loads(sys.argv[1])["results"]
+sys.exit(not (len(r) == 1 and "error" not in r[0] and type(r[0].get("rows_affected")) is int and r[0]["rows_affected"] == 1))' "$res" 2>/dev/null ||
+    { echo "$name simulated K3s write failed: $res" | tee -a "$LOG"; exit 1; }
   step "$name rqlite backup" rqlite-backup --url "http://localhost:$port" --out "$name-rollback.sqlite"
   step "$name reconcile list" compare "$name-copy.sqlite.manifest.json" "$name-rollback.sqlite.manifest.json" --report-only
   step "$name d1-sql"        d1-sql "$name-rollback.sqlite" "$name-rollback"

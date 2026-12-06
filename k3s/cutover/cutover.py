@@ -349,7 +349,10 @@ def guard_db(a) -> None:
 def wrangler_cmd(spec: str) -> list[str]:
     """'node <path>/wrangler.js', paths may be quoted. A .cmd/.bat runs through cmd.exe,
     which re-parses --command SQL (client data): '&' or '%VAR%' would execute or expand."""
-    cmd = [t.strip('"') for t in shlex.split(spec, posix=False)]
+    try:
+        cmd = [t.strip('"') for t in shlex.split(spec, posix=False)]
+    except ValueError as e:  # e.g. an unclosed quote
+        fail(f"--wrangler cannot be parsed ({e}): 'node <path>/wrangler.js'")
     if not cmd or cmd[0].lower().endswith((".cmd", ".bat")) or (
             os.name == "nt" and cmd[0].lower() in ("npx", "npm", "wrangler")):
         fail("--wrangler must run node directly: 'node <path>/wrangler.js' (no .cmd/.bat shims)")
@@ -359,10 +362,11 @@ def wrangler_cmd(spec: str) -> list[str]:
 RQLITE_ENV = ("RQLITE_USER", "RQLITE_PASSWORD")
 
 
-def wrangler_run(a, *args: str) -> tuple[int, str]:
-    """Never fails itself (it runs in pool workers): errors come back as (rc, text)."""
-    cmd = wrangler_cmd(a.wrangler) + ["d1", *args, a.db, "--config", a.config,
-                                      "--local" if a.local else "--remote"]
+def wrangler_run(a, *args: str, base: list[str] | None = None) -> tuple[int, str]:
+    """Workers pass base, the command already parsed on the caller thread, so they never call
+    fail() themselves: errors come back as (rc, text)."""
+    cmd = (base or wrangler_cmd(a.wrangler)) + ["d1", *args, a.db, "--config", a.config,
+                                                "--local" if a.local else "--remote"]
     # The rqlite credentials are for rqlite calls only: Wrangler never sees them.
     env = {k: v for k, v in os.environ.items() if k not in RQLITE_ENV}
     env["CI"] = "1"  # non-interactive
@@ -402,9 +406,9 @@ def d1_batched(a, queries: list[str]) -> list[dict]:
         if q is not None:
             batch.append(q)
     jobs = 1 if a.local else getattr(a, "jobs", 1)  # local D1 (Miniflare) locks under concurrent processes
-    wrangler_cmd(a.wrangler)  # refuse a bad --wrangler here, once: fail() in a worker would not reach the caller
+    base = wrangler_cmd(a.wrangler)  # parse and refuse here, once: fail() in a worker would not reach the caller
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(lambda sql: wrangler_run(a, "execute", "--json", "--command", sql), batches))
+        results = list(pool.map(lambda sql: wrangler_run(a, "execute", "--json", "--command", sql, base=base), batches))
     rows = []
     for rc, text in results:
         if rc != 0:
@@ -861,6 +865,9 @@ def rqlite_auth() -> str | None:
     return "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode() if user else None
 
 
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via an HTTP(S)_PROXY: direct only
+
+
 def http(url: str, data: bytes | None = None, ctype: str | None = None, timeout: int = 600) -> bytes:
     if "@" in urllib.parse.urlsplit(url).netloc:  # would put the password in logs and errors
         fail("credentials in a URL are refused: use RQLITE_USER / RQLITE_PASSWORD")
@@ -876,7 +883,7 @@ def http(url: str, data: bytes | None = None, ctype: str | None = None, timeout:
             fail(f"rqlite credentials need https or a loopback port-forward/tunnel, not {p.scheme}://{p.hostname}")
         req.add_unredirected_header("Authorization", auth)  # never follows a redirect to another host
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with DIRECT.open(req, timeout=timeout) as r:
             return r.read()
     except OSError as e:  # URLError, HTTPError, timeouts: one JSON line, non-zero exit
         fail(f"{url.split('?')[0]}: {e}")
@@ -943,6 +950,12 @@ def cmd_rqlite_load(a) -> None:
     if rqlite_tables(url):
         fail("rqlite already holds tables: load only into a fresh cluster")
     receipt_fresh(live, a.max_age_min)  # the voter and emptiness checks took time
+    # The same admission stop as the operators' shells, checked last, immediately before the POST:
+    # the preflight above may run past the deadline or overlap the peer's abort.
+    if a.deadline is not None and time.time() >= a.deadline:
+        fail(f"past --deadline {a.deadline}: no load sent")
+    if a.stop_file and os.path.exists(a.stop_file):
+        fail(f"{a.stop_file} exists (a shell aborted): no load sent")
     raw = http(f"{url}/db/load", body, "application/octet-stream")
     try:
         res = json.loads(raw or b"{}")
@@ -1051,6 +1064,8 @@ def main() -> None:
     s.add_argument("--voters", required=True, help="the target cluster's exact voter node ids, comma-separated")
     s.add_argument("--run-id", required=True); s.add_argument("--fence", required=True)
     s.add_argument("--max-age-min", type=int, default=30, help="oldest live receipt accepted")
+    s.add_argument("--deadline", type=int, help="Unix seconds: no load is sent at or after it")
+    s.add_argument("--stop-file", help="no load is sent while this file exists (the run's abort marker)")
     s.set_defaults(fn=cmd_rqlite_load)
     s = sub.add_parser("rqlite-verify", help="checksum every voter's copy against a manifest")
     s.add_argument("--nodes", required=True, help="comma-separated node URLs, every voter once")
