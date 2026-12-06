@@ -36,8 +36,8 @@ run() { # name expected_exit [args...]; env tweaks come in $PRE (shell code run 
 check() { if eval "$2"; then echo "ok:   ...$1"; else echo "FAIL: $1"; fail=1; fi; }
 
 run "every value present: all Secrets created" 0 --namespace ltops --cloudflare "$T/cf"
-check "creates the 3 Worker Secrets, both rqlite auth Secrets, ltds-rqlite-auth and the tunnel token" \
-  '[ "$(ls "$T/cap" | tr "\n" " ")" = "ledgetop-clients-secrets ledgetop-ops-secrets ledgetop-ops-sync-secrets ltds-rqlite-auth ltops-cloudflared rqlite-delivery-auth rqlite-ops-auth " ]'
+check "creates the 3 Worker Secrets, both rqlite auth Secrets (with the Workers' app-header) and the tunnel token: 6, no ltds-rqlite-auth" \
+  '[ "$(ls "$T/cap" | tr "\n" " ")" = "ledgetop-clients-secrets ledgetop-ops-secrets ledgetop-ops-sync-secrets ltops-cloudflared rqlite-delivery-auth rqlite-ops-auth " ]'
 check "prints no value" '! grep -o "[0-9a-f]\{64\}" "$T/out" | grep -q . && ! grep -qF "$(grep -o "=.*" "$T/env.sh" | head -1 | cut -c2-)" "$T/out"'
 for wp in ledgetop-ops:OPS ledgetop-clients:CLIENTS ledgetop-ops-sync:SYNC; do
   w=${wp%%:*} p=${wp##*:}
@@ -55,8 +55,8 @@ for c in (\"ops\", \"delivery\"):
     for n in (\"app\", \"peer\", \"probe\", \"operator\"): assert u[n][\"password\"] == os.environ[f\"RQLITE_{c.upper()}_{n.upper()}_PASSWORD\"]
     assert open(sys.argv[1] + f\"/rqlite-{c}-auth/probe-password\").read() == u[\"probe\"][\"password\"]
 " "$T/cap" )'
-check "ltds-rqlite-auth ops/delivery = Basic base64(app:<app password>)" \
-  '( . "$T/env.sh"; [ "$(cat "$T/cap/ltds-rqlite-auth/ops")" = "Basic $(printf "app:%s" "$RQLITE_OPS_APP_PASSWORD" | base64 | tr -d "\n")" ] && [ "$(cat "$T/cap/ltds-rqlite-auth/delivery")" = "Basic $(printf "app:%s" "$RQLITE_DELIVERY_APP_PASSWORD" | base64 | tr -d "\n")" ] )'
+check "rqlite-ops-auth / rqlite-delivery-auth app-header = Basic base64(app:<app password>)" \
+  '( . "$T/env.sh"; [ "$(cat "$T/cap/rqlite-ops-auth/app-header")" = "Basic $(printf "app:%s" "$RQLITE_OPS_APP_PASSWORD" | base64 | tr -d "\n")" ] && [ "$(cat "$T/cap/rqlite-delivery-auth/app-header")" = "Basic $(printf "app:%s" "$RQLITE_DELIVERY_APP_PASSWORD" | base64 | tr -d "\n")" ] )'
 
 PRE='unset OPS__SMTP_PASSWORD' run "a Worker value unset (no terminal): refused" 1 --namespace ltops --cloudflare "$T/cf"
 check "names the variable, kubectl never called" 'grep -qx "MISSING: OPS__SMTP_PASSWORD is not set" "$T/out" && [ ! -e "$T/calls" ]'
@@ -72,5 +72,5 @@ run "a Worker's Cloudflare list missing: refused" 1 --namespace ltops --cloudfla
 mv "$T/clients.bak" "$T/cf/ledgetop-clients.json"
 run "ltops-staging: refused (synthetic only)" 2 --namespace ltops-staging --cloudflare "$T/cf"
 run "--check: validates, creates nothing" 0 --namespace ltops --cloudflare "$T/cf" --check
-check "kubectl never called; 7 Secrets listed by name" '[ ! -e "$T/calls" ] && [ "$(grep -c "^would create secret ltops/" "$T/out")" = 7 ]'
+check "kubectl never called; 6 Secrets listed by name" '[ ! -e "$T/calls" ] && [ "$(grep -c "^would create secret ltops/" "$T/out")" = 6 ]'
 exit $fail

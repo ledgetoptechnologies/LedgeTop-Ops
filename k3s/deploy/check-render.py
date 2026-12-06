@@ -2,16 +2,22 @@
 
   kubectl kustomize k3s/deploy/staging > b.yaml
   kubectl kustomize <E's k3s/d1-rqlite/manifests/staging> > rqlite.yaml       # optional, see below
-  python3 -I k3s/deploy/check-render.py b.yaml [rqlite.yaml]
+  kubectl kustomize k3s/deploy/cloudflared > cf.yaml                          # optional add-on
+  python3 -I k3s/deploy/check-render.py b.yaml [rqlite.yaml] [addon=cf.yaml] [fsync=<files-sync render>]
+
+Each object's tier is the input it came from (addon=, fsync=, else the composition), never its labels or name.
 
 Fails on:
 - an object outside ltops-staging, or a Namespace/LimitRange/ResourceQuota (Hermes owns those);
 - an image not pinned to a tag or digest, or a container without CPU and memory limits;
 - a Deployment that may surge (needs maxSurge 0 or Recreate), or a StatefulSet that is not RollingUpdate/OnDelete;
 - a Service, PDB or NetworkPolicy selecting no pod, or a Service targetPort no selected pod declares;
-- a NetworkPolicy peer that is any pod, any namespace or an address (except cloudflared's two), or a rule with
-  no peers or no ports;
-- a LoadBalancer Service, or a NodePort Service outside the cloudflared add-on;
+- a NetworkPolicy peer that is any pod or any namespace, or a rule with no peers or no ports;
+- an address peer anywhere but the add-on's NetworkPolicy/cloudflared, whose address rules must be exactly: in from
+  the NAS 192.168.50.80/32 on TCP 2000; out to Cloudflare's tunnel ranges 198.41.192.0/24 and 198.41.200.0/24 on
+  TCP and UDP 7844 (no except, no endPort, no other peer in the rule);
+- a LoadBalancer Service, or any NodePort but the add-on's Service/cloudflared-metrics: exactly one port, TCP 2000
+  to the metrics port, nodePort 30820, externalTrafficPolicy Local;
 - a flow between two rendered workloads that one side's policies allow and the other side's refuse;
 - the peak (steady state plus the largest single rollout surge, C's renderer included) over the quota;
 - the quota, in three tiers (COMPOSITION.md):
@@ -20,7 +26,11 @@ Fails on:
   2. plus the cloudflared add-on (objects labelled app.kubernetes.io/name=cloudflared): the recorded quota with
      Hermes's 1-NodePort exception (8a0837f7, Beau c92a731f r2; applied only at bounded apply time);
   3. plus files-sync (when rendered) and E's #905 backup Job at the same time: E's PROPOSED, NOT APPLIED raise
-     (956c6ef9: 15 pods, 7000m, 6656Mi), with the same NodePort exception.
+     (956c6ef9: 15 pods, 7000m, 6656Mi), with the same NodePort exception;
+  in every tier, at most 8 distinct Secrets referenced (the recorded quota), E's two counted when not rendered.
+The model is PARTIAL: it counts pods, Services, PVCs, NodePorts, CPU/memory limits and referenced Secret names.
+It does not count requests.*, requests.storage, ConfigMaps (old generated ones are kept for rollback) or objects
+that controllers or other owners create; C and the Jobs are constants, and A/E too unless their render is given.
 Stream A's rqlite objects are counted from the rqlite render when given (both StatefulSets, their PVCs and
 Services, never twice), else from the constants below. C's renderer and one test Job are always constants.
 Prints what `kubectl apply` would create, and each workload's replicas, requests, limits and update strategy.
@@ -47,6 +57,8 @@ C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "nodeports": 0, "cpu_m": 1
 RENDERER_SURGE = {"pods": 0, "services": 0, "pvcs": 0, "nodeports": 0, "cpu_m": 0, "mem_mi": 0}  # C @306d43f0a
 A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "nodeports": 0, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
 RQLITE = {"rqlite-ops", "rqlite-delivery"}
+SECRETS_CAP = 8  # recorded quota (Hermes, live-staging-quota-readback); no tier raises it
+E_SECRETS = {"rqlite-ops-auth", "rqlite-delivery-auth"}  # E @8cb75e73f, counted when E's render is not given
 EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify", "files-sync"}  # pods of workloads never rendered here
 
 
@@ -80,22 +92,43 @@ def matches(sel, labels):
 
 CLOUDFLARED = {"matchLabels": {"app.kubernetes.io/name": "cloudflared"}}
 NAS = "192.168.50.80/32"  # C's Prometheus (the NAS scrape contract)
-PRIVATE = {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"}
+# Cloudflare's documented tunnel edge (region1/region2.v2.argotunnel.com), QUIC (UDP) and HTTP/2 (TCP) on 7844.
+EDGE = {"198.41.192.0/24", "198.41.200.0/24"}
+METRICS_PORTS = [{"name": "metrics", "port": 2000, "targetPort": "metrics", "nodePort": 30820}]
 
 
-def ipblock_problem(pod_selector, direction, block, ports):
-    """Address peers exist only for cloudflared: out to the public Cloudflare edge on 7844, never to a private
-    range; in from the NAS alone on its metrics port 2000. Anything else is refused."""
-    nums = {p.get("port") for p in ports}
-    if pod_selector != CLOUDFLARED:
-        return "is allowed only on cloudflared's policy"
+def ipblock_problem(policy, direction, rule, tier):
+    """The only address rules: the add-on's NetworkPolicy/cloudflared, in from the NAS alone on TCP 2000, out to
+    Cloudflare's tunnel ranges alone on TCP and UDP 7844. The whole tuple is checked; anything else is refused."""
+    peers = rule.get("from", rule.get("to", []))
+    blocks = [p.get("ipBlock") for p in peers]
+    ports = {(p.get("protocol", "TCP"), p.get("port")) for p in rule.get("ports", [])}
+    if tier != "addon" or policy["metadata"]["name"] != "cloudflared" or policy["spec"]["podSelector"] != CLOUDFLARED:
+        return "is allowed only on cloudflared's policy (the add-on input)"
+    if None in blocks or any(set(b) - {"cidr"} for b in blocks) or any(set(p) - {"protocol", "port"} for p in rule["ports"]):
+        return "must be address peers alone, with no except, other peer or endPort"
+    cidrs = sorted(b["cidr"] for b in blocks)
     if direction == "egress":
-        if block.get("cidr") != "0.0.0.0/0" or not PRIVATE <= set(block.get("except", [])):
-            return "must be 0.0.0.0/0 except every private, CGNAT, link-local and loopback range"
-        return None if nums == {7844} else "may carry port 7844 only (the Cloudflare edge)"
-    if block.get("cidr") != NAS or block.get("except"):
+        if cidrs != sorted(EDGE):
+            return f"must be exactly Cloudflare's tunnel ranges {sorted(EDGE)}"
+        return None if ports == {("TCP", 7844), ("UDP", 7844)} else "may carry port 7844 only, TCP and UDP (the Cloudflare edge)"
+    if cidrs != [NAS]:
         return f"must be the NAS alone ({NAS})"
-    return None if nums == {2000} else "may carry port 2000 only (metrics)"
+    return None if ports == {("TCP", 2000)} else "may carry port 2000 only, TCP (metrics)"
+
+
+def secret_refs(d):
+    """Names of the Secrets a workload's pods reference (env, envFrom, volumes, projected volumes)."""
+    spec = d["spec"]["template"]["spec"]
+    out = set()
+    for c in spec.get("initContainers", []) + spec.get("containers", []):
+        out |= {e["valueFrom"]["secretKeyRef"]["name"] for e in c.get("env", []) if "secretKeyRef" in (e.get("valueFrom") or {})}
+        out |= {e["secretRef"]["name"] for e in c.get("envFrom", []) if "secretRef" in e}
+    for v in spec.get("volumes", []):
+        if "secret" in v:
+            out.add(v["secret"]["secretName"])
+        out |= {s["secret"]["name"] for s in (v.get("projected") or {}).get("sources", []) if "secret" in s}
+    return out
 
 
 def surge_pods(d):
@@ -112,9 +145,15 @@ def surge_pods(d):
     return int(ms)
 
 
-def main(paths):
-    docs = [d for p in paths for d in yaml.safe_load_all(sys.stdin if p == "-" else open(p, encoding="utf-8")) if d]
+def main(args):
+    tiered = [(a.split("=", 1) if a.split("=", 1)[0] in ("addon", "fsync") else ("base", a)) for a in args]
+    docs, tier_of = [], {}
+    for t, p in tiered:
+        for d in yaml.safe_load_all(open(p, encoding="utf-8")):
+            if d:
+                docs.append(d); tier_of[id(d)] = t
     errs, base, addon, fsync = [], dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0)
+    secrets = {"base": set(), "addon": set(), "fsync": set()}
     surges = {"Deployment/thumbnail-renderer (C, constant)": RENDERER_SURGE}  # rollouts run one at a time
     workloads = [d for d in docs if d["kind"] in ("Deployment", "StatefulSet")]
     labels_of = {id(w): w["spec"]["template"]["metadata"].get("labels", {}) for w in workloads}
@@ -134,8 +173,8 @@ def main(paths):
         kind, name = d["kind"], d["metadata"]["name"]
         where = f"{kind}/{name}"
         print(f"would apply: {where}")
-        app = d["metadata"].get("labels", {}).get("app.kubernetes.io/name")
-        use = addon if app == "cloudflared" else fsync if "files-sync" in (app, name) else base
+        tier = tier_of[id(d)]
+        use = {"base": base, "addon": addon, "fsync": fsync}[tier]
         if kind in ("Namespace", "LimitRange", "ResourceQuota"):
             errs.append(f"{where}: Hermes owns the namespace and its limits; streams must not ship this")
         if d["metadata"].get("namespace") != NS:
@@ -147,8 +186,10 @@ def main(paths):
                 use["nodeports"] += len(d["spec"]["ports"])
                 if d["spec"].get("externalTrafficPolicy") != "Local":
                     errs.append(f"{where}: NodePort needs externalTrafficPolicy Local (keeps the NAS source for the policy)")
-                if use is base:
+                if tier != "addon":
                     errs.append(f"{where}: type NodePort: only the cloudflared add-on may (ltops-staging's recorded NodePort quota is 0)")
+                elif name != "cloudflared-metrics" or [dict(p, protocol=p.get("protocol", "TCP")) for p in d["spec"]["ports"]] != [dict(m, protocol="TCP") for m in METRICS_PORTS]:
+                    errs.append(f"{where}: the add-on's only NodePort is Service/cloudflared-metrics {METRICS_PORTS} (TCP)")
             elif typ != "ClusterIP":
                 errs.append(f"{where}: type {typ}: use ClusterIP")
             pods = selects({"matchLabels": d["spec"].get("selector")})
@@ -172,12 +213,15 @@ def main(paths):
                 if not r.get("ports"):
                     errs.append(f"{where}: a rule with no ports allows every port")
             peers = [(dirn, r, p) for dirn in ("ingress", "egress") for r in d["spec"].get(dirn, []) for p in r.get("from", r.get("to", []))]
+            for dirn in ("ingress", "egress"):
+                for r in d["spec"].get(dirn, []):
+                    if any("ipBlock" in p for p in r.get("from", r.get("to", []))):
+                        bad = ipblock_problem(d, dirn, r, tier)
+                        if bad:
+                            errs.append(f"{where}: {dirn} address rule {r.get('from', r.get('to'))} {bad}")
             for dirn, r, peer in peers:
                 ps, ns = peer.get("podSelector"), peer.get("namespaceSelector")
                 if "ipBlock" in peer:
-                    bad = ipblock_problem(d["spec"]["podSelector"], dirn, peer["ipBlock"], r.get("ports", []))
-                    if bad:
-                        errs.append(f"{where}: address peer {peer['ipBlock']} {bad}")
                     continue
                 if ps in (None, {}) or ns == {}:
                     errs.append(f"{where}: peer {peer} matches any pod, namespace or address")
@@ -188,6 +232,7 @@ def main(paths):
         if kind in ("Deployment", "StatefulSet"):
             replicas = d["spec"].get("replicas", 1)
             use["pods"] += replicas
+            secrets[tier] |= secret_refs(d)
             use["pvcs"] += replicas * len(d["spec"].get("volumeClaimTemplates", []))
             if kind == "Deployment":  # maxSurge 0 / Recreate: a rollout never runs an extra pod
                 strat = d["spec"].get("strategy", {})
@@ -271,6 +316,19 @@ def main(paths):
         print(f"quota {k}: rendered {base[k]} + {label} {others[k]} = {t1[k]} of {q}")
         print(f"quota peak {k}: steady {t1[k]} + rollout surge {peak[k]} = {t1[k] + peak[k]} of {q}")
     tier("quota", t1, QUOTA, "")
+    print("quota model: PARTIAL (pods, Services, PVCs, NodePorts, CPU/memory limits, Secret names; not requests.*, "
+          "requests.storage, ConfigMaps or controller-created objects" + ("" if rq_rendered else "; A/E from constants, not their render") + ")")
+
+    def secret_tier(name, sets):
+        names = set().union(*sets) | (set() if rq_rendered else E_SECRETS)
+        print(f"quota secrets{name}: {len(names)} distinct of {SECRETS_CAP}: {' '.join(sorted(names))}")
+        if len(names) > SECRETS_CAP:
+            errs.append(f"quota secrets{name}: {len(names)} distinct Secrets exceed {SECRETS_CAP}")
+    secret_tier("", [secrets["base"]])
+    if any(addon.values()):
+        secret_tier(" with cloudflared add-on", [secrets["base"], secrets["addon"]])
+    if any(fsync.values()):
+        secret_tier(" with files-sync", [secrets["base"], secrets["addon"], secrets["fsync"]])
     t2 = {k: t1[k] + addon[k] for k in QUOTA}
     if any(addon.values()):
         for k, q in ADDON_QUOTA.items():

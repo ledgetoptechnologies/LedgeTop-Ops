@@ -1,18 +1,29 @@
 #!/usr/bin/env bash
-# Roll the staging Workers back. Nothing here writes data, so it does not wait for the clock gate.
-#   k3s/deploy/rollback-staging.sh --remove   first deploy: delete exactly what apply-staging.sh created (the
-#                                             overlay's objects). The namespace, its quota and policies, the
-#                                             Secrets, rqlite (A) and the renderer (C) are not touched. The
-#                                             cloudflared add-on goes first, if it was applied.
-#   k3s/deploy/rollback-staging.sh --undo     later deploys: return both Deployments to their previous revision
-#                                             (the old pod template still names its old, kept ConfigMaps).
+# Roll the staging Workers back. Nothing here writes data, so it does not wait for the clock gate. Pass
+# --cloudflared only if apply-staging.sh applied the add-on (--cloudflared): without it, the add-on is never touched.
+#   k3s/deploy/rollback-staging.sh --remove [--cloudflared]   first deploy: delete exactly what apply-staging.sh
+#                       created (the composition's objects; with --cloudflared, first the add-on's, every generated
+#                       cloudflared-config-* included). The namespace, its quota and policies, the Secrets, rqlite
+#                       (A/E), the renderer (C) and files-sync are not touched.
+#   k3s/deploy/rollback-staging.sh --undo [--cloudflared]     later deploys: return the Deployments to their previous
+#                       revision (each old pod template still names its old, kept generated ConfigMaps), then wait
+#                       for each; with --cloudflared, the connector too.
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 NS=ltops-staging
+usage() { echo "usage: rollback-staging.sh --remove [--cloudflared] | --undo [--cloudflared]" >&2; exit 2; }
+case "${2:-}" in "") cf=no ;; --cloudflared) cf=yes ;; *) usage ;; esac
+[ $# -le 2 ] || usage
 case "${1:-}" in
-  --remove) for k in cloudflared staging; do kubectl delete -k "$DIR/$k" --ignore-not-found=true --wait=true; done ;;
+  --remove)
+    if [ "$cf" = yes ]; then
+      kubectl delete -k "$DIR/cloudflared" --ignore-not-found=true --wait=true
+      kubectl -n "$NS" delete configmap -l app.kubernetes.io/name=cloudflared --ignore-not-found=true --wait=true
+    fi
+    kubectl delete -k "$DIR/staging" --ignore-not-found=true --wait=true ;;
   --undo)
-    for d in ltds-ops-workers ltds-d1-standin; do kubectl -n "$NS" rollout undo "deployment/$d"; done
-    for d in ltds-ops-workers ltds-d1-standin; do kubectl -n "$NS" rollout status "deployment/$d" --timeout=300s; done ;;
-  *) echo "usage: rollback-staging.sh --remove | --undo" >&2; exit 2 ;;
+    deps=(ltds-ops-workers ltds-d1-standin); [ "$cf" = no ] || deps+=(cloudflared)
+    for d in "${deps[@]}"; do kubectl -n "$NS" rollout undo "deployment/$d"; done
+    for d in "${deps[@]}"; do kubectl -n "$NS" rollout status "deployment/$d" --timeout=300s; done ;;
+  *) usage ;;
 esac

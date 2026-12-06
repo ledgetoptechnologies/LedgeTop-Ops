@@ -1,6 +1,12 @@
 """cloudflared must drop an idle origin connection to the Workers before workerd does.
 
-  python3 -I k3s/deploy/check-origin-keepalive.py <cloudflared config.yaml, or a manifest with its ConfigMap>
+  python3 -I k3s/deploy/check-origin-keepalive.py <rendered add-on manifest>      the check dry runs rely on
+  python3 -I k3s/deploy/check-origin-keepalive.py --detached <cloudflared config.yaml>   an additional check only
+
+A manifest is checked through what cloudflared actually reads: the Deployment cloudflared's `--config` path, the
+volume mounted there, and that ConfigMap's key. Its rules for ltds-ops-workers must be exactly ROUTES (every
+hostname with its origin, nothing missing, nothing extra). --detached reads a config file by itself, with no
+route set: it never stands in for the manifest check.
 
 workerd closes an idle HTTP connection after 5 s and has no setting to change that (its HttpOptions has none;
 the smoke checks the 5 s). cloudflared keeps idle origin connections for originRequest.keepAliveTimeout,
@@ -18,6 +24,12 @@ import yaml
 WORKERD_IDLE_CLOSE_S = 5.0
 MAX_S = 4.0  # 1 s under workerd's close, so a request in flight does not meet the close
 DEFAULT = "1m30s"  # cloudflared's default originRequest.keepAliveTimeout
+# The Workers' routes in the add-on (cloudflared/config.yaml); hostnames move with Hermes's and Beau's final names.
+ROUTES = {("ops-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8080"),
+          ("incoming-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8080"),
+          ("portal-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8081"),
+          ("delivery-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8081"),
+          ("ops-sync-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8082")}
 UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
 
 
@@ -35,29 +47,54 @@ def seconds(value):
     return sum(float(n) * UNITS[u] for n, u in parts)
 
 
-def configs(path):
-    """cloudflared configs in the file: the document itself, or the data values of a ConfigMap."""
+def mounted_config(path):
+    """The config the Deployment cloudflared reads: its --config path, the volume mounted over it, that ConfigMap's key."""
     with open(path, encoding="utf-8") as f:
-        for doc in yaml.safe_load_all(f):
-            if not isinstance(doc, dict):
-                continue
-            if "ingress" in doc:
-                yield doc
-            elif doc.get("kind") == "ConfigMap":
-                for text in (doc.get("data") or {}).values():
-                    inner = yaml.safe_load(text)
-                    if isinstance(inner, dict) and "ingress" in inner:
-                        yield inner
+        docs = [d for d in yaml.safe_load_all(f) if isinstance(d, dict)]
+    deps = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "cloudflared"]
+    if len(deps) != 1:
+        raise ValueError(f"want exactly one Deployment cloudflared, found {len(deps)}")
+    spec = deps[0]["spec"]["template"]["spec"]
+    (c,) = [c for c in spec["containers"] if c["name"] == "cloudflared"]
+    args = c.get("args", [])
+    if args.count("--config") != 1:
+        raise ValueError("container cloudflared must have one --config")
+    cfg_path = args[args.index("--config") + 1]
+    mounts = [m for m in c.get("volumeMounts", []) if cfg_path.startswith(m["mountPath"].rstrip("/") + "/")]
+    if len(mounts) != 1:
+        raise ValueError(f"--config {cfg_path} is under {len(mounts)} volume mounts, want 1")
+    rel = cfg_path[len(mounts[0]["mountPath"].rstrip("/")) + 1:]
+    (vol,) = [v for v in spec.get("volumes", []) if v["name"] == mounts[0]["name"]]
+    if "configMap" not in vol:
+        raise ValueError(f"volume {vol['name']} is not a ConfigMap")
+    items = {i["path"]: i["key"] for i in vol["configMap"].get("items", [])}
+    key = items.get(rel, rel if not items else None)
+    cms = [d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == vol["configMap"]["name"]]
+    if len(cms) != 1 or key not in (cms[0].get("data") or {}):
+        raise ValueError(f"ConfigMap {vol['configMap']['name']} key {key} (mounted at {cfg_path}) is not in the manifest")
+    print(f"config: {cfg_path} = ConfigMap {vol['configMap']['name']} key {key}")
+    return yaml.safe_load(cms[0]["data"][key])
 
 
-def check(path):
-    problems, checked = [], 0
-    for cfg in configs(path):
+def check(path, detached=False):
+    problems, checked, seen = [], 0, set()
+    try:
+        if detached:
+            with open(path, encoding="utf-8") as f:
+                cfgs = [yaml.safe_load(f)]
+        else:
+            cfgs = [mounted_config(path)]
+    except (ValueError, KeyError, TypeError, yaml.YAMLError) as e:
+        return [f"cannot find the config cloudflared reads: {e}"]
+    for cfg in cfgs:
+        if not isinstance(cfg, dict):
+            return ["the config is not a mapping"]
         top = (cfg.get("originRequest") or {}).get("keepAliveTimeout", DEFAULT)
         for rule in cfg.get("ingress") or []:
             if "ltds-ops-workers" not in str(rule.get("service", "")):
                 continue
             checked += 1
+            seen.add((rule.get("hostname"), rule["service"]))
             value = (rule.get("originRequest") or {}).get("keepAliveTimeout", top)
             name = f"{rule.get('hostname', '(no hostname)')} -> {rule['service']}"
             try:
@@ -74,13 +111,17 @@ def check(path):
                 print(f"ok: {name}: keepAliveTimeout {value}")
     if not checked:
         problems.append("no ingress rule has service ltds-ops-workers; nothing was checked")
+    elif not detached:
+        problems += [f"route {h} -> {s} is missing" for h, s in sorted(ROUTES - seen)]
+        problems += [f"route {h} -> {s} is not one of the Workers' routes" for h, s in sorted(seen - ROUTES, key=str)]
     return problems
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    a = sys.argv[1:]
+    if not (len(a) == 1 or (len(a) == 2 and a[0] == "--detached")):
         sys.exit(__doc__)
-    found = check(sys.argv[1])
+    found = check(a[-1], detached=len(a) == 2)
     for p in found:
         print(f"FAIL: {p}")
     print("origin keep-alive: " + ("FAILED" if found else "ok"))

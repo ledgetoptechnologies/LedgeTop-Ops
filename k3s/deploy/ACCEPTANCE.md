@@ -7,12 +7,13 @@ is already applied.
 ## 0. Preconditions (all must hold; each is someone else's PASS)
 - [ ] Hermes PASS on the clock check (Hub decision dbf5847a). Chrony is running on every node and writes
       `ltops_clock.prom`.
-- [ ] Stream A's rqlite pair is up: `ltops-staging/rqlite:10.6.6-rqpin4-c261a611ea54` (manifest
-      `sha256:b448befa…`). The verify Job PASSes for both clusters (`rq_pin_version()=4`, 3 voters, FK on).
+- [ ] Stream A/E's rqlite pair is up from E's `k3s/d1-rqlite/manifests/staging` at `8cb75e73f`, image
+      `rqlite:10.6.6-rqpin4-571d3df9df9e` (the rqlite image the `bd072e2f2074-ceff22bff6` release is matched to;
+      digest as Hermes records it at import). The verify Job PASSes for both clusters (`rq_pin_version()=4`, 3 voters, FK on).
       Query logging is OFF and CDC is OFF.
 - [ ] **A's member pods carry `app.kubernetes.io/name: rqlite-ops` or `rqlite-delivery`.** B's egress policy
       admits port 4001 only to those labels.
-- [ ] Stream C's renderer is applied from C's `k3s/bindings/manifests/staging` at `5adf3e57e`. The image is
+- [ ] Stream C's renderer is applied from C's `k3s/bindings/manifests/staging` at `306d43f0a` (RollingUpdate maxSurge 0). The image is
       `docker.io/ltops-staging/thumbnail-renderer@sha256:448d240ba4019b3af52dde528fefe924380e486fff4d9c98ad714688d8fbbe5c`
       (config `791f98f0…`; tarball `bacd41bd…`, 281,600,000 bytes; source `7a51a77a1`; Hermes PASS).
 - [ ] The composition is the pinned one (`COMPOSITION.md`): the dry run's render hashes equal `composition.sha256`.
@@ -26,7 +27,10 @@ is already applied.
       closes idle connections at 5 s, unconfigurable). Every dry run checks it with `check-origin-keepalive.py`.
 - [ ] Images are imported on every node from tarballs whose hashes match `staging-images.md`:
       `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`; for the add-on only, `docker.io/cloudflare/cloudflared:2026.10.3`
-      (`imagePullPolicy: Never`), whose download and digest Hermes records with Beau's OK.
+      (`imagePullPolicy: Never`), whose download and digest Hermes records with Beau's OK. **The add-on is not accepted
+      until `cloudflared/cloudflared.yaml` names that approved image by digest** (it names the mutable tag today).
+- [ ] For tier 3 (files-sync): files-sync is applied by the Files session from main `84cf77ec00cc` (manifest sha256
+      `ad25d55a…`, image `files-sync:84cf77ec00cc`, manifest `sha256:c53a1f9e…`, loaded from its pinned tarball).
 
 ## 1. Secrets (synthetic only, never in git, never printed)
 For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync`:
@@ -34,21 +38,28 @@ For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync
 python3 -I k3s/deploy/check-env-allowlist.py --secrets k3s/deploy/base/generated/$w.secrets <env-file>   # must say "secrets: ok"
 kubectl -n ltops-staging create secret generic $w-secrets --from-env-file=<env-file>
 ```
-Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS) and `ltds-rqlite-auth` (keys `ops` and
-`delivery`: the `Basic …` header of user `app` in E's `rqlite-ops-auth` / `rqlite-delivery-auth` auth.json,
-which Hermes creates from the same synthetic passwords).
+Then create `ltds-synthetic-issuer` (key `jwks`: the public JWKS). The Workers' rqlite header is key `app-header`
+(`Basic base64(app:<app password>)`) in E's `rqlite-ops-auth` / `rqlite-delivery-auth`, which Hermes creates
+with `auth.json` and `probe-password` from the same synthetic passwords; rqlite mounts only `auth.json`. B adds no
+Secret of its own for it, so the full tier-3 plan has 8 distinct Secrets: the 3 Worker Secrets,
+`ltds-synthetic-issuer`, `rqlite-ops-auth`, `rqlite-delivery-auth`, `files-sync-rqlite` and `cloudflared-tunnel`.
 
 ## 2. Dry run (local, then against the cluster)
 ```sh
 RQLITE_OVERLAY=<E's k3s/d1-rqlite/manifests/staging> PYTHON=python3 k3s/deploy/dry-run-staging.sh
                                                         # render, denylist, env allowlist, structure, both ends of every flow, quota
-PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --dry-run=server
+PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --dry-run=server of the composition only
 ```
-Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
-The cloudflared add-on is rendered and checked on every run, its keep-alive ordering included;
-`CLOUDFLARED_CONFIG=<file>` checks another config instead.
-If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml @ fd4afca66043>
-FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. It and E's backup Job are checked against E's
+Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway. Without `RQLITE_OVERLAY` the
+result is PARTIAL (A/E from constants), not a composed verdict. The server dry run sends the verified render
+(the bytes `composition.sha256` pins) of exactly what the apply would apply: the composition, plus the add-on only
+with `--cloudflared` (which needs the NodePort exception and the Secret `cloudflared-tunnel` first). It shows that
+the API server accepts B's objects; it does not admit the pods and PVCs controllers create later, the namespace's
+aggregate quota or other owners' objects.
+The cloudflared add-on is rendered and checked on every run, its keep-alive ordering included, in the config its
+Deployment mounts; `CLOUDFLARED_CONFIG=<file>` checks another config in addition, never instead.
+If files-sync is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml @ 84cf77ec00cc>
+FILES_SYNC_TAG=84cf77ec00cc` to both. B checks it but does not apply it. It and E's backup Job are checked against E's
 PROPOSED, NOT APPLIED raise (14 of 15 pods, 6450m of 7000m): run them only after Hermes applies that raise.
 
 ## 3. Seed the staff tester (gate 3)
@@ -65,8 +76,10 @@ Expect `seed-staff: … bound to the synthetic subject`, exit 0.
 PYTHON=python3 k3s/deploy/apply-staging.sh                 # the composition; add --cloudflared only once the tunnel exists
 kubectl -n ltops-staging rollout status deployment/ltds-ops-workers deployment/ltds-d1-standin --timeout=300s
 ```
-It runs the local checks, then the clock gate, then the server-side dry run, then the apply. A refusal exits
-non-zero with nothing applied.
+It runs the local checks, then the clock gate, then the server-side dry run of each selected render, then applies
+each in turn. A refusal before the first apply exits non-zero with nothing applied. **An apply that fails part way
+(the second overlay, or one object) leaves what was already applied:** check with `kubectl -n ltops-staging get all`,
+then roll back (step 7) with the same `--cloudflared` choice.
 
 ## 5. Acceptance checks
 The tester mints tokens with the synthetic issuer's private key: issuer
@@ -78,9 +91,10 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 **Health and identity**
 - [ ] 2/2 Workers pods are Ready, on different nodes; 1/1 stand-in is Ready; there are no restarts.
 - [ ] *With the add-on:* 1/1 cloudflared is Ready; its log shows registered tunnel connections, and `GET https://ops-k3s-staging.ledgetop.app/health`
-      through the tunnel returns 200 (Access in front, if Hermes has set it, may answer first).
-- [ ] Each pod's `status.containerStatuses[].imageID` is `…ltds-ops-workers@sha256:ac394f9c…`
-      (stand-in: `…@sha256:bd356e92…`; renderer: `…@sha256:448d240b…`).
+      through the tunnel returns 200 (Access in front, if Hermes has set it, may answer first). This is reachability
+      only: it is not evidence of the private synthetic-authentication checks below.
+- [ ] Each pod's `status.containerStatuses[].imageID` is the `bd072e2f2074-ceff22bff6` release's:
+      `…ltds-ops-workers@sha256:a6ce3bc9…` (stand-in: `…ltds-ops-standin@sha256:4a9067b4…`; renderer: `…@sha256:448d240b…`).
 - [ ] `GET :18080/health` (Host `ops-k3s-staging.ledgetop.app`) returns 200, and
       `GET :18081/health` (Host `delivery-k3s-staging.ledgetop.app`) returns 200.
 
@@ -120,9 +134,12 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 
 ## 7. Rollback
 ```sh
-k3s/deploy/rollback-staging.sh --remove   # first deploy: delete exactly the overlay's objects
-k3s/deploy/rollback-staging.sh --undo     # a later deploy: previous revision of both Deployments
+k3s/deploy/rollback-staging.sh --remove [--cloudflared]   # first deploy: delete exactly what was applied
+k3s/deploy/rollback-staging.sh --undo [--cloudflared]     # a later deploy: previous revision of each Deployment
 ```
+Pass `--cloudflared` only if the add-on was applied; without it the add-on is never touched. The add-on's config is a
+generated `cloudflared-config-<hash>`, so `--undo` returns the connector to its previous config too. Neither is
+atomic: each deletes or undoes, then waits, one object at a time.
 Neither waits for the clock gate, because neither writes data. Neither touches the namespace, Secrets, rqlite
 (A) or the renderer (C). If the seeded tester row must go too, ask stream A for a pinned delete as user
 `operator`.

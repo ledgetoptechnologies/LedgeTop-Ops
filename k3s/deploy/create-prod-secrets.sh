@@ -65,7 +65,6 @@ done
 mkdir -p "$T/s/ltops-cloudflared"; value CLOUDFLARED_TUNNEL_TOKEN "$T/s/ltops-cloudflared/token" || :
 [ "$fail" = 0 ] || { echo "create-prod-secrets: REFUSED, nothing created" >&2; exit 1; }
 
-mkdir -p "$T/s/ltds-rqlite-auth"
 for c in ops delivery; do
   # The auth file in stream E's shape (k3s/d1-rqlite/manifests/local-pods.sh @9eefd1d3b: rq-ready.sh reads /status); passwords go by file, never argv.
   "$PY" -I -c '
@@ -76,7 +75,7 @@ perms = {"app": ["query", "execute"], "peer": ["join", "status", "nodes", "ready
 users = [{"username": u, "password": pw(u), "perms": p} for u, p in perms.items()] + [{"username": "*", "perms": ["ready"]}]
 open(sys.argv[2], "w", encoding="utf-8", newline="").write(json.dumps(users))' "$T/in/$c" "$T/s/rqlite-$c-auth/auth.json"
   cp "$T/in/$c/probe" "$T/s/rqlite-$c-auth/probe-password"
-  printf 'Basic %s' "$({ printf 'app:'; cat "$T/in/$c/app"; } | base64 | tr -d '\n')" > "$T/s/ltds-rqlite-auth/$c"
+  printf 'Basic %s' "$({ printf 'app:'; cat "$T/in/$c/app"; } | base64 | tr -d '\n')" > "$T/s/rqlite-$c-auth/app-header"
 done
 
 for s in "$T"/s/*; do

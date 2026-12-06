@@ -1,6 +1,8 @@
 # The pinned staging composition (COMPOSITION.md): sha256 of `kubectl kustomize` of each overlay. dry-run-staging.sh
-# refuses any other render. files-sync: the raw #907 apps/files-sync/deploy/staging.yaml (Hermes PASS at fd4afca66043; byte-identical at 4f3e18b65898),
-# checked when FILES_SYNC_MANIFEST is given. Change a line only with its manifests, and send Hermes the new hashes.
-0e77f429cc688d07054101ed7ea79ba01e805a507069dc9cd336d19569dc2081  staging
-d660b22859d85d93252f988ee8fbc91b4f71252a0812faa7f8053fa5daee0513  cloudflared
-c57fbf93590d73fe96c3adaf897637be349e2582ab5dbaf55550ad45adeafdbc  files-sync
+# refuses any other render. files-sync: the raw apps/files-sync/deploy/staging.yaml at main 84cf77ec00cc (#909 merged),
+# checked when FILES_SYNC_MANIFEST is given, with FILES_SYNC_TAG equal to the image below (loaded from that tarball,
+# never rebuilt). Change a line only with its manifests, and send Hermes the new hashes.
+# files-sync image: files-sync:84cf77ec00cc manifest sha256:c53a1f9e3d0bead30caa7ea100745964043f9c2f04646f3d5f48799bb99731f3 (OCI tar sha256:0aed46fe69aaaeb579e9422e45f2c69a4e81e9fd59172df40daf9b30d758fda2)
+21929c33a72f1f5faf3af2f6f38950b69ca3ccfcdcb28f0b40310a12f9caa27b  staging
+3f780e7ce9e2acabb516f884c39e5642996c066663adb5b3ac70591d846c7da0  cloudflared
+ad25d55ad8525a5f9a410616206a57747f76459abec6cb0afd6dd5abac5d96c4  files-sync

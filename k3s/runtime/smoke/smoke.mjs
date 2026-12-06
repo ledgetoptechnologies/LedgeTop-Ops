@@ -10,10 +10,10 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { idleWitness, MIN_IDLE_S } from "./idle-witness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TAG = process.argv[2];
@@ -259,16 +259,9 @@ try {
   });
   // cloudflared must drop idle origin connections first: check-origin-keepalive.py holds its keepAliveTimeout to 4 s,
   // which is safe only while workerd keeps an idle connection open for at least 5 s (a workerd upgrade could change it).
-  await check("workerd keeps an idle connection open for at least 5 s (cloudflared's 4 s keepAliveTimeout closes first)", () =>
-    new Promise((resolve, reject) => {
-      const s = net.connect(A.base + 81, "127.0.0.1"); let t0, buf = "";
-      const done = (fn) => { clearTimeout(timer); s.destroy(); fn(); };
-      const timer = setTimeout(() => done(() => resolve("still open after 6 s")), 15000);
-      s.on("connect", () => s.write(`GET /health HTTP/1.1\r\nHost: ${HOST.delivery}\r\nConnection: keep-alive\r\n\r\n`));
-      s.on("data", (d) => { buf += d; if (!t0 && buf.includes("\r\n\r\n")) { t0 = Date.now(); clearTimeout(timer); setTimeout(() => done(() => resolve("still open after 6 s")), 6000); } });
-      s.on("end", () => { const idle = (Date.now() - t0) / 1000; done(() => idle >= 4.9 ? resolve(`closed after ${idle.toFixed(2)} s`) : reject(new Error(`workerd closed an idle connection after ${idle.toFixed(2)} s; cloudflared's 4 s keepAliveTimeout is no longer below it`))); });
-      s.on("error", (e) => done(() => reject(e)));
-    }));
+  // idle-witness.mjs: a complete 200 first, then a monotonic idle clock on the same socket (controls: idle-witness.test.mjs).
+  await check(`workerd keeps an idle connection open at least ${MIN_IDLE_S} s after a complete /health 200 (cloudflared's 4 s keepAliveTimeout closes first; one origin)`, () =>
+    idleWitness({ port: A.base + 81, hostHeader: HOST.delivery, path: "/health" }));
 
   // Sync: Access service identity, then a D1 read.
   await check("sync: health without Access token is refused", async () => {

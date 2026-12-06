@@ -1,0 +1,69 @@
+// Smoke witness for the keep-alive ordering: workerd must keep an idle connection open longer than cloudflared's
+// keepAliveTimeout (4 s, check-origin-keepalive.py), so cloudflared always drops it first.
+//
+// One origin, one socket: send one keep-alive GET, require one complete successful response (status 200, framing by
+// Content-Length or chunked, body read to its end), then time the idle socket with a monotonic clock from the moment
+// the response is complete. Passes if the socket stays open MIN_IDLE_S or longer (closing later, or still open at
+// HOLD_S). Fails on no response or an incomplete one within RESPONSE_S, a non-200, an early close or error, and an idle
+// close before MIN_IDLE_S. Both timers are cleared on every outcome. It shows workerd's idle close for this origin
+// only; it does not exercise cloudflared's own connection reuse.
+import net from "node:net";
+import { performance } from "node:perf_hooks";
+
+export const MIN_IDLE_S = 4.9; // workerd's close is 5 s; anything under 4.9 s leaves cloudflared's 4 s too little margin
+export const HOLD_S = 6;
+export const RESPONSE_S = 5;
+
+// The end of one complete HTTP/1.1 response in buf, or -1 if it is not complete yet. Throws on malformed framing.
+export function responseEnd(buf) {
+  const head = buf.indexOf("\r\n\r\n");
+  if (head < 0) return -1;
+  const lines = buf.subarray(0, head).toString("latin1").split("\r\n");
+  const m = /^HTTP\/1\.1 (\d{3}) /.exec(lines[0] + " ");
+  if (!m) throw new Error(`not an HTTP/1.1 status line: ${JSON.stringify(lines[0].slice(0, 80))}`);
+  const h = Object.fromEntries(lines.slice(1).map((l) => [l.slice(0, l.indexOf(":")).trim().toLowerCase(), l.slice(l.indexOf(":") + 1).trim()]));
+  let at = head + 4;
+  if (/chunked/i.test(h["transfer-encoding"] ?? "")) {
+    for (;;) {
+      const eol = buf.indexOf("\r\n", at);
+      if (eol < 0) return -1;
+      const size = parseInt(buf.subarray(at, eol).toString("latin1").split(";")[0], 16);
+      if (!Number.isFinite(size)) throw new Error("bad chunk size");
+      if (size === 0) { const end = buf.indexOf("\r\n\r\n", eol); return end < 0 ? -1 : end + 4; } // "0\r\n", any trailers, "\r\n"
+      at = eol + 2 + size + 2;
+      if (at > buf.length) return -1;
+    }
+  }
+  if (!("content-length" in h)) throw new Error("response has neither Content-Length nor chunked framing");
+  const end = at + Number(h["content-length"]);
+  return buf.length >= end ? end : -1;
+}
+
+export function idleWitness({ port, hostHeader, path = "/health", host = "127.0.0.1", minIdleS = MIN_IDLE_S, holdS = HOLD_S, responseS = RESPONSE_S }) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, host);
+    let buf = Buffer.alloc(0), complete = 0, settled = false, idleTimer, responseTimer;
+    const finish = (fn) => { if (settled) return; settled = true; clearTimeout(responseTimer); clearTimeout(idleTimer); s.destroy(); fn(); };
+    responseTimer = setTimeout(() => finish(() => reject(new Error(`no complete response within ${responseS} s`))), responseS * 1000);
+    s.on("connect", () => s.write(`GET ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: keep-alive\r\n\r\n`));
+    s.on("data", (d) => {
+      if (complete) return; // bytes after the response do not restart the idle clock
+      buf = Buffer.concat([buf, d]);
+      let end;
+      try { end = responseEnd(buf); } catch (e) { return finish(() => reject(e)); }
+      if (end < 0) return;
+      const status = Number(buf.subarray(9, 12).toString("latin1"));
+      if (status !== 200) return finish(() => reject(new Error(`${path} returned ${status}, want 200`)));
+      complete = performance.now();
+      clearTimeout(responseTimer);
+      idleTimer = setTimeout(() => finish(() => resolve(`complete 200, then still open after ${holdS} s idle (min ${minIdleS} s; one origin)`)), holdS * 1000);
+    });
+    s.on("close", () => {
+      if (!complete) return finish(() => reject(new Error("connection closed before a complete response")));
+      const idle = (performance.now() - complete) / 1000;
+      finish(() => idle >= minIdleS ? resolve(`complete 200, then closed after ${idle.toFixed(2)} s idle (min ${minIdleS} s; one origin)`)
+        : reject(new Error(`closed after ${idle.toFixed(2)} s idle, under ${minIdleS} s: cloudflared's 4 s keepAliveTimeout is no longer safely below it`)));
+    });
+    s.on("error", (e) => finish(() => reject(e)));
+  });
+}

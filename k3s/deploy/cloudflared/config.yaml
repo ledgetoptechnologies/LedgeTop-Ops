@@ -1,0 +1,18 @@
+# cloudflared's config, mounted from the generated ConfigMap cloudflared-config-<hash> (kustomization.yaml): a
+# changed config is a new ConfigMap and a new Deployment revision, so a rollback returns to the old one intact.
+# Locally managed: ingress is this file, not the dashboard. check-origin-keepalive.py checks this mounted file.
+credentials-file: /etc/cloudflared/creds/credentials.json
+metrics: 0.0.0.0:2000 # C's job cloudflared (#906)
+no-autoupdate: true
+originRequest:
+  # workerd closes idle connections at 5 s, unconfigurable; cloudflared must drop them first, or it can send
+  # on a closing one (502). check-origin-keepalive.py enforces at most 4 s on every dry run.
+  keepAliveTimeout: 4s
+ingress:
+  - { hostname: ops-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8080" }
+  - { hostname: incoming-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8080" }
+  - { hostname: portal-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8081" }
+  - { hostname: delivery-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8081" }
+  - { hostname: ops-sync-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8082" }
+  - { hostname: files-k3s-staging.ledgetop.app, service: "http://files-sync:8080" } # Files session's service (#907), applied by them
+  - service: http_status:404

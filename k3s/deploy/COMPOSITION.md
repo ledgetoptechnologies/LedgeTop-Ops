@@ -24,10 +24,10 @@ any other render. To verify, render both overlays and compare the hashes.
 | `thumbnail-renderer` (C) | 1 | 250m / 256Mi | 1 CPU / 1Gi | RollingUpdate maxSurge 0, maxUnavailable 1 (C @`306d43f0a`) |
 | Test Job | 1 | 50m / 64Mi | 200m / 128Mi | one at a time |
 | *add-on:* `cloudflared` (B) | 1 | 50m / 64Mi | 150m / 128Mi | Recreate |
-| *not B's:* `files-sync` (#907) | 1 | 50m / 64Mi | 250m / 256Mi | Recreate |
+| *not B's:* `files-sync` (main `84cf77ec00cc`) | 1 | 50m / 64Mi | 250m / 256Mi | Recreate |
 
 ## Totals against the quota (limits), in three tiers (`check-render.py` checks each)
-1. **Recorded** (Hermes, in force): 12 pods, 8 Services, 6 PVCs, 0 NodePorts, 6000m CPU, 6144Mi. The fixture proof
+1. **Recorded** (Hermes, in force): 12 pods, 8 Services, 6 PVCs, 0 NodePorts, 8 Secrets, 6000m CPU, 6144Mi. The fixture proof
    (no add-on, no files-sync) must fit it.
 2. **Recorded plus Hermes's 1-NodePort exception** (8a0837f7; covered by Beau's decision c92a731f r2): NodePort
    30820, Local, from 192.168.50.80/32. It is applied only at bounded apply time, after source qualification. The
@@ -35,13 +35,23 @@ any other render. To verify, render both overlays and compare the hashes.
 3. **E's raise, PROPOSED, NOT APPLIED** (956c6ef9): 15 pods, 7000m, 6656Mi, with the same NodePort exception. Only
    files-sync and E's #905 backup Job, running beside the test Job, need it.
 
-| Composition | Pods | Limits CPU / memory | Requests CPU / memory | Services | PVCs | NodePorts | Tier |
-|---|---|---|---|---|---|---|---|
-| **Fixture proof:** B + E + C + 1 Job | **11** | **5850m / 5632Mi** | 1150m / 2112Mi | 5 | 6 | 0 | 1 recorded |
-| + cloudflared add-on | 12 | 6000m / 5760Mi | 1200m / 2176Mi | 6 | 6 | 1 | 2 recorded + NodePort exception |
-| + files-sync (emptyDir, #907 `fd4afca66043`) + E's #905 backup Job | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | 3 E's raise, not applied |
+| Composition | Pods | Limits CPU / memory | Requests CPU / memory | Services | PVCs | NodePorts | Secrets | Tier |
+|---|---|---|---|---|---|---|---|---|
+| **Fixture proof:** B + E + C + 1 Job | **11** | **5850m / 5632Mi** | 1150m / 2112Mi | 5 | 6 | 0 | 6 | 1 recorded |
+| + cloudflared add-on | 12 | 6000m / 5760Mi | 1200m / 2176Mi | 6 | 6 | 1 | 7 | 2 recorded + NodePort exception |
+| + files-sync (emptyDir, main `84cf77ec00cc`) + E's #905 backup Job | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | 8 | 3 E's raise, not applied |
 
 Every tier is checked at its peak (below), which today equals the steady state.
+
+**Secrets** (distinct names referenced, cap 8 in every tier): the 3 Worker Secrets, `ltds-synthetic-issuer` (shared
+with files-sync), E's `rqlite-ops-auth` and `rqlite-delivery-auth` (each also holds key `app-header`, the Workers'
+rqlite header, so B adds no Secret of its own for it); the add-on adds `cloudflared-tunnel`; files-sync adds
+`files-sync-rqlite`. `check-render.py` counts them from the renders, per tier.
+
+**The model is partial.** It counts pods, Services, PVCs, NodePorts, CPU/memory limits and Secret names. It does not
+count `requests.*`, `requests.storage`, ConfigMaps (generated ones are kept for rollback), or objects controllers and
+other owners create; C and the Jobs (and A/E, without their render) are constants. Each part's tier is the input it
+came from, never a label. A server dry run admits B's objects only, not the namespace's aggregate quota.
 
 ## Concurrency
 - **Jobs:** in tiers 1 and 2, one at a time. Only under E's raise (tier 3) may E's #905 backup Job run alongside it.
@@ -50,7 +60,9 @@ Every tier is checked at its peak (below), which today equals the steady state.
   stand-in, cloudflared and files-sync use Recreate; rqlite updates one member at a time. So the peak is the
   steady state plus the one Job. `check-render.py` computes it: steady plus the largest single rollout surge, which
   is 0 for every workload, the renderer included.
-- **files-sync** (#907) adds no PVC (emptyDir). Its manifest input is pinned by sha256 in `composition.sha256`
-  (Hermes PASS at `fd4afca66043`; byte-identical at `4f3e18b65898`).
+- **files-sync** adds no PVC (emptyDir). Its manifest input (main `84cf77ec00cc`, #909: probe port 8081, policy
+  unchanged) is pinned by sha256 in `composition.sha256`, with its image `files-sync:84cf77ec00cc` (manifest
+  `sha256:c53a1f9e…`, loaded from the pinned tarball, never rebuilt). The dry run reads the manifest once, hashes
+  those bytes and renders from them.
 - **Order:** E's rqlite pair, then C's renderer, then B (`apply-staging.sh`, under A's clock gate), then the add-on
   if the tunnel exists.

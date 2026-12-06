@@ -8,7 +8,8 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 REAL_KUBECTL=$(command -v kubectl) || { echo "needs kubectl (for kustomize)"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin"
-printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\necho "$*" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" > "$T/bin/kubectl"
+# A file given with -f is recorded as SNAP/<name> and its sha256 kept (files.sha), so a test can show it was the pinned render.
+printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\nfor a; do f=$a; done\ncase "$*" in *" -f "*) sha256sum < "$f" | sed "s| .*|  $(basename "$f" .yaml)|" >> "%s/files.sha" ;; esac\necho "$*" | sed "s| -f [^ ]*/| -f SNAP/|" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; "apply -f "*"${KUBECTL_FAIL_FILE:-@none@}") exit 5 ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" "$T" > "$T/bin/kubectl"
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
 prom() { # node synced source_offset [age_s] [read_ok]
@@ -18,9 +19,9 @@ D=$T/deploy
 fail=0
 run() { # name expected_exit expect_apply(yes|no) [script args...]
   local name=$1 want=$2 want_apply=$3; shift 3
-  rm -f "$T/kubectl.calls"
+  rm -f "$T/kubectl.calls" "$T/files.sha"
   PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
-  applied=no; grep -qx "apply -k $D/staging" "$T/kubectl.calls" 2>/dev/null && applied=yes
+  applied=no; grep -qx "apply -f SNAP/staging.yaml" "$T/kubectl.calls" 2>/dev/null && applied=yes
   if [ "$rc" = "$want" ] && [ "$applied" = "$want_apply" ]; then echo "ok: $name (exit $rc, applied $applied)"
   else echo "FAIL: $name: exit $rc (want $want), applied $applied (want $want_apply)"; cat "$T/out"; fail=1; fi
 }
@@ -29,8 +30,9 @@ calls_are() { # name expected-calls (newline separated)
 good() { prom prod1 1 0.0001; prom prod2 1 -0.0049; prom prod3 1 0.0012; }
 
 fresh; good;                            run "all checks pass, all nodes within 5 ms: apply runs" 0 yes
-calls_are "server dry run, then the apply, nothing else" "apply --dry-run=server -k $D/staging
-apply -k $D/staging"
+calls_are "server dry run, then the apply, nothing else, both of the verified snapshot" "apply --dry-run=server -f SNAP/staging.yaml
+apply -f SNAP/staging.yaml"
+[ "$(sort -u "$T/files.sha")" = "$(grep '  staging$' "$SRC/composition.sha256")" ] && echo "ok:   ...the file applied is the pinned staging render"   || { echo "FAIL: applied file is not the pinned render"; cat "$T/files.sha"; fail=1; }
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
 good; prom prod1 1 0.0001 600;          run "prod1 metrics stale (600 s): refused" 1 no
@@ -58,13 +60,23 @@ calls_are "  ...and kubectl was never called" ""
 sed -i '1i originRequest: { keepAliveTimeout: 4s }' "$T/cfd.yaml"
 fresh; good; CLOUDFLARED_CONFIG=$T/cfd.yaml run "cloudflared keepAliveTimeout 4s (under workerd's 5 s): apply runs" 0 yes
 # The cloudflared add-on (cloudflared/) is checked on every run, and its address peers are held to two shapes.
-fresh; good; sed -i 's|keepAliveTimeout: 4s|keepAliveTimeout: 90s|' "$D/cloudflared/cloudflared.yaml"
-run "overlay's cloudflared keepAliveTimeout 90s (over workerd's 5 s): refused" 1 no; calls_are "  ...and kubectl was never called" ""
+fresh; good; sed -i 's|keepAliveTimeout: 4s|keepAliveTimeout: 90s|' "$D/cloudflared/config.yaml"
+run "overlay's mounted cloudflared keepAliveTimeout 90s (over workerd's 5 s): refused" 1 no; calls_are "  ...and kubectl was never called" ""
+fresh; good; sed -i 's|keepAliveTimeout: 4s|keepAliveTimeout: 90s|' "$D/cloudflared/config.yaml"; printf 'originRequest: { keepAliveTimeout: 4s }\ningress: [{ hostname: a.test, service: "http://ltds-ops-workers:8080" }]\n' > "$T/good.yaml"
+CLOUDFLARED_CONFIG=$T/good.yaml run "a good detached CLOUDFLARED_CONFIG does not stand in for the mounted 90s: refused" 1 no
 fresh; good; sed -i 's|port: 7844 }, { protocol: TCP, port: 7844 }|port: 7844 }, { protocol: TCP, port: 443 }|' "$D/cloudflared/cloudflared.yaml"
-run "cloudflared egress to the internet on 443: refused" 1 no
+run "cloudflared egress to the edge on 443: refused" 1 no
 grep -q 'may carry port 7844 only' "$T/out" && echo "ok:   ...names the port" || { echo "FAIL: port not named"; fail=1; }
-fresh; good; sed -i 's|100.64.0.0/10, ||' "$D/cloudflared/cloudflared.yaml"
-run "cloudflared egress without the CGNAT exception: refused" 1 no
+fresh; good; sed -i 's|- to: \[{ ipBlock: { cidr: 198.41.192.0/24 } }, { ipBlock: { cidr: 198.41.200.0/24 } }\]|- to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }]|' "$D/cloudflared/cloudflared.yaml"
+run "cloudflared egress to all public IPv4, not Cloudflare's tunnel ranges: refused" 1 no
+grep -q "must be address peers alone, with no except" "$T/out" && echo "ok:   ...names the rule" || { echo "FAIL: edge rule not named"; fail=1; }
+fresh; good; sed -i 's|{ ipBlock: { cidr: 198.41.200.0/24 } }|{ ipBlock: { cidr: 198.41.200.0/24 } }, { podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } } }|' "$D/cloudflared/cloudflared.yaml"
+run "cloudflared edge rule with an extra pod peer: refused" 1 no
+fresh; good; sed -i 's|{ protocol: TCP, port: 7844 }\]|{ protocol: TCP, port: 7844, endPort: 7900 }]|' "$D/cloudflared/cloudflared.yaml"
+run "cloudflared edge rule with an endPort: refused" 1 no
+fresh; good; sed -i 's|nodePort: 30820|nodePort: 30821|' "$D/cloudflared/cloudflared.yaml"
+run "add-on metrics on NodePort 30821, not 30820: refused" 1 no
+grep -q "the add-on's only NodePort is Service/cloudflared-metrics" "$T/out" && echo "ok:   ...names the tuple" || { echo "FAIL: tuple not named"; fail=1; }
 fresh; good; sed -i 's|cidr: 192.168.50.80/32|cidr: 192.168.70.20/32|' "$D/cloudflared/cloudflared.yaml"
 run "metrics ingress from a node address, not the NAS: refused" 1 no
 grep -q 'must be the NAS alone (192.168.50.80/32)' "$T/out" && echo "ok:   ...names the NAS" || { echo "FAIL: NAS not named"; fail=1; }
@@ -92,14 +104,26 @@ calls_are "  ...and kubectl was never called" ""
 # The add-on is applied only with --cloudflared, and only once Beau's Secret cloudflared-tunnel exists.
 fresh; good; run "--cloudflared with the Secret present: both applied" 0 yes --cloudflared
 calls_are "  ...Secret checked by name, server dry run of both, then both applied" "-n ltops-staging get secret cloudflared-tunnel -o name
-apply --dry-run=server -k $D/staging
-apply --dry-run=server -k $D/cloudflared
-apply -k $D/staging
-apply -k $D/cloudflared"
+apply --dry-run=server -f SNAP/staging.yaml
+apply --dry-run=server -f SNAP/cloudflared.yaml
+apply -f SNAP/staging.yaml
+apply -f SNAP/cloudflared.yaml"
 KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudflared
 calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
 good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
+good; KUBECTL_FAIL_FILE=cloudflared.yaml run "--cloudflared, the add-on's apply fails after the composition's: exit passes through" 5 yes --cloudflared
+grep -q 'what it applied stays: check, then rollback-staging.sh with the same --cloudflared choice' "$T/out" && echo "ok:   ...says the composition stays applied and how to roll back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
 run "unknown flag: usage, nothing called" 2 no --tunnel; calls_are "  ...kubectl was never called" ""
+# The private preflight (dry-run-staging.sh --server) selects exactly what the apply would: the composition alone,
+# or with --cloudflared the add-on too; and it sends the verified render, never a second one from the source.
+fresh; good; SCRIPT=$D/dry-run-staging.sh run "dry run --server: composition only" 0 no --server
+calls_are "  ...server dry run of the verified staging render alone" "apply --dry-run=server -f SNAP/staging.yaml"
+SCRIPT=$D/dry-run-staging.sh run "dry run --server --cloudflared: composition and add-on" 0 no --server --cloudflared
+calls_are "  ...server dry run of both verified renders" "apply --dry-run=server -f SNAP/staging.yaml
+apply --dry-run=server -f SNAP/cloudflared.yaml"
+[ "$(sort "$T/files.sha")" = "$(grep -E '  (cloudflared|staging)$' "$SRC/composition.sha256" | sort)" ] && echo "ok:   ...both files are the pinned renders"   || { echo "FAIL: server dry run files are not the pinned renders"; cat "$T/files.sha"; fail=1; }
+SCRIPT=$D/dry-run-staging.sh run "dry run, unknown flag: usage" 2 no --tunnel
+SCRIPT=$D/dry-run-staging.sh run "dry run, no flag: local only, kubectl never called for the cluster" 0 no; calls_are "  ...no cluster call" ""
 fresh; good; sed -i 's|    - to: \[{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } } }\]|    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8] } }]|' "$D/base/network-policy.yaml"
 run "an address peer on the Workers' policy: refused" 1 no
 grep -q 'is allowed only on cloudflared' "$T/out" && echo "ok:   ...names the rule" || { echo "FAIL: rule not named"; fail=1; }
@@ -120,9 +144,9 @@ RQLITE_OVERLAY=$E/staging run "4 Workers replicas with E rendered (13 pods of 12
 fresh; good; rq; sed -i '0,/updateStrategy: { type: RollingUpdate }/s//updateStrategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 2 } }/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: refused" 1 no
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
-# With the Files session's files-sync (PR #907 manifest @F_REF, emptyDir, image tag F_TAG): checked, never applied by B. E admits it on
+# With the Files session's files-sync (main @F_REF after #909, emptyDir, image tag F_TAG): checked, never applied by B. E admits it on
 # rqlite-ops 4001; cloudflared -> files-sync :8080 holds on both sides. Tier 3: with the add-on and E's backup Job, on E's proposed raise.
-F_REF=${F_REF:-fd4afca66043365293216c07e163a1fa7558d94d}; F_TAG=${F_TAG:-cb2a462d3517}
+F_REF=${F_REF:-84cf77ec00cc62e6434299f5f52c683edf60c8a7}; F_TAG=${F_TAG:-84cf77ec00cc}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
 sed 's|sizeLimit: 1Gi|sizeLimit: 2Gi|' "$T/fs.yaml" > "$T/fs2.yaml"
@@ -132,16 +156,49 @@ FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging r
 grep -q 'quota pods: rendered 9 + C/Job 2 = 11 of 12' "$T/out" && grep -q "quota with files-sync and E's backup Job pods: 12 + files-sync 1 + backup Job 1 = 14 of 15 (PROPOSED, NOT APPLIED)" "$T/out" \
   && grep -q "quota with files-sync and E's backup Job cpu_m: 6000 + files-sync 250 + backup Job 200 = 6450 of 7000" "$T/out" && grep -q "backup Job 0 = 6 of 6 (PROPOSED" "$T/out" \
   && echo "ok:   ...composition 11/12 recorded; + files-sync + backup Job 14/15, 6450/7000m, 6 PVCs (proposed, not applied)" || { echo "FAIL: files-sync tier"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
+grep -q "quota secrets: 6 distinct of 8" "$T/out" && grep -q "quota secrets with cloudflared add-on: 7 distinct of 8" "$T/out" \
+  && grep -q "quota secrets with files-sync: 8 distinct of 8: cloudflared-tunnel files-sync-rqlite ledgetop-clients-secrets ledgetop-ops-secrets ledgetop-ops-sync-secrets ltds-synthetic-issuer rqlite-delivery-auth rqlite-ops-auth" "$T/out" \
+  && echo "ok:   ...Secrets 6, 7, 8 of 8 by tier" || { echo "FAIL: Secret tiers"; grep secrets "$T/out"; fail=1; }
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=cb2a462d3517 RQLITE_OVERLAY=$E/staging run "files-sync with the pre-#909 image tag: refused" 1 no
+grep -q 'not the pinned files-sync image' "$T/out" && echo "ok:   ...names the image pin" || { echo "FAIL: image pin not named"; fail=1; }
+git -C "$SRC/../.." show fd4afca66043365293216c07e163a1fa7558d94d:apps/files-sync/deploy/staging.yaml > "$T/fs-old.yaml"
+FILES_SYNC_MANIFEST=$T/fs-old.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "the pre-#909 files-sync manifest (c57fbf93): refused" 1 no
+fresh; good; rq; sed -i 's|{ secretKeyRef: { name: rqlite-ops-auth, key: app-header, optional: true } }|{ secretKeyRef: { name: ltds-rqlite-auth, key: ops, optional: true } }|' "$D/base/workers.yaml"
+sed -i 's|LTDS_RQLITE_OPS_AUTH=secret:rqlite-ops-auth/app-header?|LTDS_RQLITE_OPS_AUTH=secret:ltds-rqlite-auth/ops?|' "$D/staging/env-allowlist.txt"
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "a ninth Secret (the old ltds-rqlite-auth) in tier 3: refused" 1 no
+grep -q "quota secrets with files-sync: 9 distinct Secrets exceed 8" "$T/out" && echo "ok:   ...names 9 of 8" || { echo "FAIL: 9 Secrets not named"; grep secrets "$T/out"; fail=1; }
+# Tier membership is the input, not a label: a NodePort or address peer in the files-sync input is refused.
+fresh; good; rq; sed 's|spec: {selector: {app.kubernetes.io/name: files-sync}, ports: \[{port: 8080, targetPort: 8080}\]}|spec: {type: NodePort, externalTrafficPolicy: Local, selector: {app.kubernetes.io/name: files-sync}, ports: [{port: 8080, targetPort: 8080}]}|' "$T/fs.yaml" > "$T/fs3.yaml"
+grep -q 'type: NodePort' "$T/fs3.yaml" || { echo "FAIL: fs3 sed"; fail=1; }
+kubectl kustomize "$D/staging" > "$T/b.yaml"; sed 's|files-sync:TAG|files-sync:84cf77ec00cc|' "$T/fs3.yaml" > "$T/fs3r.yaml"
+"${PYTHON:-python3}" -I "$D/check-render.py" "$T/b.yaml" "fsync=$T/fs3r.yaml" > "$T/out" 2>&1
+grep -q 'Service/files-sync: type NodePort: only the cloudflared add-on may' "$T/out" && echo "ok: a NodePort in the files-sync input is refused, whatever its labels" || { echo "FAIL: fsync NodePort"; cat "$T/out"; fail=1; }
+kubectl kustomize "$D/cloudflared" > "$T/cf.yaml"
+"${PYTHON:-python3}" -I "$D/check-render.py" "$T/b.yaml" "$T/cf.yaml" > "$T/out" 2>&1
+grep -q "is allowed only on cloudflared's policy (the add-on input)" "$T/out" && grep -q 'Service/cloudflared-metrics: type NodePort: only the cloudflared add-on may' "$T/out" \
+  && echo "ok: the add-on's objects given as composition input are refused (its label does not make it the add-on)" || { echo "FAIL: addon-by-label"; cat "$T/out"; fail=1; }
 
 fresh
 SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove
-calls_are "  ...deletes only the add-on's and the overlay's objects" "delete -k $D/cloudflared --ignore-not-found=true --wait=true
+calls_are "  ...deletes only the composition's objects, never the unselected add-on" "delete -k $D/staging --ignore-not-found=true --wait=true"
+SCRIPT=$D/rollback-staging.sh run "rollback --remove --cloudflared" 0 no --remove --cloudflared
+calls_are "  ...the add-on and its generated ConfigMaps first, then the composition" "delete -k $D/cloudflared --ignore-not-found=true --wait=true
+-n ltops-staging delete configmap -l app.kubernetes.io/name=cloudflared --ignore-not-found=true --wait=true
 delete -k $D/staging --ignore-not-found=true --wait=true"
 SCRIPT=$D/rollback-staging.sh run "rollback --undo" 0 no --undo
-calls_are "  ...undoes both Deployments, then waits for them" "-n ltops-staging rollout undo deployment/ltds-ops-workers
+calls_are "  ...undoes both Deployments, then waits for them; the connector untouched" "-n ltops-staging rollout undo deployment/ltds-ops-workers
 -n ltops-staging rollout undo deployment/ltds-d1-standin
 -n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s
 -n ltops-staging rollout status deployment/ltds-d1-standin --timeout=300s"
+SCRIPT=$D/rollback-staging.sh run "rollback --undo --cloudflared" 0 no --undo --cloudflared
+calls_are "  ...the connector too (its previous revision names its previous generated config)" "-n ltops-staging rollout undo deployment/ltds-ops-workers
+-n ltops-staging rollout undo deployment/ltds-d1-standin
+-n ltops-staging rollout undo deployment/cloudflared
+-n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s
+-n ltops-staging rollout status deployment/ltds-d1-standin --timeout=300s
+-n ltops-staging rollout status deployment/cloudflared --timeout=300s"
 SCRIPT=$D/rollback-staging.sh run "rollback with no mode: usage, nothing called" 2 no
+calls_are "  ...kubectl was never called" ""
+SCRIPT=$D/rollback-staging.sh run "rollback with an unknown flag: usage, nothing called" 2 no --remove --tunnel
 calls_are "  ...kubectl was never called" ""
 exit $fail

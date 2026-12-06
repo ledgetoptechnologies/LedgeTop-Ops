@@ -50,11 +50,12 @@ spec:
             - { prefix: SYNC__, secretRef: { name: ledgetop-ops-sync-secrets } }
           env:
             # D1 backend: standin (ltds-d1-standin) or rqlite (stream A; Services rqlite-ops and rqlite-delivery
-            # on :4001). components/d1-rqlite switches it. The optional auth Secret holds "Basic ..." headers.
+            # on :4001). components/d1-rqlite switches it. The "Basic ..." header of rqlite user app is key app-header
+            # in E's own auth Secrets (rqlite mounts only their auth.json), so the Workers add no Secret of their own.
             - { name: LTDS_D1_BACKEND, value: standin }
             - { name: LTDS_RQLITE_PIN_CLOCK, value: "false" } # true needs stream A's rq_pin extension on every member
-            - { name: LTDS_RQLITE_OPS_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: ops, optional: true } } }
-            - { name: LTDS_RQLITE_DELIVERY_AUTH, valueFrom: { secretKeyRef: { name: ltds-rqlite-auth, key: delivery, optional: true } } }
+            - { name: LTDS_RQLITE_OPS_AUTH, valueFrom: { secretKeyRef: { name: rqlite-ops-auth, key: app-header, optional: true } } }
+            - { name: LTDS_RQLITE_DELIVERY_AUTH, valueFrom: { secretKeyRef: { name: rqlite-delivery-auth, key: app-header, optional: true } } }
           resources:
             requests: { cpu: 100m, memory: 256Mi } # ~120 MiB measured idle in the smoke test; re-measure under load
             limits: { cpu: "1", memory: 768Mi } # ltops-staging quota: every pod needs CPU and memory limits

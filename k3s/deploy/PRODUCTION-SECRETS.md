@@ -44,8 +44,8 @@ The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold o
 |---|---|---|---|
 | `rqlite-ops-auth` | `auth.json` | RQLITE_OPS_APP_PASSWORD, _PEER_, _PROBE_, _OPERATOR_ | new |
 | `rqlite-ops-auth` | `probe-password` | RQLITE_OPS_PROBE_PASSWORD | new |
-| `rqlite-delivery-auth` | `auth.json`, `probe-password` | RQLITE_DELIVERY_{APP,PEER,PROBE,OPERATOR}_PASSWORD | new |
-| `ltds-rqlite-auth` | `ops`, `delivery` | `Basic base64(app:<APP password>)` for each cluster | derived, so it always matches `auth.json` |
+| `rqlite-ops-auth` | `app-header` | `Basic base64(app:<RQLITE_OPS_APP_PASSWORD>)`, the Workers' header; rqlite does not mount it | derived, so it always matches `auth.json` |
+| `rqlite-delivery-auth` | `auth.json`, `probe-password`, `app-header` | RQLITE_DELIVERY_{APP,PEER,PROBE,OPERATOR}_PASSWORD | new; `app-header` derived as above |
 
 `auth.json` follows stream E's format (`k3s/d1-rqlite/manifests/local-pods.sh` @9eefd1d3b):
 - `app`: query, execute (used by the Workers);
@@ -84,7 +84,7 @@ Access has no Secret of its own in production:
 1. Extract the env from the production image: `k3s/deploy/extract-env.sh ltds-ops-workers:<production tag>`. This writes `base/generated/<worker>.secrets`, the names only.
 2. For each Worker, save its secret names: `npx wrangler secret list --name <worker> --format json > <dir>/<worker>.json`. This lists names, never values. JSON is also wrangler's default for `secret list`; the flag wasn't checked against the repo's wrangler, which isn't installed in this checkout.
 3. Export the values (`OPS__<KEY>`, `CLIENTS__<KEY>`, `SYNC__<KEY>`, the eight `RQLITE_*_PASSWORD`s and `CLOUDFLARED_TUNNEL_TOKEN`), or leave any unset and the script prompts for it without echo.
-4. Check first: `k3s/deploy/create-prod-secrets.sh --namespace <prod ns> --cloudflare <dir> --check`. It lists the 7 Secrets and their keys. It creates nothing.
+4. Check first: `k3s/deploy/create-prod-secrets.sh --namespace <prod ns> --cloudflare <dir> --check`. It lists the 6 Secrets and their keys. It creates nothing.
 5. Run the same command without `--check`. It prints `secret <ns>/<name>: <keys> (values not shown)` for each Secret.
 
 The script refuses, and creates nothing, if:
@@ -98,11 +98,11 @@ afterwards, use `kubectl get secret -n <ns>` (names only). Never use `-o yaml`.
 ## 7. What agents verified (synthetic values only)
 
 `create-prod-secrets.test.sh` uses a stub kubectl and distinct synthetic 32-byte hex values. It checks:
-- all 7 Secrets are created;
+- all 6 Secrets are created;
 - no value appears in the output;
 - every Worker key is one the image reads, with the right value (`check-env-allowlist.py --secrets-subset`);
 - `auth.json` has E's users and permissions;
-- `ltds-rqlite-auth` equals `Basic base64(app:…)`;
+- each rqlite Secret's `app-header` equals `Basic base64(app:…)`;
 - the script refuses on an unset value, an empty value, an unset tunnel token, a name the image doesn't read, a missing Cloudflare list, or `ltops-staging`;
 - `--check` never calls kubectl.
 
