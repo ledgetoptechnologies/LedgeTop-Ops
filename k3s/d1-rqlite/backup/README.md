@@ -135,7 +135,9 @@ The drill uses Docker names under its own random prefix (`PFX` in `../manifests/
 refuses to start if any exists, and labels everything it creates `ltops.run=<PFX>`; a volume that exists
 without that label is refused, never used. It creates one network and uses it only by ID (both clusters and the
 backup runner). Each member container is recorded before it starts (helper containers run with `--rm`); a
-resource that cannot be recorded is removed again at once; cleanup, installed before the first write, removes
+resource that cannot be recorded is removed at once only if this run positively created it (a volume: a
+successful exact-name lookup showed it absent, then its create succeeded); anything else, including a reused
+same-label volume (recorded as `kept-volume`, which cleanup skips), is left as it is and reported; cleanup, installed before the first write, removes
 exactly what was recorded (containers and the network by ID, volumes by name only while they still carry this
 run's label), nothing found by search. It never pulls (`--pull never`), calls the members proxy-free, and keeps
 each readiness attempt, its kill grace and its sleep inside the 180 s budget, on bash's whole-second clock

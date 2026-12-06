@@ -9,6 +9,7 @@
 # 6. A network created but not recordable (the ledger is a directory) is removed again (Hermes aa25 probe).
 # 7. A same-label volume that existed before is reused; if it cannot be recorded it is kept (Hermes 61d6 probe).
 # 8. The volume lookup fails (transient): nothing is created or removed, the run stops (Hermes 2eed probe).
+# 9. The exact-name match itself fails (grep exit 2): nothing is created or removed (Hermes 4023 probe).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -33,6 +34,10 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$W/bin/docker"
+# grep shim: with FAIL_MATCH=1, the exact-name matcher (grep -qxF) fails with exit 2; every other use is real grep.
+printf '#!/usr/bin/env bash\nif [ "${FAIL_MATCH:-}" = 1 ] && [ "${1:-}" = -qxF ]; then : > "$DS/matcher-failed"; exit 2; fi\nexec %q "$@"\n' \
+  "$(command -v grep)" > "$W/bin/grep"
+chmod +x "$W/bin/grep"
 fail() { echo "FAIL: $*"; exit 1; }
 export PATH="$W/bin:$PATH"
 refused() {  # refused <case>: up failed, no container created, nothing recorded as a network
@@ -91,6 +96,8 @@ for c in control unwritable; do
   echo "id-owned rqt7" > "$DS/net.id-owned"; echo rqt7 > "$DS/vol.rqt7-auth-rqlite-ops"
   if [ $c = control ]; then
     SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null || fail "7: reuse of an own volume refused"
+    grep -qx "kept-volume rqt7-auth-rqlite-ops" "$ACQ" && ! grep -q "^volume rqt7-auth-rqlite-ops$" "$ACQ" ||
+      fail "7: the reused volume was not recorded as kept: $(cat "$ACQ")"
   else
     mkdir "$ACQ"
     SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "7: an unrecordable reuse passed"
@@ -105,4 +112,12 @@ echo "id-owned rqt8" > "$DS/net.id-owned"; echo rqt8 > "$DS/vol.rqt8-auth-rqlite
 SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "8: a failed lookup passed"
 ! grep -q "^volume create\|^volume rm" "$DS/log" || fail "8: a volume was created or removed: $(cat "$DS/log")"
 unset NETID FAIL_LS
+
+# 9. As 8, but the lookup succeeds and the exact-name matcher fails (exit 2): that is not absence.
+export DS=$W/s9 ACQ=$W/s9/acq PFX=rqt9 NETID=id-owned FAIL_MATCH=1; mkdir "$DS" "$W/s9/acq"
+echo "id-owned rqt9" > "$DS/net.id-owned"; echo rqt9 > "$DS/vol.rqt9-auth-rqlite-ops"
+SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "9: a failed match passed"
+[ -e "$DS/matcher-failed" ] || fail "9: the matcher fault did not fire"
+! grep -q "^volume create\|^volume rm" "$DS/log" || fail "9: a volume was created or removed: $(cat "$DS/log")"
+unset NETID FAIL_MATCH
 echo ok

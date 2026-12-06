@@ -10,8 +10,10 @@
 # ltops.run=$PFX. A volume that exists without that label is refused, never used. The network is used only by
 # ID: NETID=<id> (a network labelled for this PFX, verified), or one created now (its ID is printed: pass it as
 # NETID to the second cluster). It is never looked up by name. With ACQ=<file>, each acquired resource is
-# recorded there ("<kind> <id or name>") before it is used or started; if it cannot be recorded, the script
-# stops and removes it again only if this invocation just created it (a reused volume is kept).
+# recorded there ("<kind> <id or name>") before it is used or started; a volume this run did not create (reused,
+# same label) is recorded as "kept-volume", which cleanup leaves alone. If a record cannot be written, the script
+# stops and removes the resource only if this run positively created it: a volume only when a successful lookup
+# showed it absent before a successful create. Anything else is left as it is and reported.
 # Every docker run uses --pull never: the pinned image must already be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -19,10 +21,15 @@ IMG=$(sed -n "s|^ *image: ||p" "$(dirname "$0")/base/rqlite.yaml" | head -1)
 PFX=${PFX:-rqm}
 [[ $PFX =~ ^[a-z][a-z0-9]{1,15}$ ]] || { echo "bad PFX '$PFX'" >&2; exit 1; }
 LBL=ltops.run=$PFX
-acq() {  # acq <kind> <id> [reused]: record what this PFX acquired; no recording, no use
-  { [ -z "${ACQ:-}" ] || echo "$1 $2" 2>/dev/null >> "$ACQ"; } && return
-  if [ -n "${3:-}" ]; then echo "cannot record $1 $2 in $ACQ: it existed before, so it is kept" >&2; exit 1; fi
-  echo "cannot record $1 $2 in $ACQ: removing it (just created)" >&2
+acq() {  # acq <kind> <id> new|kept: record what this PFX acquired; no recording, no use
+  local rec="$1 $2"
+  if [ "${3:-}" != new ]; then rec="kept-$1 $2"; fi  # anything not positively new is never removed by cleanup
+  if [ -z "${ACQ:-}" ]; then return 0; fi
+  if echo "$rec" 2>/dev/null >> "$ACQ"; then return 0; fi
+  if [ "${3:-}" != new ]; then
+    echo "cannot record $1 $2 in $ACQ: this run did not create it, so it is left as it is" >&2; exit 1
+  fi
+  echo "cannot record $1 $2 in $ACQ: removing it (created by this run)" >&2
   case $1 in
     network) docker network rm "$2" ;;
     volume) docker volume rm "$2" ;;
@@ -31,21 +38,26 @@ acq() {  # acq <kind> <id> [reused]: record what this PFX acquired; no recording
   exit 1
 }
 own_volume() {  # create, or reuse only if this PFX created it (docker volume create reuses any existing name)
-  local reused= names  # create succeeds for an existing name too, so existence is looked up first
+  local names rc=0 state  # create succeeds for an existing name too, so existence is looked up first
   names=$(docker volume ls -q --filter "name=$1") ||  # a failed lookup is not absence: stop, touch nothing
     { echo "cannot look up volume $1: refusing to go on" >&2; exit 1; }
-  ! grep -qxF -- "$1" <<<"$names" || reused=1  # the filter matches substrings; only the exact name counts
-  docker volume create --label "$LBL" "$1" >/dev/null
+  grep -qxF -- "$1" <<<"$names" || rc=$?  # the filter matches substrings; only the exact name counts
+  case $rc in
+    0) state=kept ;;  # existed before this run: used only if labelled for this PFX, never removed
+    1) state=new ;;   # positively absent
+    *) echo "cannot match volume $1 in the lookup (grep $rc): refusing to go on" >&2; exit 1 ;;
+  esac
+  docker volume create --label "$LBL" "$1" >/dev/null  # a failed create stops the script (set -e)
   [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' "$1")" = "$PFX" ] ||
-    { echo "volume $1 exists and is not $PFX's: refusing it" >&2; exit 1; }
-  acq volume "$1" $reused
+    { echo "volume $1 is not $PFX's, or its label cannot be read: refusing it, left as it is" >&2; exit 1; }
+  acq volume "$1" "$state"
 }
 own_network() {  # sets NETID: the caller's, verified, or one created now by this PFX; never resolved by name
   local id lbl new=
   if [ -z "${NETID:-}" ]; then
     NETID=$(docker network create --label "$LBL" "$NET") ||
       { echo "network $NET exists and is not $PFX's to reuse here: refusing it (pass NETID=<its id> if it is)" >&2; exit 1; }
-    acq network "$NETID"; new=1
+    acq network "$NETID" new; new=1  # a successful create returns a new network's ID
   fi
   read -r id lbl <<<"$(docker network inspect -f '{{.Id}} {{index .Labels "ltops.run"}}' "$NETID")"
   [ "$id" = "$NETID" ] && [ "$lbl" = "$PFX" ] || { echo "network $NETID is not $PFX's: refusing it" >&2; exit 1; }
@@ -68,7 +80,7 @@ start() {  # start <i>: created, recorded, then started
     -e RQ_PROBE_USER=probe -e "RQ_PROBE_PASSWORD=$(secret probe-password)" \
     -v "$PFX-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((PORT + $1 * 10)):4001" \
     "$IMG" -bootstrap-expect=3 "-join=$JOIN" -join-as=peer -auth=/etc/rqlite/auth.json)
-  acq container "$id"
+  acq container "$id" new  # a successful create returns a new container's ID
   docker start "$id" >/dev/null
 }
 case $1 in

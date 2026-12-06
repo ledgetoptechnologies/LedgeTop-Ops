@@ -80,6 +80,10 @@ curl -sf --noproxy '*' --max-time 120 -u "restore:$(SVC=rqlite-$db bash "$pods" 
 step "source loaded" "$t"
 
 t=$(now)
+# Removed on a failed record only if a successful exact-name lookup showed it absent and this run created it.
+names=$(docker volume ls -q --filter "name=$NAS") || { echo "cannot look up volume $NAS" >&2; exit 1; }
+rc=0; grep -qxF -- "$NAS" <<<"$names" || rc=$?
+if [ $rc != 1 ]; then echo "volume $NAS exists or cannot be matched (grep $rc): refusing, left as it is" >&2; exit 1; fi
 docker volume create --label "ltops.run=$PFX" $NAS >/dev/null
 [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' $NAS)" = "$PFX" ] || { echo "volume $NAS is not this run's" >&2; exit 1; }
 echo "volume $NAS" >> "$ACQ" || { docker volume rm $NAS >/dev/null; echo "cannot record volume $NAS" >&2; exit 1; }
