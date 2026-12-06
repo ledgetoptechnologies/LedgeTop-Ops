@@ -27,7 +27,7 @@ spec:
       containers:
         - name: standin
           image: ltds-ops-standin
-          imagePullPolicy: Never # imported on each node from the pinned tarball; never pulled, never a stale tag
+          imagePullPolicy: Never # imported on each node from the pinned tarball; never pulled
           ports: [{ name: http, containerPort: 8787 }]
           env: [{ name: STANDIN_APPLY_MIGRATIONS, value: "true" }] # components/d1-rqlite sets false
           volumeMounts: [{ name: data, mountPath: /data }]
