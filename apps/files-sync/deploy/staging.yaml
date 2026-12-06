@@ -1,10 +1,11 @@
 # files-sync on k3s staging (ltops-staging). One replica: etag checks use a process lock (see store.py).
 # The ConfigMap `files-sync-config` holds files-sync.json: issuer https://ltops-staging-synthetic.cloudflareaccess.com,
 # audience ltops-staging-files-aud, "jwksFile": "/issuer/jwks" (no reachable JWKS URL on staging), rqliteUrl,
-# ownerStaffIds. Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit, +1 PVC. rqlite: a
+# ownerStaffIds. Quota ask for ltops-staging: +1 pod, +250m CPU limit, +256Mi memory limit, no PVC. rqlite: a
 # read-only user on rqlite-ops, and app.kubernetes.io/name=files-sync in E's rqlite-ops ingress policy (4001).
 # The runbook creates files-sync-config and files-sync-rqlite (not in this file). The Secret `files-sync-rqlite` holds key `auth` ("Basic ..." for a read-only rqlite user). /data is the Jobs
-# dataset; on staging a test PVC, in production the NAS mount (wiring out of scope here).
+# dataset; on staging an emptyDir (synthetic files and grants.json are lost on restart), in production the NAS mount
+# (after Hub decision e791e9fe).
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: files-sync, namespace: ltops-staging, labels: {app.kubernetes.io/name: files-sync}}
@@ -36,7 +37,7 @@ spec:
         - {name: config, configMap: {name: files-sync-config}}
         - {name: rqlite, secret: {secretName: files-sync-rqlite, items: [{key: auth, path: rqlite-auth}]}}
         - {name: issuer, secret: {secretName: ltds-synthetic-issuer, items: [{key: jwks, path: jwks}]}}
-        - {name: data, persistentVolumeClaim: {claimName: files-sync-test-data}}
+        - {name: data, emptyDir: {sizeLimit: 1Gi}}
 ---
 apiVersion: v1
 kind: Service
@@ -58,8 +59,3 @@ spec:
       ports: [{protocol: TCP, port: 4001}]
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: files-sync-test-data, namespace: ltops-staging}
-spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
