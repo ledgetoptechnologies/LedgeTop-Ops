@@ -40,6 +40,24 @@ def rsa_pkcs1_sha256_verify(n: int, e: int, message: bytes, signature: bytes) ->
     return hmac.compare_digest(em, expected)
 
 
+def parse_jwks(document) -> dict[str, tuple[int, int]]:
+    """RSA keys by kid. Raises ValueError unless it is {"keys": [...]} with every RSA key complete; other key types are
+    skipped. {"keys": []} is a valid withdrawal of every key."""
+    if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+        raise ValueError("not a JWKS")
+    keys = {}
+    for k in document["keys"]:
+        if not isinstance(k, dict):
+            raise ValueError("bad key")
+        if k.get("kty") != "RSA":
+            continue
+        kid, n, e = k.get("kid"), k.get("n"), k.get("e")
+        if not all(isinstance(v, str) and v for v in (kid, n, e)):
+            raise ValueError("incomplete RSA key")
+        keys[kid] = (int.from_bytes(b64url(n), "big"), int.from_bytes(b64url(e), "big"))
+    return keys
+
+
 class Jwks:
     """Public keys by kid. Refetched every `ttl` seconds and on an unknown kid, at most once per `backoff` seconds and
     never under the lock: other requests keep using the last good keys meanwhile. With no key for the kid and a
@@ -62,11 +80,9 @@ class Jwks:
                 self.fetching, self.attempted = True, now
         if go:
             try:
-                document = json.loads(self.fetch(self.url))
-                keys = {k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
-                        for k in document.get("keys", []) if k.get("kty") == "RSA" and "kid" in k}
+                keys = parse_jwks(json.loads(self.fetch(self.url)))
             except Exception:
-                keys = None
+                keys = None  # unreachable or malformed: the last good keys stay
             with self.lock:
                 self.fetching, self.failed = False, keys is None
                 if keys is not None:

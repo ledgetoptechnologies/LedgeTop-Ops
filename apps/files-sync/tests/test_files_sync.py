@@ -86,6 +86,26 @@ class AuthTests(unittest.TestCase):
             verify_access_jwt(good, empty, ISSUER, AUDIENCE)
         self.assertEqual(down.exception.status, 503)
 
+    def test_a_malformed_jwks_keeps_the_good_keys_and_an_empty_one_withdraws_them(self):
+        good = token(KEY)
+        for bad in (b"{}", b'{"keys": "x"}', b'{"keys": [1]}', b'{"keys": [{"kty": "RSA", "kid": "k1"}]}', b"[]"):
+            with self.subTest(document=bad):
+                keys = jwks()
+                verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+                keys.loaded -= 601
+                keys.attempted -= 601
+                keys.fetch = lambda url, bad=bad: bad
+                verify_access_jwt(good, keys, ISSUER, AUDIENCE)  # still signed by the last good key
+                self.assertTrue(keys.failed)
+        keys = jwks()
+        verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+        keys.loaded -= 601
+        keys.attempted -= 601
+        keys.fetch = lambda url: b'{"keys": []}'  # the issuer withdrew every key on purpose
+        with self.assertRaises(AuthError) as withdrawn:
+            verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+        self.assertEqual(withdrawn.exception.status, 503)
+
     def test_staff_lookup_is_parameterized_and_cached(self):
         calls = []
 
@@ -306,6 +326,75 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir.name, "Clients", "A", "Proj", "t.txt")))
         # a body-less request keeps its connection: two requests, two replies
         self.assertEqual(self.raw(smuggled + smuggled).count(b"HTTP/1.1 200"), 2)
+
+    def test_an_unreadable_header_line_is_refused_and_closes(self):
+        smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        reply = self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nMalformedHeader\r\nContent-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+        self.assertIn(b"Connection: close", reply)
+        reply = self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n")  # a non-ASCII digit
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+
+    def test_a_short_admin_body_changes_nothing(self):
+        before = self.app.grant_rows()
+        body = json.dumps({"path": "Clients/A/Proj", "staff": [], "base": [KOLIN]}).encode()
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=3) as sock:
+            sock.sendall(b"PUT /v1/admin/grants HTTP/1.1\r\nHost: x\r\nX-Files-Admin: 1\r\nCf-Access-Jwt-Assertion: "
+                         + token(KEY, email="owner@example.test").encode() + b"\r\nContent-Length: %d\r\n\r\n" % (len(body) + 20) + body)
+            sock.shutdown(socket.SHUT_WR)  # the client stops 20 bytes short
+            reply = b""
+            while chunk := sock.recv(65536):
+                reply += chunk
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+        self.assertEqual(self.app.grant_rows(), before)
+
+    def test_a_grant_and_a_delete_of_its_parent_take_turns(self):
+        """Both orders, with both callers really concurrent: each finishes, nothing 500s, and the outcome is one of
+        the two serial ones (delete first: the grant is refused; grant first: the delete is refused)."""
+        owner = {"X-Files-Admin": "1"}
+        for first in ("delete", "grant"):
+            with self.subTest(first=first):
+                parent = f"Clients/A/Proj/Race-{first}"
+                child = parent + "/Cut"
+                os.makedirs(os.path.join(self.dir.name, child))
+                with open(os.path.join(self.dir.name, child, "keep.txt"), "w") as handle:
+                    handle.write("kept")
+                inside, release, results = threading.Event(), threading.Event(), {}
+                delete, set_grant = self.app.store.delete, self.app.grants.set
+
+                def held(original):  # the first caller waits inside its step until the second is already waiting
+                    def run(*args):
+                        inside.set()
+                        self.assertTrue(release.wait(5))
+                        return original(*args)
+                    return run
+                if first == "delete":
+                    self.app.store.delete = held(delete)
+                else:
+                    self.app.grants.set = held(set_grant)
+                calls = {"delete": lambda: self.call("DELETE", "/v1/file?path=" + parent)[0],
+                         "grant": lambda: self.call("PUT", "/v1/admin/grants", who="owner@example.test", headers=owner,
+                                                    body=json.dumps({"path": child, "staff": [KOLIN], "base": []}).encode())[0]}
+                second = "grant" if first == "delete" else "delete"
+                threads = {name: threading.Thread(target=lambda name=name: results.__setitem__(name, calls[name]()))
+                           for name in calls}
+                threads[first].start()
+                self.assertTrue(inside.wait(3))
+                threads[second].start()
+                time.sleep(0.3)
+                self.assertNotIn(second, results)  # waiting its turn, not racing
+                release.set()
+                for thread in threads.values():
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
+                self.app.store.delete, self.app.grants.set = delete, set_grant
+                granted = any(g["path"] == child for g in self.app.grant_rows())
+                exists = os.path.isfile(os.path.join(self.dir.name, child, "keep.txt"))
+                if first == "delete":
+                    self.assertEqual((results["delete"], results["grant"], granted, exists), (204, 404, False, False))
+                else:
+                    self.assertEqual((results["grant"], results["delete"], granted, exists), (200, 403, True, True))
 
     def test_repeated_length_headers_are_refused_and_close(self):
         smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"

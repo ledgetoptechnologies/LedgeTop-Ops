@@ -24,6 +24,9 @@ class App:
         self.store, self.grants, self.directory = store, grants, directory
         self.jwks, self.issuer, self.audience = jwks, issuer, audience
         self.folders = FolderIndex(store.root)
+        # Grant edits and folder deletes/moves take turns, so a delete never removes a folder granted after its check.
+        # Order: this lock, then the store's and the grants' own locks.
+        self.policy = threading.Lock()
 
     def owner(self, staff, headers):
         """Owner only, and only from this page: the custom header forces a CORS preflight, which is never allowed."""
@@ -39,15 +42,18 @@ class App:
             raise StoreError(400, "bad-grant")
         path, ids, base = body.get("path"), body.get("staff"), body.get("base")
         parts = parts_of(path)
-        if not parts or not isinstance(ids, list) or not isinstance(base, list) or any(not isinstance(i, str) for i in base)                 or not self.store.info(parts)["dir"]:
+        if not parts or not isinstance(ids, list) or not isinstance(base, list) or any(not isinstance(i, str) for i in base):
             raise StoreError(400, "bad-grant")
         active = {s.id for s in self.directory.all_active()}
         if any(not isinstance(i, str) or i not in active for i in ids):
             raise StoreError(400, "unknown-staff")
-        try:
-            self.grants.set(parts, ids, base)
-        except StaleGrant:
-            raise StoreError(409, "stale")  # someone changed this folder since the page loaded it
+        with self.policy:
+            if not self.store.info(parts)["dir"]:
+                raise StoreError(400, "bad-grant")
+            try:
+                self.grants.set(parts, ids, base)
+            except StaleGrant:
+                raise StoreError(409, "stale")  # someone changed this folder since the page loaded it
         return self.grant_rows()
 
     def staff(self, headers):
@@ -117,14 +123,18 @@ class Handler(BaseHTTPRequestHandler):
             # A body this route doesn't read would be parsed as the next request on a reused connection, so such a
             # connection is closed after the reply. Chunked bodies are refused outright.
             route = (self.command, url.path)
+            if self.headers.defects:  # a line the parser couldn't read would hide every header after it
+                self.close_connection = True
+                raise StoreError(400, "bad-header")
             if "Transfer-Encoding" in self.headers:
                 self.close_connection = True
                 raise StoreError(400, "transfer-encoding")
             lengths = self.headers.get_all("Content-Length") or []
             declared = lengths[0] if lengths else None
-            if len(lengths) > 1 or (declared is not None and not declared.isdigit()):  # repeated: which one frames the body?
+            if len(lengths) > 1 or (declared is not None and not (declared.isascii() and declared.isdigit())):  # repeated: which one frames the body?
                 self.close_connection = True
                 raise StoreError(400, "bad-length")
+            length = None if declared is None else int(declared)
             if declared not in (None, "0") and route not in BODY_ROUTES:
                 self.close_connection = True
             query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
@@ -150,10 +160,13 @@ class Handler(BaseHTTPRequestHandler):
                 if route == ("GET", "/v1/admin/grants"):
                     return self.reply(200, self.app.grant_rows())
                 if route == ("PUT", "/v1/admin/grants"):
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 65536:
+                    if length is None or not 0 < length <= 65536:
                         raise StoreError(400, "bad-grant")
-                    return self.reply(200, self.app.set_grant(json.loads(self.rfile.read(length))))
+                    body = self.rfile.read(length)
+                    if len(body) != length:  # the client stopped early: nothing is decided on part of a body
+                        self.close_connection = True
+                        raise StoreError(400, "short-body")
+                    return self.reply(200, self.app.set_grant(json.loads(body)))
             if route == ("GET", "/v1/me"):
                 return self.reply(200, {"id": staff.id, "email": staff.email, "name": staff.name})
             if route == ("GET", "/v1/list"):
@@ -163,14 +176,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(parts)
             if route == ("PUT", "/v1/file"):
                 self.app.need(staff, parts)
-                length = int(self.headers.get("Content-Length", "-1"))
-                if not 0 <= length <= MAX_UPLOAD:
+                if length is None or not 0 <= length <= MAX_UPLOAD:
                     raise StoreError(411, "length-required")
                 tag = self.app.store.write(parts, self.rfile, length, self.headers.get("If-Match"), self.headers.get("If-None-Match"))
                 return self.reply(200, {"etag": tag}, [("ETag", tag)])
             if route == ("DELETE", "/v1/file"):
-                self.app.need_removable(staff, parts)
-                self.app.store.delete(parts, self.headers.get("If-Match"))
+                with self.app.policy:
+                    self.app.need_removable(staff, parts)
+                    self.app.store.delete(parts, self.headers.get("If-Match"))
                 return self.reply(204)
             if route == ("POST", "/v1/mkdir"):
                 self.app.need(staff, parts)
@@ -178,9 +191,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             if route == ("POST", "/v1/move"):
                 target = parts_of(query.get("to", ""))
-                self.app.need_removable(staff, parts)
-                self.app.need(staff, target)
-                self.app.store.move(parts, target, self.headers.get("If-Match"))
+                with self.app.policy:
+                    self.app.need_removable(staff, parts)
+                    self.app.need(staff, target)
+                    self.app.store.move(parts, target, self.headers.get("If-Match"))
                 return self.reply(204)
             return self.reply(404, {"error": "unknown-route"})
         except (AuthError, StoreError) as error:
