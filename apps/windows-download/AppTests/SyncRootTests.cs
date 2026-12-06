@@ -39,7 +39,7 @@ internal static class SyncRootTests
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
         ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
         ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
-        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
+        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back (also of a folder never opened), also with the later step checked first; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
@@ -254,9 +254,11 @@ internal static class SyncRootTests
     {
         var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Dir("A/P"); s.Put("A/P/x.txt", "x"); s.Dir("A/P/Q"); s.Put("A/P/Q/y.txt", "y");
             s.Dir("B"); s.Dir("C"); s.Dir("E"); s.Dir("E/K"); s.Put("doc.docx", "v1");
+            s.Dir("W"); s.Dir("W/P"); s.Dir("W/P/Q"); s.Put("W/P/Q/w.txt", "w"); s.Dir("D"); s.Dir("F"); s.Dir("R"); s.Dir("R/P"); s.Put("R/P/r.txt", "r"); s.Dir("R2");
             foreach (var (a, b, c) in new[] { ("M", "N", "O"), ("S", "T", "U"), ("X", "Y", "Y2"), ("G", "J", "J2"), ("K", "L", "L2") }) { s.Dir(a); s.Dir(a + "/P"); s.Dir(a + "/P/Q"); s.Put(a + "/P/Q/z.txt", "z"); s.Dir(b); s.Dir(c); } });
         await List(f.Root); await List(f.Local("A")); await List(f.Local("A/P")); await List(f.Local("A/P/Q")); await List(f.Local("B")); await List(f.Local("C")); await List(f.Local("E"));
-        foreach (var a in new[] { "M", "S", "X", "G", "K" }) { await List(f.Local(a)); await List(f.Local(a + "/P")); await List(f.Local(a + "/P/Q")); }
+        foreach (var a in new[] { "M", "S", "X", "G", "K", "W" }) { await List(f.Local(a)); await List(f.Local(a + "/P")); await List(f.Local(a + "/P/Q")); }
+        foreach (var a in new[] { "D", "F", "R", "R2" }) await List(f.Local(a)); // R/P stays cold: never opened
         var used = DateTimeOffset.UtcNow.AddDays(-3);
         f.Engine!.Records.Touch("A/P", used);
         Assert(f.Engine.Records.IsPopulated("A/P") && f.Engine.Records.IsPopulated("A/P/Q"), "Setup: A/P wasn't filled.");
@@ -279,6 +281,27 @@ internal static class SyncRootTests
         for (var i = 0; i < 3 && Directory.Exists(f.Local("C/P")); i++) await f.Engine.PollAsync(default);
         Assert(!Directory.Exists(f.Local("C/P")) && !f.Engine.Records.IsPopulated("C/P"),
             "A server delete of a folder moved there and back was never applied here (a hint left behind vetoes it): " + f.Why());
+        // The same, for a folder never opened (no check of its own): R/P to R2/P to R/P, then deleted on the server.
+        // Never opened, but a parent's check marks it filled: Windows shows this folder without RECALL_ON_OPEN (measured).
+        Console.WriteLine($"  never-opened R/P before the round trip: attributes 0x{(int)File.GetAttributes(f.Local("R/P")):X}, marked filled {f.Engine.Records.IsPopulated("R/P")}");
+        await Child.Run("movedir", f.Local("R/P"), f.Local("R2/P"));
+        await Child.Run("movedir", f.Local("R2/P"), f.Local("R/P"));
+        await f.Engine.PollAsync(default);
+        f.Server.Remove("R/P/r.txt"); f.Server.Dirs.TryRemove("R/P", out _);
+        for (var i = 0; i < 3 && Directory.Exists(f.Local("R/P")); i++) await f.Engine.PollAsync(default);
+        Assert(!Directory.Exists(f.Local("R/P")), "A server delete of a never-opened folder moved there and back was never applied here: " + f.Why());
+        // W/P to D/P, where a due check of D finds it filled (records at D/P too), then D/P to F/P. The poll reaches the
+        // later step (D/P) first: W/P's records and clock follow to F/P as well.
+        var usedW = DateTimeOffset.UtcNow.AddDays(-4);
+        f.Engine.Records.Touch("W/P", usedW);
+        await Child.Run("movedir", f.Local("W/P"), f.Local("D/P"));
+        await f.Engine.ReconcileAsync(f.Local("D"), default);
+        Assert(f.Engine.Records.IsPopulated("D/P") && f.Engine.Records.IsPopulated("W/P/Q"), "Setup: D's check didn't find D/P filled, or W/P's records moved: " + f.Why());
+        await Child.Run("movedir", f.Local("D/P"), f.Local("F/P"));
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("F/P") && f.Engine.Records.IsPopulated("F/P/Q") && f.Engine.Records.LastActivity("F/P") == usedW
+            && !f.Engine.Records.Populated().Any(p => SyncState.Under(p, "W/P") || SyncState.Under(p, "D/P")),
+            $"A move whose later step was checked first lost the original records: filled [{string.Join("|", f.Engine.Records.Populated())}]. " + f.Why());
         // A change pending under a folder that is then removed, and a file made under its name: settled once a full listing
         // further up lacks a folder by that name.
         f.Engine.Records.Unsettle("E/K");

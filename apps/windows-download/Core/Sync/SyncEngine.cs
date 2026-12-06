@@ -1353,15 +1353,16 @@ public sealed class SyncEngine : IDisposable
     /// <summary>A folder under this one moved out and isn't seen at its target yet: its records wait for that check.</summary>
     private List<string> Leaving() => moves.Keys.ToList();
 
-    /// <summary>The folder moved from here is seen at its target: its records follow it there, and every hint for that
-    /// folder and target ends. Consumed only as read, so a redirect or rollback meanwhile wins.</summary>
+    /// <summary>The folder moved from here is seen at its target: the records of every hint for that folder and target
+    /// (the earlier steps of the same move) follow it there, and those hints end. Each is consumed only as read, so a
+    /// redirect or rollback meanwhile wins.</summary>
     private bool Moved(string folder)
     {
         if (!moves.TryGetValue(folder, out var moved) || !IsAt(moved.To, moved.Id)) return false;
         if (!moves.TryRemove(KeyValuePair.Create(folder, moved))) return false;
-        foreach (var hint in moves.Where(h => h.Value.To.Equals(moved.To, StringComparison.OrdinalIgnoreCase) && h.Value.Id.Same(moved.Id)).ToList())
-            moves.TryRemove(hint); // the earlier steps of the same move
-        if (!folder.Equals(moved.To, StringComparison.OrdinalIgnoreCase)) state.Rename(folder, moved.To);
+        var steps = moves.Where(h => h.Value.To.Equals(moved.To, StringComparison.OrdinalIgnoreCase) && h.Value.Id.Same(moved.Id)).ToList();
+        foreach (var key in steps.Where(moves.TryRemove).Select(h => h.Key).Append(folder))
+            if (!key.Equals(moved.To, StringComparison.OrdinalIgnoreCase)) state.Rename(key, moved.To);
         return true;
     }
 
@@ -1408,6 +1409,9 @@ public sealed class SyncEngine : IDisposable
     {
         bool clean = true, unfinished = false;
         if (!state.IsPopulated("") && (File.GetAttributes(root) & RecallOnOpen) == 0) state.Populate(""); // records lost: the root was filled before
+        // Moved folders seen at their target, also ones never opened (no check of their own reaches them).
+        await work.WaitAsync(token);
+        try { foreach (var key in moves.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList()) Moved(key); } finally { work.Release(); }
         // Filled folders, and the folders of a delete or move not yet seen settled here (kept over a restart).
         foreach (var folder in state.Populated().Union(state.Unsettled(), StringComparer.OrdinalIgnoreCase).ToList()) {
             var path = SyncRules.ToLocal(root, folder);
