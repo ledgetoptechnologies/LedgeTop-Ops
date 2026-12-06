@@ -20,7 +20,7 @@ case "${1:-}" in
   --cloudflared) sel=(--cloudflared) ;;
   *) echo "usage: apply-staging.sh [--cloudflared]" >&2; exit 2 ;;
 esac
-S=$(mktemp -d); trap 'rm -rf "${S:?}"' EXIT
+S=$(mktemp -d); trap 'rm -rf "${S:?}" || echo "apply-staging: could not remove $S" >&2' EXIT  # best effort: never changes the exit code
 SNAPSHOT_DIR=$S bash "$DIR/dry-run-staging.sh" "${sel[@]}" || { echo "apply-staging: REFUSED, local checks failed; nothing applied" >&2; exit 1; }
 set -- "$S/staging.yaml"; [ ${#sel[@]} = 0 ] || set -- "$@" "$S/cloudflared.yaml"
 for f; do o=$(basename "$f" .yaml)
@@ -57,5 +57,5 @@ erc=0; "${PYTHON:-python3}" -I "$DIR/apply-receipt.py" effects "$REC" "$@" || er
 lg=$(mktemp "$STATE/.last-good.XXXXXX") && {
   { echo "commit $(git -C "$DIR" rev-parse HEAD 2>/dev/null || echo unknown)  selection: ${sel[*]:-composition only}"
     for f; do echo "$(sha256sum < "$f" | cut -d' ' -f1)  $(basename "$f" .yaml)"; done; echo "receipt $REC"; } > "$lg" \
-  && mv -T -f "$lg" "$STATE/last-good"; } || { rm -f "${lg:-}"; failed 3 "applied and acknowledged, but last-good could not be written"; }
+  && mv -T -f "$lg" "$STATE/last-good"; } || { rm -f "${lg:-}" 2>/dev/null || :; failed 3 "applied and acknowledged, writes are live, but last-good could not be written"; }
 echo "apply-staging: applied; receipt $REC"

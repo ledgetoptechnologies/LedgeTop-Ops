@@ -72,6 +72,21 @@ RQLITE_AUTH_FILE=<file holding the ops "Basic …" header of user app> node k3s/
 Expect `seed-staff: … bound to the synthetic subject`, exit 0.
 
 ## 4. Apply
+**Target and state (for this step and every command in step 7).** Use the staging target Hermes and Beau already
+approved, and nothing else. The values below are recorded in this run sheet before the go; this binds that target and
+grants no new one.
+- Recorded before the go: approved context `________`, API server `________`, state directory `________`.
+  Empty means no go.
+- One dedicated kubeconfig, owner-only (`chmod 600`), holding only that target's context:
+  `export KUBECONFIG=<the approved staging kubeconfig>`. Never the default `~/.kube/config` or another context.
+- Before the apply, and again before every recovery read or write, verify and stop on any mismatch:
+  `kubectl config current-context` = the approved context, and
+  `kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'` = the approved API server.
+- One private state directory for this target, created by its owner with mode 0700 (`mkdir -m 700 <dir>`), and
+  `export APPLY_RECEIPT=<dir>/apply-<UTC time>.json`. apply-staging.sh creates a missing directory with umask 077 but
+  never changes the mode of an existing one: check it (`stat -c %a <dir>` = 700) and stop if it is not yours and 0700.
+  Receipts and `last-good` belong to this target only. Credentials never go into the receipt or the state directory.
+
 ```sh
 PYTHON=python3 k3s/deploy/apply-staging.sh                 # the composition; add --cloudflared only once the tunnel exists
 kubectl -n ltops-staging rollout status deployment/ltds-ops-workers deployment/ltds-d1-standin --timeout=300s
@@ -150,15 +165,18 @@ the receipts). It names no owner and proposes no deletion.
 - No `last-good` in that receipt folder means no recorded baseline there. It does NOT mean a first deploy.
 
 Recover by forward fix:
-1. Stop. Read the report and the receipt; check each acknowledged and UNKNOWN object in the cluster
+1. Stop. Re-verify the target (step 4: the same kubeconfig, context and API server as the run; stop on any
+   mismatch). Every command below runs against that target only. Read the report and the receipt; check each
+   acknowledged and UNKNOWN object in the cluster
    (`kubectl -n ltops-staging get <kind> <name> -o yaml`, `kubectl -n ltops-staging get events`).
 2. Have a second person review the plan before any write.
 3. Forward-fix to the last good overlay: check out the commit `last-good` names, confirm the dry run reproduces its
    snapshot sha256s (`composition.sha256`) and the same selection, account for any object outside that overlay's
    inventory, then run `apply-staging.sh`. That is a new, gated attempt with its own receipt.
 4. Ownership and any deletion are a human decision, never the report's. Delete an object only with separate evidence
-   that this deploy created it and that B owns it, its current UID matching, in the approved staging target, after
-   the second review; by name, one at a time, never `delete -k` or by label. Otherwise leave it and record it as
-   unresolved.
+   that this attempt created it and that B owns it, in the verified target, after the second review. Its current UID
+   must equal the UID of the incarnation this attempt independently proved it created: never the UID of an UNKNOWN
+   object, and never a UID that existed before the attempt. Delete by name, one at a time, never `delete -k` or by
+   label. Otherwise leave it and record it as unresolved.
 Never touch the namespace, Secrets, PVCs, rqlite (A) or the renderer (C) here. If the seeded tester row must go too,
 ask stream A for a pinned delete as user `operator`.

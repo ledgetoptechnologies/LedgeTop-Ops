@@ -274,7 +274,7 @@ echo "{\"kind\": \"List\", \"items\": [$(cm a "$U"), $(cm a "$U"), $(cm a2 "$U")
 acktest "A's response names an object twice: A unknown, B's own valid response kept" 3 "/ConfigMap/ltops-staging/a=unknown
 /ConfigMap/ltops-staging/a2=unknown
 /ConfigMap/ltops-staging/b=absent-before"
-for bad in '"uid": "", "generation": 1' '"uid": true, "generation": 1' '"uid": 7, "generation": 1' '"uid": "u-1"'; do
+for bad in '"uid": "", "generation": 1' '"uid": true, "generation": 1' '"uid": 7, "generation": 1' '"uid": "u-1"'   '"uid": "u-1", "generation": []' '"uid": "u-1", "resourceVersion": "   "' '"uid": "u-1", "generation": "1"' '"uid": "u-1", "generation": -1'   '"uid": "u-1", "generation": true' '"uid": " u-1", "generation": 1' '"uid": "u-1", "generation": 1, "resourceVersion": ""'; do
   echo "{\"kind\": \"List\", \"items\": [$(cm a "$bad"), $(cm a2 "$U")]}" > "$T/A.yaml.applied"
   acktest "invalid identity in A's response ($bad): A unknown" 3 "/ConfigMap/ltops-staging/a=unknown
 /ConfigMap/ltops-staging/a2=unknown
@@ -283,6 +283,46 @@ printf '{"apiVersion": "apps/v1", "kind": "ConfigMap", "metadata": {"name": "a",
 acktest "A's response names another API group's object of the same name: A unknown" 3 "/ConfigMap/ltops-staging/a=unknown
 /ConfigMap/ltops-staging/a2=unknown
 /ConfigMap/ltops-staging/b=absent-before"
+for raw in '{"apiVersion": "a/b/v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "ltops-staging", "uid": "u-1", "generation": 1}}' \
+  '{"apiVersion": "/v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "ltops-staging", "uid": "u-1", "generation": 1}}' \
+  '{"apiVersion": "v1", "kind": "", "metadata": {"name": "a", "namespace": "ltops-staging", "uid": "u-1", "generation": 1}}' \
+  '{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "", "uid": "u-1", "generation": 1}}' \
+  '{"kind": "List", "items": {"a": 1}}' '[1, 2]' '{"kind": "List", "items": [7]}'; do
+  echo "$raw" > "$T/A.yaml.applied"
+  acktest "malformed response in A ($(echo "$raw" | cut -c1-60)): A unknown" 3 "/ConfigMap/ltops-staging/a=unknown
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=absent-before"; done
+# Hermes probe B901-1890ea-main-invalid-identity: a lone snapshot acknowledged with a malformed fence is UNKNOWN, exit 3.
+cm a > "$T/L.yaml"; : > "$T/L.live"; : > "$T/L.yaml.started"
+for md in '"uid": "u-1", "generation": []' '"uid": "u-1", "resourceVersion": "   "'; do
+  rm -f "$T/l.json"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/l.json" "$T/L.yaml" "$T/L.live" > /dev/null 2>&1
+  cm a "$md" > "$T/L.yaml.applied"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/l.json" "$T/L.yaml" > "$T/out" 2>&1; e=$?
+  [ "$e" = 3 ] && grep -q '"effect": "unknown"' "$T/l.json" && echo "ok: Hermes probe ($md): unknown, exit 3" || { echo "FAIL: Hermes probe ($md): exit $e"; cat "$T/l.json"; fail=1; }; done
+# The pre-apply read must answer for exactly the snapshot's objects, each with a usable identity, or nothing is recorded.
+for live in "$(cm zz '"uid": "u-9", "generation": 1')" "$(cm a '"uid": "u-9", "generation": []')" '{"kind": "List", "items": "x"}'; do
+  echo "$live" > "$T/L.live"; rm -f "$T/l.json"
+  "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/l.json" "$T/L.yaml" "$T/L.live" > "$T/out" 2>&1; e=$?
+  [ "$e" = 1 ] && [ ! -e "$T/l.json" ] && grep -q 'refused, nothing recorded' "$T/out" && echo "ok: pre-read $(echo "$live" | cut -c1-70): capture refused, no receipt" || { echo "FAIL: pre-read ($live): exit $e"; cat "$T/out"; fail=1; }; done
+echo "$(cm a '"uid": "u-9", "resourceVersion": "41"')" > "$T/L.live"; rm -f "$T/l.json"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/l.json" "$T/L.yaml" "$T/L.live" > /dev/null 2>&1 && grep -q '"uid": "u-9"' "$T/l.json" \
+  && echo "ok: a valid pre-read (uid, resourceVersion) is recorded" || { echo "FAIL: valid pre-read"; fail=1; }
+# Cleanup is best effort: an rm that fails (injected) never skips the report or changes the exit code.
+cat > "$T/bin/rm" <<'RM'
+#!/bin/sh
+for a; do last=$a; done
+case "$last" in *.last-good.*) [ -n "${RM_FAIL_LG:-}" ] && { echo "injected cleanup I/O refusal" >&2; exit 42; } ;; esac
+[ -n "${RM_FAIL_SNAP:-}" ] && [ -e "$last/staging.yaml.applied" ] && { echo "injected cleanup I/O refusal" >&2; exit 42; }
+exec /usr/bin/rm "$@"
+RM
+chmod +x "$T/bin/rm"
+rm -rf "${T:?}/lg"; mkdir -p "$T/lg/last-good/keep"; fresh; good; RM_FAIL_LG=1 RECEIPT=$T/lg/r.json run "last-good blocked and its temp file's rm fails (Hermes 42 countercase): still exit 3" 3 yes
+grep -q 'RECONCILIATION REPORT' "$T/out" && grep -q 'acknowledged: apps/Deployment/ltops-staging/' "$T/out" && grep -q 'writes are live, but last-good could not be written' "$T/out" \
+  && echo "ok:   ...with the report and the live-write warning" || { echo "FAIL: cleanup countercase"; cat "$T/out"; fail=1; }
+good; RM_FAIL_SNAP=1 run "snapshot cleanup fails after a clean apply: exit stays 0" 0 yes
+grep -q 'could not remove' "$T/out" && echo "ok:   ...and says so" || { echo "FAIL: trap cleanup not named"; cat "$T/out"; fail=1; }
+good; RM_FAIL_SNAP=1 KUBECTL_ACK=0 run "snapshot cleanup fails after an unacknowledged apply: exit stays 3" 3 yes
+grep -q 'UNKNOWN, writes may be live' "$T/out" && echo "ok:   ...with the report" || { echo "FAIL: trap cleanup on failure"; cat "$T/out"; fail=1; }
+/usr/bin/rm -f "$T/bin/rm"
 echo "{\"kind\": \"List\", \"items\": [$(cm a "$U"), $(cm a2 "$U")]}" > "$T/A.yaml.applied"; rm "$T/B.yaml.started" "$T/B.yaml.applied"
 acktest "A fully acknowledged, B never started: exit 0, B none" 0 "/ConfigMap/ltops-staging/a=absent-before
 /ConfigMap/ltops-staging/a2=absent-before

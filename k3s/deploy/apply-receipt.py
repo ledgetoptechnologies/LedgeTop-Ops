@@ -4,12 +4,14 @@ is called only by apply-staging.sh.
 
   capture RECEIPT SNAPSHOT LIVE [SNAPSHOT LIVE]   before the gate: the selected snapshots (sha256) and each object's
         identity then (LIVE: `kubectl get -o json --ignore-not-found -f SNAPSHOT`). Creates RECEIPT exclusively and
-        privately; refuses if it exists. Refuses a Secret, and an object named twice.
+        privately; refuses if it exists. Refuses a Secret, an object named twice, a malformed object or identity,
+        and a pre-read that names any object outside the snapshot.
   effects RECEIPT SNAPSHOT [SNAPSHOT]             after the attempt, whatever its outcome. Each started snapshot
         (SNAPSHOT.started, written only after the gate and every server dry run passed) is acknowledged only by its
         own apply response (SNAPSHOT.applied, `kubectl apply -o json`). A response that does not parse, or names an
         object outside its own snapshot, an object twice, or one without a usable identity (non-empty string uid;
-        generation or resourceVersion), acknowledges nothing: its whole snapshot is UNKNOWN. A valid response
+        integer generation, else non-empty string resourceVersion; well-formed apiVersion, kind, name, namespace),
+        acknowledges nothing: its whole snapshot is UNKNOWN. A valid response
         acknowledges the objects it names; any it leaves out are UNKNOWN (writes may be live). A snapshot never
         started is none (proven no write). Written once; the snapshots must be the recorded bytes. Exits 3 if any
         effect is unknown.
@@ -26,18 +28,39 @@ import tempfile
 import yaml
 
 
+def word(v):
+    """A non-empty string with no surrounding or embedded whitespace."""
+    return isinstance(v, str) and v != "" and v.split() == [v]
+
+
 def key(o):
-    """API group, kind, namespace and name: the object's identity within one snapshot."""
-    m = o["metadata"]
-    group = o["apiVersion"].rpartition("/")[0] if "/" in o["apiVersion"] else ""
-    return f"{group}/{o['kind']}/{m.get('namespace', '')}/{m['name']}"
+    """API group, kind, namespace and name: the object's identity within one snapshot. Refuses malformed parts."""
+    if not isinstance(o, dict) or not isinstance(o.get("metadata"), dict):
+        raise ValueError(f"not an object with metadata: {str(o)[:80]}")
+    m, api = o["metadata"], o.get("apiVersion")
+    parts = api.split("/") if isinstance(api, str) else []
+    if not 1 <= len(parts) <= 2 or not all(word(x) for x in parts) or not word(o.get("kind")) or not word(m.get("name"))             or ("namespace" in m and not word(m["namespace"])):
+        raise ValueError(f"malformed apiVersion, kind, name or namespace: {str(o)[:120]}")
+    return f"{parts[0] if len(parts) == 2 else ''}/{o['kind']}/{m.get('namespace', '')}/{m['name']}"
 
 
 def ident(o):
-    m = o.get("metadata") or {}
-    uid, fence = m.get("uid"), m.get("generation", m.get("resourceVersion"))
-    if not isinstance(uid, str) or not uid.strip() or fence in (None, "") or isinstance(fence, bool):
-        raise ValueError(f"{key(o)}: no usable identity (uid, generation or resourceVersion)")
+    """uid (a non-empty string) and fence: generation (a non-negative int) if present, else resourceVersion (a
+    non-empty string). Anything else is no usable identity."""
+    m, k = o["metadata"], key(o)
+    uid, gen, rv = m.get("uid"), m.get("generation"), m.get("resourceVersion")
+    if not word(uid):
+        raise ValueError(f"{k}: no usable uid")
+    if "generation" in m:
+        if type(gen) is not int or gen < 0:
+            raise ValueError(f"{k}: malformed generation")
+        fence = gen
+    elif word(rv):
+        fence = rv
+    else:
+        raise ValueError(f"{k}: no usable generation or resourceVersion")
+    if "resourceVersion" in m and not word(rv):
+        raise ValueError(f"{k}: malformed resourceVersion")
     return {"uid": uid, "fence": fence}
 
 
@@ -52,7 +75,14 @@ def objects(path):
             i += 1
             continue
         doc, i = dec.raw_decode(text, i)
-        items += doc["items"] if doc.get("kind") == "List" else [doc]
+        if not isinstance(doc, dict):
+            raise ValueError("a document that is not an object")
+        if doc.get("kind") == "List":
+            if not isinstance(doc.get("items"), list):
+                raise ValueError("a List without an items list")
+            items += doc["items"]
+        else:
+            items.append(doc)
     out = {}
     for o in items:
         if key(o) in out:
@@ -90,13 +120,19 @@ def capture(receipt, pairs):
             inv = [d for d in yaml.safe_load_all(f) if isinstance(d, dict)]
         if any(d.get("kind") == "Secret" for d in inv):
             sys.exit("apply-receipt: a Secret is in the inventory; the receipt never holds Secret content")
-        keys = [key(d) for d in inv]
-        if len(set(keys)) != len(keys):
-            sys.exit(f"apply-receipt: {snap} names an object twice")
+        try:
+            keys = [key(d) for d in inv]
+            if len(set(keys)) != len(keys):
+                raise ValueError("an object is named twice")
+            now = objects(live)
+            foreign = set(now) - set(keys)
+            if foreign:  # the pre-read must answer for exactly the snapshot's objects, never others
+                raise ValueError(f"the pre-apply read names {', '.join(sorted(foreign))}, outside the snapshot")
+            pre = {k: ident(o) for k, o in now.items()}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"apply-receipt: {snap}: refused, nothing recorded ({e})")
         rec["snapshots"][os.path.basename(snap)] = sha(snap)
-        now = objects(live)
-        rec["objects"] += [{"key": k, "snapshot": os.path.basename(snap),
-                            "pre": ident(now[k]) if k in now else None} for k in keys]
+        rec["objects"] += [{"key": k, "snapshot": os.path.basename(snap), "pre": pre.get(k)} for k in keys]
     try:
         with open(receipt, "x", encoding="utf-8", newline="") as f:  # never overwrite another attempt's receipt
             json.dump(rec, f, indent=1)
