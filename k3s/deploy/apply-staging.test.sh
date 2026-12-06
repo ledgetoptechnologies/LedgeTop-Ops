@@ -298,6 +298,20 @@ for md in '"uid": "u-1", "generation": []' '"uid": "u-1", "resourceVersion": "  
   rm -f "$T/l.json"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/l.json" "$T/L.yaml" "$T/L.live" > /dev/null 2>&1
   cm a "$md" > "$T/L.yaml.applied"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/l.json" "$T/L.yaml" > "$T/out" 2>&1; e=$?
   [ "$e" = 3 ] && grep -q '"effect": "unknown"' "$T/l.json" && echo "ok: Hermes probe ($md): unknown, exit 3" || { echo "FAIL: Hermes probe ($md): exit $e"; cat "$T/l.json"; fail=1; }; done
+# Hermes probe B901-5e1650 matching-group invalid version: the group matches, the version is malformed: UNKNOWN, exit 3.
+dep() { printf '{"apiVersion": "%s", "kind": "Deployment", "metadata": {"name": "a", "namespace": "ltops-staging"%s}}' "$1" "${2:+, $2}"; }
+dep apps/v1 > "$T/V.yaml"; : > "$T/V.live"; : > "$T/V.yaml.started"
+for api in 'apps/?' 'apps/v0' 'apps/V1' 'apps/v1 ' 'apps/1' 'Apps/v1' 'apps./v1'; do
+  rm -f "$T/v.json"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/v.json" "$T/V.yaml" "$T/V.live" > /dev/null 2>&1
+  dep "$api" '"uid": "u-1", "generation": 1, "resourceVersion": "1"' > "$T/V.yaml.applied"
+  "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/v.json" "$T/V.yaml" > "$T/out" 2>&1; e=$?
+  [ "$e" = 3 ] && grep -q '"effect": "unknown"' "$T/v.json" && echo "ok: apps/v1 Deployment acknowledged as apiVersion '$api': unknown, exit 3" || { echo "FAIL: version '$api': exit $e"; cat "$T/v.json"; fail=1; }; done
+for api in apps/v1 apps/v1beta2; do
+  dep "$api" > "$T/W.yaml"; : > "$T/W.live"; : > "$T/W.yaml.started"; rm -f "$T/w.json"
+  "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/w.json" "$T/W.yaml" "$T/W.live" > /dev/null 2>&1
+  dep "$api" '"uid": "u-1", "generation": 1' > "$T/W.yaml.applied"
+  "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/w.json" "$T/W.yaml" > "$T/out" 2>&1
+  [ $? = 0 ] && grep -q '"effect": "absent-before"' "$T/w.json" && echo "ok: a well-formed $api acknowledgement is accepted" || { echo "FAIL: valid $api"; cat "$T/out"; fail=1; }; done
 # The pre-apply read must answer for exactly the snapshot's objects, each with a usable identity, or nothing is recorded.
 for live in "$(cm zz '"uid": "u-9", "generation": 1')" "$(cm a '"uid": "u-9", "generation": []')" '{"kind": "List", "items": "x"}'; do
   echo "$live" > "$T/L.live"; rm -f "$T/l.json"

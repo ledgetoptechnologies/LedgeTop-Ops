@@ -51,7 +51,10 @@ Hermes and Beau set.
 4. **Dry run.** Run `k3s/deploy/dry-run-staging.sh`, then add `--server` against the cluster (and `--cloudflared` only if the add-on will be applied). Seed the staff
    tester with `seed-staff.mjs`. The image tag must come from a commit that contains `k3s/runtime` (or a
    `--dev` build).
-5. **Apply** with `k3s/deploy/apply-staging.sh`, never with a bare `kubectl apply`. It runs the dry-run checks.
+5. **Apply** with `k3s/deploy/apply-staging.sh`, never with a bare `kubectl apply`. **First**, do the target and
+   state checks in [`ACCEPTANCE.md`](ACCEPTANCE.md) section 4: the approved kubeconfig, context and API server, and a
+   new `APPLY_RECEIPT` in the private 0700 state directory. Run the command only after they pass. It runs the
+   dry-run checks.
    Then, only through stream A's clock gate (`clock/deploy-gate.sh`, vendored from PR #902 @3a177a2c3; Hub
    decision dbf5847a), it runs `kubectl apply --dry-run=server` and then the apply. The gate refuses if any node:
    - is unsynchronised;

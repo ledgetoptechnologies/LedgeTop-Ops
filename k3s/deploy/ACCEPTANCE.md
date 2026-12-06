@@ -172,7 +172,10 @@ Recover by forward fix:
 2. Have a second person review the plan before any write.
 3. Forward-fix to the last good overlay: check out the commit `last-good` names, confirm the dry run reproduces its
    snapshot sha256s (`composition.sha256`) and the same selection, account for any object outside that overlay's
-   inventory, then run `apply-staging.sh`. That is a new, gated attempt with its own receipt.
+   inventory. Then, in the same verified shell, give this attempt a fresh receipt: a new, unused `*.json` in the SAME
+   approved private state directory, e.g. `export APPLY_RECEIPT=<dir>/apply-<UTC time>-forward-fix.json`. Keep the
+   failed attempt's receipt where it is; never delete, move or reuse it (apply-staging.sh refuses an existing
+   receipt before the gate). Then run `apply-staging.sh`: a new, gated attempt with its own receipt.
 4. Ownership and any deletion are a human decision, never the report's. Delete an object only with separate evidence
    that this attempt created it and that B owns it, in the verified target, after the second review. Its current UID
    must equal the UID of the incarnation this attempt independently proved it created: never the UID of an UNKNOWN

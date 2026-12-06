@@ -22,10 +22,16 @@ is called only by apply-staging.sh.
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 
 import yaml
+
+# Kubernetes' own shapes, checked before the key drops the version: a version (v1, v2beta1) and an API group (a
+# lower-case DNS subdomain such as apps or networking.k8s.io).
+VERSION = re.compile(r"v[1-9][0-9]*((alpha|beta)[1-9][0-9]*)?")
+GROUP = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 
 
 def word(v):
@@ -39,7 +45,8 @@ def key(o):
         raise ValueError(f"not an object with metadata: {str(o)[:80]}")
     m, api = o["metadata"], o.get("apiVersion")
     parts = api.split("/") if isinstance(api, str) else []
-    if not 1 <= len(parts) <= 2 or not all(word(x) for x in parts) or not word(o.get("kind")) or not word(m.get("name"))             or ("namespace" in m and not word(m["namespace"])):
+    if not 1 <= len(parts) <= 2 or not VERSION.fullmatch(parts[-1]) or (len(parts) == 2 and not GROUP.fullmatch(parts[0])) \
+            or not word(o.get("kind")) or not word(m.get("name")) or ("namespace" in m and not word(m["namespace"])):
         raise ValueError(f"malformed apiVersion, kind, name or namespace: {str(o)[:120]}")
     return f"{parts[0] if len(parts) == 2 else ''}/{o['kind']}/{m.get('namespace', '')}/{m['name']}"
 
