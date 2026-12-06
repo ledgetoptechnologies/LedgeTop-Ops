@@ -35,7 +35,9 @@ internal static class SyncRootTests
     ];
 
     // Windows doesn't list sync roots registered under %TEMP% (seen on 26300), so test roots live in one folder in the profile.
-    private static readonly string TestBase = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "LedgeTop sync tests");
+    // Everything a run makes lives in its own new folder; cleanup removes only what this run made (this is a real profile).
+    private static readonly string TestParent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "LedgeTop sync tests");
+    private static readonly string TestBase = Path.Combine(TestParent, "run-" + Guid.NewGuid().ToString("N")[..12]);
     private static readonly string Sid = WindowsIdentity.GetCurrent().User!.Value;
     private static readonly List<Fixture> Fixtures = [];
     private static readonly List<string> MadeLinks = [], RawIds = [], Folders = [];
@@ -407,8 +409,9 @@ internal static class SyncRootTests
     }
 
     /// <summary>
-    /// Removes every test root: engines stopped, links removed (never followed), placeholders deleted through a provider
-    /// that answers locally (Windows needs one), registrations removed, temp folders deleted. Then checks no test id is left.
+    /// Removes this run's test roots and nothing else: engines stopped, links removed (never followed), placeholders deleted
+    /// through a provider that answers locally (Windows needs one), its registrations removed, its run folder deleted. Then
+    /// checks none of its ids is left.
     /// </summary>
     public static async Task CleanUpAsync()
     {
@@ -430,15 +433,6 @@ internal static class SyncRootTests
         foreach (var id in RawIds) {
             try { SyncRoot.Unregister(id); } catch (Exception error) { problems.Add(id + ": " + error.Message); }
         }
-        // Anything an earlier, interrupted run left: test ids and folders under the test base are only ever ours.
-        foreach (var id in StorageProviderSyncRootManager.GetCurrentSyncRoots().Select(r => r.Id).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)).ToList()) {
-            try {
-                var path = SyncRoot.Registered(id)?.Path;
-                if (path is not null && path.StartsWith(TestBase, StringComparison.OrdinalIgnoreCase) && Directory.EnumerateFileSystemEntries(path).Any()) ClearLocal(path);
-                SyncRoot.Unregister(id);
-            } catch (Exception error) { problems.Add(id + ": " + error.Message); }
-        }
-        if (Directory.Exists(TestBase)) Folders.AddRange(Directory.GetDirectories(TestBase).Except(Folders, StringComparer.OrdinalIgnoreCase).ToList());
         foreach (var folder in Folders) {
             try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); } catch (Exception error) { problems.Add(folder + ": " + error.Message); }
         }
@@ -447,10 +441,13 @@ internal static class SyncRootTests
                 foreach (var marker in Directory.GetFiles(TestBase)) File.Delete(marker); // child ready/go markers
                 if (!Directory.EnumerateFileSystemEntries(TestBase).Any()) Directory.Delete(TestBase);
             }
+            if (Directory.Exists(TestParent) && !Directory.EnumerateFileSystemEntries(TestParent).Any()) Directory.Delete(TestParent);
         } catch (Exception error) { problems.Add(TestBase + ": " + error.Message); }
-        var left = StorageProviderSyncRootManager.GetCurrentSyncRoots().Select(r => r.Id).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)).ToList();
+        // Only this run's ids are checked; another run's roots are never touched or reported.
+        var ours = Fixtures.Select(f => f.Id).Concat(RawIds).ToHashSet(StringComparer.Ordinal);
+        var left = StorageProviderSyncRootManager.GetCurrentSyncRoots().Select(r => r.Id).Where(ours.Contains).ToList();
         using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"))
-            left.AddRange((key?.GetSubKeyNames() ?? []).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)));
+            left.AddRange((key?.GetSubKeyNames() ?? []).Where(ours.Contains));
         if (left.Count > 0) problems.Add("still registered: " + string.Join(", ", left.Distinct()));
         if (problems.Count > 0) throw new Exception(string.Join(" | ", problems));
     }
