@@ -59,14 +59,14 @@ apply --dry-run=server -f SNAP/staging.yaml
 apply -o json -f SNAP/staging.yaml"
 [ "$(sort "$T/kustomize.calls")" = "$(printf '%s
 ' "$D/cloudflared" "$D/staging")" ] && echo "ok:   ...each overlay rendered once: the denylist, every check and the apply read the same snapshot" || { echo "FAIL: overlays rendered more than once"; cat "$T/kustomize.calls"; fail=1; }
-grep -q '"pre": null' "$T/receipt.json" && [ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "created"' ] \
-  && echo "ok:   ...the receipt names each object and its effect, taken from the acknowledged apply response (created)" || { echo "FAIL: receipt effects"; cat "$T/receipt.json"; fail=1; }
+grep -q '"pre": null' "$T/receipt.json" && [ "$(grep -o '"effect": "[a-z-]*"' "$T/receipt.json" | sort -u)" = '"effect": "absent-before"' ] \
+  && echo "ok:   ...the receipt names each object and its effect, taken from the acknowledged apply response (absent before)" || { echo "FAIL: receipt effects"; cat "$T/receipt.json"; fail=1; }
 grep -q "^$(grep '  staging$' "$SRC/composition.sha256")\$" "$T/last-good" && grep -qx "receipt $T/receipt.json" "$T/last-good" && grep -q 'selection: composition only' "$T/last-good" \
   && echo "ok:   ...last-good records the pinned overlay, its selection and receipt" || { echo "FAIL: last-good"; cat "$T/last-good"; fail=1; }
 [ "$(sort -u "$T/files.sha")" = "$(grep '  staging$' "$SRC/composition.sha256")" ] && echo "ok:   ...the file applied is the pinned staging render"   || { echo "FAIL: applied file is not the pinned render"; cat "$T/files.sha"; fail=1; }
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 [ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "none"' ] && calls_are "  ...only the pre-apply read" "get -o json --ignore-not-found -f SNAP/staging.yaml" \
-  && grep -q 'not applied (its apply never started): ' "$T/out" && ! grep -qE 'applied, |UNKNOWN' "$T/out" && grep -q 'FAILED, exit 1 (clock' "$T/out" \
+  && grep -q 'not applied (its apply never started): ' "$T/out" && ! grep -qE 'acknowledged: |UNKNOWN' "$T/out" && grep -q 'FAILED, exit 1 (clock' "$T/out" \
   && echo "ok:   ...the clock refused before any apply (Hermes countercase): zero effects, the gate's exit 1 kept, report says not applied" || { echo "FAIL: clock-refused effects"; cat "$T/receipt.json" "$T/out"; fail=1; }
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
 good; prom prod1 1 0.0001 600;          run "prod1 metrics stale (600 s): refused" 1 no
@@ -76,17 +76,26 @@ good; sed -i /read_ok/d "$T/prod1.prom"; run "prod1 read_ok missing (UNKNOWN): r
 good; echo "ltops_clock_source_offset_seconds 0.0001" >> "$T/prod2.prom"; run "prod2 duplicate offset line (ambiguous): refused" 1 no
 good; KUBECTL_DRYRUN_EXIT=4 run "server dry run fails: apply never runs, exit passes through" 4 no
 good; KUBECTL_EXIT=7 run "gate and dry run pass but kubectl apply fails: its exit 7 passes through" 7 yes
-grep -q 'UNKNOWN, writes may be live: ' "$T/out" && grep -q 'FAILED, exit 7 (effects unresolved' "$T/out" && grep -q 'last good pinned overlay (forward-fix to it after review):' "$T/out" \
+grep -q 'UNKNOWN, writes may be live: ' "$T/out" && grep -q 'FAILED, exit 7 (effects unresolved' "$T/out" && grep -q 'last fully acknowledged overlay (a forward-fix candidate, not proof of a healthy release):' "$T/out" \
   && echo "ok:   ...report: its objects UNKNOWN, and the last good overlay to forward-fix to" || { echo "FAIL: failed-apply report"; cat "$T/out"; fail=1; }
 good; KUBECTL_ACK=0 run "apply exits 0 but acknowledges nothing (Hermes ack 0): exit 3, never 0 with no effects" 3 yes
 [ "$(tail -1 "$T/kubectl.calls")" = "apply -o json -f SNAP/staging.yaml" ] && [ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "unknown"' ] \
-  && grep -q 'UNKNOWN, writes may be live: ' "$T/out" && ! grep -q 'applied, ' "$T/out" \
+  && grep -q 'UNKNOWN, writes may be live: ' "$T/out" && ! grep -q 'acknowledged: ' "$T/out" \
   && echo "ok:   ...no read after the apply can stand in for its response: every object unknown" || { echo "FAIL: ack 0"; cat "$T/receipt.json" "$T/out"; fail=1; }
-rm -f "$T/last-good"; good; KUBECTL_ACK=0 run "no earlier good apply recorded: exit 3" 3 yes
-grep -q 'no earlier good apply is recorded here: treat this as a first deploy' "$T/out" && echo "ok:   ...report says first deploy" || { echo "FAIL: first-deploy report"; cat "$T/out"; fail=1; }
+rm -f "$T/last-good"; good; KUBECTL_ACK=0 run "no last-good recorded here: exit 3" 3 yes
+grep -q 'no recorded baseline; this does NOT mean a first deploy' "$T/out" && echo "ok:   ...report: no baseline, which is not proof of a first deploy" || { echo "FAIL: first-deploy report"; cat "$T/out"; fail=1; }
 rm -f "$T/kept.json"; good; RECEIPT=$T/kept.json run "receipt at an explicit path: apply runs" 0 yes
 RECEIPT=$T/kept.json run "a second attempt on the same receipt: refused before the gate" 1 no
 grep -q 'already exists; each attempt needs its own receipt' "$T/out" && calls_are "  ...only the pre-apply read" "get -o json --ignore-not-found -f SNAP/staging.yaml" || { echo "FAIL: receipt reuse"; cat "$T/out"; fail=1; }
+# Reserved paths: the receipt is a new *.json outside k3s/deploy; refused before the cluster is read.
+good; RECEIPT=$T/st/last-good run "APPLY_RECEIPT at last-good: refused" 1 no; calls_are "  ...kubectl was never called" ""
+RECEIPT=$D/staging/r.json run "APPLY_RECEIPT inside an overlay: refused" 1 no; calls_are "  ...kubectl was never called" ""
+[ ! -e "$D/staging/r.json" ] && echo "ok:   ...and nothing was written there" || { echo "FAIL: receipt written into the overlay"; fail=1; }
+# last-good unwritable (a directory stands there): exit 3 with the inventory; an unreadable last-good does not stop it.
+rm -rf "${T:?}/lg"; mkdir -p "$T/lg/last-good/keep"; good; RECEIPT=$T/lg/r.json run "applied but last-good cannot be written: exit 3" 3 yes
+grep -q 'last-good could not be written' "$T/out" && grep -q 'acknowledged: apps/Deployment/ltops-staging/' "$T/out" && grep -q 'no last-good readable here' "$T/out" \
+  && [ -z "$(ls -A "$T/lg" | grep -v -e '^last-good$' -e '^r.json$')" ] \
+  && echo "ok:   ...report still lists what was acknowledged; no temporary file left" || { echo "FAIL: last-good failure"; cat "$T/out"; ls -A "$T/lg"; fail=1; }
 
 # Local checks refuse before the cluster is touched at all (no kubectl call, not even the dry run).
 fresh; good; sed -i '/SYNC__CF_ACCESS_GROUP_NAME=/d' "$D/staging/env-allowlist.txt"
@@ -159,9 +168,9 @@ KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudf
 calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
 good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
 good; KUBECTL_FAIL_FILE=cloudflared.yaml run "--cloudflared, the add-on's apply fails after the composition's: exit passes through" 5 yes --cloudflared
-grep -q 'applied, created: Deployment/ltops-staging/' "$T/out" && grep -q 'UNKNOWN, writes may be live: Deployment/ltops-staging/cloudflared' "$T/out" && grep -q 'FAILED, exit 5 (effects unresolved' "$T/out" \
+grep -q 'acknowledged: apps/Deployment/ltops-staging/ltds-ops-workers uid ' "$T/out" && grep -q 'UNKNOWN, writes may be live: apps/Deployment/ltops-staging/cloudflared' "$T/out" && grep -q 'FAILED, exit 5 (effects unresolved' "$T/out" \
   && grep -q 'Nothing is rolled back: reconcile by hand from the report' "$T/out" \
-  && echo "ok:   ...the earlier failure's exit 5 kept; report: composition applied, add-on unknown; nothing rolled back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
+  && echo "ok:   ...the earlier failure's exit 5 kept; report: composition acknowledged, add-on unknown; nothing rolled back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
 run "unknown flag: usage, nothing called" 2 no --tunnel; calls_are "  ...kubectl was never called" ""
 # The private preflight (dry-run-staging.sh --server) selects exactly what the apply would: the composition alone,
 # or with --cloudflared the add-on too; and it sends the verified render, never a second one from the source.
@@ -244,4 +253,43 @@ printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: c, namespace: ltops-s
 "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/r4.json" "$T/c.yaml" "$T/c.live" > /dev/null 2>&1; echo "# changed" >> "$T/c.yaml"
 "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/r4.json" "$T/c.yaml" > "$T/out" 2>&1
 [ $? = 1 ] && grep -q 'not the ones' "$T/out" && echo "ok: effects for other snapshot bytes: refused" || { echo "FAIL: snapshot check"; cat "$T/out"; fail=1; }
+# Per-snapshot acknowledgement (Hermes cross-overlay probe): each started snapshot counts only its own response.
+cm() { printf '{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "%s", "namespace": "ltops-staging"%s}}' "$1" "${2:+, $2}"; }
+acktest() { # name expected-exit expected-effects(sorted "key=effect" lines); A.applied and B.applied already written
+  rm -f "$T/x.json"; "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/x.json" "$T/A.yaml" "$T/A.live" "$T/B.yaml" "$T/B.live" > /dev/null 2>&1
+  "${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/x.json" "$T/A.yaml" "$T/B.yaml" > "$T/out" 2>&1; e=$?
+  got=$("${PYTHON:-python3}" -I -c 'import json,sys; [print(k+"="+v["effect"]) for k,v in sorted(json.load(open(sys.argv[1]))["effects"].items())]' "$T/x.json" | tr -d '\r')
+  [ "$e" = "$2" ] && [ "$got" = "$3" ] && echo "ok: $1 (exit $e)" || { echo "FAIL: $1: exit $e (want $2)"; echo "$got"; cat "$T/out"; fail=1; }; }
+{ cm a; echo; echo ---; cm a2; } > "$T/A.yaml"; cm b > "$T/B.yaml"; : > "$T/A.live"; : > "$T/B.live"; : > "$T/A.yaml.started"; : > "$T/B.yaml.started"
+U='"uid": "u-1", "generation": 1'
+echo "{\"kind\": \"List\", \"items\": [$(cm a "$U"), $(cm a2 "$U"), $(cm b "$U")]}" > "$T/A.yaml.applied"; : > "$T/B.yaml.applied"
+acktest "A's response also names B's object, B's is empty: both unknown, never borrowed" 3 "/ConfigMap/ltops-staging/a=unknown
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=unknown"
+echo "{\"kind\": \"List\", \"items\": [$(cm a "$U")]}" > "$T/A.yaml.applied"; echo "$(cm b "$U")" > "$T/B.yaml.applied"
+acktest "valid partial response (A acknowledges a, not a2): a kept, a2 unknown" 3 "/ConfigMap/ltops-staging/a=absent-before
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=absent-before"
+echo "{\"kind\": \"List\", \"items\": [$(cm a "$U"), $(cm a "$U"), $(cm a2 "$U")]}" > "$T/A.yaml.applied"
+acktest "A's response names an object twice: A unknown, B's own valid response kept" 3 "/ConfigMap/ltops-staging/a=unknown
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=absent-before"
+for bad in '"uid": "", "generation": 1' '"uid": true, "generation": 1' '"uid": 7, "generation": 1' '"uid": "u-1"'; do
+  echo "{\"kind\": \"List\", \"items\": [$(cm a "$bad"), $(cm a2 "$U")]}" > "$T/A.yaml.applied"
+  acktest "invalid identity in A's response ($bad): A unknown" 3 "/ConfigMap/ltops-staging/a=unknown
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=absent-before"; done
+printf '{"apiVersion": "apps/v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "ltops-staging", %s}}' "$U" > "$T/A.yaml.applied"
+acktest "A's response names another API group's object of the same name: A unknown" 3 "/ConfigMap/ltops-staging/a=unknown
+/ConfigMap/ltops-staging/a2=unknown
+/ConfigMap/ltops-staging/b=absent-before"
+echo "{\"kind\": \"List\", \"items\": [$(cm a "$U"), $(cm a2 "$U")]}" > "$T/A.yaml.applied"; rm "$T/B.yaml.started" "$T/B.yaml.applied"
+acktest "A fully acknowledged, B never started: exit 0, B none" 0 "/ConfigMap/ltops-staging/a=absent-before
+/ConfigMap/ltops-staging/a2=absent-before
+/ConfigMap/ltops-staging/b=none"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" report "$T/x.json" > "$T/out" 2>&1
+grep -q 'acknowledged: /ConfigMap/ltops-staging/a uid u-1 (absent before the attempt)' "$T/out" && grep -q 'Ownership and any deletion are a human decision after a second review' "$T/out" \
+  && ! grep -qiE '^ *(created|delete)|created:' "$T/out" && echo "ok: the report lists acknowledged objects with uids, claims no ownership and proposes no deletion" || { echo "FAIL: report wording"; cat "$T/out"; fail=1; }
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" report "$T/no-such.json" > "$T/out" 2>&1
+[ $? = 1 ] && grep -q 'receipt unreadable' "$T/out" && grep -q 'writes may be live' "$T/out" && echo "ok: an unreadable receipt still reports, writes may be live, exit 1" || { echo "FAIL: unreadable receipt"; cat "$T/out"; fail=1; }
 exit $fail

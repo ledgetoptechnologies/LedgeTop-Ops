@@ -134,20 +134,31 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 
 ## 7. Manual recovery (no automatic rollback)
 There is no rollback script: a failed apply fails closed and a human reconciles. Every attempt of apply-staging.sh
-leaves a receipt (`APPLY_RECEIPT`, default `~/.ltops-staging/apply-<UTC time>-<pid>.json`, never overwritten): each
-object's identity (UID; generation, else resourceVersion) just before the gate, then the attempt's effects, taken only
-from the acknowledged `kubectl apply -o json` responses. An object is created, changed or unchanged when a response
-acknowledges it; UNKNOWN (writes may be live) when its apply started but no usable response came back; not applied
-when its apply never started (the gate or a server dry run refused first). A failure exits non-zero, keeping the
-first failure's code (else 3), and prints the reconciliation report: what was applied, what is unknown, and the last
-good pinned overlay (`last-good` beside the receipts, written only after a clean apply). Recover by forward fix:
-1. Stop. Read the report and the receipt; check each applied and UNKNOWN object in the cluster
+leaves a receipt (`APPLY_RECEIPT`: a new `*.json` outside `k3s/deploy`, default
+`~/.ltops-staging/apply-<UTC time>-<pid>.json`; created exclusively and privately, never overwritten). It holds each
+object's identity (UID; generation, else resourceVersion) just before the gate, then the attempt's effects. Each
+overlay counts only acknowledgements from its own `kubectl apply -o json` response. An unusable response (unparsable,
+naming an object outside that overlay or twice, or without a usable identity) leaves that whole overlay UNKNOWN; an
+object a valid response leaves out is UNKNOWN; an overlay whose apply never started is not applied. A failure,
+including a failure to write the receipt's effects or `last-good`, exits non-zero, keeping the first failure's code
+(else 3), and prints the reconciliation report. It lists each acknowledged object (API group/kind/namespace/name and
+UID), each UNKNOWN (writes may be live), each not applied, and the last fully acknowledged overlay (`last-good` beside
+the receipts). It names no owner and proposes no deletion.
+- An acknowledgement shows which object the server returned, not who created it or who owns it.
+- `last-good` is the last apply every object of which was acknowledged: a commit and snapshot sha256s to forward-fix
+  to, not proof of a healthy release or of an exact restore.
+- No `last-good` in that receipt folder means no recorded baseline there. It does NOT mean a first deploy.
+
+Recover by forward fix:
+1. Stop. Read the report and the receipt; check each acknowledged and UNKNOWN object in the cluster
    (`kubectl -n ltops-staging get <kind> <name> -o yaml`, `kubectl -n ltops-staging get events`).
 2. Have a second person review the plan before any write.
 3. Forward-fix to the last good overlay: check out the commit `last-good` names, confirm the dry run reproduces its
-   snapshot sha256s (`composition.sha256`), then run `apply-staging.sh` with the same selection. That is a new,
-   gated attempt with its own receipt.
-4. No last good overlay (a first deploy): after the review, delete by hand only the objects the report lists as
-   applied, created, one by one by name, never `delete -k` or by label; resolve UNKNOWN objects by inspection first.
+   snapshot sha256s (`composition.sha256`) and the same selection, account for any object outside that overlay's
+   inventory, then run `apply-staging.sh`. That is a new, gated attempt with its own receipt.
+4. Ownership and any deletion are a human decision, never the report's. Delete an object only with separate evidence
+   that this deploy created it and that B owns it, its current UID matching, in the approved staging target, after
+   the second review; by name, one at a time, never `delete -k` or by label. Otherwise leave it and record it as
+   unresolved.
 Never touch the namespace, Secrets, PVCs, rqlite (A) or the renderer (C) here. If the seeded tester row must go too,
 ask stream A for a pinned delete as user `operator`.
