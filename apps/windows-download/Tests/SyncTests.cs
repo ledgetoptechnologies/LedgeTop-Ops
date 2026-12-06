@@ -15,9 +15,11 @@ internal static class SyncTests {
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
         ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
         ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
+        ("sync a download owes exactly the bytes asked for; only an accepted answer settles a part; a cancel mid-handover waits for it", FetchLedger),
+        ("sync records: a check that began before a newer delete/move can't settle it; lifted pins and change numbers survive a restart; abandoned save bases lapse", StateRecords),
         ("sync retries back off from 5 seconds to at most 10 minutes", Backoff),
         ("sync an upload whose body stops moving fails as a network error instead of hanging", UploadStall),
-        ("sync a stalled token, account check or error body fails in time as a network error", MetadataStall),
+        ("sync a stalled token, account check or error body, a slow 401 retry, or a download's error body fails within one limit as a network error", MetadataStall),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -194,6 +196,57 @@ internal static class SyncTests {
         } finally { Directory.Delete(root, recursive: true); }
     }
 
+    private static Task StateRecords() {
+        var file = Path.Combine(Path.GetTempPath(), "ltsync-state-" + Guid.NewGuid().ToString("N") + ".json");
+        try {
+            var state = SyncState.Load(file, "b");
+            state.Unsettle("A");
+            var seen = state.UnsettledAt("A");      // a check begins
+            state.Unsettle("A");                    // a newer change lands meanwhile
+            state.Settle("A", seen);                // the older check passes
+            Assert(state.Unsettled().SequenceEqual(["A"]), "An older check cleared a newer change.");
+            state.Settle("A", 0);
+            Assert(state.Unsettled().Count == 1, "A check with no change number cleared one.");
+            state.Repin("A/p.txt", true);
+            var now = DateTimeOffset.UtcNow;
+            state.SetBase("A/old.docx", "\"1\"", now - TimeSpan.FromMinutes(5));
+            state.SetBase("A/new.docx", "\"2\"", now, "3:4");
+            state.Save(file);
+            var loaded = SyncState.Load(file, "b");
+            var number = loaded.UnsettledAt("A");
+            loaded.Unsettle("B");
+            Assert(number == state.UnsettledAt("A") && loaded.UnsettledAt("B") > number, "Change numbers didn't survive a restart, or restarted below them.");
+            loaded.Settle("A", number);
+            Assert(loaded.Unsettled().SequenceEqual(["B"]) && loaded.Repins().SequenceEqual(["A/p.txt"]), "A settled check or a lifted pin wasn't kept over a restart.");
+            loaded.ExpireBases(now - TimeSpan.FromMinutes(2));
+            Assert(loaded.Base("A/old.docx") is null && loaded.Base("A/new.docx") is { Replacement: "3:4" }, "An abandoned save base didn't lapse, or a live one lost its replacement.");
+        } finally { File.Delete(file); }
+        return Task.CompletedTask;
+    }
+
+    private static Task FetchLedger() {
+        static SyncEngine.Fetch Make(long offset, long length, long size) =>
+            new(1, 1, SyncRules.FetchRange(offset, length, size)!.Value, (offset, Math.Min(size, offset + length)), size, new CancellationTokenSource());
+        // Asked for 5000..8000: owed exactly that, handed over as its page window.
+        var f = Make(5000, 3000, 20000);
+        Assert(f.Owed(0, 20000).SequenceEqual([(5000L, 8000L)]), "The debt isn't the exact bytes asked for.");
+        var part = f.Reserve(f.Start, f.End);
+        Assert(part == (4096, 8192) && f.Reserve(f.Start, f.End) is null, "A part wasn't reserved as its page window, or was handed out twice.");
+        Assert(!f.Commit(part!.Value, unchecked((int)0x8007018E)) && f.Owed(0, 20000).Count == 1, "A refused answer settled the part.");
+        part = f.Reserve(f.Start, f.End);
+        Assert(part == (4096, 8192) && f.Commit(part!.Value, 0) && f.Owed(0, 20000).Count == 0, "An accepted answer didn't settle the part.");
+        // A cancel of exact bytes in the middle: only the pages still needed are handed over.
+        f = Make(0, 16384, 16384);
+        Assert(!f.Drop(4096, 8192), "A partial cancel ended the fetch.");
+        part = f.Reserve(0, 16384);
+        Assert(part == (0, 4096) && !f.Commit(part!.Value, 0), "The part before the cancel wasn't handed over alone.");
+        Assert(f.Reserve(4096, 16384) == (8192, 16384), "The cancelled pages were handed over.");
+        // A cancel while a part is being handed over: the fetch ends only after that part is answered.
+        Assert(!f.Drop(0, 16384), "A cancel ended a fetch with a part still being handed over.");
+        Assert(f.Commit((8192, 16384), unchecked((int)0x8007018E)) && f.Owed(0, 16384).Count == 0, "After the cancel something was still owed.");
+        return Task.CompletedTask;
+    }
+
     private static Task FetchRanges() {
         const long Mb = 1 << 20;
         Assert(SyncRules.FetchRange(5000, 100, 3 * Mb + 123) == (4096, 8192), "Not widened to pages.");
@@ -259,17 +312,21 @@ internal static class SyncTests {
         var limit = FilesApi.MetadataLimit;
         FilesApi.MetadataLimit = TimeSpan.FromMilliseconds(300);
         try {
-            async Task Fails(string what, Func<FilesApi> make) {
+            async Task Fails(string what, Func<FilesApi> make, Func<FilesApi, Task>? call = null) {
                 using var api = make();
                 var started = DateTime.UtcNow;
-                try { await api.ListAsync("A").WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception(what + " succeeded."); }
+                try { await (call ?? (a => a.ListAsync("A")))(api).WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception(what + " succeeded."); }
                 catch (HttpRequestException) { }
-                Assert(DateTime.UtcNow - started < TimeSpan.FromSeconds(5), what + " wasn't stopped by the metadata limit.");
+                Assert(DateTime.UtcNow - started < TimeSpan.FromSeconds(2), what + " wasn't stopped within one metadata limit.");
             }
             var origin = new Uri("http://127.0.0.1:9");
             await Fails("A stalled token", () => new FilesApi(origin, "h", async (_, cancel) => { await Task.Delay(Timeout.Infinite, cancel); return "t"; }, new MetadataHandler(false)));
             await Fails("A stalled account check", () => { var api = new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new MetadataHandler(false)); api.BindTo("u"); return api; });
             await Fails("A stalled error body", () => new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new MetadataHandler(true)));
+            await Fails("A download's stalled error body", () => new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new MetadataHandler(true)),
+                api => api.ReadRangeAsync("A/x.bin", "\"e\"", 0, 4096, 8192));
+            // Each answer alone is inside the limit (200 ms of 300), but a 401 and its retry together aren't.
+            await Fails("A slow 401 and a slow retry", () => new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new SlowHandler()));
         } finally { FilesApi.MetadataLimit = limit; }
     }
 
@@ -278,6 +335,15 @@ internal static class SyncTests {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) {
             if (!errorBody || request.RequestUri!.AbsolutePath == "/v1/me") { await Task.Delay(Timeout.Infinite, cancel); throw new InvalidOperationException(); }
             return new(HttpStatusCode.InternalServerError) { Content = new StreamContent(new EndlessStream()) };
+        }
+    }
+
+    // Every answer takes 200 ms: a 401 first, then a listing.
+    private sealed class SlowHandler : HttpMessageHandler {
+        private int calls;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) {
+            await Task.Delay(200, cancel);
+            return Interlocked.Increment(ref calls) == 1 ? new(HttpStatusCode.Unauthorized) : Json(HttpStatusCode.OK, "{\"path\":\"A\",\"access\":\"edit\",\"entries\":[]}");
         }
     }
 

@@ -34,12 +34,13 @@ internal static class SyncRootTests
         ("real root: a failing conflict rename or revert puts the original back with its bytes; a failed upload stays pending, even over a restart", ConflictFailures),
         ("real root: a download whose server doesn't answer is stopped by the client's 40-second limit, inside Windows' 60-second timeout; the file still downloads after", Cancellation),
         ("real root: an odd-sized file downloads to its last byte; a body failing after the first chunk fails only the rest, and a reopen finishes it", FetchFailures),
-        ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and fills once", PopulationCollision),
+        ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and is marked filled only once the name shows the server's item", PopulationCollision),
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
         ("real root: a program saving through temporary names (Word's ~WRL files) replaces the server version, with no conflict copy and no server rename", TemporarySave),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
+        ("real root: a server item whose placeholder can't be created stays an error on every check until it shows", FailedCreate),
         ("real root: a server change of capitals or of file/folder type is followed here; a changed item and two names differing in capitals are kept and shown as errors", CaseAndType),
         ("real root: a kept-offline file the server updates takes the new version and is downloaded again", PinnedRefresh),
         ("real root: a failed upload is retried with no new event; a stuck item shows an error while other checks pass; \"Up to date\" only once it succeeds", RetryStatus),
@@ -238,6 +239,14 @@ internal static class SyncRootTests
         await Until(() => !IsDehydrated(path), "the kept file to download its new version");
         Assert(await Read(path) == "two, longer" && (File.GetAttributes(path) & Pinned) != 0, "The new version isn't here, or the file isn't kept any more.");
         using (var handle = Open(path, f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["p.txt"], "Not the in-sync new version.");
+        // A pin lifted by an update and not put back before the app stopped (the version is current): put back after a restart.
+        using (var handle = Open(path, f.Anchor, WriteAttributes)) SetPinState(handle, UnspecifiedState, recurse: false);
+        f.Engine.Records.Repin("p.txt", true);
+        f.Engine.Dispose();
+        Assert(f.Engine.Stopped, "The engine didn't stop. " + f.Why());
+        f.StartEngine();
+        f.Engine!.HoldBackground = false; // nothing touches the file: only the saved intent can bring the pin back
+        await Until(() => (File.GetAttributes(path) & Pinned) != 0 && !f.Engine.Records.NeedsRepin("p.txt"), "the lifted pin to be put back after a restart", 30);
     }
 
     private static async Task RetryStatus()
@@ -596,6 +605,10 @@ internal static class SyncRootTests
         var clock = Stopwatch.StartNew();
         Assert(await Late() == "refused" && f.Server.ReadsStarted == reads, "Work was accepted after stopping began.");
         Assert(clock.Elapsed < TimeSpan.FromSeconds(20) && !reader.HasExited, $"A late callback waited {clock.Elapsed.TotalSeconds:0.0} s, or the accepted download ended early.");
+        // A temporary-save rename changes only records here, and is refused the same way.
+        string aside;
+        try { await Child.Run("move", f.Local("after.txt"), f.Local("~after.tmp")); aside = "moved"; } catch (IOException) { aside = "refused"; }
+        Assert(aside == "refused" && f.Engine.Records.Base("after.txt") is null, "A temporary-save rename was taken after stopping began: " + aside);
 
         // Windows refuses the disconnect: reported, not stopped, and the connection stays live and owned (callbacks still answered).
         // Through the tray's Quit: the app doesn't end while the engine hasn't stopped.
@@ -651,15 +664,24 @@ internal static class SyncRootTests
         var dup = Path.Combine(f.Local("Den"), "dup.txt");
         await File.WriteAllTextAsync(dup, "local dup");
         Assert(f.Server.Lists.GetValueOrDefault("Den") == 0, "The folder filled for the provider's own process.");
-        Assert((await List(f.Local("Den"))).SequenceEqual(["dup.txt", "other.txt"]) && f.Server.Lists.GetValueOrDefault("Den") == 1, "The folder didn't fill around the collision. " + f.Why());
+        var first = await List(f.Local("Den"));
+        Assert(first.SequenceEqual(["dup.txt", "other.txt"]) && f.Server.Lists.GetValueOrDefault("Den") >= 1,
+            $"The folder didn't fill around the collision: {string.Join(",", first)}. " + f.Why());
+        // Not final while the name shows something else: Windows keeps asking (measured: twice per listing then).
+        var before = f.Server.Lists.GetValueOrDefault("Den");
         await List(f.Local("Den"));
-        Assert(f.Server.Lists.GetValueOrDefault("Den") == 1, "The folder wasn't marked filled.");
+        Assert(f.Server.Lists.GetValueOrDefault("Den") > before, "A folder whose server item isn't shown (a local file has its name) was marked filled.");
         Assert(await File.ReadAllTextAsync(dup) == "local dup", "The local file was replaced when the folder filled.");
         // Checked as a local change: kept as a conflict copy, and the name shows the server's version.
         await f.Engine!.ReconcileAsync(dup, default);
         var copy = Directory.GetFiles(f.Local("Den"), "dup (conflict*").Single();
         Assert(await Read(copy) == "local dup" && f.Server.Text("Den/" + Path.GetFileName(copy)) == "local dup", "The local bytes didn't become a conflict copy. " + f.Why());
         Assert(await Read(dup) == "server dup" && f.Server.Text("Den/dup.txt") == "server dup", "The server version was overwritten or isn't shown.");
+        // Now every server item shows: the next listing marks it filled, and Windows stops asking.
+        await List(f.Local("Den"));
+        var asked = f.Server.Lists.GetValueOrDefault("Den");
+        await List(f.Local("Den"));
+        Assert(f.Server.Lists.GetValueOrDefault("Den") == asked, "Once represented, the folder still wasn't marked filled.");
     }
 
     private static async Task AckRefused()
@@ -741,6 +763,20 @@ internal static class SyncRootTests
         Assert(f.Server.Lists.GetValueOrDefault("Den") == asked, "Once whole, the folder still wasn't marked filled.");
         Assert(!f.Engine.State().Text.StartsWith("Error"), "The error stayed after the names were fixed: " + f.Engine.State().Text);
         Assert(f.Server.Changes.IsEmpty, "Listing changed the server: " + string.Join(", ", f.Server.Changes));
+    }
+
+    private static async Task FailedCreate()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("a.txt", "a"));
+        await List(f.Root);
+        f.Server.Put("new.txt", "new");
+        f.Engine!.FailCreate = name => name == "new.txt";
+        await f.Engine.PollAsync(default);
+        await f.Engine.PollAsync(default); // nothing exists at the name: the error must stay anyway
+        Assert(f.Engine.State().Text is var text && text.StartsWith("Error –") && text.Contains("new.txt"), "A failed create showed: " + text);
+        f.Engine.FailCreate = null;
+        await f.Engine.PollAsync(default);
+        Assert((await List(f.Root)).SequenceEqual(["a.txt", "new.txt"]) && !f.Engine.State().Text.StartsWith("Error"), "The item didn't show once it could: " + f.Engine.State().Text);
     }
 
     private static async Task BusyRefresh()

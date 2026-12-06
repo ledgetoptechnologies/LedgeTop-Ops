@@ -95,22 +95,26 @@ public sealed class FilesApi : IDisposable
     private async Task<HttpResponseMessage> SendOnceAsync(Func<HttpRequestMessage> make, CancellationTokenSource bounded, HttpCompletionOption completion)
     {
         var cancel = bounded.Token;
+        // One MetadataLimit for the whole call (a 401 retry, its new token, the account check, headers, an error body);
+        // only the time a request body is being sent is left to its own idle limit.
+        var spent = System.Diagnostics.Stopwatch.StartNew();
+        void Arm() => bounded.CancelAfter(MetadataLimit > spent.Elapsed ? MetadataLimit - spent.Elapsed : TimeSpan.Zero);
         for (var attempt = 0; ; attempt++) {
             if (accountChanged) throw new AccountChangedException();
-            bounded.CancelAfter(MetadataLimit); // getting a token and checking it are bounded for every request
+            Arm();
             var value = await token(attempt > 0 || Interlocked.Exchange(ref renew, 0) == 1, cancel);
             if (boundUser is not null && value != Volatile.Read(ref verifiedToken)) await VerifyAsync(value, cancel);
             var request = make();
             request.Headers.TryAddWithoutValidation(header, value);
             // files-sync refuses changes without it: a cross-site form can't send a custom header.
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) request.Headers.TryAddWithoutValidation("X-Files-Client", "1");
-            if (request.Content is not null) bounded.CancelAfter(Timeout.InfiniteTimeSpan); // a body has its own idle limit
+            if (request.Content is not null) { spent.Stop(); bounded.CancelAfter(Timeout.InfiniteTimeSpan); } // a body has its own idle limit
             var response = await http.SendAsync(request, completion, cancel);
-            bounded.CancelAfter(Timeout.InfiniteTimeSpan);
+            spent.Start();
             if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0) { response.Dispose(); continue; }
-            if (response.IsSuccessStatusCode) return response;
+            if (response.IsSuccessStatusCode) { bounded.CancelAfter(Timeout.InfiniteTimeSpan); return response; } // the payload is the caller's
             using (response) {
-                bounded.CancelAfter(MetadataLimit); // an error body that never ends still fails in time
+                Arm(); // an error body that never ends still fails within the same limit
                 var code = "error";
                 try {
                     using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancel));
