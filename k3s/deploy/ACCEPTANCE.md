@@ -8,7 +8,7 @@ anything is already applied.
 - [ ] Hermes PASS on the clock check (Hub decision dbf5847a). Chrony is running on every node and writes
       `ltops_clock.prom`.
 - [ ] Stream A/E's rqlite pair is up from E's `k3s/d1-rqlite/manifests/staging` at `8cb75e73f`, image
-      `rqlite:10.6.6-rqpin4-571d3df9df9e` (the rqlite image the `bd072e2f2074-ceff22bff6` release is matched to;
+      `rqlite:10.6.6-rqpin4-571d3df9df9e` (the rqlite image the `1f4eb1ebeebd-ceff22bff6` release is matched to;
       digest as Hermes records it at import). The verify Job PASSes for both clusters (`rq_pin_version()=4`, 3 voters, FK on).
       Query logging is OFF and CDC is OFF.
 - [ ] **A's member pods carry `app.kubernetes.io/name: rqlite-ops` or `rqlite-delivery`.** B's egress policy
@@ -25,8 +25,8 @@ anything is already applied.
 - [ ] cloudflared (B's `cloudflared/` add-on) routes ops and incoming to `ltds-ops-workers:8080`, portal and
       delivery to `:8081`, ops-sync to `:8082`, files to `files-sync:8080`, with `keepAliveTimeout: 4s` (workerd
       closes idle connections at 5 s, unconfigurable). Every dry run checks it with `check-origin-keepalive.py`.
-- [ ] Images are imported on every node from tarballs whose hashes match `staging-images.md`:
-      `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`; for the add-on only, `docker.io/cloudflare/cloudflared:2026.10.3`
+- [ ] Images are imported on every node from tarballs whose hashes match `staging/kustomization.yaml` (B) and `staging-images.md`:
+      `ltds-ops-workers` / `ltds-ops-standin` `1f4eb1ebeebd-ceff22bff6`; for the add-on only, `docker.io/cloudflare/cloudflared:2026.10.3`
       (`imagePullPolicy: Never`), whose download and digest Hermes records with Beau's OK. **The add-on is not accepted
       until `cloudflared/cloudflared.yaml` names that approved image by digest** (it names the mutable tag today).
 - [ ] For tier 3 (files-sync): files-sync is applied by the Files session from main `7d963248b08f` (manifest sha256
@@ -108,8 +108,8 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 - [ ] *With the add-on:* 1/1 cloudflared is Ready; its log shows registered tunnel connections, and `GET https://ops-k3s-staging.ledgetop.app/health`
       through the tunnel returns 200 (Access in front, if Hermes has set it, may answer first). This is reachability
       only: it is not evidence of the private synthetic-authentication checks below.
-- [ ] Each pod's `status.containerStatuses[].imageID` is the `bd072e2f2074-ceff22bff6` release's:
-      `…ltds-ops-workers@sha256:a6ce3bc9…` (stand-in: `…ltds-ops-standin@sha256:4a9067b4…`; renderer: `…@sha256:448d240b…`).
+- [ ] Each pod's `status.containerStatuses[].imageID` is the `1f4eb1ebeebd-ceff22bff6` release's:
+      `…ltds-ops-workers@sha256:918550352f7fd9a6cb143fd37ea0140f45ea197a728f077b18bbf5b44142fc4d` (stand-in: `…ltds-ops-standin@sha256:27b96f7e6a3f8939701e160506f23ba4948aa8ca54316263e614687d7b218d68`; renderer: `…@sha256:448d240b…`).
 - [ ] `GET :18080/health` (Host `ops-k3s-staging.ledgetop.app`) returns 200, and
       `GET :18081/health` (Host `delivery-k3s-staging.ledgetop.app`) returns 200.
 

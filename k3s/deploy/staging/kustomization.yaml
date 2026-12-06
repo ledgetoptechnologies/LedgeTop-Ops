@@ -9,8 +9,8 @@ resources: [../base] # no LimitRange here: the namespace has Hermes's; test Jobs
 components: [../components/d1-rqlite] # D1 on in-namespace rqlite (stream A)
 images:
   # Built by k3s/runtime/build.sh: tag = <B commit 12 hex>-c<C commit 9 hex>. Rebuild recipe: staging-images.md.
-  - { name: ltds-ops-workers, newTag: bd072e2f2074-ceff22bff6 } # reproducible build of PR #901 @bd072e2f2 (A adapter @277be62ff, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
-  - { name: ltds-ops-standin, newTag: bd072e2f2074-ceff22bff6 } # reproducible build of PR #901 @bd072e2f2 (A adapter @277be62ff, rq_pin v4; pair: rqpin4-571d3df9df9e) + #900 @eff22bff6 (staging-images.md)
+  - { name: ltds-ops-workers, newTag: 1f4eb1ebeebd-ceff22bff6 } # PR #901 @1f4eb1ebe (A adapter @d9d7bb8c4; pair rqpin4-571d3df9df9e) + #900 @eff22bff6; manifest sha256:918550352f7fd9a6cb143fd37ea0140f45ea197a728f077b18bbf5b44142fc4d, OCI tar sha256:26daa0da4c4665d0243f54bd2ec3f8f7a2d9afd355e10b3181817e5f8bcff8f7
+  - { name: ltds-ops-standin, newTag: 1f4eb1ebeebd-ceff22bff6 } # same build; manifest sha256:27b96f7e6a3f8939701e160506f23ba4948aa8ca54316263e614687d7b218d68, OCI tar sha256:225e675fce978b60faf8edabe9b348c65c865db9e3c2322c1dc15369cf48f327
 configMapGenerator:
   - name: ledgetop-ops-vars
     behavior: merge

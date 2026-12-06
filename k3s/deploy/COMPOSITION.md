@@ -4,7 +4,7 @@ This is what the private fixture proof runs. It needs no tunnel and no real cred
 
 **B's manifests are pinned by render.** `composition.sha256` holds the sha256 of `kubectl kustomize` for each
 of B's overlays, rendered with kubectl v1.36.1 and kustomize v5.8.1 and with `base/generated` from image
-`bd072e2f2074-ceff22bff6` (`extract-env.sh`). `dry-run-staging.sh`, and therefore `apply-staging.sh`, refuses
+`1f4eb1ebeebd-ceff22bff6` (`extract-env.sh`). `dry-run-staging.sh`, and therefore `apply-staging.sh`, refuses
 any other render. To verify, render both overlays and compare the hashes.
 
 | Part | Manifests (exact) | Applied by |

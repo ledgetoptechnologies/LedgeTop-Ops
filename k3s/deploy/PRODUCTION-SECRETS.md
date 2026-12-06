@@ -17,7 +17,7 @@ There is one Secret per Worker. Each key is a Cloudflare secret name, and the po
 `wrangler secret list --name <worker>` shows, and each must be a name the image reads (from
 `base/generated/<worker>.secrets`). If Cloudflare holds a name the image doesn't read, the script refuses,
 because workerd would silently drop that value. The lists below are what the source and the image agree on
-at bd072e2f2074. They are for review; the script checks the real lists.
+at 1f4eb1ebeebd. They are for review; the script checks the real lists.
 
 **Reuse or new:** reuse, every one. Do not rotate any value during the cutover. If a value appears on two
 Workers, copy each Worker's own value from Cloudflare; don't assume they match.
@@ -30,7 +30,7 @@ Workers, copy each Worker's own value from Cloudflare; don't assume they match.
 
 The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold one today, it isn't created.
 
-### 1b. Read by current source but not by image bd072e2f2074
+### 1b. Read by current source but not by image 1f4eb1ebeebd
 
 | Worker | Names | What to do |
 |---|---|---|
