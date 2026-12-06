@@ -37,12 +37,15 @@ internal static class SyncRootTests
         ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and fills once", PopulationCollision),
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
         ("real root: a program saving through temporary names (Word's ~WRL files) replaces the server version, with no conflict copy and no server rename", TemporarySave),
+        ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
+        ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
+        ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
         ("real root: a server change of capitals or of file/folder type is followed here; a changed item and two names differing in capitals are kept and shown as errors", CaseAndType),
         ("real root: a kept-offline file the server updates takes the new version and is downloaded again", PinnedRefresh),
         ("real root: a failed upload is retried with no new event; a stuck item shows an error while other checks pass; \"Up to date\" only once it succeeds", RetryStatus),
         ("real root: a filled folder whose records were lost is found and compared again; a kept-offline folder never opened is filled by the client", Rediscovery),
         ("real root: opening a file from another program counts as keep-offline activity, the client's own opens don't; an expired folder frees its open files once closed", ActivityAndRelease),
-        ("real root: shutdown refuses new work at once, answers in-flight downloads, and keeps a refused disconnect owned until a retry succeeds", Shutdown),
+        ("real root: shutdown refuses new work at once, answers in-flight downloads, and tray Quit keeps a refused disconnect owned until a retry succeeds", Shutdown),
         ("real root: --clear-test-root takes only a leftover run root, never another folder, a link or a registered sync root", ClearRefusals),
         ("real root: developer --unregister acts only on our own id, recorded binding and exact root folder, and deletes nothing", Unregister),
     ];
@@ -595,8 +598,11 @@ internal static class SyncRootTests
         Assert(clock.Elapsed < TimeSpan.FromSeconds(20) && !reader.HasExited, $"A late callback waited {clock.Elapsed.TotalSeconds:0.0} s, or the accepted download ended early.");
 
         // Windows refuses the disconnect: reported, not stopped, and the connection stays live and owned (callbacks still answered).
+        // Through the tray's Quit: the app doesn't end while the engine hasn't stopped.
+        var quits = 0;
         Connection.DisconnectHook = _ => unchecked((int)0x80070005);
-        try { await Task.Run(() => f.Engine.Dispose()).WaitAsync(TimeSpan.FromSeconds(60)); } finally { Connection.DisconnectHook = null; }
+        try { Assert(!await SyncTray.QuitAsync(f.Engine, () => quits++).WaitAsync(TimeSpan.FromSeconds(60)) && quits == 0, "Quit ended the app with the engine still connected."); }
+        finally { Connection.DisconnectHook = null; }
         await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         var outcome = await reader.StandardOutput.ReadToEndAsync();
         Assert(reader.ExitCode != 0 && f.Server.ReadsCancelled > 0, "The in-flight download wasn't cancelled: " + outcome);
@@ -606,7 +612,7 @@ internal static class SyncRootTests
 
         // The retry disconnects for real.
         clock.Restart();
-        await Task.Run(() => f.Engine.Dispose()).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert(await SyncTray.QuitAsync(f.Engine, () => quits++).WaitAsync(TimeSpan.FromSeconds(60)) && quits == 1, "Quit again didn't end the app.");
         Assert(f.Engine.Stopped, "The retried shutdown didn't finish. " + f.Why());
         Console.WriteLine("  retried shutdown took " + clock.ElapsedMilliseconds + " ms; the waiting reader got: " + outcome);
         // Disconnected for real: a new engine connects to the same root and serves files.
@@ -622,6 +628,8 @@ internal static class SyncRootTests
         var bytes = RandomBytes(3 * (1 << 20) + 123); // not a whole number of pages: the last transfer ends at the file's end
         var f = await Fixture.StartAsync(s => s.PutBytes("odd.bin", bytes));
         f.Server.FailBodyAfter = p => p == "odd.bin" ? (1 << 20) + 5000 : -1; // the first 1 MiB chunk goes through, then the body breaks
+        var submitted = new ConcurrentQueue<(long Offset, long Length, int Result)>();
+        f.Engine!.Submitted = (offset, length, result) => submitted.Enqueue((offset, length, result));
         string first;
         try { first = await Child.Run("sha", f.Local("odd.bin")); } catch (IOException error) { first = "failed: " + error.Message; }
         Assert(first.StartsWith("failed", StringComparison.Ordinal), "A broken download was read as whole: " + first);
@@ -630,6 +638,9 @@ internal static class SyncRootTests
         f.Server.FailBodyAfter = _ => -1;
         Assert(await Child.Run("sha", f.Local("odd.bin")) == Sha(bytes), "The file doesn't download whole after a failure.");
         Assert(!f.Statuses.Any(text => text.Contains("wasn't confirmed")), "A download answer was refused. " + f.Why());
+        // Every range sent to Windows, data or failure, starts on a page and is whole pages long unless it ends at the file's end.
+        var odd = submitted.Where(s => s.Offset % 4096 != 0 || (s.Length % 4096 != 0 && s.Offset + s.Length != bytes.Length)).ToList();
+        Assert(submitted.Count > 0 && odd.Count == 0 && submitted.All(s => s.Result >= 0), $"{submitted.Count} ranges sent; not page-aligned or refused: " + string.Join(", ", odd));
     }
 
     private static async Task PopulationCollision()
@@ -676,13 +687,74 @@ internal static class SyncRootTests
         f.Engine.Dispose();
         Assert(f.Engine.Stopped, "The engine didn't stop. " + f.Why());
         f.StartEngine();
-        // The folders are checked again: the local side follows the server; nothing is sent twice.
-        await f.Engine!.ReconcileAsync(f.Root, default);
-        await f.Engine.ReconcileAsync(f.Local("B"), default);
+        // Recorded as unsettled before Windows was answered, so the restart still knows; a check puts the folders right.
+        var unsettled = f.Engine!.Records.Unsettled().Order().ToList();
+        Assert(unsettled.SequenceEqual(["", "B"]) && f.Engine.State().Text.StartsWith("Syncing"), "The unconfirmed changes weren't kept as unsettled: "
+            + string.Join(",", unsettled) + " / " + f.Engine.State().Text);
+        Assert(await f.Engine.PollAsync(default) && f.Engine.Records.Unsettled().Count == 0, "Checking didn't settle the folders. " + f.Why());
         Assert(!File.Exists(f.Local("del.txt")) && !File.Exists(f.Local("ren.txt")) && await Read(Path.Combine(f.Local("B"), "ren.txt")) == "r",
             "The local folders didn't follow the server. " + f.Why());
         Assert(f.Server.Changes.Count(c => c == "DELETE del.txt") == 1 && f.Server.Changes.Count(c => c.StartsWith("MOVE ren.txt", StringComparison.Ordinal)) == 1
             && f.Server.Changes.Count == 2, "A change was sent again: " + string.Join(",", f.Server.Changes));
+    }
+
+    private static async Task DirectReplace()
+    {
+        // A program renames its own temporary file over the document. Windows tells the client only when that temporary file is
+        // one of its placeholders (here: another document stepped aside to a temporary name, then edited); a plain new file
+        // replacing it isn't reported, and is uploaded as a new file (a conflict copy when the name exists: nothing is lost).
+        var f = await Fixture.StartAsync(s => { foreach (var n in new[] { "doc", "raced", "draft1", "draft2" }) s.Put(n + ".docx", n + " v1"); });
+        await List(f.Root);
+        foreach (var (draft, doc) in new[] { ("draft1", "doc"), ("draft2", "raced") }) {
+            Assert(await Read(f.Local(doc + ".docx")) == doc + " v1" && await Read(f.Local(draft + ".docx")) == draft + " v1", "The documents didn't download.");
+            await Child.Run("move", f.Local(draft + ".docx"), f.Local("~" + draft + ".tmp"));
+            await Child.Run("write", f.Local("~" + draft + ".tmp"), "saved " + doc);
+            await Child.Run("replace", f.Local("~" + draft + ".tmp"), f.Local(doc + ".docx"));
+        }
+        Assert(f.Engine!.Records.Base("doc.docx") is not null && File.ReadAllText(f.StatePath).Contains("doc.docx"), "The replaced version wasn't recorded and saved.");
+        f.Server.Put("raced.docx", "someone else's version"); // changed on the server before this save uploads
+        await f.Engine.ReconcileAsync(f.Local("doc.docx"), default);
+        await f.Engine.ReconcileAsync(f.Local("raced.docx"), default);
+        Assert(f.Server.Text("doc.docx") == "saved doc", "The save didn't reach the server over the version it replaced: " + f.Server.Text("doc.docx") + " " + f.Why());
+        Assert(f.Server.Text("raced.docx") == "someone else's version" && await Read(f.Local("raced.docx")) == "someone else's version",
+            "A save over a version the server no longer has overwrote it. " + f.Why());
+        var copies = Directory.GetFiles(f.Root, "raced (conflict*");
+        Assert(copies.Length == 1 && await Read(copies[0]) == "saved raced" && !Directory.GetFiles(f.Root, "doc (conflict*").Any(), "Files here: " + string.Join(", ", Directory.GetFiles(f.Root).Select(Path.GetFileName)));
+        Assert(f.Server.Changes.All(c => c.StartsWith("PUT ", StringComparison.Ordinal)) && f.Server.Changes.Count(c => c == "PUT doc.docx") == 1,
+            "The save sent more than uploads: " + string.Join(", ", f.Server.Changes));
+        Assert(f.Engine.Records.Base("doc.docx") is null && f.Engine.Records.Base("raced.docx") is null, "A used save base was kept.");
+    }
+
+    private static async Task ColdCollisions()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("Den"); s.Put("Den/bad:name", "b"); s.Put("Den/Dup.txt", "1"); s.Put("Den/dup.TXT", "2"); s.Put("Den/ok.txt", "ok"); });
+        await List(f.Root);
+        Assert((await List(f.Local("Den"))).SequenceEqual(["ok.txt"]), "The first listing showed more than the names Windows can hold once. " + f.Why());
+        var asked = f.Server.Lists.GetValueOrDefault("Den");
+        Assert((await List(f.Local("Den"))).SequenceEqual(["ok.txt"]) && f.Server.Lists.GetValueOrDefault("Den") > asked,
+            "A listing missing names was marked filled (Windows stopped asking).");
+        Assert(f.Engine!.State().Text.StartsWith("Error \u2013"), "The names that can't be shown aren't reported: " + f.Engine.State().Text);
+        f.Server.Remove("Den/bad:name"); f.Server.Remove("Den/dup.TXT");
+        Assert((await List(f.Local("Den"))).SequenceEqual(["Dup.txt", "ok.txt"]), "Fixed server names weren't shown. " + f.Why());
+        asked = f.Server.Lists.GetValueOrDefault("Den");
+        await List(f.Local("Den")); await List(f.Local("Den"));
+        Assert(f.Server.Lists.GetValueOrDefault("Den") == asked, "Once whole, the folder still wasn't marked filled.");
+        Assert(!f.Engine.State().Text.StartsWith("Error"), "The error stayed after the names were fixed: " + f.Engine.State().Text);
+        Assert(f.Server.Changes.IsEmpty, "Listing changed the server: " + string.Join(", ", f.Server.Changes));
+    }
+
+    private static async Task BusyRefresh()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("s.txt", "one"));
+        await List(f.Root);
+        Assert(await Read(f.Local("s.txt")) == "one", "The file didn't download.");
+        f.Server.Put("s.txt", "two");
+        await using (var hold = await HoldAsync(f.Local("s.txt"), "r", "r")) {
+            await f.Engine!.PollAsync(default);
+            Assert(f.Engine.State().Text is var text && text.StartsWith("Error \u2013") && text.Contains("s.txt"), "A refresh that couldn't apply showed: " + text);
+        }
+        await f.Engine.PollAsync(default);
+        Assert(await Read(f.Local("s.txt")) == "two" && !f.Engine.State().Text.StartsWith("Error"), "The update wasn't applied once closed: " + f.Engine.State().Text);
     }
 
     private static async Task ClearRefusals()
@@ -727,10 +799,13 @@ internal static class SyncRootTests
         await Write(f.Local("changed.txt"), "changed here");
         await File.WriteAllTextAsync(f.Local("mine.txt"), "local only");
         f.Engine!.Dispose();
+        Assert(f.Engine.Stopped, "The engine didn't stop. " + f.Why());
         f.Engine = null; // the app isn't running when a developer unregisters
         Assert(App.UnregisterDeveloperRoot(f.Id, Path.Combine(f.Folder, "elsewhere")) == 1 && SyncRoot.Registered(f.Id) is not null,
             "Our registration was acted on for a folder other than the one the app uses.");
-        Assert(App.UnregisterDeveloperRoot(f.Id, f.Root) == 0, "Unregister failed.");
+        // A filled root is itself a Cloud Files placeholder (a reparse point that isn't a link): that must not count as one.
+        Console.WriteLine("  root is a reparse point before unregister: " + ((File.GetAttributes(f.Root) & System.IO.FileAttributes.ReparsePoint) != 0));
+        Assert(App.UnregisterDeveloperRoot(f.Id, f.Root) == 0, "Unregister refused our own root: " + App.UnregisterRefusal);
         Assert(SyncRoot.Registered(f.Id) is null, "Still registered.");
         Assert(Directory.Exists(f.Root) && await Read(f.Local("mine.txt")) == "local only" && await Read(f.Local("changed.txt")) == "changed here",
             "Unregister deleted or changed local data.");
@@ -822,7 +897,7 @@ internal static class SyncRootTests
         using (new Connection(root, [
             (CallbackType.FetchPlaceholders, Quiet((info, _) => {
                 var callback = CallbackInfo.Read(info);
-                TransferPlaceholders(callback, "", [], 0);
+                TransferPlaceholders(callback, "", [], 0, final: true);
                 using var handle = Open(callback.Path, anchor, WriteAttributes);
                 Update(handle, SyncRules.Identity(null, ""), DisableOnDemandPopulation | MarkInSync);
             })),

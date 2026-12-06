@@ -17,6 +17,7 @@ internal static class SyncTests {
         ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
         ("sync retries back off from 5 seconds to at most 10 minutes", Backoff),
         ("sync an upload whose body stops moving fails as a network error instead of hanging", UploadStall),
+        ("sync a stalled token, account check or error body fails in time as a network error", MetadataStall),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -215,6 +216,18 @@ internal static class SyncTests {
         Assert(SyncRules.CancelScope(fetches, 7, 0, 6000, 7000).SequenceEqual([(1L, 6000L, 7000L), (2L, 6000L, 7000L)]),
             "An unnamed cancel didn't reach every overlapping fetch of the transfer (and no other transfer).");
         Assert(SyncRules.CancelScope(fetches, 7, 200, 0, 2048).Count == 0, "A named request was cancelled outside its range.");
+        Assert(SyncRules.CancelScope(fetches, 7, 999, 0, 8192).Count == 0, "A cancel naming a finished request reached the others.");
+
+        // What is handed to Windows: whole pages (or the file's end) around what is owed, never a page with nothing owed.
+        const long Size = 20000;
+        Assert(SyncRules.Submissions(SyncRules.Needed(0, 8192, [(4096, 6000), (5000, 7000)]), 0, 8192, Size).SequenceEqual([(0L, 8192L)]),
+            "The unaligned remainder [7000, 8192) wasn't widened to its page.");
+        Assert(SyncRules.Submissions([(0, 100), (9000, 9100)], 0, Size, Size).SequenceEqual([(0L, 4096L), (8192L, 12288L)]),
+            "A page with nothing owed was sent, or a page wasn't whole.");
+        Assert(SyncRules.Submissions([(16384, 19000)], 16384, Size, Size).SequenceEqual([(16384L, Size)]), "The last page didn't end at the file's end.");
+        Assert(SyncRules.Submissions([(5000, 6000)], 0, 4096 * 2, Size).SequenceEqual([(4096L, 8192L)]), "A part wasn't kept in its window.");
+        foreach (var (start, end) in SyncRules.Submissions([(1, 2), (4095, 4097), (12000, 19999)], 0, Size, Size))
+            Assert(start % 4096 == 0 && (end % 4096 == 0 || end == Size), $"Unaligned submission [{start}, {end}).");
         return Task.CompletedTask;
     }
 
@@ -240,6 +253,44 @@ internal static class SyncTests {
             catch (HttpRequestException) { }
             Assert(handler.Read > 0 && DateTime.UtcNow - started < TimeSpan.FromSeconds(5), "The stalled upload wasn't stopped by its inactivity limit.");
         } finally { FilesApi.UploadIdleLimit = limit; }
+    }
+
+    private static async Task MetadataStall() {
+        var limit = FilesApi.MetadataLimit;
+        FilesApi.MetadataLimit = TimeSpan.FromMilliseconds(300);
+        try {
+            async Task Fails(string what, Func<FilesApi> make) {
+                using var api = make();
+                var started = DateTime.UtcNow;
+                try { await api.ListAsync("A").WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception(what + " succeeded."); }
+                catch (HttpRequestException) { }
+                Assert(DateTime.UtcNow - started < TimeSpan.FromSeconds(5), what + " wasn't stopped by the metadata limit.");
+            }
+            var origin = new Uri("http://127.0.0.1:9");
+            await Fails("A stalled token", () => new FilesApi(origin, "h", async (_, cancel) => { await Task.Delay(Timeout.Infinite, cancel); return "t"; }, new MetadataHandler(false)));
+            await Fails("A stalled account check", () => { var api = new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new MetadataHandler(false)); api.BindTo("u"); return api; });
+            await Fails("A stalled error body", () => new FilesApi(origin, "h", (_, _) => Task.FromResult("t"), new MetadataHandler(true)));
+        } finally { FilesApi.MetadataLimit = limit; }
+    }
+
+    // /v1/me never answers; any other request answers 500 with a body that never ends (or, with errorBody false, never answers).
+    private sealed class MetadataHandler(bool errorBody) : HttpMessageHandler {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) {
+            if (!errorBody || request.RequestUri!.AbsolutePath == "/v1/me") { await Task.Delay(Timeout.Infinite, cancel); throw new InvalidOperationException(); }
+            return new(HttpStatusCode.InternalServerError) { Content = new StreamContent(new EndlessStream()) };
+        }
+    }
+
+    private sealed class EndlessStream : Stream {
+        public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException(); public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count).GetAwaiter().GetResult();
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancel) { await Task.Delay(Timeout.Infinite, cancel); return 0; }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancel = default) { await Task.Delay(Timeout.Infinite, cancel); return 0; }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // Reads part of an upload body, then waits for ever (as a server whose connection stopped taking bytes).

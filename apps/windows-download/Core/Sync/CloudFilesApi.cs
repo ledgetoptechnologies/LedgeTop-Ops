@@ -170,14 +170,15 @@ internal static class CloudFilesApi
         internal static bool Exists(int item) => item == AlreadyExists;
     }
 
-    /// <summary>Answers FETCH_PLACEHOLDERS with <paramref name="entries"/> and the folder's total, asking Windows to stop
-    /// asking (that takes effect only if every entry of the folder is there). Never throws on the outcome: see the result.</summary>
-    internal static Transferred TransferPlaceholders(CallbackInfo callback, string parentRemote, IReadOnlyList<RemoteEntry> entries, long total)
+    /// <summary>Answers FETCH_PLACEHOLDERS with <paramref name="entries"/> and the folder's total. When <paramref name="final"/>,
+    /// Windows is asked to stop asking (that takes effect only if every entry of the folder is there); otherwise it asks
+    /// again next time. Never throws on the outcome: see the result.</summary>
+    internal static Transferred TransferPlaceholders(CallbackInfo callback, string parentRemote, IReadOnlyList<RemoteEntry> entries, long total, bool final)
     {
         using var batch = new Batch(parentRemote, entries);
         var processed = -1;
         var result = Execute(callback, Operation.TransferPlaceholders, 40, p => {
-            Marshal.WriteInt32(p, 8, (int)TransferDisableOnDemandPopulation);
+            Marshal.WriteInt32(p, 8, final ? (int)TransferDisableOnDemandPopulation : 0);
             Marshal.WriteInt32(p, 12, Ok); Marshal.WriteInt64(p, 16, total);
             Marshal.WriteIntPtr(p, 24, batch.Array); Marshal.WriteInt32(p, 32, entries.Count);
         }, p => processed = Marshal.ReadInt32(p, 36));

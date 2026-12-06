@@ -65,20 +65,36 @@ public sealed class SyncEngine : IDisposable
     internal Action<string>? BeforeChange;
     /// <summary>Test harness only: changes the callback an ACK is sent for, to see an ACK Windows refuses handled.</summary>
     internal Func<CallbackInfo, CallbackInfo>? AckHook;
+    /// <summary>Tests: each range handed to Windows for a download (offset, length, HRESULT).</summary>
+    internal Action<long, long, int>? Submitted;
     /// <summary>A download body must make progress within this, however large the file.</summary>
     internal static TimeSpan StallLimit = TimeSpan.FromSeconds(60);
 
     /// <summary>One FETCH_DATA being answered: its request, the page range owed, how far it is settled (bytes sent, or
     /// cancelled), and the parts Windows cancelled. Changed under its own lock.</summary>
-    private sealed class Fetch(long transfer, long request, long start, long end, CancellationTokenSource cancel)
+    private sealed class Fetch(long transfer, long request, long start, long end, long size, CancellationTokenSource cancel)
     {
-        internal readonly long Transfer = transfer, Request = request, Start = start, End = end;
+        internal readonly long Transfer = transfer, Request = request, Start = start, End = end, Size = size;
         internal readonly CancellationTokenSource Cancel = cancel;
         internal readonly List<(long Start, long End)> Cancelled = [];
         internal long Cursor = start;
 
-        /// <summary>What of [from, to) is still owed: not yet settled and not cancelled.</summary>
+        /// <summary>What of [from, to) is still owed: not yet settled and not cancelled (exact bytes).</summary>
         internal List<(long Start, long End)> Owed(long from, long to) { lock (this) return SyncRules.Needed(Math.Max(from, Cursor), to, Cancelled); }
+
+        /// <summary>The next range to hand to Windows at or after <paramref name="at"/> within [at, to): whole pages around
+        /// what is owed right now. Computed afresh before every native call, so a cancel that arrived meanwhile is respected
+        /// (no lock is held across the native call: Windows may call back on another thread).</summary>
+        internal (long Start, long End)? Next(long at, long to)
+        {
+            lock (this) {
+                var parts = SyncRules.Submissions(SyncRules.Needed(Math.Max(at, Cursor), to, Cancelled), at, to, Size);
+                return parts.Count > 0 ? parts[0] : null;
+            }
+        }
+
+        /// <summary>Windows took [.., end): settled up to there.</summary>
+        internal void Settled(long end) { lock (this) Cursor = Math.Max(Cursor, end); }
     }
 
     private sealed record Listing(long Transfer, long Request, CancellationTokenSource Cancel);
@@ -208,7 +224,7 @@ public sealed class SyncEngine : IDisposable
         if (errors.Count > 0)
             return ($"Error \u2013 {errors[0].Cause}{(errors.Count > 1 ? $" (and {errors.Count - 1} more)" : "")}. Retrying at {errors[0].RetryAt.ToLocalTime():HH:mm}", false);
         lock (showing) if (notice is { } n && n.Until > DateTime.UtcNow) return (n.Text, false);
-        var pending = due.Count + Volatile.Read(ref active) + Volatile.Read(ref pendingCopies);
+        var pending = due.Count + Volatile.Read(ref active) + Volatile.Read(ref pendingCopies) + state.Unsettled().Count;
         if (pending > 0) return ($"Syncing {pending} item{(pending == 1 ? "" : "s")}", false);
         return synced ? ("Up to date", false) : ("Checking for changes", false);
     }
@@ -241,6 +257,7 @@ public sealed class SyncEngine : IDisposable
     private bool Ack(Func<CallbackInfo, int, int> ack, CallbackInfo callback, int result, string what)
     {
         var answer = ack(AckHook?.Invoke(callback) ?? callback, result);
+        if (answer < 0) answer = ack(AckHook?.Invoke(callback) ?? callback, result); // once more: the HTTP change is never repeated
         Acked(answer, what);
         return answer >= 0;
     }
@@ -253,6 +270,18 @@ public sealed class SyncEngine : IDisposable
         Touch(Path.GetDirectoryName(path)!, 0);
         if (target is not null) Touch(Path.GetDirectoryName(target)!, 0);
     }
+
+    /// <summary>The server took a delete or move: its folders are recorded (and saved) as unsettled before Windows is
+    /// answered, so a refused ACK or a crash in between still ends in a check that matches them to the server.</summary>
+    private void Unsettle(string path, string? target)
+    {
+        foreach (var item in new[] { path, target }.OfType<string>())
+            if (SyncRules.ToRemote(root, Path.GetDirectoryName(item)!) is { } folder) state.Unsettle(folder);
+        try { Save(); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Touch(Path.GetDirectoryName(path)!, 0); }
+    }
+
+    /// <summary>True once shutdown began: a callback that would change records is answered "cancelled".</summary>
+    private bool Stopping { get { lock (gate) return stopping; } }
 
     private void Report(Exception error, string what)
     {
@@ -289,9 +318,10 @@ public sealed class SyncEngine : IDisposable
     }
 
     /// <summary>
-    /// Answers one FETCH_PLACEHOLDERS exactly once. The folder is marked filled (here and in the saved state) only when
-    /// every server entry is shown: sent and created by Windows, or already here as this root's placeholder of that type.
-    /// Another local item under a server name is a collision, checked as a local change. Otherwise Windows asks again.
+    /// Answers one FETCH_PLACEHOLDERS exactly once. Shown: the entries <see cref="Representable"/> decides (one per Windows
+    /// name). The folder is marked filled (here and in the saved state) only when that is every server entry, from a full
+    /// listing, and each is here: sent and created by Windows, or already here (this root's placeholder of that type, or
+    /// a local item under that name, which is checked as a local change). Otherwise Windows asks again next time.
     /// </summary>
     private async Task PopulateAsync(CallbackInfo callback, CancellationToken token)
     {
@@ -300,9 +330,7 @@ public sealed class SyncEngine : IDisposable
             var folder = Remote(callback.Path);
             using (OpenIn(callback.Path)) { } // the folder really is inside the root
             // A 404 (gone, or not shared with this account: files-sync answers both alike) is refused, never shown as empty.
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var entries = (await api.ListAsync(folder, token)).Entries
-                .Where(e => !SyncRules.IsJunk(e.Name) && SyncRules.IsWindowsName(e.Name) && names.Add(e.Name)).ToList();
+            var (entries, whole) = Representable(callback.Path, await api.ListAsync(folder, token));
             var fresh = new List<RemoteEntry>();
             foreach (var entry in entries) {
                 var local = Path.Combine(callback.Path, entry.Name);
@@ -310,30 +338,45 @@ public sealed class SyncEngine : IDisposable
                 else if (!Shows(local, entry)) Touch(local, 0); // a collision: decided as a local change
             }
             token.ThrowIfCancellationRequested();
-            var sent = TransferPlaceholders(callback, folder, fresh, entries.Count);
+            var sent = TransferPlaceholders(callback, folder, fresh, entries.Count, final: whole);
             if (!sent.Accepted) throw new IOException($"Windows didn't take the folder's contents (0x{sent.Result:X8}).");
             answered = true; // complete now: never answered a second time
-            var complete = sent.Processed == fresh.Count;
+            var created = sent.Processed == fresh.Count;
             for (var i = 0; i < fresh.Count; i++) {
                 if (sent.Items[i] >= 0) continue;
                 var local = Path.Combine(callback.Path, fresh[i].Name);
                 if (Transferred.Exists(sent.Items[i]) && Path.Exists(local)) { if (!Shows(local, fresh[i])) Touch(local, 0); } // made here meanwhile
-                else complete = false;
+                else created = false;
             }
-            if (!complete) {
-                Notice($"Not everything in \"{Path.GetFileName(callback.Path)}\" could be shown yet. It's asked for again when the folder is opened.");
-                return;
-            }
+            if (!created) Notice($"Not everything in \"{Path.GetFileName(callback.Path)}\" could be shown yet. It's asked for again when the folder is opened.");
+            if (!created || !whole) return;
             MarkFull(callback.Path, folder);
             state.Populate(folder);
             Save();
         } catch (Exception error) {
-            if (!answered) {
-                var refused = RefusePlaceholders(callback, StatusFor(error, token.IsCancellationRequested));
-                if (!token.IsCancellationRequested || stop.IsCancellationRequested) Acked(refused, "Opening a folder"); // Windows' own cancel already ended it
-            }
+            // Windows' own cancel already ended the request: nothing may be sent for it (stopping is not Windows' cancel).
+            if (!answered && (!token.IsCancellationRequested || stop.IsCancellationRequested))
+                Acked(RefusePlaceholders(callback, StatusFor(error, token.IsCancellationRequested)), "Opening a folder");
             Report(error, "Opening a folder");
         }
+    }
+
+    /// <summary>
+    /// The server entries a folder shows here, decided like a refresh (<see cref="SyncRules.Diff"/>): one per Windows name.
+    /// Two names that differ only in capitals, and names Windows can't hold, are not shown and are reported. Whole: the
+    /// listing is full (not filtered) and every entry in it is shown, so the folder may be marked filled.
+    /// </summary>
+    private (List<RemoteEntry> Entries, bool Whole) Representable(string path, RemoteListing listing)
+    {
+        foreach (var key in blocked.Keys.Where(key => Path.GetDirectoryName(key) == path).ToList()) blocked.TryRemove(key, out _);
+        var decided = SyncRules.Diff(listing.Entries, []);
+        foreach (var (name, _, _, _) in decided.Where(d => d.Action == SyncAction.Ambiguous))
+            blocked[Path.Combine(path, name)] = $"the server has two items named \"{name}\" that differ only in capitals, so neither is shown here";
+        foreach (var entry in listing.Entries.Where(e => !SyncRules.IsJunk(e.Name) && !SyncRules.IsWindowsName(e.Name)))
+            blocked[Path.Combine(path, entry.Name.Replace('/', '_').Replace('\\', '_'))] = $"\"{entry.Name}\" on the server isn't a name Windows can hold, so it isn't shown here";
+        var entries = decided.Where(d => d.Action == SyncAction.CreatePlaceholder).Select(d => d.Remote!).ToList();
+        var shown = listing.Entries.Count(e => !SyncRules.IsJunk(e.Name)) == entries.Count;
+        return (entries, shown && SyncRules.ShowsEverything(listing));
     }
 
     /// <summary>The local item is this root's placeholder for the server entry, of the same type.</summary>
@@ -347,8 +390,8 @@ public sealed class SyncEngine : IDisposable
     private void OnCancelFetchPlaceholders(nint info, nint parameters)
     {
         var callback = CallbackInfo.Read(info);
-        var mine = listings.Values.Where(l => l.Transfer == callback.Transfer).ToList();
-        if (mine.Any(l => l.Request == callback.Request)) mine = mine.Where(l => l.Request == callback.Request).ToList();
+        // A named request reaches only that request (nothing once it has finished); none named reaches the transfer's.
+        var mine = listings.Values.Where(l => l.Transfer == callback.Transfer && (callback.Request == 0 || l.Request == callback.Request)).ToList();
         foreach (var listing in mine) try { listing.Cancel.Cancel(); } catch (ObjectDisposedException) { }
     }
 
@@ -362,12 +405,13 @@ public sealed class SyncEngine : IDisposable
             Notice($"Windows asked for bytes outside \"{Path.GetFileName(callback.Path)}\", so nothing was sent.");
             return;
         }
+        var byUser = IsSomeone(info);
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
         var id = Interlocked.Increment(ref workIds);
-        var fetch = new Fetch(callback.Transfer, callback.Request, range.Start, range.End, cancel);
+        var fetch = new Fetch(callback.Transfer, callback.Request, range.Start, range.End, callback.FileSize, cancel);
         fetches[id] = fetch;
         if (Admit(async () => {
-            try { await FetchAsync(callback, fetch); } finally { fetches.TryRemove(id, out _); cancel.Dispose(); }
+            try { await FetchAsync(callback, fetch, byUser); } finally { fetches.TryRemove(id, out _); cancel.Dispose(); }
         })) return;
         fetches.TryRemove(id, out _);
         cancel.Dispose();
@@ -376,10 +420,10 @@ public sealed class SyncEngine : IDisposable
 
     /// <summary>Sends the bytes still owed, chunk by chunk, skipping any part Windows cancelled (checked again right before
     /// each send). On failure only what is still owed is failed: never bytes already sent, never a cancelled part.</summary>
-    private async Task FetchAsync(CallbackInfo callback, Fetch fetch)
+    private async Task FetchAsync(CallbackInfo callback, Fetch fetch, bool byUser)
     {
         var token = fetch.Cancel.Token;
-        var buffer = GC.AllocateArray<byte>(1 << 20, pinned: true);
+        var buffer = GC.AllocateArray<byte>(1 << 20, pinned: true); // 1 MiB: every chunk starts on a page
         try {
             var etag = SyncRules.EtagOf(callback.Identity) ?? throw new IOException("The placeholder has no server version.");
             await using var body = await api.ReadRangeAsync(Remote(callback.Path), etag, fetch.Start, fetch.End - fetch.Start, callback.FileSize, token);
@@ -387,20 +431,30 @@ public sealed class SyncEngine : IDisposable
             for (var at = fetch.Start; at < fetch.End && fetch.Owed(at, fetch.End).Count > 0;) {
                 var count = (int)Math.Min(buffer.Length, fetch.End - at);
                 await ReadAllAsync(body, buffer.AsMemory(0, count), token);
-                foreach (var (from, to) in fetch.Owed(at, at + count)) {
-                    Check(TransferData(callback, Ok, address + (nint)(from - at), from, to - from), "Download");
-                    lock (fetch) fetch.Cursor = to;
+                for (var next = at; !token.IsCancellationRequested && fetch.Next(next, at + count) is { } part; next = part.End) {
+                    var result = TransferData(callback, Ok, address + (nint)(part.Start - at), part.Start, part.End - part.Start);
+                    Submitted?.Invoke(part.Start, part.End - part.Start, result);
+                    Check(result, "Download");
+                    fetch.Settled(part.End); // only what Windows took
                 }
                 GC.KeepAlive(buffer); // the native call read it through a raw address
-                lock (fetch) fetch.Cursor = Math.Max(fetch.Cursor, at + count);
+                token.ThrowIfCancellationRequested();
+                fetch.Settled(at + count); // the rest of the chunk was cancelled
                 at += count;
             }
-            OnDownloaded(callback.Path);
+            if (byUser) OnDownloaded(callback.Path);
         } catch (Exception error) {
-            var owed = fetch.Owed(fetch.Start, fetch.End);
-            foreach (var (from, to) in owed)
-                Acked(TransferData(callback, StatusFor(error, token.IsCancellationRequested), 0, from, to - from), "A download");
-            if (owed.Count == 0 && token.IsCancellationRequested) return; // all of it cancelled by Windows: nothing to answer
+            var failed = 0;
+            for (var next = fetch.Start; !fetch.Cancel.IsCancellationRequested || stop.IsCancellationRequested; ) {
+                if (fetch.Next(next, fetch.End) is not { } part) break;
+                var result = TransferData(callback, StatusFor(error, token.IsCancellationRequested), 0, part.Start, part.End - part.Start);
+                Submitted?.Invoke(part.Start, part.End - part.Start, result);
+                Acked(result, "A download");
+                fetch.Settled(part.End);
+                next = part.End;
+                failed++;
+            }
+            if (failed == 0 && token.IsCancellationRequested) return; // all of it cancelled by Windows: nothing to answer
             if (error is FilesApiException { Status: 412 }) Notice("A file changed on the server while it downloaded. Open it again.");
             else Report(error, "A download");
         }
@@ -446,10 +500,13 @@ public sealed class SyncEngine : IDisposable
         // Ours, or under a temporary name a program saved through: that name never reached the server.
         if (IsOwn(callback.Path) || Junky(callback.Path)) { Acked(AckDelete(callback, Ok), "A delete"); return; }
         if (Admit(async () => {
-            var result = await RemoveRemoteAsync(callback.Path, folder, SyncRules.EtagOf(callback.Identity));
+            int result;
+            try { result = await RemoveRemoteAsync(callback.Path, folder, SyncRules.EtagOf(callback.Identity)); }
+            catch (Exception error) { result = StatusFor(error); } // whatever happens, Windows gets an answer
+            if (result == Ok) Unsettle(callback.Path, null);
             var acked = Ack(AckDelete, callback, result, "A delete");
             if (result != Ok) return;
-            if (acked) state.Forget(Remote(callback.Path));
+            if (acked) { state.Forget(Remote(callback.Path)); Touch(Path.GetDirectoryName(callback.Path)!, 0); }
             else Unconfirmed(callback.Path, null, "deleted");
         })) return;
         Acked(AckDelete(callback, Canceled), "A delete");
@@ -462,27 +519,49 @@ public sealed class SyncEngine : IDisposable
         var folder = ((uint)Marshal.ReadInt32(parameters, 8) & RenameIsDirectory) != 0;
         var target = CallbackInfo.VolumePath(info, Marshal.ReadIntPtr(parameters, 16));
         if (IsOwn(callback.Path)) { Acked(AckRename(callback, Ok), "A rename"); return; }
+        if (Stopping) { Acked(AckRename(callback, Canceled), "A rename"); return; }
         if (!Junky(callback.Path) && Junky(target) && SyncRules.ToRemote(root, callback.Path) is { } original) {
             // A program saving (Word: the original steps aside as ~WRL0002.tmp, the new file takes its name): nothing
             // changes on the server; the new file uploads over the version this one showed.
-            if (!folder && SyncRules.EtagOf(callback.Identity) is { } shown) state.SetBase(original, shown, DateTimeOffset.UtcNow);
-            Acked(AckRename(callback, Ok), "A rename");
+            // Recorded (and saved) once Windows took the rename, so it lasts over a restart.
+            if (Ack(AckRename, callback, Ok, "A rename") && !folder && SyncRules.EtagOf(callback.Identity) is { } shown) KeepBase(original, shown);
             return;
         }
-        if (Junky(callback.Path)) { Acked(AckRename(callback, Ok), "A rename"); Touch(target); return; } // never on the server
+        if (Junky(callback.Path)) { // never on the server
+            // Over a file this client shows (a direct save over it): the new file uploads over the version that one showed.
+            string? replaced = null;
+            if (!folder && SyncRules.ToRemote(root, target) is { } over && !Junky(target)) {
+                try { using var handle = OpenIn(target); replaced = CloudFilesApi.Info(handle)?.Etag; } catch (IOException) { }
+                if (Ack(AckRename, callback, Ok, "A rename") && replaced is not null) KeepBase(over, replaced);
+            }
+            else Acked(AckRename(callback, Ok), "A rename");
+            Touch(target);
+            return;
+        }
         if (Admit(async () => {
             var etag = SyncRules.EtagOf(callback.Identity);
             var to = SyncRules.ToRemote(root, target);
             // Out of the folder (the Recycle Bin, another drive) is a delete on the server.
-            var result = to is null ? await RemoveRemoteAsync(callback.Path, folder, etag) : await MoveRemoteAsync(callback.Path, target, to, folder, etag);
+            int result;
+            try { result = to is null ? await RemoveRemoteAsync(callback.Path, folder, etag) : await MoveRemoteAsync(callback.Path, target, to, folder, etag); }
+            catch (Exception error) { result = StatusFor(error); }
+            if (result == Ok) Unsettle(callback.Path, to is null ? null : target);
             var acked = Ack(AckRename, callback, result, "A rename");
             if (result != Ok) return;
             if (!acked) { Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
+            Touch(Path.GetDirectoryName(callback.Path)!, 0); // settles the recorded folders
             if (to is null) { state.Forget(Remote(callback.Path)); return; }
             state.Rename(Remote(callback.Path), to);
+            Touch(Path.GetDirectoryName(target)!, 0);
             Touch(target); // a renamed file with local edits still has to upload
         })) return;
         Acked(AckRename(callback, Canceled), "A rename");
+    }
+
+    private void KeepBase(string remote, string etag)
+    {
+        state.SetBase(remote, etag, DateTimeOffset.UtcNow);
+        try { Save(); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { } // kept in memory; saved with the next save
     }
 
     /// <summary>A path with a junk or temporary-save name in it, inside the root.</summary>
@@ -510,7 +589,7 @@ public sealed class SyncEngine : IDisposable
         try {
             var listing = await api.ListAsync(SyncRules.Parent(Remote(path)), stop.Token);
             return SyncRules.ShowsEverything(listing) && !listing.Entries.Any(e => e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase));
-        } catch (Exception error) when (error is FilesApiException or HttpRequestException) { return false; }
+        } catch (Exception) { return false; } // a cancel or anything else: not known gone, so refused
     }
 
     private async Task<int> MoveRemoteAsync(string path, string target, string to, bool folder, string? etag)
@@ -550,7 +629,9 @@ public sealed class SyncEngine : IDisposable
             PlaceholderInfo? info;
             bool folder;
             using (var handle = OpenIn(path)) { info = CloudFilesApi.Info(handle); folder = IdOf(handle).IsDirectory; }
-            if (folder && state.IsPopulated(remote)) await RefreshAsync(remote, token); // filled already: compare now
+            // Filled already, or a delete/move here isn't settled yet: compare now.
+            if (folder && (state.IsPopulated(remote) || state.Unsettled().Contains(remote, StringComparer.OrdinalIgnoreCase))
+                && await RefreshAsync(remote, token)) state.Settle(remote);
             if (remote.Length == 0) return;
             if (folder) {
                 if (info is null) await AdoptFolderAsync(path, remote, token);
@@ -560,7 +641,7 @@ public sealed class SyncEngine : IDisposable
                 }
             }
             else if (info is null || !info.InSync) await UploadAsync(path, remote, token); // decided again on its own handle
-            else KeepAvailability(path);
+            else { RestorePin(path, remote); KeepAvailability(path); }
         } catch (FileNotFoundException) { } catch (DirectoryNotFoundException) { }
         catch (LinkRefusedException error) { Notice(error.Message); } // a refusal, not a failure to retry
         finally { work.Release(); }
@@ -722,10 +803,12 @@ public sealed class SyncEngine : IDisposable
             if (PendingConflictNames(pendingFolder).Contains(remote)) return; // a kept conflict copy: uploaded from its pending bytes
             using var file = new FileStream(handle, FileAccess.ReadWrite, 1);
             string etag;
-            var expected = info?.Etag ?? state.Base(remote)?.Etag; // after a temporary save: the version the old file showed
+            // After a temporary save: the version the old file showed (a file saved straight over it carries its own new identity).
+            var saved = state.Base(remote)?.Etag;
+            var expected = saved ?? info?.Etag;
             try { etag = await PutAsync(remote, file, expected, token); }
             catch (FilesApiException error) when (error.Status == 412) { etag = ""; }
-            if (info is null) state.ClearBase(remote);
+            if (saved is not null) state.ClearBase(remote); // used: the server took it, or it became a conflict copy
             if (etag.Length > 0) {
                 var identity = SyncRules.Identity(etag, remote);
                 if (info is null) Convert(handle, identity); else Update(handle, identity, MarkInSync);
@@ -983,14 +1066,18 @@ public sealed class SyncEngine : IDisposable
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    /// <summary>Compares one locally filled folder with the server and applies what changed on either side.</summary>
-    private async Task RefreshAsync(string folder, CancellationToken token)
+    /// <summary>Compares one locally filled folder with the server and applies what changed on either side. An item that
+    /// couldn't be changed (open, or busy) is recorded as a problem until a later pass settles it. True when the listing
+    /// was full and every item was settled.</summary>
+    private async Task<bool> RefreshAsync(string folder, CancellationToken token)
     {
         var path = SyncRules.ToLocal(root, folder);
-        if (!Directory.Exists(path)) { state.Forget(folder); return; }
+        if (!Directory.Exists(path)) { state.Forget(folder); return true; }
         RemoteListing listing;
         try { listing = await api.ListAsync(folder, token); }
-        catch (FilesApiException error) when (error.Status == 404) { return; } // removed or hidden: its parent's refresh decides
+        catch (FilesApiException error) when (error.Status == 404) { // removed, or hidden from this account: kept here, and said so
+            throw new IOException($"\"{Path.GetFileName(path)}\" isn't available to you on the server any more; it's kept on this PC", error);
+        }
         // Only a full listing proves an item is gone; a filtered one ("traverse") never removes anything here.
         var full = SyncRules.ShowsEverything(listing);
         using var held = Hold(path, anchor!); // the folder compared is the folder changed
@@ -1003,10 +1090,12 @@ public sealed class SyncEngine : IDisposable
             } catch (IOException) { } // a link (never synced) or gone meanwhile
         }
         var kept = false;
-        foreach (var key in blocked.Keys.Where(key => Path.GetDirectoryName(key) == path).ToList()) blocked.TryRemove(key, out _);
+        Representable(path, listing); // reports the names that can't be shown here
+        var settled = true;
         foreach (var (name, server, item, action) in SyncRules.Diff(listing.Entries, local)) {
             var child = Path.Combine(path, item?.Name ?? name);
             var remote = folder.Length == 0 ? name : folder + "/" + name;
+            var retry = DateTime.UtcNow.AddMinutes(1);
             try {
                 switch (action) {
                     // A program is saving through a temporary name: its new file takes this name in a moment.
@@ -1031,24 +1120,46 @@ public sealed class SyncEngine : IDisposable
                         state.Populate(remote); Touch(child, 0); break;
                     case SyncAction.None when item is { Placeholder: true, Dir: true } && !state.IsPopulated(remote) && WantsOffline(child): Touch(child, 0); break;
                 }
-            } catch (IOException) { } // in use: the next refresh tries again
+                // Settled here; an upload's own retry and a blocked name keep their own record.
+                if (action is not (SyncAction.Upload or SyncAction.Blocked or SyncAction.Ambiguous)) problems.TryRemove(child, out _);
+            } catch (IOException error) { // open or busy: shown, and tried again on the next check
+                settled = false;
+                problems[child] = ($"\"{name}\" couldn't be updated from the server yet ({error.Message.TrimEnd('.')})", retry);
+            }
         }
         if (kept) Notice($"Some items in \"{Path.GetFileName(path)}\" aren't shown to you on the server any more. They're kept on this PC.");
+        return full && settled;
     }
 
     /// <summary>A newer server version: the placeholder takes it (its old bytes are freed) only if nobody has it open and
     /// it still shows the version the listing was compared with. The bytes download again when next opened (or now, if kept).</summary>
     private void ReplaceIfUnchanged(string path, string remote, string? etag, RemoteEntry server)
     {
+        var restored = true;
         using (var handle = OpenIn(path, WriteData | WriteAttributes, ShareNone)) {
             if (IdOf(handle).IsDirectory || CloudFilesApi.Info(handle) is not { InSync: true } now || now.Etag != etag) return; // changed meanwhile: the next pass decides
-            // Windows won't free a kept-offline file's old bytes: its pin is lifted for the update and put back, so it downloads again.
+            // Windows won't free a kept-offline file's old bytes: its pin is lifted for the update and put back, so it downloads
+            // again. The intent is recorded first, so a pin that can't be put back is put back by a later pass (or after a restart).
             var pinned = now.PinState == PinnedState;
-            if (pinned) SetPinState(handle, UnspecifiedState, recurse: false);
+            if (pinned) { state.Repin(remote, true); Save(); SetPinState(handle, UnspecifiedState, recurse: false); }
             try { Update(handle, SyncRules.Identity(server.Etag, remote), VerifyInSync | MarkInSync | Dehydrate, server); }
-            finally { if (pinned) SetPinState(handle, PinnedState, recurse: false); }
+            finally {
+                if (pinned) {
+                    try { SetPinState(handle, PinnedState, recurse: false); state.Repin(remote, false); }
+                    catch (IOException) { restored = false; }
+                }
+            }
         }
-        Touch(path, 0);
+        Touch(path, 0); // its next pass puts a pin back that couldn't be (RestorePin)
+        if (!restored) throw new IOException("its keep-on-this-device setting couldn't be put back yet");
+    }
+
+    /// <summary>Puts back a keep-on-this-device pin an update had to lift. Throws while it still can't (retried).</summary>
+    private void RestorePin(string path, string remote)
+    {
+        if (!state.NeedsRepin(remote)) return;
+        using (var handle = OpenIn(path, WriteAttributes)) SetPinState(handle, PinnedState, recurse: false);
+        state.Repin(remote, false);
     }
 
     /// <summary>Compares every filled folder. True when all of them were checked without an error.</summary>
@@ -1056,13 +1167,16 @@ public sealed class SyncEngine : IDisposable
     {
         var clean = true;
         if (!state.IsPopulated("") && (File.GetAttributes(root) & RecallOnOpen) == 0) state.Populate(""); // records lost: the root was filled before
-        foreach (var folder in state.Populated()) {
+        // Filled folders, and the folders of a delete or move not yet seen settled here (kept over a restart).
+        foreach (var folder in state.Populated().Union(state.Unsettled(), StringComparer.OrdinalIgnoreCase).ToList()) {
             var path = SyncRules.ToLocal(root, folder);
             clean &= await TrackedAsync(path, $"Checking \"{Path.GetFileName(path)}\"", async () => {
                 await work.WaitAsync(token);
-                try { await RefreshAsync(folder, token); } finally { work.Release(); }
+                try { if (await RefreshAsync(folder, token)) state.Settle(folder); } finally { work.Release(); }
             }, TimeSpan.FromMinutes(1)) is null;
         }
+        // A problem about something no longer here is over.
+        foreach (var key in problems.Keys.Where(key => key.Length > 3 && Path.IsPathRooted(key) && !Path.Exists(key)).ToList()) problems.TryRemove(key, out _);
         if (clean) loginNeeded = false;
         return clean;
     }
@@ -1088,25 +1202,28 @@ public sealed class SyncEngine : IDisposable
     {
         if (item.Dir) {
             if (ChangedHere(child)) { blocked[child] = $"\"{item.Name}\" is a file on the server but a changed folder here, so it's kept here"; return; }
-            if (!DeleteTree(child)) return; // something in it is open: the next pass tries again
+            if (!DeleteTree(child)) throw new IOException("something in it is open");
             state.Forget(remote);
         }
-        else if (!DeleteIfUnchanged(child, dir: false, item.Etag)) return;
+        else if (!DeleteIfUnchanged(child, dir: false, item.Etag)) throw new IOException("it is open or changed");
         CloudFilesApi.Create(path, folder, server);
     }
 
-    /// <summary>Fills a kept-offline folder Windows never asked for: its server items become placeholders, and a full
-    /// listing marks it filled. Names Windows made meanwhile are left as they are.</summary>
+    /// <summary>Fills a kept-offline folder Windows never asked for, deciding what it shows like a first open
+    /// (<see cref="Representable"/>). It is marked filled only when that is everything and each one is here: created now,
+    /// or this root's placeholder of that type already (a local item under the name is checked as a local change).</summary>
     private async Task FillAsync(string path, string remote, CancellationToken token)
     {
-        var listing = await api.ListAsync(remote, token);
+        var (entries, whole) = Representable(path, await api.ListAsync(remote, token));
         using (Hold(path, anchor!)) {
-            foreach (var (_, server, _, action) in SyncRules.Diff(listing.Entries, []))
-                if (action == SyncAction.CreatePlaceholder) {
-                    try { CloudFilesApi.Create(path, remote, server!); }
-                    catch (IOException) when (Path.Exists(Path.Combine(path, server!.Name))) { } // made meanwhile
-                }
-            if (!SyncRules.ShowsEverything(listing)) return;
+            foreach (var entry in entries) {
+                var local = Path.Combine(path, entry.Name);
+                try { if (!Path.Exists(local)) CloudFilesApi.Create(path, remote, entry); }
+                catch (IOException) when (Path.Exists(local)) { } // made meanwhile: checked below
+                catch (IOException) { whole = false; continue; }
+                if (!Shows(local, entry)) Touch(local, 0);
+            }
+            if (!whole) return;
             MarkFull(path, remote);
         }
         state.Populate(remote);
@@ -1118,7 +1235,8 @@ public sealed class SyncEngine : IDisposable
     private void DeleteLocal(string path, string remote, LocalItem item)
     {
         if (!item.Dir) {
-            if (DeleteIfUnchanged(path, dir: false, item.Etag)) state.Forget(remote);
+            if (!DeleteIfUnchanged(path, dir: false, item.Etag)) throw new IOException("it is open or changed");
+            state.Forget(remote);
             return;
         }
         if (ChangedHere(path)) {
@@ -1126,7 +1244,8 @@ public sealed class SyncEngine : IDisposable
             Touch(path, 0);
             return;
         }
-        if (DeleteTree(path)) state.Forget(remote);
+        if (!DeleteTree(path)) throw new IOException("something in it is open");
+        state.Forget(remote);
     }
 
     private bool ChangedHere(string folder)
@@ -1174,11 +1293,15 @@ public sealed class SyncEngine : IDisposable
     /// Windows' own programs (a virus scan, the search indexer, Explorer's previews), which open files nobody is using.</summary>
     private void OnOpened(nint info, nint parameters)
     {
-        if (CallbackInfo.ProcessId(info) == Environment.ProcessId || SyncRules.IsSystemProgram(CallbackInfo.ProcessImage(info))) return;
+        if (!IsSomeone(info)) return;
         var path = CallbackInfo.Read(info).Path;
         if (hydrating.ContainsKey(path) || IsOwn(path)) return;
-        _ = Task.Run(() => { try { RecordActivity(path); } catch (Exception) { } });
+        Admit(() => { RecordActivity(path); return Task.CompletedTask; }); // counted, so shutdown waits for it; skipped while stopping
     }
+
+    /// <summary>The request comes from a person's program: not this client, not one of Windows' or Defender's own.</summary>
+    private static bool IsSomeone(nint info) =>
+        CallbackInfo.ProcessId(info) != Environment.ProcessId && !SyncRules.IsSystemProgram(CallbackInfo.ProcessImage(info));
 
     private void OnDownloaded(string path)
     {
@@ -1262,7 +1385,7 @@ internal sealed class SyncState
             var moved = populated.Where(f => Under(f, from)).ToList();
             populated.ExceptWith(moved);
             populated.UnionWith(moved.Select(f => to + f[from.Length..]));
-            foreach (var key in activity.Keys.Where(f => Under(f, from)).ToList()) { activity[to + key[from.Length..]] = activity[key]; activity.Remove(key); }
+            foreach (var key in activity.Keys.Where(f => Under(f, from)).ToList()) { var when = activity[key]; activity.Remove(key); activity[to + key[from.Length..]] = when; }
         }
     }
 
@@ -1282,6 +1405,14 @@ internal sealed class SyncState
     internal void ClearBase(string remote) { lock (sync) bases.Remove(remote); }
     internal void Release(string folder, bool on) { lock (sync) { if (on) releasing.Add(folder); else releasing.Remove(folder); } }
     internal List<string> Releasing() { lock (sync) return releasing.ToList(); }
+    private HashSet<string> repin = new(StringComparer.OrdinalIgnoreCase), unsettled = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>A keep-on-this-device pin an update lifted and still has to put back.</summary>
+    internal void Repin(string remote, bool on) { lock (sync) { if (on) repin.Add(remote); else repin.Remove(remote); } }
+    internal bool NeedsRepin(string remote) { lock (sync) return repin.Contains(remote); }
+    /// <summary>A folder whose delete or move happened on the server but wasn't confirmed to Windows: checked until it matches.</summary>
+    internal void Unsettle(string folder) { lock (sync) unsettled.Add(folder); }
+    internal void Settle(string folder) { lock (sync) unsettled.Remove(folder); }
+    internal List<string> Unsettled() { lock (sync) return unsettled.ToList(); }
     internal DateTimeOffset LastExpiry { get { lock (sync) return lastExpiry; } set { lock (sync) lastExpiry = value; } }
     private DateTimeOffset lastExpiry;
     internal void Touch(string folder, DateTimeOffset when) { lock (sync) activity[folder] = when; }
@@ -1290,7 +1421,7 @@ internal sealed class SyncState
     internal List<string> ActivityFolders() { lock (sync) return activity.Keys.ToList(); }
 
     private sealed record Document(string? Binding, List<string> Populated, Dictionary<string, DateTimeOffset>? Activity, DateTimeOffset LastExpiry,
-        Dictionary<string, Saving>? Bases = null, List<string>? Releasing = null);
+        Dictionary<string, Saving>? Bases = null, List<string>? Releasing = null, List<string>? Repin = null, List<string>? Unsettled = null);
 
     internal static SyncState Load(string path, string binding)
     {
@@ -1303,6 +1434,8 @@ internal sealed class SyncState
             state.lastExpiry = document.LastExpiry;
             if (document.Bases is { } saved) state.bases = new(saved, StringComparer.OrdinalIgnoreCase);
             if (document.Releasing is { } released) state.releasing = new(released, StringComparer.OrdinalIgnoreCase);
+            if (document.Repin is { } repin) state.repin = new(repin, StringComparer.OrdinalIgnoreCase);
+            if (document.Unsettled is { } unsettled) state.unsettled = new(unsettled, StringComparer.OrdinalIgnoreCase);
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
         return state;
     }
@@ -1312,7 +1445,7 @@ internal sealed class SyncState
     {
         lock (saving) {
             byte[] bytes;
-            lock (sync) bytes = JsonSerializer.SerializeToUtf8Bytes(new Document(binding, Populated(), new(activity), lastExpiry, new(bases), releasing.ToList()));
+            lock (sync) bytes = JsonSerializer.SerializeToUtf8Bytes(new Document(binding, Populated(), new(activity), lastExpiry, new(bases), releasing.ToList(), repin.ToList(), unsettled.ToList()));
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try { File.WriteAllBytes(temporary, bytes); File.Move(temporary, path, overwrite: true); }

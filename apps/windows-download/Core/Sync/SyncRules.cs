@@ -204,15 +204,34 @@ public static class SyncRules
     }
 
     /// <summary>
-    /// Which running fetches a CANCEL_FETCH_DATA reaches, and the part of each it cancels. A cancel naming a request that is
-    /// running reaches only that request; otherwise every fetch of the same transfer that overlaps the range (one cancel
-    /// for several requests of the file). A fetch is only ever cancelled within the cancelled range.
+    /// What may be handed to Windows for the bytes still <paramref name="owed"/> within [<paramref name="from"/>,
+    /// <paramref name="to"/>): each owed part widened to whole 4 KiB pages (the last one may end at the end of the file),
+    /// kept inside that window, joined where they touch. A page with no owed byte in it is never sent. Windows takes
+    /// extra bytes on success and needs page-aligned offsets and lengths on success and failure alike.
+    /// <paramref name="from"/> must be page-aligned.
+    /// </summary>
+    public static List<(long Start, long End)> Submissions(IEnumerable<(long Start, long End)> owed, long from, long to, long fileSize)
+    {
+        var parts = new List<(long Start, long End)>();
+        foreach (var (start, end) in owed.Where(o => o.End > o.Start).OrderBy(o => o.Start)) {
+            var down = Math.Max(from, start & ~(Page - 1));
+            var up = Math.Min(to, end > fileSize - (Page - 1) ? fileSize : (end + Page - 1) & ~(Page - 1));
+            if (up <= down) continue;
+            if (parts.Count > 0 && down <= parts[^1].End) parts[^1] = (parts[^1].Start, Math.Max(parts[^1].End, up));
+            else parts.Add((down, up));
+        }
+        return parts;
+    }
+
+    /// <summary>
+    /// Which running fetches a CANCEL_FETCH_DATA reaches, and the part of each it cancels. A cancel naming a request reaches
+    /// only that request, and nothing once it has finished; a cancel naming none reaches every fetch of the same transfer
+    /// that overlaps the range. A fetch is only ever cancelled within the cancelled range.
     /// </summary>
     public static List<(long Id, long Start, long End)> CancelScope(IEnumerable<(long Id, long Transfer, long Request, long Start, long End)> fetches,
         long transfer, long request, long start, long end)
     {
-        var live = fetches.Where(f => f.Transfer == transfer).ToList();
-        if (request != 0 && live.Any(f => f.Request == request)) live = live.Where(f => f.Request == request).ToList();
+        var live = fetches.Where(f => f.Transfer == transfer && (request == 0 || f.Request == request)).ToList();
         return live.Where(f => f.End > start && f.Start < end).Select(f => (f.Id, Math.Max(f.Start, start), Math.Min(f.End, end))).ToList();
     }
 }

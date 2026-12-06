@@ -24,9 +24,13 @@ public sealed class SyncTray : IDisposable
         status = new Forms.ToolStripMenuItem("Starting") { Enabled = false };
         signIn = new Forms.ToolStripMenuItem("Sign in", null, async (_, _) => await SignInAsync()) { Visible = false };
         var menu = new Forms.ContextMenuStrip();
+        var quitting = new Forms.ToolStripMenuItem("Quit");
+        quitting.Click += async (_, _) => {
+            quitting.Enabled = false;
+            try { await QuitAsync(engine, quit); } finally { quitting.Enabled = true; }
+        };
         menu.Items.AddRange([status, new Forms.ToolStripSeparator(), signIn,
-            new Forms.ToolStripMenuItem("Open folder", null, (_, _) => OpenFolder()),
-            new Forms.ToolStripMenuItem("Quit", null, (_, _) => quit())]);
+            new Forms.ToolStripMenuItem("Open folder", null, (_, _) => OpenFolder()), quitting]);
         icon = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = plan.DisplayName, ContextMenuStrip = menu, Visible = true };
         icon.DoubleClick += (_, _) => OpenFolder();
     }
@@ -104,11 +108,21 @@ public sealed class SyncTray : IDisposable
         if (Directory.Exists(plan.Root)) Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { plan.Root } });
     }
 
+    /// <summary>Quit: the engine stops first (off the UI thread); the app ends only once it has. If it couldn't yet (work
+    /// still running, Windows refused the disconnect) it said why, stays running, and Quit again retries.</summary>
+    internal static async Task<bool> QuitAsync(SyncEngine? engine, Action quit)
+    {
+        if (engine is not null) await Task.Run(engine.Dispose);
+        if (engine is { Stopped: false }) return false;
+        quit();
+        return true;
+    }
+
     public void Dispose()
     {
+        engine?.Dispose(); // before the icon goes, so a refusal is still shown
         icon.Visible = false;
         icon.Dispose();
-        engine?.Dispose();
         if (engine is null || engine.Stopped) api?.Dispose(); // work still running keeps its API until the process ends
     }
 }

@@ -44,16 +44,21 @@ public partial class App : Application
         try {
             var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
             if (!id.StartsWith("LedgeTop.Files!" + sid + "!", StringComparison.Ordinal) && !id.StartsWith("LedgeTop.Files.Test!" + sid + "!", StringComparison.Ordinal))
-                return 1; // not this app's id for this user
+                return Refuse("not this app's id for this user");
             if (SyncRoot.Registered(id) is not { } registered) return 0;
-            if (registered.Binding is null) return 1; // not recorded by this app: left alone
+            if (registered.Binding is null) return Refuse("no binding recorded by this app"); // left alone
             if (!string.Equals(Path.TrimEndingDirectorySeparator(registered.Path), Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), StringComparison.OrdinalIgnoreCase)
-                || LedgeTop.WindowsDownload.Sync.SyncEngine.HasLink(registered.Path))
-                return 1; // registered elsewhere (or behind a link) than the folder this app uses: left alone
+                // The root itself is a Cloud Files placeholder once filled (a reparse point, not a link): only a junction or symlink counts there.
+                || LedgeTop.WindowsDownload.Sync.SyncEngine.HasLink(Path.GetDirectoryName(registered.Path)!) || new DirectoryInfo(registered.Path).LinkTarget is not null)
+                return Refuse($"registered at {registered.Path}, or behind a link"); // left alone
             SyncRoot.Unregister(id);
             return 0;
-        } catch (Exception) { return 1; }
+        } catch (Exception error) { return Refuse(error.GetType().Name + ": " + error.Message); }
     }
+
+    /// <summary>Why the last developer unregister refused or failed (shown by the tests).</summary>
+    internal static string? UnregisterRefusal;
+    private static int Refuse(string why) { UnregisterRefusal = why; return 1; }
 
     protected override void OnExit(ExitEventArgs e)
     {
