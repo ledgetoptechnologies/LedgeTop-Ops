@@ -134,12 +134,14 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 
 ## 7. Rollback
 ```sh
-k3s/deploy/rollback-staging.sh --remove [--cloudflared]   # first deploy: delete exactly what was applied
-k3s/deploy/rollback-staging.sh --undo [--cloudflared]     # a later deploy: previous revision of each Deployment
+k3s/deploy/rollback-staging.sh RECORD   # RECORD: the rollback record apply-staging.sh printed (ROLLBACK_RECORD)
 ```
-Pass `--cloudflared` only if the add-on was applied; without it the add-on is never touched. The add-on's config is a
-generated `cloudflared-config-<hash>`, so `--undo` returns the connector to its previous config too. Neither is
-atomic: each deletes or undoes, then waits, one object at a time.
-Neither waits for the clock gate, because neither writes data. Neither touches the namespace, Secrets, rqlite
-(A) or the renderer (C). If the seeded tester row must go too, ask stream A for a pinned delete as user
+Just before the gate, apply-staging.sh records the live state of every object in the snapshots it is about to apply
+(the exact inventory; a Secret is refused). The rollback returns exactly those objects to that state: one the attempt
+created is deleted, one it changed is replaced by its recorded state (a Deployment by its recorded pod template, so
+its recorded `cloudflared-config-<hash>` too), one it never reached is left alone. It then re-reads every object,
+fails unless each matches the record, and waits for each restored Deployment. No relative `rollout undo`, no
+`delete -k`, no label-wide delete; the add-on is in the inventory only if `--cloudflared` applied it. Not atomic: it
+stops at the first failure, and running it again continues from wherever the cluster is. It does not wait for the
+clock gate, because it writes no data. It never touches the namespace, Secrets, rqlite (A) or the renderer (C). If the seeded tester row must go too, ask stream A for a pinned delete as user
 `operator`.

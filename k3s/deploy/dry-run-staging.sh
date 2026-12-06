@@ -48,7 +48,7 @@ if [ -n "${FILES_SYNC_MANIFEST:-}" ]; then
   ! grep -q 'files-sync:TAG' "$T/files-sync.yaml" || { echo "dry run: files-sync image tag not set" >&2; exit 1; }
   renders+=("fsync=$T/files-sync.yaml")
 fi
-bash "$DIR/check-staging.sh"
+bash "$DIR/check-staging.sh" "$T/staging.yaml" "$T/cloudflared.yaml" # the same bytes pinned and submitted below
 "$PY" -I "$DIR/check-env-allowlist.py" "$T/staging.yaml" "$DIR/staging/env-allowlist.txt"
 "$PY" -I "$DIR/check-env-allowlist.py" "$T/cloudflared.yaml" "$DIR/cloudflared/env-allowlist.txt"
 "$PY" -I "$DIR/check-render.py" "${renders[@]}"

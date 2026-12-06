@@ -29,7 +29,7 @@ for v in 0 .nan .inf -1 -4.5 true; do # unquoted: YAML gives an int, float or bo
 done
 run "keepAliveTimeout 4 (unquoted, seconds): ok" 0 "originRequest:\n  keepAliveTimeout: 4\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
 run "keepAliveTimeout 1ms: ok (finite, above 0)" 0 "originRequest:\n  keepAliveTimeout: 1ms\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
-# Manifest mode: what the Deployment actually mounts, and exactly the five Worker routes.
+# Manifest mode: what the Deployment actually mounts, and exactly the approved ingress in order (first match wins).
 man() { # name expected_exit sed-script-on-the-real-render text-the-output-must-have
   kubectl kustomize "$SRC/cloudflared" | sed -e "$3" > "$T/m.yaml"
   out=$("${PYTHON:-python3}" -I "$CHECK" "$T/m.yaml" 2>&1); rc=$?
@@ -37,9 +37,12 @@ man() { # name expected_exit sed-script-on-the-real-render text-the-output-must-
   else echo "FAIL: manifest: $1: exit $rc (want $2, output with '$4'): $out"; fail=1; fi
 }
 man "the real add-on render: ok" 0 "" "ConfigMap cloudflared-config-"
-man "a Worker route missing: refused" 1 "/hostname: incoming-k3s-staging/d" "route incoming-k3s-staging.ledgetop.app -> http://ltds-ops-workers:8080 is missing"
-man "a route to the wrong Worker port: refused" 1 's|portal-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8081|portal-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8080|' "is not one of the Workers' routes"
+man "a Worker route missing: refused" 1 "/hostname: incoming-k3s-staging/d" "is not the approved ordered routes"
+man "a route to the wrong Worker port: refused" 1 's|portal-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8081|portal-k3s-staging.ledgetop.app, service: "http://ltds-ops-workers:8080|' "is not the approved ordered routes"
 man "an extra Worker route: refused" 1 's|^\( *\)- { hostname: ops-k3s-staging|\1- { hostname: extra.example.test, service: "http://ltds-ops-workers:8080" }\n&|' "extra.example.test"
+man "an earlier http_status:403 rule shadowing the ops route: refused" 1 's|^\( *\)- { hostname: ops-k3s-staging|\1- { hostname: ops-k3s-staging.ledgetop.app, service: "http_status:403" }\n&|' "is not the approved ordered routes"
+man "the ops route duplicated: refused" 1 's|^\( *\)\(- { hostname: ops-k3s-staging.*\)$|\1\2\n\1\2|' "is not the approved ordered routes"
+man "the catch-all moved first: refused" 1 '/- service: http_status:404/d; s|^\( *\)- { hostname: ops-k3s-staging|\1- service: http_status:404\n&|' "is not the approved ordered routes"
 man "--config not under any mount: refused" 1 "s|/etc/cloudflared/config/config.yaml|/etc/other/config.yaml|" "under 0 volume mounts"
 man "the mounted key is not in the ConfigMap: refused" 1 "s|^  config.yaml: |  other.yaml: |" "is not in the manifest"
 man "mounted config left at the default: refused" 1 "/^      keepAliveTimeout: 4s/d" "1m30s"

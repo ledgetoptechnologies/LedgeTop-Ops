@@ -4,9 +4,10 @@
   python3 -I k3s/deploy/check-origin-keepalive.py --detached <cloudflared config.yaml>   an additional check only
 
 A manifest is checked through what cloudflared actually reads: the Deployment cloudflared's `--config` path, the
-volume mounted there, and that ConfigMap's key. Its rules for ltds-ops-workers must be exactly ROUTES (every
-hostname with its origin, nothing missing, nothing extra). --detached reads a config file by itself, with no
-route set: it never stands in for the manifest check.
+volume mounted there, and that ConfigMap's key. Its ingress, in order, must be exactly INGRESS: cloudflared takes
+the first rule that matches, so an extra, duplicated or reordered rule (say an earlier http_status:403 for a Workers
+hostname) would change what a hostname reaches even with every expected rule present. --detached reads a config
+file by itself, with no route contract: it never stands in for the manifest check.
 
 workerd closes an idle HTTP connection after 5 s and has no setting to change that (its HttpOptions has none;
 the smoke checks the 5 s). cloudflared keeps idle origin connections for originRequest.keepAliveTimeout,
@@ -24,12 +25,15 @@ import yaml
 WORKERD_IDLE_CLOSE_S = 5.0
 MAX_S = 4.0  # 1 s under workerd's close, so a request in flight does not meet the close
 DEFAULT = "1m30s"  # cloudflared's default originRequest.keepAliveTimeout
-# The Workers' routes in the add-on (cloudflared/config.yaml); hostnames move with Hermes's and Beau's final names.
-ROUTES = {("ops-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8080"),
-          ("incoming-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8080"),
-          ("portal-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8081"),
-          ("delivery-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8081"),
-          ("ops-sync-k3s-staging.ledgetop.app", "http://ltds-ops-workers:8082")}
+# The add-on's whole ingress, in order (cloudflared/config.yaml), as (hostname, path, service); hostnames move with
+# Hermes's and Beau's final names.
+INGRESS = [("ops-k3s-staging.ledgetop.app", None, "http://ltds-ops-workers:8080"),
+           ("incoming-k3s-staging.ledgetop.app", None, "http://ltds-ops-workers:8080"),
+           ("portal-k3s-staging.ledgetop.app", None, "http://ltds-ops-workers:8081"),
+           ("delivery-k3s-staging.ledgetop.app", None, "http://ltds-ops-workers:8081"),
+           ("ops-sync-k3s-staging.ledgetop.app", None, "http://ltds-ops-workers:8082"),
+           ("files-k3s-staging.ledgetop.app", None, "http://files-sync:8080"),
+           (None, None, "http_status:404")]
 UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
 
 
@@ -77,7 +81,7 @@ def mounted_config(path):
 
 
 def check(path, detached=False):
-    problems, checked, seen = [], 0, set()
+    problems, checked = [], 0
     try:
         if detached:
             with open(path, encoding="utf-8") as f:
@@ -94,7 +98,6 @@ def check(path, detached=False):
             if "ltds-ops-workers" not in str(rule.get("service", "")):
                 continue
             checked += 1
-            seen.add((rule.get("hostname"), rule["service"]))
             value = (rule.get("originRequest") or {}).get("keepAliveTimeout", top)
             name = f"{rule.get('hostname', '(no hostname)')} -> {rule['service']}"
             try:
@@ -112,8 +115,9 @@ def check(path, detached=False):
     if not checked:
         problems.append("no ingress rule has service ltds-ops-workers; nothing was checked")
     elif not detached:
-        problems += [f"route {h} -> {s} is missing" for h, s in sorted(ROUTES - seen)]
-        problems += [f"route {h} -> {s} is not one of the Workers' routes" for h, s in sorted(seen - ROUTES, key=str)]
+        got = [(r.get("hostname"), r.get("path"), r.get("service")) for r in cfgs[0].get("ingress") or []]
+        if got != INGRESS:  # first match wins: compare the ordered list, not a set of pairs
+            problems.append(f"ingress is not the approved ordered routes: got {got}, want {INGRESS}")
     return problems
 
 

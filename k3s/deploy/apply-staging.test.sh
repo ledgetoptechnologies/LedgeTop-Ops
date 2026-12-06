@@ -9,7 +9,7 @@ REAL_KUBECTL=$(command -v kubectl) || { echo "needs kubectl (for kustomize)"; ex
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin"
 # A file given with -f is recorded as SNAP/<name> and its sha256 kept (files.sha), so a test can show it was the pinned render.
-printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\nfor a; do f=$a; done\ncase "$*" in *" -f "*) sha256sum < "$f" | sed "s| .*|  $(basename "$f" .yaml)|" >> "%s/files.sha" ;; esac\necho "$*" | sed "s| -f [^ ]*/| -f SNAP/|" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; "apply -f "*"${KUBECTL_FAIL_FILE:-@none@}") exit 5 ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" "$T" > "$T/bin/kubectl"
+printf '#!/bin/sh\n[ "$1" = kustomize ] && { echo "$2" >> "%s/kustomize.calls"; exec "%s" "$@"; }\nfor a; do f=$a; done\ncase "$*" in *" -f "*) sha256sum < "$f" | sed "s| .*|  $(basename "$f" .yaml)|" >> "%s/files.sha" ;; esac\necho "$*" | sed "s| -f [^ ]*/| -f SNAP/|" >> "%s/kubectl.calls"\ncase "$*" in "get -o json --ignore-not-found -f "*) exit 0 ;; *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; "apply -f "*"${KUBECTL_FAIL_FILE:-@none@}") exit 5 ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$T" "$REAL_KUBECTL" "$T" "$T" > "$T/bin/kubectl"
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
 prom() { # node synced source_offset [age_s] [read_ok]
@@ -19,8 +19,8 @@ D=$T/deploy
 fail=0
 run() { # name expected_exit expect_apply(yes|no) [script args...]
   local name=$1 want=$2 want_apply=$3; shift 3
-  rm -f "$T/kubectl.calls" "$T/files.sha"
-  PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
+  rm -f "$T/kubectl.calls" "$T/files.sha" "$T/kustomize.calls" "$T/rollback.json"
+  ROLLBACK_RECORD=$T/rollback.json PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
   applied=no; grep -qx "apply -f SNAP/staging.yaml" "$T/kubectl.calls" 2>/dev/null && applied=yes
   if [ "$rc" = "$want" ] && [ "$applied" = "$want_apply" ]; then echo "ok: $name (exit $rc, applied $applied)"
   else echo "FAIL: $name: exit $rc (want $want), applied $applied (want $want_apply)"; cat "$T/out"; fail=1; fi
@@ -30,8 +30,12 @@ calls_are() { # name expected-calls (newline separated)
 good() { prom prod1 1 0.0001; prom prod2 1 -0.0049; prom prod3 1 0.0012; }
 
 fresh; good;                            run "all checks pass, all nodes within 5 ms: apply runs" 0 yes
-calls_are "server dry run, then the apply, nothing else, both of the verified snapshot" "apply --dry-run=server -f SNAP/staging.yaml
+calls_are "pre-apply state read, server dry run, then the apply, nothing else, all of the verified snapshot" "get -o json --ignore-not-found -f SNAP/staging.yaml
+apply --dry-run=server -f SNAP/staging.yaml
 apply -f SNAP/staging.yaml"
+[ "$(sort "$T/kustomize.calls")" = "$(printf '%s
+' "$D/cloudflared" "$D/staging")" ] && echo "ok:   ...each overlay rendered once: the denylist, every check and the apply read the same snapshot" || { echo "FAIL: overlays rendered more than once"; cat "$T/kustomize.calls"; fail=1; }
+grep -q '"pre": null' "$T/rollback.json" && echo "ok:   ...the rollback record names the snapshot's objects (none exist yet)" || { echo "FAIL: no rollback record"; fail=1; }
 [ "$(sort -u "$T/files.sha")" = "$(grep '  staging$' "$SRC/composition.sha256")" ] && echo "ok:   ...the file applied is the pinned staging render"   || { echo "FAIL: applied file is not the pinned render"; cat "$T/files.sha"; fail=1; }
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
@@ -103,7 +107,9 @@ calls_are "  ...and kubectl was never called" ""
 
 # The add-on is applied only with --cloudflared, and only once Beau's Secret cloudflared-tunnel exists.
 fresh; good; run "--cloudflared with the Secret present: both applied" 0 yes --cloudflared
-calls_are "  ...Secret checked by name, server dry run of both, then both applied" "-n ltops-staging get secret cloudflared-tunnel -o name
+calls_are "  ...Secret checked by name, pre-apply state of both read, server dry run of both, then both applied" "-n ltops-staging get secret cloudflared-tunnel -o name
+get -o json --ignore-not-found -f SNAP/staging.yaml
+get -o json --ignore-not-found -f SNAP/cloudflared.yaml
 apply --dry-run=server -f SNAP/staging.yaml
 apply --dry-run=server -f SNAP/cloudflared.yaml
 apply -f SNAP/staging.yaml
@@ -112,7 +118,7 @@ KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudf
 calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
 good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
 good; KUBECTL_FAIL_FILE=cloudflared.yaml run "--cloudflared, the add-on's apply fails after the composition's: exit passes through" 5 yes --cloudflared
-grep -q 'what it applied stays: check, then rollback-staging.sh with the same --cloudflared choice' "$T/out" && echo "ok:   ...says the composition stays applied and how to roll back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
+grep -qF "what it applied stays: check, then rollback-staging.sh $T/rollback.json" "$T/out" && echo "ok:   ...says the composition stays applied and how to roll back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
 run "unknown flag: usage, nothing called" 2 no --tunnel; calls_are "  ...kubectl was never called" ""
 # The private preflight (dry-run-staging.sh --server) selects exactly what the apply would: the composition alone,
 # or with --cloudflared the add-on too; and it sends the verified render, never a second one from the source.
@@ -179,27 +185,44 @@ kubectl kustomize "$D/cloudflared" > "$T/cf.yaml"
 grep -q "is allowed only on cloudflared's policy (the add-on input)" "$T/out" && grep -q 'Service/cloudflared-metrics: type NodePort: only the cloudflared add-on may' "$T/out" \
   && echo "ok: the add-on's objects given as composition input are refused (its label does not make it the add-on)" || { echo "FAIL: addon-by-label"; cat "$T/out"; fail=1; }
 
-fresh
-SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove
-calls_are "  ...deletes only the composition's objects, never the unselected add-on" "delete -k $D/staging --ignore-not-found=true --wait=true"
-SCRIPT=$D/rollback-staging.sh run "rollback --remove --cloudflared" 0 no --remove --cloudflared
-calls_are "  ...the add-on and its generated ConfigMaps first, then the composition" "delete -k $D/cloudflared --ignore-not-found=true --wait=true
--n ltops-staging delete configmap -l app.kubernetes.io/name=cloudflared --ignore-not-found=true --wait=true
-delete -k $D/staging --ignore-not-found=true --wait=true"
-SCRIPT=$D/rollback-staging.sh run "rollback --undo" 0 no --undo
-calls_are "  ...undoes both Deployments, then waits for them; the connector untouched" "-n ltops-staging rollout undo deployment/ltds-ops-workers
--n ltops-staging rollout undo deployment/ltds-d1-standin
--n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s
--n ltops-staging rollout status deployment/ltds-d1-standin --timeout=300s"
-SCRIPT=$D/rollback-staging.sh run "rollback --undo --cloudflared" 0 no --undo --cloudflared
-calls_are "  ...the connector too (its previous revision names its previous generated config)" "-n ltops-staging rollout undo deployment/ltds-ops-workers
--n ltops-staging rollout undo deployment/ltds-d1-standin
--n ltops-staging rollout undo deployment/cloudflared
--n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s
--n ltops-staging rollout status deployment/ltds-d1-standin --timeout=300s
--n ltops-staging rollout status deployment/cloudflared --timeout=300s"
-SCRIPT=$D/rollback-staging.sh run "rollback with no mode: usage, nothing called" 2 no
-calls_are "  ...kubectl was never called" ""
-SCRIPT=$D/rollback-staging.sh run "rollback with an unknown flag: usage, nothing called" 2 no --remove --tunnel
-calls_are "  ...kubectl was never called" ""
+# Rollback (rollback-record.py, rollback-staging.sh) on a record-only fake cluster (fake-kubectl.py; not real
+# Kubernetes): exactly the attempted inventory returns to its captured pre-apply state, and nothing else is touched.
+fresh; PY=${PYTHON:-python3}; mkdir -p "$T/fbin"
+printf '#!/bin/sh\nexec "%s" -I "%s/fake-kubectl.py" "%s/state.json" "%s/fcalls" "$@"\n' "$PY" "$D" "$T" "$T" > "$T/fbin/kubectl"; chmod +x "$T/fbin/kubectl"
+fk() { PATH="$T/fbin:$PATH" kubectl "$@"; }
+seed() { echo '{}' > "$T/state.json"; for f; do fk apply -f "$f" > /dev/null; done; rm -f "$T/fcalls"; }
+capture() { local p=(); for f; do fk get -o json --ignore-not-found -f "$f" > "$f.live"; p+=("$f" "$f.live"); done; "$PY" -I "$D/rollback-record.py" capture "$T/rec.json" "${p[@]}" > "$T/out" 2>&1; }
+rollback() { rm -f "$T/fcalls"; PATH="$T/fbin:$PATH" bash "$D/rollback-staging.sh" "$@" > "$T/out" 2>&1; }
+obj() { "$PY" -I -c 'import json,sys; s=json.load(open(sys.argv[1])); o=s.get(sys.argv[2]); print("absent" if o is None else "%s writes=%d" % (o["obj"]["spec"]["template"]["spec"]["containers"][0]["image"] if o["obj"]["kind"] == "Deployment" else "present", o["writes"]))' "$T/state.json" "$1"; }
+check() { if [ "$2" = "$3" ]; then echo "ok:   ...$1"; else echo "FAIL: $1: got '$2', want '$3'"; cat "$T/out"; fail=1; fi; }
+kubectl kustomize "$D/staging" > "$T/snap.yaml"; kubectl kustomize "$D/cloudflared" > "$T/snapcf.yaml"
+NEW=$(grep -o 'ltds-ops-workers:[0-9a-f]*-[0-9a-f]*' "$T/snap.yaml" | head -1 | cut -d: -f2)
+sed "s|:$NEW|:pre000000000-pre0000000|g" "$T/snap.yaml" > "$T/pre.yaml"
+"$PY" -I -c 'import sys,yaml; print(yaml.safe_dump([d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "Deployment" and d["metadata"]["name"] == "ltds-ops-workers"][0]))' "$T/snap.yaml" > "$T/workers-only.yaml"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: unrelated, namespace: ltops-staging }\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: cloudflared-config-older, namespace: ltops-staging, labels: { app.kubernetes.io/name: cloudflared } }\n' > "$T/unrelated.yaml"
+W=Deployment/ltops-staging/ltds-ops-workers; SI=Deployment/ltops-staging/ltds-d1-standin
+# Hermes's model (pre Workers 3 / stand-in 7, partial Workers 4 / stand-in 7): only the Workers changed.
+seed "$T/pre.yaml" "$T/unrelated.yaml"; capture "$T/snap.yaml"; fk apply -f "$T/workers-only.yaml" > /dev/null
+rollback "$T/rec.json"; check "partial apply (only the Workers changed): rollback exits 0" "$?" 0
+check "the Workers are back to the recorded template" "$(obj $W)" "ltds-ops-workers:pre000000000-pre0000000 writes=3"
+check "the unchanged stand-in is never written" "$(obj $SI)" "ltds-ops-standin:pre000000000-pre0000000 writes=1"
+check "kubectl calls: read, replace the Workers alone, re-read, wait for the Workers" "$(sed 's|-f [^ ]*/|-f W/|' "$T/fcalls")" "get -o json --ignore-not-found -f W/inventory.json
+replace -f W/replace.json
+get -o json --ignore-not-found -f W/inventory.json
+-n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s"
+check "objects outside the inventory are untouched" "$(obj ConfigMap/ltops-staging/unrelated) $(obj ConfigMap/ltops-staging/cloudflared-config-older)" "present writes=1 present writes=1"
+rollback "$T/rec.json"; check "a second rollback finds nothing to change" "$?:$(grep -c -E '^(replace|delete|create)' "$T/fcalls")" "0:0"
+# First deploy, with the add-on: everything in the inventory was new, so it is deleted, by name, and nothing else.
+seed "$T/unrelated.yaml"; capture "$T/snap.yaml" "$T/snapcf.yaml"; fk apply -f "$T/snap.yaml" > /dev/null; fk apply -f "$T/snapcf.yaml" > /dev/null
+rollback "$T/rec.json"; check "first deploy: rollback exits 0" "$?" 0
+check "only the two unrelated ConfigMaps are left" "$("$PY" -I -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))))' "$T/state.json")" "['ConfigMap/ltops-staging/cloudflared-config-older', 'ConfigMap/ltops-staging/unrelated']"
+check "one delete of the recorded inventory; no -k, no label selector, no rollout undo" "$(grep -c -E ' -k | -l |rollout undo' "$T/fcalls"):$(grep -c '^delete ' "$T/fcalls")" "0:1"
+# A restore that does not take is reported, not passed.
+seed "$T/pre.yaml"; capture "$T/snap.yaml"; fk apply -f "$T/workers-only.yaml" > /dev/null
+FAKE_REPLACE_NOOP=1 rollback "$T/rec.json"; check "a replace that changes nothing: rollback fails" "$?" 1
+grep -q "NOT restored: $W does not match its record" "$T/out" && echo "ok:   ...names the object" || { echo "FAIL: unrestored object not named"; cat "$T/out"; fail=1; }
+printf 'apiVersion: v1\nkind: Secret\nmetadata: { name: s, namespace: ltops-staging }\n' > "$T/secret.yaml"; seed
+capture "$T/secret.yaml"; check "a Secret in the inventory: capture refused (the record never holds Secret content)" "$?:$(grep -c 'never holds Secret content' "$T/out")" "1:1"
+rollback; check "rollback without a record: usage" "$?" 2
+rollback "$T/no-such.json"; check "rollback with a missing record: usage" "$?" 2
 exit $fail

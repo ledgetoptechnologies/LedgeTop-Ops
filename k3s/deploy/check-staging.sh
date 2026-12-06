@@ -2,9 +2,13 @@
 # Render the staging overlay and fail if it still carries production values: a production
 # hostname, the production Cloudflare account or Access team, or SMTP mail switched on. Unfilled REPLACE_
 # placeholders also fail unless --allow-placeholders (for reviewing before a target exists).
+#   check-staging.sh [--allow-placeholders] [FILE...]   FILEs: check those rendered files (dry-run-staging.sh passes the
+#                                                       very snapshots it pins and submits); none: render both overlays
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT=$(kubectl kustomize "$DIR/staging"; kubectl kustomize "$DIR/cloudflared") # the composition and its optional add-on
+files=(); for a; do [ "$a" = --allow-placeholders ] || files+=("$a"); done
+if [ ${#files[@]} -gt 0 ]; then OUT=$(cat "${files[@]}")
+else OUT=$(kubectl kustomize "$DIR/staging"; kubectl kustomize "$DIR/cloudflared"); fi # the composition and its optional add-on
 fail=0
 leaks=$(grep -nE '(^|[^-a-z0-9])(ops|portal|delivery|client|incoming|ops-sync|project-alpha|viewer)?\.?(ledgetop\.app|ledgetopdroneservices\.com|ledgetoptechnologies\.com)' <<<"$OUT" | grep -v 'k3s-staging\.ledgetop\.app' || true)
 [ -n "$leaks" ] && { echo "production hostnames in staging:"; echo "$leaks"; fail=1; }
