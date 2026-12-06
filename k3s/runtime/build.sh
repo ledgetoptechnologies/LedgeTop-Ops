@@ -44,9 +44,11 @@ find "$CTX" "$RT" "$BT" -type d -exec chmod 0755 {} +
 find "$CTX" "$RT" "$BT" -type f -perm /111 -exec chmod 0755 {} +
 find "$CTX" "$RT" "$BT" -type f ! -perm /111 -exec chmod 0644 {} +
 # --provenance/--sbom off: attestations record build time, so the image index digest would vary.
+# --no-cache always: a cached layer built before the commit keeps mtimes older than SOURCE_DATE_EPOCH, which
+# rewrite-timestamp does not clamp, so a cached build can differ from a fresh one (seen on 1f4eb1ebe).
 for target in workers standin; do
   docker buildx build "$CTX" -f "$RT/Dockerfile" --build-context runtime="$RT" --build-context bindings="$BT/k3s/bindings" --target "$target" \
-    --build-arg SOURCE_DATE_EPOCH="$EPOCH" ${NO_CACHE:+--no-cache} \
+    --build-arg SOURCE_DATE_EPOCH="$EPOCH" --no-cache \
     --provenance=false --sbom=false \
     --label org.opencontainers.image.revision="$SHA" --label ltds.bindings.revision="$BSHA" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
     --output "type=oci,dest=$OUT/ltds-ops-$target-$TAG.oci.tar,name=docker.io/library/ltds-ops-$target:$TAG,rewrite-timestamp=true"
