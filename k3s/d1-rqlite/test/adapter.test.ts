@@ -295,6 +295,72 @@ test("probe: a malformed fence answer is asked again, never taken as 'not applie
   }
 });
 
+// ---- Hermes A902-692a5416 consumed-evidence probe: pin cell, error prefix, exact numbers ----
+// Each write is answered by `shape` (results: one per statement sent, pin cell first when pinned); the fence answers
+// `fenceAnswer`. Returns the error (if any), the session's bookmark and how many writes and fences were sent.
+async function consumed(shape: (r: any[], body: any) => void, pinClock = false, fenceAnswer: object = { results: [{}, {}, { values: [[0]] }] }) {
+  let writes = 0, fences = 0;
+  const db = new RqliteD1Database({ url: "http://x", pinClock, timeoutMs: 300, attemptTimeoutMs: 50, fetch: async (_u, i) => {
+    const stmts = JSON.parse(String(i?.body)) as string[][];
+    if (stmts.some((st) => st[0].startsWith("SELECT value < 0"))) { fences++; return new Response(JSON.stringify(fenceAnswer)); }
+    writes++;
+    const results: any[] = stmts.map((st) => (st[0].startsWith("SELECT rq_pin") ? { columns: ["rq_pin(?, ?)"], values: [[1]] } : { rows_affected: 1, last_insert_id: 1 }));
+    const body: any = { results };
+    shape(results, body);
+    return new Response(JSON.stringify(body).replaceAll('"OVERFLOW"', "1e309"));
+  } });
+  const s = db.withSession();
+  let error: any, answer: any;
+  try { answer = await s.prepare("INSERT INTO t VALUES (1)").run(); } catch (e) { error = e; }
+  return { error, answer, bookmark: s.getBookmark(), writes, fences };
+}
+test("probe: a missing or mistyped pin cell, a contradictory answer or an inexact number is not write evidence: fenced once, bookmark untouched", async () => {
+  const counter: [string, (r: any[], b: any) => void, boolean][] = [
+    ["pin missing", (r) => { r[0] = {}; }, true],
+    ["pin a string", (r) => { r[0] = { columns: ["rq_pin"], values: [["1"]] }; }, true],
+    ["pin two cells", (r) => { r[0] = { columns: ["a", "b"], values: [[1, 1]] }; }, true],
+    ["statement error then a marker", (r) => { r[0] = { error: "no such table: t" }; }, false],
+    ["envelope error beside results", (_r, b) => { b.error = "synthetic refusal"; }, false],
+    ["raft_index 1e309", (_r, b) => { b.raft_index = "OVERFLOW"; }, false],
+    ["raft_index 1.5", (_r, b) => { b.raft_index = 1.5; }, false],
+    ["raft_index negative", (_r, b) => { b.raft_index = -1; }, false],
+    ["rows_affected 1e309", (r) => { r[0].rows_affected = "OVERFLOW"; }, false],
+    ["rows_affected 0.5", (r) => { r[0].rows_affected = 0.5; }, false],
+    ["last_insert_id 2^53+2", (r) => { r[0].last_insert_id = 2 ** 53 + 2; }, false],
+  ];
+  for (const [name, shape, pin] of counter) {
+    const c = await consumed(shape, pin);
+    assert.ok(c.error && lost(c.error), `${name}: ${c.error?.message}`);
+    assert.deepEqual([c.writes, c.fences, c.bookmark], [1, 1, null], name);
+  }
+});
+test("probe controls: signed rowID, genuine rollback prefix, envelope-only refusal and a numeric pin other than 1 keep their meaning; valid indexes advance the bookmark", async () => {
+  const signed = await consumed((r, b) => { r[0].last_insert_id = -1; b.raft_index = 9; });
+  assert.equal(signed.answer.meta.last_row_id, -1);
+  assert.equal(signed.bookmark, "rqlite-0000000000000009");
+  // rqlite stops at the first error: a short prefix ending in it is a known rollback (no fence), pinned or not.
+  const rollback = await consumed((r, b) => { b.results = [{ error: "no such table: t" }]; });
+  assert.match(rollback.error.message, /no such table: t/);
+  assert.deepEqual([rollback.error.code, rollback.error.statementIndex, rollback.fences], [undefined, 0, 0]);
+  const pinnedRollback = await consumed((r, b) => { b.results = [r[0], { error: "no such table: t" }]; }, true);
+  assert.deepEqual([pinnedRollback.error.code, pinnedRollback.error.statementIndex, pinnedRollback.fences], [undefined, 0, 0]);
+  // A failed final statement (the marker or prune) is the last result too: a known rollback.
+  const finalErr = await consumed((r) => { r[r.length - 1] = { error: "UNIQUE constraint failed: _cf_KV.key" }; });
+  assert.deepEqual([finalErr.error.code, finalErr.fences], [undefined, 0]);
+  const refusal = await consumed((_r, b) => { delete b.results; b.error = "synthetic refusal"; });
+  assert.match(refusal.error.message, /synthetic refusal/);
+  assert.deepEqual([refusal.error.code, refusal.fences], [undefined, 0]);
+  const unpinned = await consumed((r) => { r[0] = { columns: ["rq_pin(?, ?)"], values: [[0]] }; }, true);
+  assert.match(unpinned.error.message, /rq_pin was not applied to a write/);
+  assert.equal(unpinned.fences, 0);
+  // The fence's own index advances the bookmark only when exact; an inexact one is asked again, then unknown.
+  const fenced = await consumed((_r, b) => { b.raft_index = 1.5; }, false, { raft_index: 12, results: [{}, {}, { values: [[0]] }] });
+  assert.equal(fenced.bookmark, "rqlite-000000000000000c");
+  const badFence = await consumed((_r, b) => { b.raft_index = 1.5; }, false, { raft_index: 1.5, results: [{}, {}, { values: [[0]] }] });
+  assert.deepEqual([badFence.error.code, badFence.writes, badFence.bookmark], ["RQLITE_WRITE_OUTCOME_UNKNOWN", 1, null]);
+  assert.ok(badFence.fences >= 1); // repeats are covered by the fence probe above (longer deadline)
+});
+
 // The marker, fence and prune SQL as sent, run on real SQLite (node:sqlite) behind a minimal transactional /db/request.
 test("_cf_KV: marker positive, fence negative, fence of an applied write reads 0, prune drops only expired d1rq.wo. keys", async () => {
   const { DatabaseSync } = await import("node:sqlite");
