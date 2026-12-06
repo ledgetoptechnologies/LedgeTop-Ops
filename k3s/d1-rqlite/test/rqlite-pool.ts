@@ -7,11 +7,27 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareNodes } from "./compare-nodes.ts";
+import { request as httpRequest } from "node:http";
 
 export const CLUSTER_URLS = (process.env.D1_RQLITE_URLS || "http://127.0.0.1:5001,http://127.0.0.1:5101,http://127.0.0.1:5201,http://127.0.0.1:5301").split(",");
 const NODE_PORT_STEP = 10; // node n of a cluster listens on base + n*10
-// Tests stub global fetch (vi.stubGlobal) for their own outbound calls; the pool must keep talking to rqlite.
-const realFetch = globalThis.fetch.bind(globalThis);
+// Tests stub global fetch (vi.stubGlobal) and fake timers (vi.useFakeTimers); the pool must keep talking to rqlite.
+// Node's fetch (undici) reads the global timers and stalls under fake ones (lifecycle-readiness: a request to a second
+// cluster never returned), so the pool uses node:http, whose timers are internal.
+function httpFetch(url: string, init: { method: string; headers: Record<string, string>; body?: ArrayBuffer | Uint8Array; signal?: AbortSignal | null }): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method: init.method, headers: init.headers, signal: init.signal ?? undefined }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("error", reject);
+      res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode ?? 502, statusText: res.statusMessage, headers: { "content-type": String(res.headers["content-type"] ?? "application/json") } })));
+    });
+    req.on("error", reject);
+    req.end(init.body ? Buffer.from(init.body instanceof Uint8Array ? init.body : new Uint8Array(init.body)) : undefined);
+  });
+}
+// test/pool.test.ts injects a captured fetch here (no rqlite).
+const realFetch: typeof httpFetch = (globalThis as { __d1rqPoolFetch?: typeof httpFetch }).__d1rqPoolFetch ?? httpFetch;
 
 // busy: requests forwarding (or waiting for the reset) on this slot; resetting: its compare + /db/load is running.
 // A slot is wiped only when idle, so a reset never lands under a request still in flight.

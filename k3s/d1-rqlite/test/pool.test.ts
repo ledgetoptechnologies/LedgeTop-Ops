@@ -1,6 +1,6 @@
 // Harness pool behaviour with a captured fetch (no rqlite):
 //   D1_RQLITE_URLS=http://pool-fixture.invalid:5001 D1_RQLITE_PIN=0 node --test k3s/d1-rqlite/test/pool.test.ts
-// One slot; the pool's fetch is replaced before it is imported (it binds globalThis.fetch at load).
+// One slot; the pool's transport (and compare-nodes' fetch) is replaced before the pool is imported.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -8,7 +8,7 @@ process.env.D1_RQLITE_URLS = "http://pool-fixture.invalid:5001";
 process.env.D1_RQLITE_PIN = "0";
 const events: string[] = [];
 let holdA: Promise<void> | null = null, startedA = () => {};
-globalThis.fetch = async (address: string | URL | Request, init: RequestInit = {}) => {
+const fake = async (address: string | URL | Request, init: RequestInit = {}) => {
   const url = new URL(String(address));
   assert.equal(url.hostname, "pool-fixture.invalid");
   if (url.pathname === "/db/load") { events.push("reset"); return Response.json({}); }
@@ -18,6 +18,8 @@ globalThis.fetch = async (address: string | URL | Request, init: RequestInit = {
   else events.push(`app:${body[0]}`);
   return Response.json({ results: [{ columns: [], values: [] }] });
 };
+globalThis.fetch = fake;
+(globalThis as any).__d1rqPoolFetch = fake;
 const pool = await import("./rqlite-pool.ts");
 const req = (key: string, text: string) => new Request(`http://d1rq-pool/${key}/db/request`, {
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify([text]) });

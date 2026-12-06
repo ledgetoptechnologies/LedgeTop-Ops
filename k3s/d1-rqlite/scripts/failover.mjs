@@ -82,10 +82,21 @@ const okEnds = [...writes.filter((o) => o.outcome === "ok" && o.end <= killedAt)
 const writeGapMs = Math.max(...okEnds.slice(1).map((e, i) => e - okEnds[i]));
 const counts = {};
 for (const o of ops) counts[`${o.kind} ${o.outcome}`] = (counts[`${o.kind} ${o.outcome}`] ?? 0) + 1;
+// Verdict (the exit status): no mismatch, every call settled with a known outcome (no outcome-unknown write, no
+// error), and no call or write gap longer than MAX_STALL_MS (default 10 s, the README worst case with margin).
+const maxStallMs = Number(process.env.MAX_STALL_MS ?? 10000);
+const known = new Set(["ok", "RQLITE_WRITE_APPLIED_RESULT_LOST", "RQLITE_WRITE_NOT_APPLIED"]);
+const unsettled = ops.filter((o) => !known.has(o.outcome));
+const failures = [
+  ...(wrong.length ? [`${wrong.length} mismatches`] : []),
+  ...(unsettled.length ? [`${unsettled.length} calls without a known outcome`] : []),
+  ...[["writeGapMs", writeGapMs], ["longestWriteMs", longest("write")], ["longestReadMs", longest("read")]].filter(([, v]) => v > maxStallMs).map(([k, v]) => `${k} ${v} > ${maxStallMs}`),
+];
 console.log(JSON.stringify({
+  verdict: failures.length ? "FAIL" : "PASS", failures, maxStallMs,
   mode, members: single ? 1 : 3,
   writeGapMs,
   longestWriteMs: longest("write"), longestReadMs: longest("read"),
-  outcomes: counts, mismatches: wrong.length, mismatchSample: wrong.slice(0, 3),
+  outcomes: counts, mismatches: wrong.length, mismatchSample: wrong.slice(0, 3), unsettledSample: unsettled.slice(0, 3),
 }, null, 1));
-process.exit(wrong.length ? 1 : 0);
+process.exit(failures.length ? 1 : 0);

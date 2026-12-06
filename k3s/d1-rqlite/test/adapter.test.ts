@@ -4,10 +4,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RqliteD1Database } from "../src/d1-rqlite.ts";
 
-const ok = (body: unknown) => async () => new Response(JSON.stringify(body), { status: 200 });
+// A complete rqlite answer: one result per statement sent (the outcome marker's insert reports one row).
+const acked = (extra: object = {}) => async (_u: string | URL | Request, i?: RequestInit) =>
+  new Response(JSON.stringify({ results: (JSON.parse(String(i?.body)) as unknown[]).map(() => ({ last_insert_id: 1, rows_affected: 1 })), ...extra }), { status: 200 });
 
 test("a bookmark passed in never moves backwards", async () => {
-  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: ok({ results: [{ last_insert_id: 1, rows_affected: 1 }], raft_index: 8 }) });
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: acked({ raft_index: 8 }) });
   const s = db.withSession("rqlite-00000000000000ff");
   await s.prepare("INSERT INTO t VALUES (1)").run();
   assert.equal(s.getBookmark(), "rqlite-00000000000000ff");
@@ -52,7 +54,7 @@ test("after dispatch, a cut-off body, a 5xx or invalid JSON leaves a write's out
 
 test("exec skips blank lines like D1 (rqlite returns no result for an empty statement)", async () => {
   let sent: unknown[] = [];
-  const fetch = async (_u: string | URL | Request, i?: RequestInit) => { sent = JSON.parse(String(i?.body)); return new Response(JSON.stringify({ results: sent.map(() => ({})) })); };
+  const fetch = async (_u: string | URL | Request, i?: RequestInit) => { sent = JSON.parse(String(i?.body)); return new Response(JSON.stringify({ results: sent.map(() => ({ rows_affected: 1 })) })); };
   const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
   assert.equal((await db.exec("\n  CREATE TABLE a(x);\n\n  CREATE TABLE b(x);\n    ")).count, 2);
   assert.equal(sent.filter((st: any) => !String(st[0]).includes("_cf_KV")).length, 2);
@@ -64,7 +66,7 @@ test("pinClock is on by default and pins every request, reads too (rq_pin v4)", 
   const fetch = async (u: string | URL | Request, i?: RequestInit) => {
     bodies.push(`${u} ${i?.body}`);
     const n = JSON.parse(String(i?.body)).length;
-    return new Response(JSON.stringify({ results: Array.from({ length: n }, (_, k) => (k === 0 && String(i?.body).includes("rq_pin") ? { columns: ["p"], values: [[1]] } : { columns: ["a"], values: [[1]] })) }));
+    return new Response(JSON.stringify({ results: Array.from({ length: n }, (_, k) => (k === 0 && String(i?.body).includes("rq_pin") ? { columns: ["p"], values: [[1]] } : { columns: ["a"], values: [[1]], rows_affected: 1 })) }));
   };
   const db = new RqliteD1Database({ url: "http://x", fetch });
   await db.prepare("SELECT 1 a").all();
@@ -200,4 +202,89 @@ test("a request stuck on a member that still reports ready (a follower forwardin
     assert.deepEqual(c.calls.map((x) => x.kind), ["write", "fence", "write"]);
     assert.equal(c.applied.length, 1);
   });
+});
+
+// ---- Hermes A902-277be62 probe: an answer is write evidence only if it is complete ----
+// A fetch that answers writes per `mode` and records every request; the fence (its own request) answers "applied".
+function probe(mode: "null" | "no-marker" | "invalid-json" | "valid", pinClock = false) {
+  const calls: string[][] = [];
+  const fetch = async (_u: string | URL | Request, i?: RequestInit) => {
+    const stmts = JSON.parse(String(i?.body)) as string[][]; calls.push(stmts.map((st) => st[0]));
+    if (stmts.some((st) => st[0].startsWith("SELECT value < 0"))) return new Response(JSON.stringify({ results: [{}, {}, { values: [[0]] }] }));
+    const pinned = (st: string[]) => (st[0].startsWith("SELECT rq_pin") ? { values: [[1]] } : { rows_affected: 1, last_insert_id: 1 });
+    if (mode === "null") return new Response("null");
+    if (mode === "no-marker") return new Response(JSON.stringify({ results: stmts.filter((st) => !st[0].includes("_cf_KV")).map(pinned) }));
+    if (mode === "invalid-json") return new Response("notjson");
+    return new Response(JSON.stringify({ results: stmts.map(pinned) }));
+  };
+  return { db: new RqliteD1Database({ url: "http://x", pinClock, timeoutMs: 300, attemptTimeoutMs: 50, fetch }), calls };
+}
+const lost = (e: any) => e.code === "RQLITE_WRITE_APPLIED_RESULT_LOST" && /do not retry it/.test(e.message);
+
+test("probe: a complete acknowledgement is a success, pinned or not", async () => {
+  for (const pin of [false, true]) assert.equal((await probe("valid", pin).db.prepare("INSERT INTO t VALUES (1)").run()).success, true);
+});
+test("probe: HTTP 200 JSON null is not write evidence: fenced once, never resent", async () => {
+  const p = probe("null");
+  await assert.rejects(p.db.prepare("INSERT INTO t VALUES (1)").run(), lost);
+  assert.equal(p.calls.length, 2);
+  await assert.rejects(probe("null").db.prepare("SELECT 1").all(), /malformed response/); // a read is not fenced
+});
+test("probe: app results without the outcome marker's result (pinned or not) are not write evidence", async () => {
+  for (const pin of [false, true]) {
+    const p = probe("no-marker", pin);
+    await assert.rejects(p.db.prepare("INSERT INTO t VALUES (1)").run(), lost, `pin=${pin}`);
+    assert.equal(p.calls.length, 2);
+  }
+  // Any other count, or a marker that wrote no row, goes to the fence too.
+  for (const results of [[{}, {}, {}, {}], [{ rows_affected: 1 }, {}, { rows_affected: 0 }], [{ rows_affected: 1 }, {}, null], {}]) {
+    let n = 0;
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 300, fetch: async () => new Response(JSON.stringify(n++ ? { results: [{}, {}, { values: [[0]] }] } : Array.isArray(results) ? { results } : results)) });
+    await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), lost, JSON.stringify(results));
+  }
+});
+test("probe: exec keeps the RQLITE_WRITE_* code under D1_EXEC_ERROR", async () => {
+  await assert.rejects(probe("invalid-json").db.exec("CREATE TABLE t(x);"), (e: any) => e.message.startsWith("D1_EXEC_ERROR:") && lost(e));
+  // A statement error is a known rollback: no fence, no outcome code.
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: async () => new Response(JSON.stringify({ results: [{ error: "no such table: t" }] })) });
+  await assert.rejects(db.exec("INSERT INTO t VALUES (1);"), (e: any) => /^D1_EXEC_ERROR: Error in line 1: .*no such table: t/.test(e.message) && e.code === undefined);
+});
+
+// The marker, fence and prune SQL as sent, run on real SQLite (node:sqlite) behind a minimal transactional /db/request.
+test("_cf_KV: marker positive, fence negative, fence of an applied write reads 0, prune drops only expired d1rq.wo. keys", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sq = new DatabaseSync(":memory:");
+  const sent: string[] = [];
+  const fetch = async (_u: string | URL | Request, i?: RequestInit) => {
+    const stmts = JSON.parse(String(i?.body)) as [string, ...any[]][];
+    sq.exec("BEGIN");
+    const results = stmts.map(([sql, ...args]) => { sent.push(sql); const st = sq.prepare(sql); return /^\s*SELECT/i.test(sql) ? { values: st.all(...args).map((r: any) => Object.values(r)) } : { rows_affected: Number(st.run(...args).changes) }; });
+    sq.exec("COMMIT");
+    return new Response(JSON.stringify({ results }));
+  };
+  sq.exec("CREATE TABLE t(a)");
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch });
+  await db.prepare("INSERT INTO t VALUES (1)").run();
+  const rows = () => sq.prepare("SELECT key, value FROM _cf_KV ORDER BY key").all() as { key: string; value: number }[];
+  const [m] = rows();
+  assert.match(m.key, /^d1rq\.wo\.[0-9a-f]{32}$/); assert.ok(m.value > 0);
+  // The fence's own SQL against the applied write's key: it inserts nothing and reads "applied" (0).
+  sq.exec(`INSERT INTO _cf_KV VALUES ('unrelated', 1), ('d1rq.wo', 1), ('d1rq.wo/x', 1), ('d1rq.wo.old-fence', ${-(Date.now() - 2 * 86_400_000)}), ('d1rq.wo.old-write', ${Date.now() - 2 * 86_400_000})`);
+  const random = Math.random; Math.random = () => 0; // force the 1-in-64 prune
+  try { await db.prepare("INSERT INTO t VALUES (2)").run(); } finally { Math.random = random; }
+  const keys = rows().map((r) => r.key);
+  assert.ok(!keys.includes("d1rq.wo.old-fence") && !keys.includes("d1rq.wo.old-write"), "expired markers of both signs pruned");
+  for (const k of ["unrelated", "d1rq.wo", "d1rq.wo/x", m.key]) assert.ok(keys.includes(k), `${k} kept`);
+  // A lost write's fence: negative value, reads 1 (not applied); the same fence on an applied key reads 0.
+  let drop = true;
+  const lossy = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 300, fetch: async (u, i) => { if (drop) { drop = false; throw new TypeError("fetch failed"); } return fetch(u, i); } });
+  await lossy.prepare("INSERT INTO t VALUES (3)").run(); // fenced (not applied), then resent once
+  const fenced = rows().filter((r) => r.value < 0);
+  assert.equal(fenced.length, 1);
+  const [ddl, ins, sel] = [sent.find((x) => x.startsWith("CREATE TABLE IF NOT EXISTS _cf_KV"))!, sent.find((x) => x.startsWith("INSERT OR IGNORE INTO _cf_KV"))!, sent.find((x) => x.startsWith("SELECT value < 0"))!];
+  assert.ok(ddl && ins && sel);
+  sq.prepare(ins).run(m.key, -Date.now());
+  assert.equal(Object.values(sq.prepare(sel).get(m.key) as object)[0], 0);
+  assert.equal(Object.values(sq.prepare(sel).get(fenced[0].key) as object)[0], 1);
+  assert.deepEqual((sq.prepare("SELECT a FROM t ORDER BY a").all() as any[]).map((r) => r.a), [1, 2, 3]);
 });
