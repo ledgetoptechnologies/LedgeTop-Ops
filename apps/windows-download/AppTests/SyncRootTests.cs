@@ -39,11 +39,11 @@ internal static class SyncRootTests
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
         ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
         ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
-        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
+        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
-        ("real root: a server item whose placeholder can't be created stays an error on every check until it shows; the client retries it also in a filtered folder, and drops the retry for a folder moved away", FailedCreate),
+        ("real root: a server item whose placeholder can't be created stays an error on every check until it shows; the client retries it also in a filtered folder, drops the retry for a folder moved away or replaced by a file, and an older retry never clears newer failed work", FailedCreate),
         ("real root: a server change of capitals or of file/folder type is followed here; a changed item and two names differing in capitals are kept and shown as errors", CaseAndType),
         ("real root: a kept-offline file the server updates takes the new version and is downloaded again", PinnedRefresh),
         ("real root: a failed upload is retried with no new event; a stuck item shows an error while other checks pass; \"Up to date\" only once it succeeds", RetryStatus),
@@ -253,8 +253,10 @@ internal static class SyncRootTests
     private static async Task MovesAndStatus()
     {
         var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Dir("A/P"); s.Put("A/P/x.txt", "x"); s.Dir("A/P/Q"); s.Put("A/P/Q/y.txt", "y");
-            s.Dir("B"); s.Dir("C"); s.Dir("E"); s.Dir("E/K"); s.Put("doc.docx", "v1"); });
+            s.Dir("B"); s.Dir("C"); s.Dir("E"); s.Dir("E/K"); s.Put("doc.docx", "v1");
+            foreach (var (a, b, c) in new[] { ("M", "N", "O"), ("S", "T", "U") }) { s.Dir(a); s.Dir(a + "/P"); s.Dir(a + "/P/Q"); s.Put(a + "/P/Q/z.txt", "z"); s.Dir(b); s.Dir(c); } });
         await List(f.Root); await List(f.Local("A")); await List(f.Local("A/P")); await List(f.Local("A/P/Q")); await List(f.Local("B")); await List(f.Local("C")); await List(f.Local("E"));
+        foreach (var a in new[] { "M", "S" }) { await List(f.Local(a)); await List(f.Local(a + "/P")); await List(f.Local(a + "/P/Q")); }
         var used = DateTimeOffset.UtcNow.AddDays(-3);
         f.Engine!.Records.Touch("A/P", used);
         Assert(f.Engine.Records.IsPopulated("A/P") && f.Engine.Records.IsPopulated("A/P/Q"), "Setup: A/P wasn't filled.");
@@ -282,6 +284,28 @@ internal static class SyncRootTests
         f.Server.Hidden.Clear();
         await f.Engine.PollAsync(default);
         Assert(f.Engine.Records.UnsettledAt("H/K") == 0, "A full listing without the folder didn't settle its pending child.");
+        // A second move held before its ACK (M/P to N/P done, then N/P to O/P), and the old parent M removed meanwhile: a
+        // check while it is held keeps the records (the folder is still at N/P); once Windows is told, they follow to O/P.
+        string Filled() => string.Join("|", f.Engine.Records.Populated());
+        var usedM = DateTimeOffset.UtcNow.AddDays(-2);
+        f.Engine.Records.Touch("M/P", usedM);
+        await Child.Run("movedir", f.Local("M/P"), f.Local("N/P"));
+        await Child.Run("rmdir", f.Local("M"));
+        var gate = new ManualResetEventSlim();
+        var refuse = false;
+        f.Engine.AckHook = c => { gate.Wait(TimeSpan.FromSeconds(60)); return refuse ? c with { Connection = c.Connection ^ 0x5A5A5A5A } : c; };
+        var second = Child.Start("movedir", f.Local("N/P"), f.Local("O/P"));
+        await Until(() => f.Server.Dirs.ContainsKey("O/P"), "the server to take the second move");
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("M/P") && f.Engine.Records.IsPopulated("M/P/Q") && f.Engine.Records.LastActivity("M/P") == usedM,
+            $"A check while the second move's ACK was held, or the old parent's removal, dropped the moved folder's records: [{Filled()}]. " + f.Why());
+        gate.Set();
+        await second.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        f.Engine.AckHook = null;
+        Assert(second.ExitCode == 0 && !Directory.Exists(f.Local("N/P")), "The held move failed here (a check made the target meanwhile?): " + await second.StandardOutput.ReadToEndAsync());
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("O/P") && f.Engine.Records.IsPopulated("O/P/Q") && f.Engine.Records.LastActivity("O/P") == usedM
+            && !f.Engine.Records.IsPopulated("M/P") && !f.Engine.Records.IsPopulated("N/P"), $"The records didn't follow to O/P once the ACK went out: [{Filled()}]. " + f.Why());
         // From an already clean running tray: a due check that leaves work for later doesn't stay "Up to date".
         f.Engine.HoldBackground = false;
         await Until(() => f.Engine.State().Text == "Up to date", "the running tray to show \"Up to date\": " + f.Engine.State().Text, 30);
@@ -289,6 +313,26 @@ internal static class SyncRootTests
         await f.Engine.ReconcileAsync(f.Root, default);                        // what a due check of the folder runs
         Assert(f.Engine.State().Text != "Up to date", "A due check that held work back showed \"Up to date\".");
         f.Engine.HoldBackground = true;
+        // The same with the second ACK refused (S/P to T/P done, T/P to U/P held, then refused): Windows keeps the folder at
+        // T/P, and the records follow it there.
+        var usedS = DateTimeOffset.UtcNow.AddDays(-1);
+        f.Engine.Records.Touch("S/P", usedS);
+        await Child.Run("movedir", f.Local("S/P"), f.Local("T/P"));
+        gate.Reset(); refuse = true;
+        f.Engine.AckHook = c => { gate.Wait(TimeSpan.FromSeconds(60)); return refuse ? c with { Connection = c.Connection ^ 0x5A5A5A5A } : c; };
+        var refused = Child.Start("movedir", f.Local("T/P"), f.Local("U/P"));
+        await Until(() => f.Server.Dirs.ContainsKey("U/P"), "the server to take the refused move");
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("S/P") && f.Engine.Records.IsPopulated("S/P/Q") && f.Engine.Records.LastActivity("S/P") == usedS,
+            $"A check while the second ACK was held dropped the records: [{Filled()}]. " + f.Why());
+        gate.Set();
+        await Until(() => f.Statuses.Any(text => text.Contains("didn't confirm it here")), "the refused ACK to be reported", 60);
+        f.Engine.AckHook = null;
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("T/P") && f.Engine.Records.IsPopulated("T/P/Q") && f.Engine.Records.LastActivity("T/P") == usedS
+            && !f.Engine.Records.IsPopulated("S/P") && !f.Engine.Records.IsPopulated("U/P"), $"After a refused second ACK the records aren't at T/P: [{Filled()}]. " + f.Why());
+        refused.Kill(); // Windows keeps a refused rename open until the program ends
+        await refused.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     private static async Task AckPending()
@@ -982,6 +1026,7 @@ internal static class SyncRootTests
         Assert(new[] { "Q", "W", "R" }.All(n => h.Engine.Filling.Contains(h.Local(n))), "A failed item wasn't queued for the client: " + string.Join("|", h.Engine.Filling));
         h.Server.Hidden["W/hidden.txt"] = 0;
         await Child.Run("movedir", h.Local("R"), h.Local("R2"));
+        File.WriteAllText(h.Local("R"), "now a file"); // a plain file takes the old name before the retry
         h.Engine.FailCreate = null;
         foreach (var name in new[] { "Q", "W", "R" }) await h.Engine.ReconcileAsync(h.Local(name), default);
         Assert(h.Engine.Filling.Count == 0, "Fill intent was left: " + string.Join("|", h.Engine.Filling));
@@ -990,6 +1035,36 @@ internal static class SyncRootTests
         Assert((await List(h.Local("Q"))).SequenceEqual(["q1.txt", "q2.txt"]) && (await List(h.Local("W"))).SequenceEqual(["w1.txt", "w2.txt"])
             && (await List(h.Local("R2"))).SequenceEqual(["r1.txt"]) && !h.Engine.State().Text.StartsWith("Error"),
             "The retried items didn't show, or an error stayed: " + h.Engine.State().Text + " " + h.Why());
+
+        // An older retry can't retire newer failed work. Z's retry lists (its answer held); a newer open meanwhile can't show
+        // z3.txt; the older retry then completes. The newer intent and error stay, so the next due retry repairs it, before
+        // anything opens Z again.
+        h.Server.Dir("Z"); h.Server.Put("Z/z1.txt", "1"); h.Server.Put("Z/z2.txt", "2");
+        h.Server.Hidden["Z/hidden.txt"] = 0;
+        await h.Engine.PollAsync(default);
+        h.Engine.FailCreate = name => name == "z2.txt";
+        Assert((await List(h.Local("Z"))).SequenceEqual(["z1.txt"]) && h.Engine.Filling.Contains(h.Local("Z")), "Setup: Z's failure wasn't queued.");
+        h.Engine.FailCreate = null;
+        var release = new TaskCompletionSource();
+        var holds = 0;
+        h.Server.HoldList = p => p == "Z" && Interlocked.Increment(ref holds) == 1 ? release.Task : Task.CompletedTask;
+        var older = h.Engine.ReconcileAsync(h.Local("Z"), default);
+        await Until(() => Volatile.Read(ref holds) == 1, "the older retry to list");
+        h.Server.Put("Z/z3.txt", "3");
+        h.Engine.FailCreate = name => name == "z3.txt";
+        var newer = await List(h.Local("Z"));
+        Assert(!newer.Contains("z3.txt") && h.Engine.Filling.Contains(h.Local("Z")), "Setup: the newer open showed z3.txt or queued nothing: " + string.Join(",", newer));
+        release.SetResult();
+        await older;
+        h.Server.HoldList = null;
+        Assert(h.Engine.Filling.Contains(h.Local("Z")) && h.Engine.State().Text.StartsWith("Error"),
+            "An older retry retired newer failed work: " + h.Engine.State().Text + ", queued [" + string.Join("|", h.Engine.Filling) + "]");
+        h.Engine.FailCreate = null;
+        var asked = h.Server.Lists.GetValueOrDefault("Z");
+        await h.Engine.ReconcileAsync(h.Local("Z"), default); // the due retry
+        Assert(h.Engine.Filling.Count == 0 && h.Server.Lists.GetValueOrDefault("Z") == asked + 1 && !h.Engine.State().Text.StartsWith("Error") && !h.Engine.Records.IsPopulated("Z"),
+            $"The due retry didn't repair Z (asked {h.Server.Lists.GetValueOrDefault("Z") - asked}): " + h.Engine.State().Text);
+        Assert((await List(h.Local("Z"))).SequenceEqual(["z1.txt", "z2.txt", "z3.txt"]), "Z's items aren't all here.");
     }
 
     private static async Task BusyRefresh()
@@ -1192,6 +1267,8 @@ internal static class SyncRootTests
         public volatile Func<string, bool> StallRead = _ => false, FailPut = _ => false;
         /// <summary>A read of that path breaks after this many bytes of the body (-1: never).</summary>
         public volatile Func<string, long> FailBodyAfter = _ => -1;
+        /// <summary>A listing of that path waits for this after its entries were taken (an older view answered late).</summary>
+        public volatile Func<string, Task>? HoldList;
         public int ReadsStarted, ReadsCancelled;
         private long version = 1;
 
@@ -1237,7 +1314,9 @@ internal static class SyncRootTests
                         .Concat(Files.Keys.Where(p => Parent(p) == path && Visible(p, user) && !IsHidden(p)).Select(p => (object)new {
                             name = Name(p), dir = false, size = Files[p].Length, mtime, etag = Etags[p], access = "edit" }))
                         .ToList();
-                    return Json(200, new { path, access = Hidden.Keys.Any(h => Parent(h) == path) ? "traverse" : "edit", entries });
+                    var access = Hidden.Keys.Any(h => Parent(h) == path) ? "traverse" : "edit";
+                    if (HoldList is { } hold) await hold(path);
+                    return Json(200, new { path, access, entries });
                 }
                 case ("/v1/file", "GET"): {
                     if (!Files.TryGetValue(path, out var bytes)) return Json(404, new { error = "not-found" });

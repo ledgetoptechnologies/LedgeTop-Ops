@@ -41,8 +41,11 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<string, byte> own = new(StringComparer.OrdinalIgnoreCase);
     // Folders the server moved and Windows was told about: their records follow only once a check sees the same folder
     // at the target. Folders whose first fill couldn't show everything: the client fills them again.
-    private readonly ConcurrentDictionary<string, (string To, ObjectId Id)> moves = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> filling = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Accepted folder moves not yet seen at their target. Acked: Windows was told, so the target is final.</summary>
+    private readonly ConcurrentDictionary<string, (string To, ObjectId Id, bool Acked)> moves = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Folders the client still fills itself, each with the mark of the attempt that queued it (newest wins).</summary>
+    private readonly ConcurrentDictionary<string, long> filling = new(StringComparer.OrdinalIgnoreCase);
+    private long fillMarks;
     private readonly SemaphoreSlim work = new(1, 1);
     // What the tray shows: a path (or "folder:", "records", ...) whose last try failed, with its cause and next try; items
     // the server and this PC disagree on that need a person; a short notice; and whether syncing is paused.
@@ -240,10 +243,11 @@ public sealed class SyncEngine : IDisposable
     /// tried next (backing off, or <paramref name="next"/>), and returns that wait. Sign-in problems pause instead.</summary>
     private async Task<TimeSpan?> TrackedAsync(string key, string what, Func<Task> action, TimeSpan? next = null)
     {
+        var before = problems.TryGetValue(key, out var was) ? was : ((string, DateTime)?)null;
         try {
             await action();
             failures.TryRemove(key, out _);
-            problems.TryRemove(key, out _);
+            if (before is { } old) problems.TryRemove(KeyValuePair.Create(key, old)); // a newer one (another view's) stays
             return null;
         } catch (Exception error) {
             if (stop.IsCancellationRequested) return null;
@@ -396,6 +400,7 @@ public sealed class SyncEngine : IDisposable
         try {
             var folder = Remote(callback.Path);
             using (OpenIn(callback.Path)) { } // the folder really is inside the root
+            var seen = Pending(callback.Path); // before listing: work queued after this view is newer than it
             // A 404 (gone, or not shared with this account: files-sync answers both alike) is refused, never shown as empty.
             var (entries, whole) = Representable(callback.Path, await api.ListAsync(folder, token));
             var fresh = new List<RemoteEntry>();
@@ -423,9 +428,8 @@ public sealed class SyncEngine : IDisposable
             if (!created) // kept as an error until each one is shown
                 problems[callback.Path] = ($"not everything in \"{Path.GetFileName(callback.Path)}\" could be shown yet", DateTime.UtcNow.AddMinutes(1));
             // Something shown failed or collided: the client fills it again, filtered or not.
-            if (!created || !represented) { filling[callback.Path] = 0; Touch(callback.Path, 5); return; }
-            filling.TryRemove(callback.Path, out _); // everything it shows is here
-            problems.TryRemove(callback.Path, out _);
+            if (!created || !represented) { filling[callback.Path] = Interlocked.Increment(ref fillMarks); Touch(callback.Path, 5); return; }
+            if (!Retire(callback.Path, seen)) return; // everything it shows is here, unless newer work came meanwhile
             if (!whole) return; // a filtered folder isn't marked filled
             MarkFull(callback.Path, folder);
             state.Populate(folder);
@@ -631,17 +635,21 @@ public sealed class SyncEngine : IDisposable
             // Published before the ACK (a check may see the move as soon as Windows finishes it). A hint that ended where
             // this one starts, for the same folder, now ends at the new target: records follow only once it is seen there.
             var from = Remote(callback.Path);
-            var redirected = new List<string>();
+            // Pending until the ACK: a check that doesn't find it at the target yet keeps it (and its records).
+            var redirected = new List<(string Key, (string, ObjectId, bool) Was)>();
             if (result == Ok && to is not null && moving is { } id) {
                 foreach (var (key, hint) in moves)
-                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id); redirected.Add(key); }
-                moves[from] = (to, id);
+                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id, false); redirected.Add((key, hint)); }
+                moves[from] = (to, id, false);
             }
             var acked = Ack(AckRename, callback, result, "A rename");
             if (result != Ok) return;
+            if (acked && to is not null && moving is { } done) // Windows moves it now: the target is final
+                foreach (var key in redirected.Select(r => r.Key).Append(from))
+                    moves.TryUpdate(key, (to, done, true), (to, done, false));
             if (!acked) { // Windows didn't move it: the hints end where they did before
-                moves.TryRemove(from, out _);
-                if (moving is { } kept) foreach (var key in redirected) moves[key] = (from, kept);
+                if (moving is { } kept) moves.TryRemove(KeyValuePair.Create(from, (to!, kept, false)));
+                foreach (var (key, was) in redirected) moves[key] = was;
                 Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
             // Records change only once a check sees Windows finished it (the folders stay unsettled until then).
             Touch(Path.GetDirectoryName(callback.Path)!, 0);
@@ -770,7 +778,8 @@ public sealed class SyncEngine : IDisposable
     {
         var remote = SyncRules.ToRemote(root, path);
         if (remote is null || IsOwn(path) || remote.Split('/').Any(SyncRules.IsJunk)) return;
-        if (!Path.Exists(path)) { filling.TryRemove(path, out _); return; } // removed or moved here: its own check follows it
+        if (!Directory.Exists(path) && filling.ContainsKey(path)) Retire(path, Pending(path)); // removed, moved or now a file here
+        if (!Path.Exists(path)) return;
         await work.WaitAsync(token);
         try {
             PlaceholderInfo? info;
@@ -1242,9 +1251,16 @@ public sealed class SyncEngine : IDisposable
             }
             // Inside a moved folder: that folder's own check carries it.
             if (moves.Keys.Any(k => !k.Equals(folder, StringComparison.OrdinalIgnoreCase) && SyncState.Under(folder, k))) return (true, true);
-            // Moved: its records follow only once the same folder is seen at the target; otherwise it is gone.
-            if (moves.TryRemove(folder, out var moved) && IsAt(moved.To, moved.Id)) state.Rename(folder, moved.To);
-            else state.Forget(folder);
+            // Moved: its records follow only once the same folder is seen at the target. Not there while the move is still
+            // pending: kept for a later check. Consumed only as probed, so a redirect or rollback meanwhile wins.
+            if (moves.TryGetValue(folder, out var moved)) {
+                var there = IsAt(moved.To, moved.Id);
+                if (!there && !moved.Acked) return (true, false);
+                if (!moves.TryRemove(KeyValuePair.Create(folder, moved))) return (true, false);
+                if (there) { state.Rename(folder, moved.To); return (true, true); }
+            }
+            // Gone, except folders inside it that moved out and are still to be seen at their target.
+            state.Forget(folder, moves.Keys.ToList());
             return (true, true);
         }
         RemoteListing listing;
@@ -1276,6 +1292,9 @@ public sealed class SyncEngine : IDisposable
                 switch (action) {
                     // A program is saving through a temporary name: its new file takes this name in a moment.
                     case SyncAction.CreatePlaceholder when state.Base(remote) is { } saving && DateTimeOffset.UtcNow - saving.When < SaveWindow: done = false; break;
+                    // A folder move Windows hasn't been told of yet: it leaves here and arrives there in a moment.
+                    case SyncAction.CreatePlaceholder when moves.Values.Any(m => !m.Acked && m.To.Equals(remote, StringComparison.OrdinalIgnoreCase)): done = false; break;
+                    case SyncAction.DeleteLocal when moves.TryGetValue(remote, out var leaving) && !leaving.Acked: done = false; break;
                     case SyncAction.CreatePlaceholder:
                         if (FailCreate?.Invoke(name) == true) throw new IOException("Create placeholder failed (test).");
                         state.ClearBase(remote); CloudFilesApi.Create(path, folder, server!); break;
@@ -1425,6 +1444,7 @@ public sealed class SyncEngine : IDisposable
     /// or this root's placeholder of that type already (a local item under the name is checked as a local change).</summary>
     private async Task FillAsync(string path, string remote, CancellationToken token)
     {
+        var seen = Pending(path);
         var (entries, whole) = Representable(path, await api.ListAsync(remote, token));
         var failed = 0;
         var collided = false;
@@ -1439,14 +1459,24 @@ public sealed class SyncEngine : IDisposable
                 catch (IOException) { failed++; continue; }
                 if (!Shows(local, entry)) { Touch(local, 0); whole = false; collided = true; } // another item under the name: a local change, kept
             }
-            if (failed > 0 || collided) { filling[path] = 0; Touch(path, 5); } // filled again once that is settled
+            if (failed > 0 || collided) { filling[path] = Interlocked.Increment(ref fillMarks); Touch(path, 5); } // filled again once that is settled
             if (failed > 0) throw new IOException($"{failed} item{(failed == 1 ? "" : "s")} in it couldn't be shown yet"); // retried
-            if (collided) return;
-            if (whole) MarkFull(path, remote);
+            if (collided || !Retire(path, seen)) return; // newer failed work stays queued, with its error
+            if (whole) MarkFull(path, remote); // a filtered folder still isn't marked filled
         }
-        filling.TryRemove(path, out _); // everything it shows is here; a filtered folder still isn't marked filled
-        problems.TryRemove(path, out _);
         if (whole) state.Populate(remote);
+    }
+
+    /// <summary>The fill intent and the error a view started under, to retire once that view is complete.</summary>
+    private (long Mark, (string, DateTime)? Problem) Pending(string path) =>
+        (filling.GetValueOrDefault(path), problems.TryGetValue(path, out var problem) ? problem : null);
+
+    /// <summary>Retires what <see cref="Pending"/> saw, only if nothing newer replaced it. False: newer work is queued.</summary>
+    private bool Retire(string path, (long Mark, (string, DateTime)? Problem) seen)
+    {
+        if (seen.Mark == 0 ? filling.ContainsKey(path) : !filling.TryRemove(KeyValuePair.Create(path, seen.Mark))) return false;
+        if (seen.Problem is { } problem) problems.TryRemove(KeyValuePair.Create(path, problem));
+        return true;
     }
 
     /// <summary>Removed on the server: a file goes if it is unchanged and nobody has it open; a folder goes only if nothing
@@ -1595,11 +1625,12 @@ internal sealed class SyncState
     internal bool IsPopulated(string folder) { lock (sync) return populated.Contains(folder); }
 
     /// <summary>Drops a folder (and everything below it) after it was removed.</summary>
-    internal void Forget(string path)
+    internal void Forget(string path, IReadOnlyCollection<string>? keep = null)
     {
+        bool Goes(string f) => Under(f, path) && keep?.Any(k => !k.Equals(path, StringComparison.OrdinalIgnoreCase) && Under(f, k)) != true;
         lock (sync) {
-            populated.RemoveWhere(f => Under(f, path));
-            foreach (var key in activity.Keys.Where(f => Under(f, path)).ToList()) activity.Remove(key);
+            populated.RemoveWhere(Goes);
+            foreach (var key in activity.Keys.Where(Goes).ToList()) activity.Remove(key);
         }
     }
 
