@@ -1,5 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {ProductionMainCI,REQUIRED_MAIN_JOBS,cloudflareBuildSource} from './production-auto-ci.mjs';
+import {ProductionMainCI,REQUIRED_MAIN_JOBS,REQUIRED_OPS_TEST_STEPS,cloudflareBuildSource} from './production-auto-ci.mjs';
+import {readFileSync} from 'node:fs';
 const sha='a'.repeat(40),repo='ledgetoptechnologies/LedgeTop-Ops';
 test('fixed CI read and admission refusals retain safe own codes without exposing details', async () => {
  const reader=new ProductionMainCI({fetchImpl:async()=>{throw TypeError('synthetic private transport data');}});
@@ -10,7 +11,8 @@ test('fixed CI read and admission refusals retain safe own codes without exposin
 });
 function fixture(change=()=>{}) {
  const run={id:123,run_number:4,run_attempt:1,name:'CI',path:'.github/workflows/ci.yml',head_sha:sha,head_branch:'main',event:'push',status:'completed',conclusion:'success',repository:{full_name:repo},head_repository:{full_name:repo}};
- const jobs=REQUIRED_MAIN_JOBS.map(name=>({name,run_id:123,head_sha:sha,status:'completed',conclusion:'success'}));
+ const jobs=REQUIRED_MAIN_JOBS.map(name=>({name,run_id:123,run_attempt:1,head_sha:sha,status:'completed',conclusion:'success',
+  steps:[{name:'Set up job',status:'completed',conclusion:'success'},...(REQUIRED_OPS_TEST_STEPS[name]?[{name:REQUIRED_OPS_TEST_STEPS[name],status:'completed',conclusion:'success'}]:[])]}));
  const data={main:sha,runs:{total_count:1,workflow_runs:[run]},jobs:{total_count:jobs.length,jobs}};change(data);
  const calls=[];const client=new ProductionMainCI({fetchImpl:async(url,options)=>{calls.push({url,options});return Response.json(url.endsWith('/commits/main')?{sha:data.main}:url.includes('/jobs?')?data.jobs:data.runs);}});return{client,calls,data};
 }
@@ -35,4 +37,21 @@ test('CI reader accepts and forwards a dotted opaque stateless GitHub credential
   assert.equal(init.headers.Authorization, `Bearer ${token}`); return Response.json({ sha });
  } });
  assert.equal(await client.mainCommit(), sha);
+});
+
+const step=(d,job)=>d.jobs.jobs.find(j=>j.name===job).steps.find(s=>s.name===REQUIRED_OPS_TEST_STEPS[job]);
+for(const [name,change]of Object.entries({
+  'a skipped Ops unit test step':d=>{step(d,'operations-2').conclusion='skipped';},
+  'a missing Ops unit test step':d=>{const j=d.jobs.jobs.find(j=>j.name==='operations-4');j.steps=j.steps.filter(s=>s.name!=='Test');},
+  'a skipped Ops browser step':d=>{step(d,'operations-browser-mobile-edge').conclusion='skipped';},
+  'an unfinished Ops test step':d=>{step(d,'operations-1').status='in_progress';},
+  'a duplicated Ops test step':d=>{const j=d.jobs.jobs.find(j=>j.name==='operations-3');j.steps.push({...j.steps.at(-1),conclusion:'skipped'});},
+  'jobs without steps':d=>{delete d.jobs.jobs.find(j=>j.name==='operations-1').steps;},
+  'a job from another attempt':d=>{d.runs.workflow_runs[0].run_attempt=2;},
+}))test('holds on '+name+' even when every job reports success',async()=>assert.rejects(fixture(change).client.verify(sha),e=>e.code==='production_auto_ci_required'));
+test('the required Ops test steps are the ones the CI workflow runs',()=>{
+  assert.deepEqual(Object.keys(REQUIRED_OPS_TEST_STEPS).sort(),['operations-1','operations-2','operations-3','operations-4','operations-browser-desktop-edge','operations-browser-mobile-edge']);
+  for(const name of Object.keys(REQUIRED_OPS_TEST_STEPS))assert.ok(REQUIRED_MAIN_JOBS.includes(name),name);
+  const workflow=readFileSync(new URL('../.github/workflows/ci.yml',import.meta.url),'utf8');
+  for(const stepName of new Set(Object.values(REQUIRED_OPS_TEST_STEPS)))assert.match(workflow,new RegExp(`\n      - name: ${stepName}\n`),stepName);
 });
