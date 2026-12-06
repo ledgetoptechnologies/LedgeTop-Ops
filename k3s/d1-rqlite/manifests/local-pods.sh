@@ -31,8 +31,10 @@ acq() {  # acq <kind> <id> [reused]: record what this PFX acquired; no recording
   exit 1
 }
 own_volume() {  # create, or reuse only if this PFX created it (docker volume create reuses any existing name)
-  local reused=
-  ! docker volume inspect "$1" >/dev/null 2>&1 || reused=1  # create succeeds for an existing name too
+  local reused= names  # create succeeds for an existing name too, so existence is looked up first
+  names=$(docker volume ls -q --filter "name=$1") ||  # a failed lookup is not absence: stop, touch nothing
+    { echo "cannot look up volume $1: refusing to go on" >&2; exit 1; }
+  ! grep -qxF -- "$1" <<<"$names" || reused=1  # the filter matches substrings; only the exact name counts
   docker volume create --label "$LBL" "$1" >/dev/null
   [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' "$1")" = "$PFX" ] ||
     { echo "volume $1 exists and is not $PFX's: refusing it" >&2; exit 1; }

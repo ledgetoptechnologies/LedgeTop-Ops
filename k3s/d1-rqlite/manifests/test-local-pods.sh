@@ -8,6 +8,7 @@
 # 5. restart1 without NETID, or with a NETID that is not this run's, refuses before it removes the member.
 # 6. A network created but not recordable (the ledger is a directory) is removed again (Hermes aa25 probe).
 # 7. A same-label volume that existed before is reused; if it cannot be recorded it is kept (Hermes 61d6 probe).
+# 8. The volume lookup fails (transient): nothing is created or removed, the run stops (Hermes 2eed probe).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -23,6 +24,8 @@ case "$1 $2" in
   "network inspect") n=${*: -1}; [ -e "$DS/net.$n" ] || exit 1; cat "$DS/net.$n" ;;
   "volume create") n=${*: -1}; [ -e "$DS/vol.$n" ] || lbl "$@" > "$DS/vol.$n"; echo "$n" ;;
   "volume inspect") n=${*: -1}; [ -e "$DS/vol.$n" ] || exit 1; cat "$DS/vol.$n" ;;
+  "volume ls") [ -z "${FAIL_LS:-}" ] || exit 1; f=${*: -1}; f=${f#name=}  # substring filter, like Docker's
+    for v in "$DS"/vol.*; do [ -e "$v" ] || continue; v=${v##*/vol.}; case $v in *"$f"*) echo "$v" ;; esac; done ;;
   "create "*) echo "cid-$RANDOM$RANDOM" ;;
   "start "*) [ -z "${FAIL_START:-}" ] ;;
   "run "*) case "$*" in *"--entrypoint cat"*) echo pw ;; *" -i "*) cat >/dev/null ;; esac ;;
@@ -95,4 +98,11 @@ for c in control unwritable; do
   ! grep -q "^volume rm rqt7-auth-rqlite-ops$" "$DS/log" || fail "7 $c: the pre-existing volume was removed"
 done
 unset NETID
+
+# 8. Verified NETID, a pre-existing same-label auth volume, an unwritable ledger and a failing volume lookup.
+export DS=$W/s8 ACQ=$W/s8/acq PFX=rqt8 NETID=id-owned FAIL_LS=1; mkdir "$DS" "$W/s8/acq"
+echo "id-owned rqt8" > "$DS/net.id-owned"; echo rqt8 > "$DS/vol.rqt8-auth-rqlite-ops"
+SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "8: a failed lookup passed"
+! grep -q "^volume create\|^volume rm" "$DS/log" || fail "8: a volume was created or removed: $(cat "$DS/log")"
+unset NETID FAIL_LS
 echo ok
