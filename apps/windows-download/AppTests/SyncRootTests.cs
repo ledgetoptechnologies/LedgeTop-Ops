@@ -39,7 +39,7 @@ internal static class SyncRootTests
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
         ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
         ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
-        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
+        ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
@@ -268,6 +268,17 @@ internal static class SyncRootTests
         Assert(f.Engine.Records.IsPopulated("C/P") && f.Engine.Records.IsPopulated("C/P/Q") && !f.Engine.Records.IsPopulated("A/P") && !f.Engine.Records.IsPopulated("B/P")
             && f.Engine.Records.LastActivity("C/P") == used,
             $"The moved folder's records didn't follow it (its keep-offline clock would restart): filled [{string.Join("|", f.Engine.Records.Populated())}]. " + f.Why());
+        // There and back (C/P to B/P to C/P): no hint is left behind, so a later delete on the server still removes it here.
+        await Child.Run("movedir", f.Local("C/P"), f.Local("B/P"));
+        await Child.Run("movedir", f.Local("B/P"), f.Local("C/P"));
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("C/P") && f.Engine.Records.IsPopulated("C/P/Q") && f.Engine.Records.LastActivity("C/P") == used,
+            "A folder moved there and back lost its records: " + f.Why());
+        foreach (var key in f.Server.Files.Keys.Where(k => k.StartsWith("C/P/")).ToList()) f.Server.Remove(key);
+        foreach (var key in f.Server.Dirs.Keys.Where(k => k == "C/P" || k.StartsWith("C/P/")).ToList()) f.Server.Dirs.TryRemove(key, out _);
+        for (var i = 0; i < 3 && Directory.Exists(f.Local("C/P")); i++) await f.Engine.PollAsync(default);
+        Assert(!Directory.Exists(f.Local("C/P")) && !f.Engine.Records.IsPopulated("C/P"),
+            "A server delete of a folder moved there and back was never applied here (a hint left behind vetoes it): " + f.Why());
         // A change pending under a folder that is then removed, and a file made under its name: settled once a full listing
         // further up lacks a folder by that name.
         f.Engine.Records.Unsettle("E/K");
@@ -1131,6 +1142,25 @@ internal static class SyncRootTests
         Assert((await List(h.Local("Pa"))).SequenceEqual(["pa.txt"]) && (await List(h.Local("V"))).SequenceEqual(["v1.txt"])
             && h.Server.Lists.GetValueOrDefault("Pa") == askedPa && h.Server.Lists.GetValueOrDefault("V") == askedV,
             "The repaired items weren't already here (opening them listed the server again).");
+        // Pb: new on the server. The root's check makes it, and its first open fails right before that check clears Pb's
+        // error. Pb's new error and intent stay.
+        h.Server.Dir("Pb"); h.Server.Put("Pb/pb.txt", "b");
+        h.Engine.FailCreate = name => name == "pb.txt";
+        var opened = false;
+        h.Engine.BeforeClear = p => {
+            if (p != h.Local("Pb")) return;
+            h.Engine.BeforeClear = null;
+            opened = List(h.Local("Pb")).GetAwaiter().GetResult().Length == 0 && SpinWait.SpinUntil(() => h.Engine.Filling.Contains(h.Local("Pb")), 5000); // the mark follows the answer
+        };
+        await h.Engine.PollAsync(default);
+        h.Engine.BeforeClear = null;
+        Assert(opened && h.Engine.Filling.Contains(h.Local("Pb")) && h.Engine.State().Text.StartsWith("Error"),
+            $"The root's check cleared Pb's newer fill error (witnessed {opened}): " + h.Engine.State().Text);
+        h.Engine.FailCreate = null;
+        h.Engine.HoldBackground = false;
+        await Until(() => !h.Engine.Filling.Contains(h.Local("Pb")) && !h.Engine.State().Text.StartsWith("Error"), "the due retry to repair Pb: " + h.Engine.State().Text, 60);
+        h.Engine.HoldBackground = true;
+        Assert((await List(h.Local("Pb"))).SequenceEqual(["pb.txt"]), "Pb's item isn't here after its repair.");
     }
 
     private static async Task BusyRefresh()

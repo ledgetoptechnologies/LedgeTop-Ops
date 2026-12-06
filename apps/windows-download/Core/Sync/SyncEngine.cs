@@ -41,8 +41,8 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<string, byte> own = new(StringComparer.OrdinalIgnoreCase);
     // Folders the server moved and Windows was told about: their records follow only once a check sees the same folder
     // at the target. Folders whose first fill couldn't show everything: the client fills them again.
-    /// <summary>Accepted folder moves not yet seen at their target. Acked: Windows was told, so the target is final.</summary>
-    private readonly ConcurrentDictionary<string, (string To, ObjectId Id, bool Acked)> moves = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Folder moves not yet seen at their target. Only a positive sighting there ends one; nothing else does.</summary>
+    private readonly ConcurrentDictionary<string, (string To, ObjectId Id)> moves = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Folders the client still fills itself, each with the mark of the attempt that queued it (newest wins).</summary>
     private readonly ConcurrentDictionary<string, long> filling = new(StringComparer.OrdinalIgnoreCase);
     private long fillMarks;
@@ -72,6 +72,8 @@ public sealed class SyncEngine : IDisposable
     /// <summary>Test harness only: runs just before a local item is uploaded or renamed, or a fill intent for a folder no
     /// longer here is retired, so a test can change it meanwhile.</summary>
     internal Action<string>? BeforeChange;
+    /// <summary>Test: runs in a folder's check right before it clears a child's error.</summary>
+    internal Action<string>? BeforeClear;
     /// <summary>Test harness only: changes the callback an ACK is sent for, to see an ACK Windows refuses handled.</summary>
     internal Func<CallbackInfo, CallbackInfo>? AckHook;
     /// <summary>Tests: each range handed to Windows for a download (offset, length, HRESULT).</summary>
@@ -427,10 +429,12 @@ public sealed class SyncEngine : IDisposable
                 if (Path.Exists(local)) { Touch(local, 0); represented = false; } // something else took the name: a local change
                 else created = false;
             }
+            // Something shown failed or collided: the client fills it again, filtered or not. The mark goes first, so a
+            // parent's check that reads the error below also sees that the fill owns it.
+            if (!created || !represented) filling[callback.Path] = Interlocked.Increment(ref fillMarks);
             if (!created) // kept as an error until each one is shown
                 problems[callback.Path] = ($"not everything in \"{Path.GetFileName(callback.Path)}\" could be shown yet", DateTime.UtcNow.AddMinutes(1));
-            // Something shown failed or collided: the client fills it again, filtered or not.
-            if (!created || !represented) { filling[callback.Path] = Interlocked.Increment(ref fillMarks); Touch(callback.Path, 5); return; }
+            if (!created || !represented) { Touch(callback.Path, 5); return; }
             if (!Retire(callback.Path, seen)) return; // everything it shows is here, unless newer work came meanwhile
             if (!whole) return; // a filtered folder isn't marked filled
             MarkFull(callback.Path, folder);
@@ -628,19 +632,21 @@ public sealed class SyncEngine : IDisposable
             var to = SyncRules.ToRemote(root, target);
             // Out of the folder (the Recycle Bin, another drive) is a delete on the server.
             ObjectId? moving = null;
-            if (folder && to is not null) try { using var handle = OpenIn(callback.Path); moving = IdOf(handle); } catch (IOException) { }
+            if (folder && to is not null)
+                try { using var handle = OpenIn(callback.Path); moving = IdOf(handle); }
+                catch (IOException error) { Ack(AckRename, callback, StatusFor(error), "A rename"); return; } // unidentified: not moved
             // Published before the server is asked (it may show the folder at the target before answering): until a check
             // sees the folder at the target, nothing is made there and the records wait. A hint that ended where this one
             // starts, for the same folder, now ends at the new target.
             var from = Remote(callback.Path);
-            var redirected = new List<(string Key, (string, ObjectId, bool) Was)>();
+            var redirected = new List<(string Key, (string, ObjectId) Was)>();
             if (to is not null && moving is { } id) {
                 foreach (var (key, hint) in moves)
-                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id, false); redirected.Add((key, hint)); }
-                moves[from] = (to, id, false);
+                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id); redirected.Add((key, hint)); }
+                moves[from] = (to, id);
             }
             void Unmove() { // Windows doesn't move it: the hints end where they did before
-                if (moving is { } kept) moves.TryRemove(KeyValuePair.Create(from, (to!, kept, false)));
+                if (moving is { } kept) moves.TryRemove(KeyValuePair.Create(from, (to!, kept)));
                 foreach (var (key, was) in redirected) moves[key] = was;
             }
             int result;
@@ -651,10 +657,6 @@ public sealed class SyncEngine : IDisposable
             else Unmove();
             var acked = Ack(AckRename, callback, result, "A rename");
             if (result != Ok) return;
-            // Acked: a check that finds the source gone here and the folder not at the target may drop it (a rename is atomic).
-            if (acked && to is not null && moving is { } done)
-                foreach (var key in redirected.Select(r => r.Key).Append(from))
-                    moves.TryUpdate(key, (to, done, true), (to, done, false));
             if (!acked) {
                 Unmove();
                 Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
@@ -1261,18 +1263,14 @@ public sealed class SyncEngine : IDisposable
             }
             // Inside a moved folder: that folder's own check carries it.
             if (moves.Keys.Any(k => !k.Equals(folder, StringComparison.OrdinalIgnoreCase) && SyncState.Under(folder, k))) return (true, true);
-            // Moved: its records follow only once the same folder is seen at the target. Not there while the move is still
-            // pending: kept for a later check. Consumed only as probed, so a redirect or rollback meanwhile wins.
-            if (moves.TryGetValue(folder, out var moved)) {
-                var there = IsAt(moved.To, moved.Id);
-                if (!there && !moved.Acked) return (true, false);
-                if (!moves.TryRemove(KeyValuePair.Create(folder, moved))) return (true, false);
-                if (there) { state.Rename(folder, moved.To); return (true, true); }
-            }
+            // Moved: its records follow once the same folder is seen at the target. Not seen (yet, or the probe failed):
+            // records and hint are kept, and it is checked again.
+            if (moves.ContainsKey(folder)) return (true, Moved(folder));
             // Gone, except folders inside it that moved out and are still to be seen at their target.
             state.Forget(folder, Leaving());
             return (true, true);
         }
+        Moved(folder); // moved and seen at its target already, or there and back: the hints for it end
         RemoteListing listing;
         try { listing = await api.ListAsync(folder, token); }
         catch (FilesApiException error) when (error.Status == 404) { // removed, or hidden from this account: kept here, and said so
@@ -1297,6 +1295,7 @@ public sealed class SyncEngine : IDisposable
             var child = Path.Combine(path, item?.Name ?? name);
             var remote = folder.Length == 0 ? name : folder + "/" + name;
             var retry = DateTime.UtcNow.AddMinutes(1);
+            var was = problems.TryGetValue(child, out var problem) ? problem : ((string, DateTime)?)null;
             try {
                 var done = true;
                 switch (action) {
@@ -1330,8 +1329,10 @@ public sealed class SyncEngine : IDisposable
                 }
                 settled &= done;
                 // Settled here; an upload's own retry and a blocked name keep their own record.
-                // A folder's own fill error stays until its fill completes.
-                if (action is not (SyncAction.Upload or SyncAction.Blocked or SyncAction.Ambiguous) && !filling.ContainsKey(child)) problems.TryRemove(child, out _);
+                // A folder's own fill error stays until its fill completes; only the error seen before this action goes.
+                BeforeClear?.Invoke(child);
+                if (action is not (SyncAction.Upload or SyncAction.Blocked or SyncAction.Ambiguous) && was is { } old && !filling.ContainsKey(child))
+                    problems.TryRemove(KeyValuePair.Create(child, old));
             } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { // open, busy or refused: shown, and tried again on the next check
                 settled = false;
                 problems[child] = ($"\"{name}\" couldn't be updated from the server yet ({error.Message.TrimEnd('.')})", retry);
@@ -1340,9 +1341,9 @@ public sealed class SyncEngine : IDisposable
         if (kept) Notice($"Some items in \"{Path.GetFileName(path)}\" aren't shown to you on the server any more. They're kept on this PC.");
         // A problem about a name that is neither on the server nor here any more is over (only once it was listed in full).
         if (full)
-            foreach (var key in problems.Keys.Where(key => Path.GetDirectoryName(key) == path && !Path.Exists(key)
-                && !listing.Entries.Any(e => e.Name.Equals(Path.GetFileName(key), StringComparison.OrdinalIgnoreCase))).ToList())
-                problems.TryRemove(key, out _);
+            foreach (var item in problems.Where(item => Path.GetDirectoryName(item.Key) == path && !Path.Exists(item.Key) && !filling.ContainsKey(item.Key)
+                && !listing.Entries.Any(e => e.Name.Equals(Path.GetFileName(item.Key), StringComparison.OrdinalIgnoreCase))).ToList())
+                problems.TryRemove(item); // only the error read here: a newer one stays
         return (full, settled);
     }
 
@@ -1351,6 +1352,18 @@ public sealed class SyncEngine : IDisposable
 
     /// <summary>A folder under this one moved out and isn't seen at its target yet: its records wait for that check.</summary>
     private List<string> Leaving() => moves.Keys.ToList();
+
+    /// <summary>The folder moved from here is seen at its target: its records follow it there, and every hint for that
+    /// folder and target ends. Consumed only as read, so a redirect or rollback meanwhile wins.</summary>
+    private bool Moved(string folder)
+    {
+        if (!moves.TryGetValue(folder, out var moved) || !IsAt(moved.To, moved.Id)) return false;
+        if (!moves.TryRemove(KeyValuePair.Create(folder, moved))) return false;
+        foreach (var hint in moves.Where(h => h.Value.To.Equals(moved.To, StringComparison.OrdinalIgnoreCase) && h.Value.Id.Same(moved.Id)).ToList())
+            moves.TryRemove(hint); // the earlier steps of the same move
+        if (!folder.Equals(moved.To, StringComparison.OrdinalIgnoreCase)) state.Rename(folder, moved.To);
+        return true;
+    }
 
     private bool IsAt(string remote, ObjectId id)
     {
