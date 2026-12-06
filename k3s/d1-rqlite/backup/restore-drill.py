@@ -4,10 +4,14 @@
   RQLITE_USER=restore RQLITE_PASSWORD=... python -I restore-drill.py BACKUP.sqlite.gz m0,m1,m2 [--source X.sqlite]
 
 1. The .gz matches its .sha256; the SQLite inside passes integrity_check and foreign_key_check.
-2. The cluster is fresh: exactly 3 reachable voters and an empty schema. Anything else stops the drill.
+2. The target is an isolated, fresh cluster, given as its 3 members' direct URLs: each is ready, the three
+   report 3 different node ids, each sees the same 3 reachable voters (exactly those ids), and each member's
+   own copy has no schema at all. Anything else stops the drill before any write.
 3. POST /db/load (perm `load`), then GET /db/backup?noleader from every member: each member's own copy must
    have the backup's schema and, per table, the same row count and row checksum. --source also compares the
    backup itself with the database it was taken from.
+Redirects are refused: a member's answer must come from that member. The whole run has one deadline
+(DEADLINE_S, default 900 s) and every call is capped by what is left of it.
 Prints one JSON report; exits 1 on any mismatch. Stdlib only. Never prints the password.
 """
 import base64
@@ -23,6 +27,24 @@ import time
 import urllib.request
 
 SETTLE_S = 30  # followers apply the load through Raft; give them this long to match
+DEADLINE_S = int(os.environ.get("DEADLINE_S", "900"))
+deadline = time.monotonic() + DEADLINE_S  # reset in main()
+
+
+def left(cap):
+    """Seconds a call may take: capped, and never past the run's deadline."""
+    rest = deadline - time.monotonic()
+    if rest <= 1:
+        raise SystemExit(f"deadline of {DEADLINE_S} s passed")
+    return min(cap, rest)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SystemExit(f"{req.full_url.split('?')[0]} redirected to another node: give direct member URLs")
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def stats(path):
@@ -86,7 +108,7 @@ class Rq:
             req.add_header("Authorization", self.auth)
         if ctype:
             req.add_header("Content-Type", ctype)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=left(timeout)) as r:
             return r.read()
 
     def json(self, path, data=None):
@@ -94,15 +116,24 @@ class Rq:
 
 
 def fresh(members):
-    """Exactly 3 reachable voters, every member agreeing, and no schema at all."""
+    """Three distinct direct members of one healthy 3-voter cluster, each ready and each with no schema."""
+    if len({m.base for m in members}) != 3:
+        raise SystemExit("give 3 different member URLs")
+    ids = []
+    for m in members:
+        m.call("/readyz", timeout=10)
+        ids.append(str(m.json("/status")["store"]["node_id"]))
+    if len(set(ids)) != 3:
+        raise SystemExit(f"the 3 URLs are not 3 different members: node ids {ids}")
     for m in members:
         nodes = m.json("/nodes?nonvoters=false&ver=2")["nodes"]
-        if len(nodes) != 3 or not all(n.get("reachable") and n.get("voter") for n in nodes):
-            raise SystemExit(f"not a healthy 3-voter cluster from {m.base}: {[(n.get('id'), n.get('reachable'), n.get('voter')) for n in nodes]}")
-    r = members[0].json("/db/query?level=strong", json.dumps(["SELECT count(*) FROM sqlite_master"]).encode())
-    res = r["results"][0]
-    if "error" in res or res["values"][0][0] != 0:
-        raise SystemExit(f"cluster is not empty: {res}")
+        if sorted(str(n.get("id")) for n in nodes) != sorted(ids) or not all(n.get("reachable") and n.get("voter") for n in nodes):
+            raise SystemExit(f"{m.base} does not see exactly these 3 reachable voters {sorted(ids)}: "
+                             f"{[(n.get('id'), n.get('reachable'), n.get('voter')) for n in nodes]}")
+        r = m.json("/db/query?level=none", json.dumps(["SELECT count(*) FROM sqlite_master"]).encode())
+        res = r["results"][0]
+        if "error" in res or res["values"][0][0] != 0:
+            raise SystemExit(f"{m.base} is not empty: {res}")
 
 
 def main(argv):
@@ -117,7 +148,9 @@ def main(argv):
     backup, members = args[0], [Rq(m) for m in args[1].split(",")]
     if len(members) != 3:
         raise SystemExit("give exactly 3 members")
+    global deadline
     t0 = time.monotonic()
+    deadline = t0 + DEADLINE_S
     report = {"backup": os.path.basename(backup), "members": [m.base for m in members]}
 
     expect = open(backup + ".sha256").read().split()[0]
@@ -148,12 +181,12 @@ def main(argv):
         problems = {}
         for i, m in enumerate(members):
             copy = os.path.join(tmp, f"member{i}.sqlite")
-            deadline = time.monotonic() + SETTLE_S
+            settle = time.monotonic() + SETTLE_S
             while True:
                 with open(copy, "wb") as f:
                     f.write(m.call("/db/backup?noleader"))
                 d = diff(want, stats(copy))
-                if not d or time.monotonic() > deadline:
+                if not d or time.monotonic() > settle:
                     break
                 time.sleep(1)
             if d:
@@ -187,6 +220,34 @@ def self_test():
         assert diff(base, make("e", [(1, 1, "x"), (3, 2.5, None)], True))  # rowid moved
         assert diff(base, make("f", [(1, 1, "x")], True))  # row missing
         assert diff(base, make("g", [(1, 1, "x"), (2, 2.5, None)], False))[0] == "schema differs"
+
+    # fresh() refuses a repeated or mixed target before any write (no /db/load is ever sent).
+    class Fake(Rq):
+        def __init__(self, base, node, roster, empty=True):
+            super().__init__(base); self.node, self.roster, self.empty, self.calls = node, roster, empty, []
+        def call(self, path, data=None, ctype=None, timeout=120):
+            self.calls.append(path.split("?")[0]); return b"ok"
+        def json(self, path, data=None):
+            self.call(path)
+            if path.startswith("/status"):
+                return {"store": {"node_id": self.node}}
+            if path.startswith("/nodes"):
+                return {"nodes": [{"id": i, "reachable": True, "voter": True} for i in self.roster]}
+            return {"results": [{"values": [[0 if self.empty else 5]]}]}
+    roster = ["r1", "r2", "r3"]
+    def refused(ms):
+        try:
+            fresh(ms)
+        except SystemExit as e:
+            assert not any("/db/load" in c for m in ms for c in m.calls)
+            return str(e)
+        raise AssertionError("accepted")
+    same = Fake("http://a:1", "r1", roster)
+    assert "different" in refused([same, same, same])
+    assert "different members" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r1", roster), Fake("http://c:1", "r2", roster)])
+    assert "exactly these" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", ["r3", "x", "y"])])
+    assert "not empty" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster, empty=False)])
+    fresh([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster)])
     print("self-test ok")
 
 

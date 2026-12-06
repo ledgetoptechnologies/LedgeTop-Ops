@@ -1,13 +1,16 @@
-# rqlite backups: one CronJob per cluster, every 6 h, staggered so the two never run together.
+# rqlite backups: one CronJob per cluster, every 6 h, 30 min apart. Each Job ends within 25 min of its slot
+# (startingDeadlineSeconds 600 + activeDeadlineSeconds 900), so the two never run together. concurrencyPolicy
+# Forbid applies per CronJob only. A run the quota refuses for longer than that is missed, not delayed: the
+# success metric then goes stale and C's alert fires.
 # Each run: consistent backup from the leader (GET /db/backup as user `backup`, perm `backup`) -> gzip -> sha256
 # -> NAS, retention 7 daily + 4 weekly (backup.sh), then the metrics in <export>/metrics/.
 # Alert on ltops_backup_last_success_timestamp_seconds{backup="<db>-rqlite"} (NAS textfile) or kube-state-metrics'
 # kube_cronjob_status_last_successful_time: a Job succeeds only after the copy, the checksum and the retention.
 #
-# Quota: a backup pod is a Job pod (limits 200m / 128Mi, requests 50m / 64Mi) with its own slot:
-# quota pods 13, CPU 6.5 (README).
-# It streams straight to the NAS: no emptyDir, no PVC. The NAS is an NFS volume, mounted by the node,
-# so no pod egress to it is needed. NAS server and export are placeholders: set them in the overlay.
+# Quota: a backup pod is a Job pod (limits 200m / 128Mi, requests 50m / 64Mi) with its own slot (README).
+# It streams straight to the NAS through PVC rqlite-backup-nas: the overlay binds it to one static NFS
+# PersistentVolume (the Restricted Pod Security level forbids inline nfs volumes). The node mounts the NFS
+# export, so no pod egress to the NAS is needed.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -17,13 +20,13 @@ spec:
   schedule: "17 */6 * * *"
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600 # a run blocked by the quota still starts within the hour
+  startingDeadlineSeconds: 600 # with activeDeadlineSeconds 900: done by :42, before delivery's :47
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 1200
+      activeDeadlineSeconds: 900
       template:
         metadata:
           labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
@@ -54,7 +57,7 @@ spec:
             - name: scripts
               configMap: { name: rqlite-backup-script, defaultMode: 0444 }
             - name: nas
-              nfs: { server: nas.invalid, path: /REPLACE_WITH_NAS_EXPORT } # overlay sets both
+              persistentVolumeClaim: { claimName: rqlite-backup-nas }
 ---
 # rqlite-delivery: the same, 30 minutes later.
 apiVersion: batch/v1
@@ -66,13 +69,13 @@ spec:
   schedule: "47 */6 * * *"
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
+  startingDeadlineSeconds: 600
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 1200
+      activeDeadlineSeconds: 900
       template:
         metadata:
           labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
@@ -103,7 +106,7 @@ spec:
             - name: scripts
               configMap: { name: rqlite-backup-script, defaultMode: 0444 }
             - name: nas
-              nfs: { server: nas.invalid, path: /REPLACE_WITH_NAS_EXPORT }
+              persistentVolumeClaim: { claimName: rqlite-backup-nas }
 ---
 # Backup pods reach the members on 4001 and DNS; nothing reaches them.
 apiVersion: networking.k8s.io/v1

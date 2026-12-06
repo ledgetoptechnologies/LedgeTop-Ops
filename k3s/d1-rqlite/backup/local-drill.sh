@@ -5,7 +5,8 @@
 # 2. backup.sh runs as in the CronJob (same image, uid 1000, read-only root) with a Docker volume as the NAS.
 # 3. A fresh cluster (SVC=rqlite-drill) gets that backup through restore-drill.py, which checks every member
 #    against the backup, and the backup against the synthetic source.
-# Prints each step's seconds. Leaves nothing behind (both clusters and the NAS volume are removed).
+# Prints each step's seconds. It refuses to start if any container, volume or network it would use already
+# exists, so its cleanup removes only what this run created. It never pulls: the pinned image must be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 db=$1 src=$2 py=${3:-C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe}
@@ -16,43 +17,53 @@ NAS=rqm-nas-drill
 work=$(mktemp -d)
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
-ready() {  # ready <base port>: all three members see a leader (the empty restore cluster also runs rq-ready.sh)
-  for _ in $(seq 120); do
-    n=0; for i in 0 10 20; do curl -sf "localhost:$(($1 + i))/readyz" >/dev/null && n=$((n + 1)); done
-    [ $n = 3 ] && return 0; sleep 1
+ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within 180 s overall
+  local end=$((SECONDS + 180)) i
+  for i in 0 1 2; do
+    until docker exec "rqm-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; do
+      [ $SECONDS -lt $end ] || { echo "$1-$i not ready after 180 s" >&2; return 1; }
+      sleep 1
+    done
   done
-  echo "cluster on $1 not ready" >&2; return 1
 }
+# Everything this run creates (local-pods.sh's names for both clusters, and the NAS volume). Refuse if any exists.
+docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image $IMG is not local; this drill never pulls" >&2; exit 1; }
+for s in "rqlite-$db" rqlite-drill; do
+  for i in 0 1 2; do
+    ! docker container inspect "rqm-$s-$i" >/dev/null 2>&1 || { echo "container rqm-$s-$i exists" >&2; exit 1; }
+    ! docker volume inspect "rqm-data-$s-$i" >/dev/null 2>&1 || { echo "volume rqm-data-$s-$i exists" >&2; exit 1; }
+  done
+  ! docker volume inspect "rqm-auth-$s" >/dev/null 2>&1 || { echo "volume rqm-auth-$s exists" >&2; exit 1; }
+done
+! docker volume inspect $NAS >/dev/null 2>&1 || { echo "volume $NAS exists" >&2; exit 1; }
+! docker network inspect rqm-ltops-staging >/dev/null 2>&1 || { echo "network rqm-ltops-staging exists" >&2; exit 1; }
 cleanup() {
   SVC=rqlite-drill bash "$pods" down; SVC=rqlite-$db PORT=4501 bash "$pods" down
   docker volume rm $NAS >/dev/null 2>&1 || true; rm -rf "$work"
 }
 trap cleanup EXIT
 
-t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready 4501; step "source cluster up" "$t"
+t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready "rqlite-$db"; step "source cluster up" "$t"
 t=$(now)
-curl -sf -u "restore:$(SVC=rqlite-$db bash "$pods" secret restore-password)" -H 'Content-Type: application/octet-stream' \
+curl -sf --max-time 120 -u "restore:$(SVC=rqlite-$db bash "$pods" secret restore-password)" -H 'Content-Type: application/octet-stream' \
   --data-binary "@$src" localhost:4501/db/load >/dev/null
 step "source loaded" "$t"
 
 t=$(now)
-docker run --rm --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
-docker run --rm --network rqm-ltops-staging --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker volume create $NAS >/dev/null
+docker run --rm --pull never --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
+docker run --rm --pull never --network rqm-ltops-staging --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
   --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \
   -e DB="$db" -e DEST=/nas -e RQ_USER=backup -e "RQ_PASSWORD=$(SVC=rqlite-$db bash "$pods" secret backup-password)" \
   -e MEMBERS="http://rqlite-$db-0.rqlite-$db:4001 http://rqlite-$db-1.rqlite-$db:4001 http://rqlite-$db-2.rqlite-$db:4001" \
   --entrypoint sh "$IMG" /scripts/backup.sh
 step "backup (CronJob stand-in)" "$t"
-docker run --rm -v $NAS:/nas --entrypoint tar "$IMG" -C /nas -cf - "$db" metrics | tar -xf - -C "$work"
+docker run --rm --pull never -v $NAS:/nas --entrypoint tar "$IMG" -C /nas -cf - "$db" metrics | tar -xf - -C "$work"
 cat "$work/metrics/$db-rqlite.prom" "$work/metrics/$db-rqlite-attempt.prom" | grep -v "^#"
-bk=$(ls "$work/$db"/*.sqlite.gz)
+bk=$(ls "$work/$db"/*/*.sqlite.gz)
 
-t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready 4401
-for i in 0 1 2; do  # the startup probe on an empty cluster (A's 275b3b938 fix): must pass with zero writes
-  for _ in $(seq 120); do docker exec rqm-rqlite-drill-$i /usr/local/bin/rq-ready.sh >/dev/null 2>&1 && break; sleep 1; done
-  docker exec rqm-rqlite-drill-$i /usr/local/bin/rq-ready.sh >/dev/null || { echo "rqlite-drill-$i: rq-ready fails while empty" >&2; exit 1; }
-done
-step "fresh cluster up (rq-ready)" "$t"
+# The startup probe on an empty cluster (A's 275b3b938 fix) must pass with zero writes.
+t=$(now); SVC=rqlite-drill PORT=4401 bash "$pods" up; ready rqlite-drill; step "fresh cluster up (rq-ready)" "$t"
 t=$(now)
 RQLITE_USER=restore RQLITE_PASSWORD="$(SVC=rqlite-drill bash "$pods" secret restore-password)" \
   "$py" -I "$(cygpath -w "$here/restore-drill.py")" "$(cygpath -w "$bk")" localhost:4401,localhost:4411,localhost:4421 --source "$(cygpath -w "$src")"

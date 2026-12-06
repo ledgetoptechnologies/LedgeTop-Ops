@@ -1,0 +1,19 @@
+# HOST STEP, not part of the kustomization: applied once under Beau's staging decision 9250027b, after the
+# NAS export exists (../README.md, "NAS export"). Cluster-scoped. Retain: deleting the PVC never deletes backups.
+# The export path is NOT known yet: it does not exist until Beau creates it. Fill in `server` and `path` from
+# that export; do not guess them.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: rqlite-backup-nas-ltops-staging
+  labels: { app.kubernetes.io/name: rqlite-backup, app.kubernetes.io/part-of: ltds-ops }
+spec:
+  capacity: { storage: 1Gi }
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: { namespace: ltops-staging, name: rqlite-backup-nas }  # only this PVC can bind it
+  mountOptions: [nfsvers=4.1, hard]
+  nfs:
+    server: REPLACE_WITH_NAS_SERVER     # from Beau's export
+    path: /REPLACE_WITH_NAS_EXPORT      # from Beau's export

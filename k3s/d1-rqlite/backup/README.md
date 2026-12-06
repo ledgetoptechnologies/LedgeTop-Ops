@@ -1,26 +1,32 @@
 # rqlite backups and the restore drill
 
 Backups of the two clusters in `../manifests`. **Nothing here has been applied.** Applying it needs the lead's
-go, and the NAS export below (the overlay's `server` and `path` are placeholders until Beau creates it).
+go, and the NAS export below: `staging/nas-pv.yaml`'s `server` and `path` are placeholders until Beau creates it.
 
 | File | What |
 |---|---|
 | `base/backup.yaml` | CronJobs `rqlite-ops-backup` (:17 every 6 h) and `rqlite-delivery-backup` (:47), NetworkPolicies. |
 | `base/backup.sh` | One run: `/db/backup` → gzip → sha256 → NAS → retention → metrics. |
-| `staging/` | Namespace `ltops-staging` and the two NAS parameters, NFS `server` and `path`. |
+| `base/test-backup.sh` | Publication and retention regression checks for `backup.sh`, in A's image, no network. |
+| `staging/` | Namespace `ltops-staging`, PVC `rqlite-backup-nas`; `nas-pv.yaml` (host step, not in the overlay). |
 | `restore-drill.py` | Restores one backup into a fresh 3-member cluster and checks every member. |
 | `local-drill.sh` | Backup + restore drill on this PC, Docker only, synthetic data. |
 
 ## Backups
 
 - **What:** `GET /db/backup` as user `backup` (perm `backup` only): a consistent SQLite copy served by the
-  leader; any member works. Streamed through gzip straight to the NAS; no emptyDir, no PVC.
-- **Checks before it counts:** `gzip -t`, the SQLite header, then sha256. The file is renamed into place only
-  after that, so a failed run leaves only `.partial-*` (removed on exit) and every older backup.
-- **Layout:** `<export>/<db>/<YYYY-MM-DDTHHMMZ>.<GGGG-Www>.sqlite.gz` plus `.sha256` (`sha256sum -c`
-  format), and `<export>/metrics/*.prom`.
-- **Retention:** the newest backup of each of the 7 newest days and of each of the 4 newest ISO weeks
-  (at most 11 files per db). Anything else that matches the name pattern is deleted; other files are left alone.
+  leader; any member works. Streamed through gzip straight to the NAS, through PVC `rqlite-backup-nas`.
+- **Publication:** the data and its checksum are written into this run's own `.partial-<name>.XXXXXX`
+  directory, checked (`gzip -t`, the SQLite header, `sha256sum -c`), then published by **one rename** of that
+  directory. A published backup is therefore always a complete, verified pair.
+  - An existing name is never replaced: a second run in the same minute fails and changes nothing.
+  - A failed run removes only its own `.partial-*` directory and leaves every older backup.
+- **Layout:** `<export>/<db>/<YYYY-MM-DDTHHMMZ>.<GGGG-Www>/` holding `<same>.sqlite.gz` and
+  `<same>.sqlite.gz.sha256` (`sha256sum -c` format), and `<export>/metrics/*.prom`.
+- **Retention:** ranks published directories only. It keeps the newest of each of the 7 newest days and of each
+  of the 4 newest ISO weeks (at most 11 per db), and deletes older published ones. Another run's `.partial-*`,
+  files in the old flat layout and unrelated files are never ranked or deleted. `base/test-backup.sh` checks
+  this: same-minute retry, failed publish, a newer foreign partial, unrelated files.
 - **Metrics for C's alert** (agreed with C), in `<export>/metrics/`, each file replaced atomically:
   - `ops-rqlite.prom`, `delivery-rqlite.prom`: `ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"}`
     (or `delivery-rqlite`) and `ltops_backup_last_size_bytes{backup=...}`. Written only after a verified copy
@@ -34,24 +40,30 @@ go, and the NAS export below (the overlay's `server` and `path` are placeholders
   - `restore-password`, user `restore` with perms `load`, `backup`, `query`, `nodes`, `status`, `ready`. Used
     only by the drill and a real restore.
 - **Quota:** a backup pod is one Job pod: limits 200m / 128Mi, requests 50m / 64Mi, in **its own slot** (lead:
-  a refused backup is worse than one more pod). The quota counts limits. Asked of Hermes: **pods 13, CPU 6.5**
-  (memory stays 6 GiB).
-
-  | | pods | CPU limits | memory limits |
-  |---|---|---|---|
-  | members, B, C, test Job | 11 | 5,850 m | 5,632 MiB |
-  | + a backup running | 12 / 13 | 6,050 / 6,500 m | 5,760 / 6,144 MiB |
-  | headroom | 1 pod | 450 m | 384 MiB |
-
-  - Rollouts need no extra quota today: B's Workers roll with `maxSurge: 0, maxUnavailable: 1`, B's D1 stand-in
-    is `Recreate`, the rqlite StatefulSets replace one member at a time, and a restarted pod reuses its slot.
-  - C's renderer is not in B's render. If it keeps the Deployment default (`maxSurge: 25%`, so 1 pod of 1 CPU /
-    1 GiB), a rollout needs 1 more pod, 1 more CPU and 1 GiB more than this. It needs `maxSurge: 0` or `Recreate`.
-  - The two CronJobs run 30 min apart with `concurrencyPolicy: Forbid`, so they never need two slots.
+  a refused backup is worse than one more pod). The quota counts limits. The namespace-wide ask to Hermes
+  (msg 956c6ef9, every pod counted) is **pods 15, CPU 7000m, memory 6656Mi**, unchanged and not applied.
+  - **PVCs: the NAS PVC is one more**, 7 with the six rqlite member PVCs. That needs the PVC quota at 7.
+  - The schedule keeps the two Jobs apart: ops at :17, delivery at :47, each with `startingDeadlineSeconds`
+    600 and `activeDeadlineSeconds` 900, so an ops Job has ended by :42. `concurrencyPolicy: Forbid` applies
+    per CronJob only; it is the deadlines that stop the two needing two slots at once.
+  - A run the quota refuses for longer than those deadlines is missed, not delayed. The success metric then goes
+    stale and C's alert fires. Admission across the namespace stays with the quota's owner.
 - **Network:** the backup pods reach DNS and the members' 4001; `rqlite-from-backup` lets the members accept
-  it (policies add up, so `../manifests` is unchanged). NFS is mounted by the node, not the pod.
+  it (policies add up, so `../manifests` is unchanged). The node mounts the NFS export, not the pod.
+- **Pod Security:** the namespace enforces Restricted, which forbids inline `nfs` volumes. The Jobs mount PVC
+  `rqlite-backup-nas` instead (Lead's decision), bound to one static NFS PersistentVolume. Nothing weakens the
+  namespace policy.
 
-## NAS export (Beau creates it; a host change)
+## NAS export and PersistentVolume (host step, under Beau's staging decision 9250027b)
+
+**The export does not exist yet, and its server and path are not known.** `staging/nas-pv.yaml` keeps
+placeholders until Beau creates it; do not guess them. Until the PV exists, PVC `rqlite-backup-nas` stays
+Pending, the Jobs cannot start, and nothing is written.
+
+1. Beau creates the export as below.
+2. Fill in `server` and `path` in `staging/nas-pv.yaml` from that export, and apply it once (cluster-scoped,
+   `Retain`, `claimRef` to `ltops-staging/rqlite-backup-nas` only, `nfsvers=4.1`).
+3. Then apply `staging/` (the CronJobs and the PVC) with the lead's go.
 
 | What | Value |
 |---|---|
@@ -63,7 +75,7 @@ go, and the NAS export below (the overlay's `server` and `path` are placeholders
 | Space | Under 1 GiB for staging: at most 11 backups per database, each gzip of under 20 MB raw |
 | Metrics | node-exporter on the NAS with `--collector.textfile.directory=<export>/metrics` (read only) |
 
-Then set `server` and `path` in `staging/kustomization.yaml`.
+Deleting the PVC or the PV never deletes the backups (`Retain`).
 
 ## Restore drill
 
@@ -72,11 +84,15 @@ RQLITE_USER=restore RQLITE_PASSWORD=... python -I restore-drill.py <backup>.sqli
 ```
 
 1. The `.gz` matches its `.sha256`; the SQLite inside passes `integrity_check` and `foreign_key_check`.
-2. The target is fresh: 3 reachable voters and an empty schema. Otherwise it stops before writing anything.
+2. The target is an isolated, fresh cluster, given as its 3 members' **direct** URLs. Before any write:
+   each member is ready; the three report 3 different node ids; each sees exactly those 3 reachable voters;
+   each member's own copy has no schema. A repeated URL, a mixed roster or a non-empty member stops the drill.
 3. `POST /db/load`, then `GET /db/backup?noleader` from **each** member: each member's own copy must have the
    backup's schema and, per table, the same row count and sha256 over every row (rowid and typed values).
-4. One JSON line; exit 1 on any mismatch. `--self-test` checks the hashing (value, type, rowid, missing row,
-   schema).
+   Redirects are refused, so an answer always comes from the member asked.
+4. One deadline for the whole run (`DEADLINE_S`, default 900 s); every call is capped by what is left of it.
+5. One JSON line; exit 1 on any mismatch. `--self-test` checks the hashing (value, type, rowid, missing row,
+   schema) and that a repeated, mixed or non-empty target is refused with no `/db/load` sent.
 
 Local run (2026-12-05, L12 synthetic copies; `bash local-drill.sh <db> <file.sqlite>`):
 
@@ -94,11 +110,19 @@ Rerun at a 150m limit (delivery): backup 8.9 s, restore + verify 20.8 s, metrics
 Rerun on A's 571d3df9d image (current pin): ops and delivery both pass, restore + verify 18.5 s / 17.9 s.
 Rerun on A's 275b3b938 image (current pin): ops and delivery both pass, restore + verify 18.4 s / 18.0 s. The empty restore cluster now also passes
 `rq-ready.sh` (the startup and readiness probe) before the load, with zero writes.
+Rerun 2026-12-06 after Hermes's 127f HOLD fixes (directory publication, distinct-member and per-member empty
+checks, no redirects, one deadline): ops and delivery both pass, restore + verify 34.9 s / 34.2 s, backup
+3.9 s / 3.6 s. The drill now refuses to start if any of its Docker names exists, and removes only what it
+created (checked: a pre-existing `rqm-nas-drill` volume is refused and kept).
 The synthetic data is small; with real data, load and verify grow with size, cluster start does not.
 
 ## Real restore (not drilled against the cluster)
 
-Restore goes into an **empty** cluster: scale the StatefulSet to 0, delete its three PVCs, scale to 3, wait for
-ready, then run `restore-drill.py` against the three member URLs with the chosen backup. The Workers stay
-stopped until it exits 0. On the 275b3b938 image an empty cluster passes `rq-ready.sh`, so the members
-become ready before the load.
+A restore never touches the live cluster's PVCs.
+1. Restore into an **isolated, fresh target**: a separate, empty 3-member cluster under its own name (its own
+   StatefulSet, Service and PVCs), created under its own approval and quota. No Worker points at it.
+2. Run `restore-drill.py` against that target's three direct member URLs (port-forward each) with the chosen
+   backup, and `--source` if the source file is at hand. It must exit 0: every member's own copy matches.
+3. The original cluster, its PVCs and the chosen recovery point stay as they are.
+4. Switching the Workers to the restored cluster, or deleting anything of the original, is a separate
+   cutover. It needs the owner's approval and the writers fenced, as in `k3s/cutover/RUNBOOK.md`.

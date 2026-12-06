@@ -1,0 +1,46 @@
+#!/bin/sh
+# Regression checks for backup.sh publication and retention, inside A's image (busybox), no network:
+#   docker run --rm --pull never --network none --user 1000:1000 -v <backup/base>:/t:ro --entrypoint sh <image> /t/test-backup.sh
+# wget and date are stubbed; mv is stubbed only to inject a failed publish. Prints "ok" or stops at the first failure.
+set -eu
+W=$(mktemp -d); B=$W/bin; mkdir "$B"
+printf '#!/bin/sh\ncat "$MOCK_SQLITE"\n' > "$B/wget"
+printf '#!/bin/sh\n[ "$*" = "-u +%%s" ] && [ -n "${FAKE_NOW:-}" ] && { echo "$FAKE_NOW"; exit 0; }\nexec /bin/date "$@"\n' > "$B/date"
+printf '#!/bin/sh\n[ "${FAIL_PUBLISH:-}" = 1 ] && [ "$1" = -T ] && exit 1\nexec /bin/mv "$@"\n' > "$B/mv"
+chmod +x "$B"/*
+printf 'SQLite format 3\000old' > "$W/a.sqlite"; printf 'SQLite format 3\000new' > "$W/b.sqlite"
+run() { env PATH="$B:$PATH" DB=ops DEST="$W/store" MEMBERS=http://m.invalid:4001 RQ_USER=u RQ_PASSWORD=p "$@" sh /t/backup.sh; }
+fail() { echo "FAIL: $*"; exit 1; }
+D=$W/store/ops
+day1=1764979200  # 2025-12-06T0000Z, ISO week 2025-W49
+n1=2025-12-06T0000Z.2025-W49
+
+# 1. A run publishes one directory holding a verified pair.
+run MOCK_SQLITE="$W/a.sqlite" FAKE_NOW=$day1 >/dev/null || fail "first run"
+(cd "$D/$n1" && sha256sum -c -s "$n1.sqlite.gz.sha256") || fail "first pair does not verify"
+before=$(cat "$D/$n1/$n1.sqlite.gz.sha256")
+
+# 2. A same-minute retry refuses, and the published pair is untouched.
+run MOCK_SQLITE="$W/b.sqlite" FAKE_NOW=$((day1 + 30)) >/dev/null && fail "same-minute retry was accepted"
+[ "$(cat "$D/$n1/$n1.sqlite.gz.sha256")" = "$before" ] || fail "same-minute retry changed the checksum"
+(cd "$D/$n1" && sha256sum -c -s "$n1.sqlite.gz.sha256") || fail "same-minute retry spoiled the pair"
+
+# 3. A failed publish leaves nothing of its own and keeps the old pair.
+run MOCK_SQLITE="$W/b.sqlite" FAKE_NOW=$((day1 + 3600)) FAIL_PUBLISH=1 >/dev/null && fail "failed publish exited 0"
+[ "$(ls -A "$D")" = "$n1" ] || fail "failed publish left: $(ls -A "$D")"
+
+# 4. Retention ranks published pairs only: another run's newer partial and unrelated files never displace
+#    or join the newest complete pair. KEEP 1 day / 1 week.
+mkdir "$D/.partial-2025-12-07T0000Z.2025-W49.abcdef"; printf x > "$D/.partial-2025-12-07T0000Z.2025-W49.abcdef/data"
+printf keep > "$D/foreign.keep"; printf old > "$D/2025-12-05T0000Z.2025-W49.sqlite.gz"  # flat-layout leftover
+run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null || fail "prune"
+[ -d "$D/$n1" ] && [ -d "$D/.partial-2025-12-07T0000Z.2025-W49.abcdef" ] && [ -f "$D/foreign.keep" ] &&
+  [ -f "$D/2025-12-05T0000Z.2025-W49.sqlite.gz" ] || fail "prune removed the newest pair or a file it does not own"
+
+# 5. A newer complete pair displaces the older one under KEEP 1/1; the partial and the unrelated files stay.
+n2=2025-12-07T0000Z.2025-W49
+run MOCK_SQLITE="$W/b.sqlite" FAKE_NOW=$((day1 + 86400)) KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null || fail "second day"
+[ ! -e "$D/$n1" ] && [ -d "$D/$n2" ] && [ -f "$D/foreign.keep" ] &&
+  [ -d "$D/.partial-2025-12-07T0000Z.2025-W49.abcdef" ] || fail "retention after a newer pair: $(ls -A "$D")"
+rm -rf "$W"
+echo ok

@@ -1,16 +1,9 @@
 # ltops-staging backups. Apply after ../../manifests/staging.
-# NAS parameters (the lead's decision: NFS, set here): `server` and `path` below. Beau creates the export (see
-# ../README.md, "NAS export"). Until both name the real export, the pods cannot mount it and every run fails,
-# so nothing is written anywhere.
+# The NAS (Lead's decision: one static NFS PersistentVolume plus this named PVC; no inline nfs, since the
+# namespace enforces Restricted Pod Security). The PV is cluster-scoped and names the NAS export, so it is not
+# in this overlay: nas-pv.yaml is applied in the host step under Beau's staging decision 9250027b (../README.md,
+# "NAS export"). Until that PV exists the PVC stays Pending, the Jobs cannot start, and nothing is written.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: ltops-staging
-resources: [../base]
-patches:
-  - target: { kind: CronJob }
-    patch: |-
-      - op: replace
-        path: /spec/jobTemplate/spec/template/spec/volumes/1/nfs
-        value:
-          server: nas.invalid                      # NAS parameter 1: the NFS server (IP or name)
-          path: /REPLACE_WITH_NAS_EXPORT/ltops-staging  # NAS parameter 2: the export path
+resources: [../base, nas-pvc.yaml]
