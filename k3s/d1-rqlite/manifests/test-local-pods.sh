@@ -7,6 +7,7 @@
 # 4. A container that was created but failed to start is already recorded, so the caller's cleanup removes it.
 # 5. restart1 without NETID, or with a NETID that is not this run's, refuses before it removes the member.
 # 6. A network created but not recordable (the ledger is a directory) is removed again (Hermes aa25 probe).
+# 7. A same-label volume that existed before is reused; if it cannot be recorded it is kept (Hermes 61d6 probe).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -80,4 +81,18 @@ export DS=$W/s6 ACQ=$W/s6/acq PFX=rqt6; mkdir "$DS" "$W/s6/acq"; unset NETID
 SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "6: an unrecordable acquisition passed"
 grep -q "^network rm id-rqt6-ltops-staging$" "$DS/log" || fail "6: the unrecorded network was left: $(cat "$DS/log")"
 ! grep -q "^create \|^volume create" "$DS/log" || fail "6: went on after the failed record"
+
+# 7. Verified NETID, a pre-existing auth volume with this run's label: control passes; unrecordable, it is kept.
+for c in control unwritable; do
+  export DS=$W/s7$c ACQ=$W/s7$c/acq PFX=rqt7 NETID=id-owned; mkdir "$DS"
+  echo "id-owned rqt7" > "$DS/net.id-owned"; echo rqt7 > "$DS/vol.rqt7-auth-rqlite-ops"
+  if [ $c = control ]; then
+    SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null || fail "7: reuse of an own volume refused"
+  else
+    mkdir "$ACQ"
+    SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "7: an unrecordable reuse passed"
+  fi
+  ! grep -q "^volume rm rqt7-auth-rqlite-ops$" "$DS/log" || fail "7 $c: the pre-existing volume was removed"
+done
+unset NETID
 echo ok

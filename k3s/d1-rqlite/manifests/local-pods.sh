@@ -10,8 +10,8 @@
 # ltops.run=$PFX. A volume that exists without that label is refused, never used. The network is used only by
 # ID: NETID=<id> (a network labelled for this PFX, verified), or one created now (its ID is printed: pass it as
 # NETID to the second cluster). It is never looked up by name. With ACQ=<file>, each acquired resource is
-# recorded there ("<kind> <id or name>") before it is used or started; if it cannot be recorded, that resource
-# (just created, and for a volume carrying this PFX's label) is removed again and the script stops.
+# recorded there ("<kind> <id or name>") before it is used or started; if it cannot be recorded, the script
+# stops and removes it again only if this invocation just created it (a reused volume is kept).
 # Every docker run uses --pull never: the pinned image must already be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -19,21 +19,24 @@ IMG=$(sed -n "s|^ *image: ||p" "$(dirname "$0")/base/rqlite.yaml" | head -1)
 PFX=${PFX:-rqm}
 [[ $PFX =~ ^[a-z][a-z0-9]{1,15}$ ]] || { echo "bad PFX '$PFX'" >&2; exit 1; }
 LBL=ltops.run=$PFX
-acq() {  # acq <kind> <id>: record what this PFX just acquired; no recording, no use: it is removed again
+acq() {  # acq <kind> <id> [reused]: record what this PFX acquired; no recording, no use
   { [ -z "${ACQ:-}" ] || echo "$1 $2" 2>/dev/null >> "$ACQ"; } && return
-  echo "cannot record $1 $2 in $ACQ: removing it" >&2
+  if [ -n "${3:-}" ]; then echo "cannot record $1 $2 in $ACQ: it existed before, so it is kept" >&2; exit 1; fi
+  echo "cannot record $1 $2 in $ACQ: removing it (just created)" >&2
   case $1 in
     network) docker network rm "$2" ;;
-    volume) docker volume rm "$2" ;;  # own_volume checked its label first
+    volume) docker volume rm "$2" ;;
     container) docker rm -f "$2" ;;
   esac >/dev/null 2>&1 || echo "could not remove $1 $2" >&2
   exit 1
 }
 own_volume() {  # create, or reuse only if this PFX created it (docker volume create reuses any existing name)
+  local reused=
+  ! docker volume inspect "$1" >/dev/null 2>&1 || reused=1  # create succeeds for an existing name too
   docker volume create --label "$LBL" "$1" >/dev/null
   [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' "$1")" = "$PFX" ] ||
     { echo "volume $1 exists and is not $PFX's: refusing it" >&2; exit 1; }
-  acq volume "$1"
+  acq volume "$1" $reused
 }
 own_network() {  # sets NETID: the caller's, verified, or one created now by this PFX; never resolved by name
   local id lbl new=

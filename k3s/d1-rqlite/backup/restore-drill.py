@@ -154,7 +154,7 @@ class Rq:
             raise SystemExit(f"{self.base}: only http:// member URLs (a port-forward); https is not supported")
         host = "127.0.0.1" if u.hostname == "localhost" else u.hostname
         try:
-            if "%" in host:  # a scoped IPv6 literal goes through the native resolver: refused like a name
+            if not host or "%" in host:  # none, or a scoped IPv6 literal (native resolver): refused like a name
                 raise ValueError
             ipaddress.ip_address(host)
         except ValueError:
@@ -434,7 +434,8 @@ def self_test():
             except (SystemExit, OSError):
                 pass
             assert time.monotonic() - start < 0.09, (url, time.monotonic() - start)
-        for url in ("http://member.example:4001", "http://[fe80::1%25eth0]:4001", "http://[fe80::1%eth0]:4001"):
+        for url in ("http://member.example:4001", "http://[fe80::1%25eth0]:4001", "http://[fe80::1%eth0]:4001",
+                    "http://:4001"):
             try:
                 Rq(url).call("/readyz")
                 raise AssertionError(f"{url} was accepted")
