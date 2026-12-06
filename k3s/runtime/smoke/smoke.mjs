@@ -87,9 +87,12 @@ async function check(name, fn) {
 }
 const expect = (cond, msg) => { if (!cond) throw new Error(msg); };
 // node:http, not fetch: fetch replaces the Host header with the URL's, and Host is what routes here.
+// A new connection per request: Node's globalAgent keeps sockets alive for 5 s and workerd closes idle ones at 5 s,
+// so a reuse just under 5 s could land on a closing socket ("socket hang up", a harness race, not a Worker fault).
+const noReuse = new http.Agent({ keepAlive: false });
 function call(replica, port, host, pathname, init = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port: replica.base + port, path: pathname, method: init.method ?? "GET",
+    const req = http.request({ agent: noReuse, host: "127.0.0.1", port: replica.base + port, path: pathname, method: init.method ?? "GET",
       headers: { Host: host, ...init.headers }, timeout: init.timeout ?? 15000 }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
