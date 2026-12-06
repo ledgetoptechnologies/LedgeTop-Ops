@@ -307,6 +307,23 @@ class ServerTests(unittest.TestCase):
         # a body-less request keeps its connection: two requests, two replies
         self.assertEqual(self.raw(smuggled + smuggled).count(b"HTTP/1.1 200"), 2)
 
+    def test_repeated_length_headers_are_refused_and_close(self):
+        smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        jwt = token(KEY, email="kolin@example.test").encode()
+        for head in (b"GET /health HTTP/1.1\r\nHost: x\r\n",
+                     b"GET /v1/list?path=Clients/A/Proj HTTP/1.1\r\nHost: x\r\nCf-Access-Jwt-Assertion: " + jwt + b"\r\n",
+                     b"PUT /v1/file?path=Clients/A/Proj/d.txt HTTP/1.1\r\nHost: x\r\nX-Files-Client: 1\r\nCf-Access-Jwt-Assertion: " + jwt + b"\r\n"):
+            for lengths in ((b"0", b"%d" % len(smuggled)), (b"%d" % len(smuggled),) * 2):
+                with self.subTest(head=head[:30], lengths=lengths):
+                    reply = self.raw(head + b"".join(b"Content-Length: " + n + b"\r\n" for n in lengths) + b"\r\n" + smuggled)
+                    self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+                    self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+                    self.assertIn(b"Connection: close", reply)
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "Clients", "A", "Proj", "d.txt")))
+        reply = self.raw(b"GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n" + smuggled)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400"), reply)
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1, reply)
+
     def test_state_changes_need_the_client_header(self):
         self.call("POST", "/v1/mkdir?path=Clients/A/Proj/Keep")
         for method, path in (("POST", "/v1/move?path=Clients/A/Proj/Keep&to=Clients/A/Proj/Moved"),

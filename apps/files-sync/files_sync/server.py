@@ -120,8 +120,9 @@ class Handler(BaseHTTPRequestHandler):
             if "Transfer-Encoding" in self.headers:
                 self.close_connection = True
                 raise StoreError(400, "transfer-encoding")
-            declared = self.headers.get("Content-Length")
-            if declared is not None and not declared.isdigit():
+            lengths = self.headers.get_all("Content-Length") or []
+            declared = lengths[0] if lengths else None
+            if len(lengths) > 1 or (declared is not None and not declared.isdigit()):  # repeated: which one frames the body?
                 self.close_connection = True
                 raise StoreError(400, "bad-length")
             if declared not in (None, "0") and route not in BODY_ROUTES:
