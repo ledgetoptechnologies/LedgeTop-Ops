@@ -1,4 +1,4 @@
-// Vendored from stream A: PR #902 @ 277be62ff, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 6800883f…a16498).
+// Vendored from stream A: PR #902 @ b9cfed37f, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 5d78b625…5a0410).
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -135,18 +135,16 @@ function isWrite(sql: string): boolean {
 const parseChecked = new Map<string, string | null>();
 function hasReturning(sql: string): boolean { for (const t of tokens(sql)) if (t.toUpperCase() === "RETURNING") return true; return false; }
 
-// Write outcome fence (README "Lost write responses"). Every request that writes ends with an insert of a fresh random id
-// into this table, in the same transaction. If the answer is lost, the adapter inserts the same id with fenced=1 in a
-// transaction of its own. Raft applies entries in one order on every member, so exactly one of the two inserts takes the
-// id: if the write's did, it committed (fenced reads 0); if the fence's did, the write did not commit and never can,
-// because its own insert would now fail and roll it back. The `_cf_` prefix is D1's reserved prefix, which the app's
-// schema checks already skip.
-// Write-outcome markers live in D1's own internal table, in D1's shape: the app's schema snapshots and checks skip
-// _cf_KV by name (scripts/native-staff-bootstrap-d1.mjs counts every other object), so the markers add no schema
-// object. Key "d1rq.wo.<id>"; value = the write's ms timestamp, negated for a fence.
+// Write outcome fence (README "Lost write responses"). Every request that writes ends with an insert of a fresh random
+// key into _cf_KV, in the same transaction. If the answer is lost or incomplete, the adapter inserts the same key as a
+// fence in a transaction of its own. Raft applies entries in one order on every member, so exactly one insert takes the
+// key: the write's (it committed) or the fence's (it did not, and cannot while the fence is kept, because its own insert
+// would fail and roll it back). _cf_KV is D1's own internal table, in D1's shape, which the app's schema snapshots skip
+// by name (scripts/native-staff-bootstrap-d1.mjs), so the markers add no schema object.
+// Key "d1rq.wo.<id>"; value = the write's ms timestamp, negated for a fence.
 const OUTCOME = "_cf_KV", OUTCOME_KEY = "d1rq.wo.";
 const OUTCOME_DDL = `CREATE TABLE IF NOT EXISTS ${OUTCOME}(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID`;
-const OUTCOME_KEEP_MS = 86_400_000; // a fence must be written within a day of its write; it is written within seconds
+const OUTCOME_KEEP_MS = 86_400_000; // markers and fences are kept 24 h; a fence is written seconds after its write
 const hex = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, "0")).join("");
 const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 // rqlite's own answers that mean "no leader here right now"; the request was not run, so it may go to another member.
@@ -267,7 +265,7 @@ class Client {
     const pin = o.pinClock;
     const query = `transaction&level=${o.readConsistency}&blob_array&errors=v2&raft_index${pin ? "&norwtime&norwrandom" : ""}`;
     const started = Date.now(), deadline = started + o.timeoutMs;
-    let id = "";
+    let id = "", prune = false;
     const attempt = async (ms: number): Promise<Attempt> => {
       const all = [...parts];
       // rq_pin's arguments are literal in the replicated entry, so every node applies the same clock and seed.
@@ -276,7 +274,8 @@ class Client {
       if (writes) {
         id = hex(16); // a new id per attempt: an earlier attempt's id may be fenced
         all.push(JSON.stringify([OUTCOME_DDL]), JSON.stringify([`INSERT INTO ${OUTCOME}(key, value) VALUES (?, ?)`, OUTCOME_KEY + id, Date.now()]));
-        if (Math.random() < 1 / 64) all.push(JSON.stringify([`DELETE FROM ${OUTCOME} WHERE key >= ? AND key < ? AND abs(value) < ?`, OUTCOME_KEY, OUTCOME_KEY.slice(0, -1) + "/", Date.now() - OUTCOME_KEEP_MS]));
+        prune = Math.random() < 1 / 64;
+        if (prune) all.push(JSON.stringify([`DELETE FROM ${OUTCOME} WHERE key >= ? AND key < ? AND abs(value) < ?`, OUTCOME_KEY, OUTCOME_KEY.slice(0, -1) + "/", Date.now() - OUTCOME_KEEP_MS]));
       }
       const sent = await this.post(`/db/${endpoint}?${query}`, `[${all.join(",")}]`, ms);
       // Once a request that writes is sent, anything short of a well-formed rqlite answer (lost or cut-off response, a
@@ -288,11 +287,24 @@ class Client {
       if (status >= 300) return { fail: d1Error(`rqlite unavailable (HTTP ${status}): ${text.trim().slice(0, 200)}`) };
       let body: { results?: RqResult[]; error?: string; raft_index?: number };
       try { body = JSON.parse(text); } catch { return { retry: `invalid JSON: ${text.slice(0, 200)}`, readMsg: `rqlite returned invalid JSON: ${text.slice(0, 200)}` }; }
+      // Anything but rqlite's own answer shape is not evidence of the outcome: a write goes to the fence.
+      const malformed = (why: string): Attempt => ({ retry: `malformed response: ${why}`, readMsg: `rqlite returned a malformed response (${why})` });
+      if (body === null || typeof body !== "object" || Array.isArray(body)) return malformed(text.slice(0, 200));
       if (body.error) return NO_LEADER.test(body.error) ? { retry: body.error, readMsg: `rqlite unavailable: ${body.error}` } : { fail: d1Error(body.error) };
       if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
-      let results = body.results ?? [];
+      if (!Array.isArray(body.results) || body.results.some((r) => r === null || typeof r !== "object" || Array.isArray(r))) return malformed("no results array");
+      let results = body.results;
+      // A statement error means the whole transaction rolled back (rqlite stops at the first error): that outcome is known.
+      if (pin && (results[0]?.error || results[0]?.error_v2)) return { fail: sqliteError(results[0]) };
+      for (let i = pin ? 1 : 0; i < results.length; i++) {
+        const r = results[i];
+        if (r.error !== undefined || r.error_v2 !== undefined) return { fail: Object.assign(sqliteError(r), { statementIndex: i - (pin ? 1 : 0) }) };
+      }
+      // Without an error, exactly one result per statement sent, the outcome marker's insert among them, or it is unknown.
+      const want = (pin ? 1 : 0) + stmts.length + (writes ? 2 + (prune ? 1 : 0) : 0);
+      if (results.length !== want) return malformed(`${results.length} results for ${want} statements`);
+      if (writes && results[want - (prune ? 2 : 1)].rows_affected !== 1) return malformed("no outcome marker result");
       if (pin) {
-        if (results[0]?.error || results[0]?.error_v2) return { fail: sqliteError(results[0]) };
         // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
         // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
         if (endpoint === "request" && results[0]?.values?.[0]?.[0] !== 1)
@@ -300,13 +312,7 @@ class Client {
             : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)") };
         results = results.slice(1);
       }
-      // The transaction rolled back as a whole; report the first failure like D1 does.
-      for (let i = 0; i < results.length; i++) {
-        const r = results[i];
-        if (r.error !== undefined || r.error_v2 !== undefined) return { fail: Object.assign(sqliteError(r), { statementIndex: i }) };
-      }
-      if (writes) results = results.slice(0, stmts.length); // the outcome marker's results
-      if (results.length !== stmts.length) return { fail: d1Error(`rqlite returned ${results.length} results for ${stmts.length} statements`) };
+      results = results.slice(0, stmts.length); // drop the outcome marker's results
       return { done: { results, duration: Date.now() - started } };
     };
     for (;;) {
@@ -418,7 +424,8 @@ export class RqliteD1Database {
       const msg = String((e as Error).message).replace(/^D1_ERROR: /, "");
       const at = Math.max(0, (e as { statementIndex?: number }).statementIndex ?? 0);
       const detail = `Error in line ${at + 1}: ${lines[at] ?? ""}: ${msg}`;
-      throw new Error(`D1_EXEC_ERROR: ${detail}`, { cause: new Error(detail) });
+      const code = (e as { code?: string }).code; // keep RQLITE_WRITE_* for callers that read back on it
+      throw Object.assign(new Error(`D1_EXEC_ERROR: ${detail}`, { cause: new Error(detail) }), code ? { code } : {});
     }
   }
   withSession(constraintOrBookmark?: string): RqliteD1DatabaseSession {
