@@ -10,6 +10,9 @@ import { resolve } from "node:path";
 
 const [project, port, mode = "kill", adapterPath = resolve(import.meta.dirname, "../src/d1-rqlite.ts"), single] = process.argv.slice(2);
 if (!project || !port || !/^(kill|pause)$/.test(mode)) { console.error("usage: failover.mjs <project> <base-port> <kill|pause> [adapter] [single]"); process.exit(2); }
+// MAX_STALL_MS (the verdict's limit) is checked before drilling: a non-number would disable every limit.
+const stallLimit = Number(process.env.MAX_STALL_MS ?? 10000);
+if (!(Number.isFinite(stallLimit) && stallLimit > 0)) { console.error(`MAX_STALL_MS must be a positive number of ms, got ${process.env.MAX_STALL_MS}`); process.exit(2); }
 const { RqliteD1Database } = await import(pathToFileURL(adapterPath).href);
 const urls = [0, 10, 20].map((d) => `http://127.0.0.1:${Number(port) + d}`);
 const container = (i) => `${project}-rq${i + 1}-1`;
@@ -77,17 +80,24 @@ const writes = ops.filter((o) => o.kind === "write");
 const wrong = writes.filter((o) => (o.outcome === "ok" || o.outcome === "RQLITE_WRITE_APPLIED_RESULT_LOST") !== present.has(o.id) && o.outcome !== "RQLITE_WRITE_OUTCOME_UNKNOWN");
 const after = ops.filter((o) => o.end >= killedAt);
 const longest = (k) => Math.max(0, ...after.filter((o) => o.kind === k).map((o) => o.end - o.start));
-// Longest time with no write completing successfully, from the last success before the loss to the end of the run.
-const okEnds = [...writes.filter((o) => o.outcome === "ok" && o.end <= killedAt).map((o) => o.end).slice(-1), ...writes.filter((o) => o.outcome === "ok" && o.end > killedAt).map((o) => o.end).sort((a, b) => a - b), stoppedAt];
+// Longest time with no write completing successfully, from the last success before the loss (or the loss itself, if
+// none succeeded before it) to the end of the run. A success that ends after the run ended does not close a gap.
+const okBefore = writes.filter((o) => o.outcome === "ok" && o.end <= killedAt).map((o) => o.end);
+const okEnds = [okBefore.length ? Math.max(...okBefore) : killedAt,
+  ...writes.filter((o) => o.outcome === "ok" && o.end > killedAt && o.end <= stoppedAt).map((o) => o.end).sort((a, b) => a - b), stoppedAt];
 const writeGapMs = Math.max(...okEnds.slice(1).map((e, i) => e - okEnds[i]));
 const counts = {};
 for (const o of ops) counts[`${o.kind} ${o.outcome}`] = (counts[`${o.kind} ${o.outcome}`] ?? 0) + 1;
 // Verdict (the exit status): no mismatch, every call settled with a known outcome (no outcome-unknown write, no
 // error), and no call or write gap longer than MAX_STALL_MS (default 10 s, the README worst case with margin).
 const maxStallMs = Number(process.env.MAX_STALL_MS ?? 10000);
+const badClock = ops.filter((o) => !(Number.isFinite(o.start) && Number.isFinite(o.end) && o.start <= o.end));
 const known = new Set(["ok", "RQLITE_WRITE_APPLIED_RESULT_LOST", "RQLITE_WRITE_NOT_APPLIED"]);
 const unsettled = ops.filter((o) => !known.has(o.outcome));
 const failures = [
+  ...(Number.isFinite(maxStallMs) && maxStallMs > 0 ? [] : [`MAX_STALL_MS ${process.env.MAX_STALL_MS} is not a positive number`]),
+  ...(Number.isFinite(killedAt) && Number.isFinite(stoppedAt) && killedAt < stoppedAt ? [] : ["fault and end times out of order"]),
+  ...(badClock.length ? [`${badClock.length} calls with bad timestamps`] : []),
   ...(wrong.length ? [`${wrong.length} mismatches`] : []),
   ...(unsettled.length ? [`${unsettled.length} calls without a known outcome`] : []),
   ...[["writeGapMs", writeGapMs], ["longestWriteMs", longest("write")], ["longestReadMs", longest("read")]].filter(([, v]) => v > maxStallMs).map(([k, v]) => `${k} ${v} > ${maxStallMs}`),

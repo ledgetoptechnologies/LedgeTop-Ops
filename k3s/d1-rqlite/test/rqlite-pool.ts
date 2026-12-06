@@ -61,10 +61,14 @@ export async function resetCluster(url: string): Promise<void> {
 /** Declares a D1 database without claiming a cluster. Its requests (from Node, and from workerd through the shim's
  * POOL service binding) go to poolFetch with the URL http://d1rq-pool/<key>/..., which claims a cluster on first use.
  * A persisted database (d1Persist) keeps its cluster and data within one test file. */
+// Suite runs only: the 2 s production attempt timeout (kept for failover, see scripts/failover.mjs) misreads a member
+// on a saturated test PC as not ready (its 1 s /readyz probe times out too), fencing healthy writes.
+export const SUITE_ATTEMPT_MS = 10_000;
+
 export function allocate(owner: object, persistKey?: string): { db: RqliteD1Database; key: string } {
   const key = `k${nextKey++}`;
   entries.set(key, { owner, persistKey });
-  const db = new RqliteD1Database({ url: `http://d1rq-pool/${key}`, pinClock: process.env.D1_RQLITE_PIN !== "0", // D1_RQLITE_PIN=0: stock cluster
+  const db = new RqliteD1Database({ url: `http://d1rq-pool/${key}`, pinClock: process.env.D1_RQLITE_PIN !== "0", attemptTimeoutMs: SUITE_ATTEMPT_MS, // D1_RQLITE_PIN=0: stock cluster
     fetch: (u, i) => poolFetch(new Request(u, i)) });
   return { db, key };
 }

@@ -211,7 +211,7 @@ function probe(mode: "null" | "no-marker" | "invalid-json" | "valid", pinClock =
   const fetch = async (_u: string | URL | Request, i?: RequestInit) => {
     const stmts = JSON.parse(String(i?.body)) as string[][]; calls.push(stmts.map((st) => st[0]));
     if (stmts.some((st) => st[0].startsWith("SELECT value < 0"))) return new Response(JSON.stringify({ results: [{}, {}, { values: [[0]] }] }));
-    const pinned = (st: string[]) => (st[0].startsWith("SELECT rq_pin") ? { values: [[1]] } : { rows_affected: 1, last_insert_id: 1 });
+    const pinned = (st: string[]) => (st[0].startsWith("SELECT rq_pin") ? { columns: ["rq_pin(?, ?)"], values: [[1]] } : { rows_affected: 1, last_insert_id: 1 });
     if (mode === "null") return new Response("null");
     if (mode === "no-marker") return new Response(JSON.stringify({ results: stmts.filter((st) => !st[0].includes("_cf_KV")).map(pinned) }));
     if (mode === "invalid-json") return new Response("notjson");
@@ -248,6 +248,51 @@ test("probe: exec keeps the RQLITE_WRITE_* code under D1_EXEC_ERROR", async () =
   // A statement error is a known rollback: no fence, no outcome code.
   const db = new RqliteD1Database({ url: "http://x", pinClock: false, fetch: async () => new Response(JSON.stringify({ results: [{ error: "no such table: t" }] })) });
   await assert.rejects(db.exec("INSERT INTO t VALUES (1);"), (e: any) => /^D1_EXEC_ERROR: Error in line 1: .*no such table: t/.test(e.message) && e.code === undefined);
+});
+
+// ---- Hermes A902-b9cfed37 probe: every field the adapter reads is checked before use ----
+test("probe: a complete-count, marker-acknowledged answer with a malformed field is not write evidence: fenced once, never resent", async () => {
+  const bad: [string, (r: any[]) => object][] = [
+    ["top-level error object", (r) => ({ error: { detail: "x" }, results: r })],
+    ["non-numeric raft_index", (r) => ({ raft_index: "7", results: r })],
+    ["values an object", (r) => (r[0] = { columns: ["a"], values: { bad: true } }, { results: r })],
+    ["columns null", (r) => (r[0] = { columns: null, values: [[1]] }, { results: r })],
+    ["row shorter than columns", (r) => (r[0] = { columns: ["a", "b"], values: [[1]] }, { results: r })],
+    ["statement error an object", (r) => (r[0] = { error: { m: 1 } }, { results: r })],
+    ["error_v2 without message", (r) => (r[0] = { error_v2: { sqlite: { code: 1 } } }, { results: r })],
+    ["non-numeric rows_affected", (r) => (r[0] = { rows_affected: "1" }, { results: r })],
+  ];
+  for (const [name, shape] of bad) {
+    const sent: string[] = [];
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 300, attemptTimeoutMs: 50, fetch: async (_u, i) => {
+      const stmts = JSON.parse(String(i?.body)) as string[][]; sent.push(stmts[0][0]);
+      if (stmts.some((st) => st[0].startsWith("SELECT value < 0"))) return new Response(JSON.stringify({ results: [{}, {}, { values: [[0]] }] }));
+      return new Response(JSON.stringify(shape(stmts.map(() => ({ rows_affected: 1 })))));
+    } });
+    await assert.rejects(db.prepare("INSERT INTO t VALUES (1) RETURNING a").run(), lost, name);
+    assert.equal(sent.filter((q) => q.startsWith("INSERT INTO t")).length, 1, name);
+  }
+  // A read with a malformed field is retried, then reported, never converted.
+  const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 200, attemptTimeoutMs: 50, fetch: async () => new Response(JSON.stringify({ results: [{ columns: null, values: [[1]] }] })) });
+  await assert.rejects(db.prepare("SELECT 1").all(), /malformed response \(columns not names\)/);
+});
+
+// ---- Hermes A902-b9cfed37 fence probe: only a well-formed fence answer is evidence ----
+test("probe: a malformed fence answer is asked again, never taken as 'not applied': the write is not resent, outcome unknown", async () => {
+  const malformed = [{ results: { 2: { values: [[1]] } } }, { results: [{}, { error: "synthetic refusal" }, { values: [[1]] }] },
+    { results: [{}, {}, { values: [[1]] }, {}] }, { results: [{}, {}, { values: [[1], [1]] }] }, { results: [{}, {}, { values: [[1, 1]] }] },
+    { results: [{}, {}, { values: [["1"]] }] }, { error: { x: 1 }, results: [{}, {}, { values: [[1]] }] }, null];
+  for (const answer of malformed) {
+    let writes = 0, fences = 0;
+    const db = new RqliteD1Database({ url: "http://x", pinClock: false, timeoutMs: 600, attemptTimeoutMs: 30, fetch: async (_u, i) => {
+      const stmts = JSON.parse(String(i?.body)) as string[][];
+      if (stmts.some((st) => st[0].startsWith("SELECT value < 0"))) { fences++; return new Response(JSON.stringify(answer)); }
+      return ++writes === 1 ? new Response("notjson") : new Response(JSON.stringify({ results: stmts.map(() => ({ rows_affected: 1 })) }));
+    } });
+    await assert.rejects(db.prepare("INSERT INTO t VALUES (1)").run(), (e: any) => e.code === "RQLITE_WRITE_OUTCOME_UNKNOWN", JSON.stringify(answer));
+    assert.equal(writes, 1, JSON.stringify(answer));
+    assert.ok(fences > 1, `the fence alone is asked again: ${JSON.stringify(answer)}`);
+  }
 });
 
 // The marker, fence and prune SQL as sent, run on real SQLite (node:sqlite) behind a minimal transactional /db/request.

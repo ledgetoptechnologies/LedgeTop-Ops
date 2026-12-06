@@ -7,14 +7,14 @@ import { afterAll, vi } from "vitest";
 // Mock the app's own copy by path: a bare "miniflare" would resolve from this folder, not the app's node_modules.
 vi.mock(import.meta.env.D1_RQLITE_MINIFLARE ?? `${process.cwd()}/node_modules/miniflare/dist/src/index.js`, async (importOriginal) => {
   const mod = await importOriginal<typeof import("miniflare")>();
-  const { allocate, release, poolFetch } = await import("./rqlite-pool.ts");
+  const { allocate, release, poolFetch, SUITE_ATTEMPT_MS } = await import("./rqlite-pool.ts");
   const { readFileSync } = await import("node:fs");
   const { createRequire } = await import("node:module");
   const esbuild = createRequire(`${process.cwd()}/package.json`)("esbuild");
   const PIN = process.env.D1_RQLITE_PIN === "0" ? "0" : "1";
   // The adapter as one ES module for workerd, plus a default export wrappedBindings calls with the inner bindings.
   const shim = esbuild.transformSync(readFileSync(new URL("../src/d1-rqlite.ts", import.meta.url), "utf8"), { loader: "ts", format: "esm" }).code +
-    '\nexport default function (env) { return new RqliteD1Database({ url: `http://d1rq-pool/${env.KEY}`, pinClock: env.PIN === "1", fetch: (u, i) => env.POOL.fetch(u, i) }); }\n';
+    '\nexport default function (env) { return new RqliteD1Database({ url: `http://d1rq-pool/${env.KEY}`, pinClock: env.PIN === "1", attemptTimeoutMs: ' + SUITE_ATTEMPT_MS + ', fetch: (u, i) => env.POOL.fetch(u, i) }); }\n';
   // workerd reaches the pool through this Node function (a service binding), which claims the cluster on first use.
   const POOL = async (req: Request) => { const r = await poolFetch(req); return new mod.Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
 

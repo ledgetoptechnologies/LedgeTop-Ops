@@ -64,6 +64,20 @@ function sqliteError(r: RqResult): Error {
   return d1Error(`${msg}: ${primary}${extended}`);
 }
 
+// The fields this adapter reads from a result, checked before use; a result that fails is not evidence of the outcome.
+function badResult(r: unknown): string | undefined {
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return "result not an object";
+  const x = r as Record<string, unknown>, v2 = x.error_v2 as { message?: unknown; sqlite?: { code?: unknown; extended_code?: unknown } } | undefined;
+  if (x.error !== undefined && typeof x.error !== "string") return "non-string error";
+  if (v2 !== undefined && (v2 === null || typeof v2 !== "object" || typeof v2.message !== "string" || (v2.sqlite !== undefined
+    && (v2.sqlite === null || typeof v2.sqlite.code !== "number" || !["number", "undefined"].includes(typeof v2.sqlite.extended_code))))) return "malformed error_v2";
+  for (const k of ["rows_affected", "last_insert_id"]) if (x[k] !== undefined && typeof x[k] !== "number") return `non-numeric ${k}`;
+  const cols = x.columns, vals = x.values;
+  if (cols !== undefined && (!Array.isArray(cols) || cols.some((c) => typeof c !== "string"))) return "columns not names";
+  if (vals !== undefined && (!Array.isArray(vals) || vals.some((row) => !Array.isArray(row) || row.length !== (cols as unknown[] | undefined)?.length))) return "values not rows of the columns";
+  return undefined;
+}
+
 // Same conversions and error text as workerd's D1PreparedStatement.bind.
 function toValue(v: unknown): Value {
   const t = typeof v;
@@ -244,10 +258,18 @@ class Client {
       const sent = await this.post(`/db/request?transaction&level=${this._o.readConsistency}&errors=v2&raft_index`, body, ms);
       if (!sent.ok || sent.status !== 200) return { retry: sent.ok ? `HTTP ${sent.status}` : sent.why, readMsg: "" };
       try {
-        const b = JSON.parse(sent.text) as { results?: RqResult[]; error?: string; raft_index?: number };
-        const v = b.results?.[2]?.values?.[0]?.[0];
-        if (b.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, b.raft_index);
-        return v === 0 || v === 1 ? { done: { results: [{ values: [[v]] }], duration: 0 } } : { retry: b.error ?? "no fence result", readMsg: "" };
+        const b = JSON.parse(sent.text) as { results?: unknown; error?: unknown; raft_index?: unknown } | null;
+        if (b === null || typeof b !== "object" || Array.isArray(b)) return { retry: "malformed fence answer", readMsg: "" };
+        if (b.error !== undefined) return { retry: typeof b.error === "string" ? b.error : "malformed fence error", readMsg: "" };
+        // Evidence only as exactly the 3 results sent, none an error, the SELECT giving one row of one 0/1 cell; anything
+        // else asks the fence again (it is idempotent), never sends the write again.
+        const r = b.results as Record<string, unknown>[];
+        const ok = Array.isArray(r) && r.length === 3 && r.every((x) => x !== null && typeof x === "object" && !Array.isArray(x) && x.error === undefined && x.error_v2 === undefined);
+        const rows = ok ? r[2].values : undefined;
+        const v = Array.isArray(rows) && rows.length === 1 && Array.isArray(rows[0]) && rows[0].length === 1 ? rows[0][0] : undefined;
+        if (v !== 0 && v !== 1) return { retry: "malformed fence answer", readMsg: "" };
+        if (typeof b.raft_index === "number") this.lastRaftIndex = Math.max(this.lastRaftIndex, b.raft_index);
+        return { done: { results: [{ values: [[v]] }], duration: 0 } };
       } catch { return { retry: "invalid JSON", readMsg: "" }; }
     });
     return "done" in a ? (a.done.results[0].values![0][0] === 0 ? "applied" : "not applied") : undefined;
@@ -288,9 +310,13 @@ class Client {
       // Anything but rqlite's own answer shape is not evidence of the outcome: a write goes to the fence.
       const malformed = (why: string): Attempt => ({ retry: `malformed response: ${why}`, readMsg: `rqlite returned a malformed response (${why})` });
       if (body === null || typeof body !== "object" || Array.isArray(body)) return malformed(text.slice(0, 200));
+      if (body.error !== undefined && typeof body.error !== "string") return malformed("non-string error");
+      if (body.raft_index !== undefined && typeof body.raft_index !== "number") return malformed("non-numeric raft_index");
       if (body.error) return NO_LEADER.test(body.error) ? { retry: body.error, readMsg: `rqlite unavailable: ${body.error}` } : { fail: d1Error(body.error) };
       if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index);
-      if (!Array.isArray(body.results) || body.results.some((r) => r === null || typeof r !== "object" || Array.isArray(r))) return malformed("no results array");
+      if (!Array.isArray(body.results)) return malformed("no results array");
+      const bad = body.results.map(badResult).find((why) => why);
+      if (bad) return malformed(bad);
       let results = body.results;
       // A statement error means the whole transaction rolled back (rqlite stops at the first error): that outcome is known.
       if (pin && (results[0]?.error || results[0]?.error_v2)) return { fail: sqliteError(results[0]) };
