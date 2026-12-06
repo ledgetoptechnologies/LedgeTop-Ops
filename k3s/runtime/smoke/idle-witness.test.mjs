@@ -63,6 +63,13 @@ for (const [name, res, why] of [
   ["header line without colon", "HTTP/1.1 200 OK\r\nContent-Length 2\r\n\r\nok", /malformed header line/],
 ]) test(`malformed framing (${name}), left open: fails`, async () => { await assert.rejects(witness((c) => c.write(res)), why); });
 
+test("extra bytes in the same write as the response: fails (not idle)", async () => {
+  await assert.rejects(witness((c) => c.write(ok200 + "X")), /1 bytes after the complete response/);
+});
+test("bytes after the response, 0.2 s later, then left open: fails (not idle)", async () => {
+  await assert.rejects(witness((c, later) => { c.write(ok200); later(() => c.write("junk"), 200); }), /4 bytes after the complete response/);
+});
+
 test("responseEnd: incomplete chunked is not complete; complete chunked ends after the last CRLF", () => {
   const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n";
   assert.equal(responseEnd(Buffer.from(head)), -1);

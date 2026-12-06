@@ -4,9 +4,10 @@
 // One origin, one socket: send one keep-alive GET, require one complete successful response (status 200, framing by
 // Content-Length or chunked, body read to its end), then time the idle socket with a monotonic clock from the moment
 // the response is complete. Passes if the socket stays open MIN_IDLE_S or longer (closing later, or still open at
-// HOLD_S). Fails on no response or an incomplete one within RESPONSE_S, a non-200, an early close or error, and an idle
-// close before MIN_IDLE_S. Both timers are cleared on every outcome. It shows workerd's idle close for this origin
-// only; it does not exercise cloudflared's own connection reuse.
+// HOLD_S). Fails on no response or an incomplete one within RESPONSE_S, a non-200, an early close or error, an idle
+// close before MIN_IDLE_S, and any byte after the response (the socket was not idle). Both timers are cleared on
+// every outcome. It shows workerd's idle close for this origin only; it does not exercise cloudflared's own
+// connection reuse.
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 
@@ -60,11 +61,12 @@ export function idleWitness({ port, hostHeader, path = "/health", host = "127.0.
     responseTimer = setTimeout(() => finish(() => reject(new Error(`no complete response within ${responseS} s`))), responseS * 1000);
     s.on("connect", () => s.write(`GET ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: keep-alive\r\n\r\n`));
     s.on("data", (d) => {
-      if (complete) return; // bytes after the response do not restart the idle clock
+      if (complete) return finish(() => reject(new Error(`${d.length} bytes after the complete response: the socket was not idle`)));
       buf = Buffer.concat([buf, d]);
       let end;
       try { end = responseEnd(buf); } catch (e) { return finish(() => reject(e)); }
       if (end < 0) return;
+      if (buf.length > end) return finish(() => reject(new Error(`${buf.length - end} bytes after the complete response: the socket was not idle`)));
       const status = Number(buf.subarray(9, 12).toString("latin1"));
       if (status !== 200) return finish(() => reject(new Error(`${path} returned ${status}, want 200`)));
       complete = performance.now();
