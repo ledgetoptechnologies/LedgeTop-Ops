@@ -39,8 +39,9 @@ go, after Hermes's clock gate.
   - `probe-password` is the probe user's password.
   - `backup-password` is the backup user's, read by the backup CronJobs (`../backup`).
   - `restore-password` is the restore user's, for a restore or its drill only; no workload mounts it.
-  - B's Workers read user `app` from their own Secret `ltds-rqlite-auth` (keys `ops`, `delivery`: the Basic
-    header), made from the same synthetic passwords.
+  - `app-header` is `Basic base64(app:<app password>)`, the Workers' rqlite header (B's #901 reads it by key;
+    no separate `ltds-rqlite-auth`). Derive it from the same app password as `auth.json`. rqlite never mounts
+    it: the pods take only `auth.json` (volume item) and `probe-password` (env).
   - `files-sync-password`: rqlite-ops only. User `files-sync` has perm `query` and nothing else, for
     files-sync (#907)'s staff directory reads. Hermes also puts the same value in files-sync's own Secret
     `files-sync-rqlite` (key `auth`).

@@ -12,7 +12,8 @@
 #   a quorum.
 # - Auth: Secret rqlite-ops-auth (synthetic, Hermes): key auth.json is rqlite's auth file (users app, peer,
 #   probe (query, status, ready), operator, backup, restore, files-sync (query only); anonymous only `ready`),
-#   key probe-password is the probe user's password.
+#   key probe-password is the probe user's password, key app-header the Workers' "Basic" header for user app
+#   (B's #901 reads it by key; never mounted here: the volume takes only auth.json).
 # - Probes: A's rq-ready.sh (leader known, log replayed, AND rq_pin v4 in this member) for startup and readiness;
 #   liveness is /readyz?noleader.
 # - rq_pin is copied into the data dir at start: the volume must not be mounted noexec.
