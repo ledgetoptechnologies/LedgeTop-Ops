@@ -78,6 +78,12 @@ fresh; good; sed -i 's|replicas: 1 # a second connector|replicas: 5 # a second c
 run "add-on over the proposed quota (16 pods of 15): refused" 1 no
 grep -q 'quota with cloudflared add-on pods: 16 exceeds the proposed 15' "$T/out" && grep -q 'quota pods: rendered 3 + A(constant)/C/Job 8 = 11 of 12' "$T/out" \
   && echo "ok:   ...the composition alone stays on the recorded quota" || { echo "FAIL: proposed quota not named"; grep quota "$T/out"; fail=1; }
+fresh; good; sed -i 's|^RENDERER_SURGE = .*|RENDERER_SURGE = {"pods": 1, "services": 0, "pvcs": 0, "nodeports": 0, "cpu_m": 1000, "mem_mi": 1024}|' "$D/check-render.py"
+run "C's renderer on the default strategy (surges 1 pod at 1 CPU / 1Gi): refused on the peak" 1 no
+grep -q 'quota peak cpu_m: 6850 exceeds 6000 during a rollout that surges (Deployment/thumbnail-renderer' "$T/out" && grep -q 'quota cpu_m: rendered 2250 + A(constant)/C/Job 3600 = 5850 of 6000' "$T/out" \
+  && echo "ok:   ...steady 5850m fits, the rollout peak 6850m does not" || { echo "FAIL: peak not named"; grep quota "$T/out"; fail=1; }
+fresh; bash "$D/dry-run-staging.sh" > "$T/out" 2>&1
+grep -q 'quota peak pods: steady 11 + rollout surge 0 = 11 of 12' "$T/out" && echo "ok: renderer pinned to maxSurge 0 (C @306d43f0a): peak = steady 11 pods" || { echo "FAIL: peak not 11"; grep peak "$T/out"; fail=1; }
 fresh; good; sed -i 's|periodSeconds: 20, failureThreshold: 6|periodSeconds: 30, failureThreshold: 6|' "$D/cloudflared/cloudflared.yaml"
 run "a change that passes every other check but is not the pinned composition: refused" 1 no
 grep -q 'not the pinned composition (composition.sha256)' "$T/out" && echo "ok:   ...names composition.sha256" || { echo "FAIL: pin not named"; fail=1; }
@@ -119,6 +125,9 @@ grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:  
 F_REF=${F_REF:-4f3e18b65898847068a40f03b1fce66825289ff0}; F_TAG=${F_TAG:-cb2a462d3517}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
+sed 's|sizeLimit: 1Gi|sizeLimit: 2Gi|' "$T/fs.yaml" > "$T/fs2.yaml"
+FILES_SYNC_MANIFEST=$T/fs2.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "a files-sync manifest other than the pinned one: refused" 1 no
+grep -q 'not the pinned files-sync manifest' "$T/out" && echo "ok:   ...names the pin" || { echo "FAIL: files-sync pin not named"; fail=1; }
 FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E on the recorded quota: refused" 1 no
 [ "$(grep -c '^FAIL: ' "$T/out")" = 1 ] && grep -q 'quota cpu_m: 6100 exceeds 6000' "$T/out" && grep -q 'quota pods: rendered 10 + C/Job 2 = 12 of 12' "$T/out" \
   && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" && grep -q 'quota with cloudflared add-on cpu_m: 6100 + add-on 150 = 6250 of 7000' "$T/out" \

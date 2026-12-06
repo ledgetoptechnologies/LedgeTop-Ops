@@ -13,6 +13,7 @@ Fails on:
   no peers or no ports;
 - a LoadBalancer Service, or a NodePort Service outside the cloudflared add-on;
 - a flow between two rendered workloads that one side's policies allow and the other side's refuse;
+- the peak (steady state plus the largest single rollout surge, C's renderer included) over the quota;
 - the recorded namespace quota (12 pods, 8 Services, 6 PVCs, 0 NodePorts, limits 6 CPU / 6 GiB), for everything
   but the cloudflared add-on; with the add-on, the PROPOSED, NOT APPLIED quota (15 pods, 7000m, 6656Mi from E's
   ask 956c6ef9, and 1 NodePort for the add-on's metrics, B's ask). The add-on is its objects labelled
@@ -34,6 +35,10 @@ PROPOSED = {"pods": 15, "services": 8, "pvcs": 6, "nodeports": 1, "cpu_m": 7000,
 # one test Job at a time (limits 200m / 128Mi). A, only when its render is not given: 2 rqlite clusters of 3
 # (limits 400m / 448Mi each, 1 PVC each, at most 4 Services).
 C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "nodeports": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
+# C's renderer rollout (not rendered here): its update strategy decides whether a rollout adds a pod. Kubernetes'
+# default (RollingUpdate, maxSurge 25%) would add 1 pod at its full limits (1 CPU / 1Gi). C's staging overlay at
+# #900 306d43f0a sets RollingUpdate maxSurge 0 / maxUnavailable 1, so a renderer rollout adds none.
+RENDERER_SURGE = {"pods": 0, "services": 0, "pvcs": 0, "nodeports": 0, "cpu_m": 0, "mem_mi": 0}  # C @306d43f0a
 A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "nodeports": 0, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
 RQLITE = {"rqlite-ops", "rqlite-delivery"}
 EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify", "files-sync"}  # pods of workloads never rendered here
@@ -87,9 +92,24 @@ def ipblock_problem(pod_selector, direction, block, ports):
     return None if nums == {2000} else "may carry port 2000 only (metrics)"
 
 
+def surge_pods(d):
+    """Extra pods a rollout of this workload runs at once: maxSurge of a RollingUpdate Deployment (int, or a
+    percentage of replicas rounded up, default 25%); 0 for Recreate and for StatefulSets."""
+    if d["kind"] != "Deployment":
+        return 0
+    strat = d["spec"].get("strategy", {})
+    if strat.get("type") == "Recreate":
+        return 0
+    ms = strat.get("rollingUpdate", {}).get("maxSurge", "25%")
+    if isinstance(ms, str) and ms.endswith("%"):
+        return -(-d["spec"].get("replicas", 1) * int(ms[:-1]) // 100)
+    return int(ms)
+
+
 def main(paths):
     docs = [d for p in paths for d in yaml.safe_load_all(sys.stdin if p == "-" else open(p, encoding="utf-8")) if d]
     errs, base, addon = [], dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0)
+    surges = {"Deployment/thumbnail-renderer (C, constant)": RENDERER_SURGE}  # rollouts run one at a time
     workloads = [d for d in docs if d["kind"] in ("Deployment", "StatefulSet")]
     labels_of = {id(w): w["spec"]["template"]["metadata"].get("labels", {}) for w in workloads}
     policies = [d for d in docs if d["kind"] == "NetworkPolicy"]
@@ -188,6 +208,10 @@ def main(paths):
                     continue
                 use["cpu_m"] += replicas * cpu_m(lim["cpu"])
                 use["mem_mi"] += replicas * mem_mi(lim["memory"])
+            extra = surge_pods(d)
+            if extra:
+                surges[where] = {"pods": extra, "services": 0, "pvcs": 0, "nodeports": 0,
+                                 "cpu_m": extra * lim_cpu, "mem_mi": extra * lim_mem}
 
     # Both ends of every in-namespace flow between rendered workloads: a policy that lets X send to Y on p is
     # useless (and hides a mistake) if Y's policies refuse X on p, and the other way round.
@@ -229,12 +253,22 @@ def main(paths):
         print(f"quota {k}: rendered {base[k]} + {label} {others[k]} = {total} of {q}")
         if total > q:
             errs.append(f"quota {k}: {total} exceeds {q}")
+    # Peak: steady state plus the largest single rollout surge (one rollout at a time, COMPOSITION.md).
+    peak = {k: max(sv[k] for sv in surges.values()) for k in QUOTA}
+    who = ", ".join(w for w, sv in surges.items() if any(sv.values())) or "none"
+    for k, q in QUOTA.items():
+        total = base[k] + others[k] + peak[k]
+        print(f"quota peak {k}: steady {base[k] + others[k]} + rollout surge {peak[k]} = {total} of {q}")
+        if peak[k] and total > q:  # with no surge the steady check above already says it
+            errs.append(f"quota peak {k}: {total} exceeds {q} during a rollout that surges ({who})")
     if any(addon.values()):
         for k, q in PROPOSED.items():
             total = base[k] + addon[k] + others[k]
             print(f"quota with cloudflared add-on {k}: {total - addon[k]} + add-on {addon[k]} = {total} of {q} (PROPOSED, NOT APPLIED)")
             if total > q:
                 errs.append(f"quota with cloudflared add-on {k}: {total} exceeds the proposed {q}")
+            if peak[k] and total + peak[k] > q:
+                errs.append(f"quota peak with cloudflared add-on {k}: {total + peak[k]} exceeds the proposed {q} ({who})")
     for e in errs:
         print(f"FAIL: {e}")
     print(f"render check: {'FAIL' if errs else 'ok'} ({len(docs)} objects{', rqlite rendered' if rq_rendered else ''})")
