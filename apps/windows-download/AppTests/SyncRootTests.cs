@@ -37,7 +37,7 @@ internal static class SyncRootTests
         ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and is marked filled only once the name shows the server's item", PopulationCollision),
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
-        ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
+        ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass, a folder missing here or a filtered listing under a never-opened folder doesn't settle a change", AckPending),
         ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
         ("real root: a folder moved twice before a check carries its records (and its filled subfolders) once seen at the end, also with the second ACK held (accepted or refused) and the old parent removed here or on the server, a late server answer or an expiry pass meanwhile, and a delete on the server still applies after a move there and back (also of a folder never opened, and keeping the newest use), also with the later step checked first; a gone ancestor, also with a file under its name, settles its children and a filtered one doesn't; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
@@ -442,6 +442,15 @@ internal static class SyncRootTests
         await f.Engine.ReconcileAsync(f.Local("A"), default); // the client's own retry of A's fill
         await f.Engine.PollAsync(default); await f.Engine.PollAsync(default);
         Assert(Directory.Exists(f.Local("A/M")) && f.Engine.Records.Unsettled().Count == 0, "Once here, the folder didn't settle: " + string.Join("|", f.Engine.Records.Unsettled()) + " " + f.Why());
+        // Under the never-opened C, a filtered listing (O hidden) proves neither: C/O stays pending until a full one has it.
+        f.Server.Dir("C/O"); f.Server.Hidden["C/O"] = 0;
+        f.Engine.Records.Unsettle("C/O");
+        await f.Engine.PollAsync(default); await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.UnsettledAt("C/O") != 0 && !f.Engine.Records.IsPopulated("C"), "A filtered listing settled a change under a never-opened folder. " + f.Why());
+        f.Server.Hidden.Clear();
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.UnsettledAt("C/O") == 0 && !f.Engine.Records.IsPopulated("C") && (File.GetAttributes(f.Local("C")) & Dehydrated) != 0,
+            "Once listed in full, the change under the never-opened C didn't settle, or C was filled. " + f.Why());
     }
 
     private static async Task CaseAndType()

@@ -741,8 +741,9 @@ public sealed class SyncEngine : IDisposable
 
     /// <summary>A 404 means gone only if the parent can be listed in full (an edit listing) and doesn't have the name, or
     /// the parent is gone too by the same proof further up; hidden from this account looks the same, and is refused.
-    /// Null: gone; otherwise the error to report.</summary>
-    private async Task<Exception?> GoneAsync(string path, bool folder, Exception notFound, CancellationToken token)
+    /// Null: gone; <paramref name="there"/> (when given): the parent's full listing has it, of the same type; otherwise the
+    /// error to report (not proved either way).</summary>
+    private async Task<Exception?> GoneAsync(string path, bool folder, Exception notFound, CancellationToken token, Exception? there = null)
     {
         try {
             var parent = SyncRules.Parent(Remote(path));
@@ -752,7 +753,8 @@ public sealed class SyncEngine : IDisposable
                 return await GoneAsync(Path.GetDirectoryName(path)!, true, notFound, token); // the parent too: proved further up, or not at all
             }
             // Only an entry of the same type holds it: a file now under a folder's name doesn't.
-            return SyncRules.ShowsEverything(listing) && !listing.Entries.Any(e => e.Dir == folder && e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) ? null : notFound;
+            if (!SyncRules.ShowsEverything(listing)) return notFound;
+            return listing.Entries.Any(e => e.Dir == folder && e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) ? there ?? notFound : null;
         } catch (Exception error) { return Late(error); }
     }
 
@@ -1260,10 +1262,12 @@ public sealed class SyncEngine : IDisposable
             if (state.UnsettledAt(folder) != 0) {
                 var parent = Path.GetDirectoryName(path)!;
                 var present = new IOException($"\"{Path.GetFileName(path)}\" isn't here yet");
-                var outcome = await GoneAsync(path, true, present, token);
+                var there = new IOException(present.Message); // proved on the server by its parent's full listing
+                var outcome = await GoneAsync(path, true, present, token, there);
                 var unopened = Directory.Exists(parent) && (File.GetAttributes(parent) & Dehydrated) != 0 && !filling.ContainsKey(parent);
-                if (outcome == present && !unopened) { Touch(parent, 0); return (true, false); }
-                if (outcome is not null && outcome != present) throw outcome;
+                if (outcome == there && unopened) { } // settles: nothing here waits for it
+                else if (outcome == present || outcome == there) { Touch(parent, 0); return (true, false); } // unproved, or on its way here
+                else if (outcome is not null) throw outcome;
             }
             // Inside a moved folder: that folder's own check carries it.
             if (moves.Keys.Any(k => !k.Equals(folder, StringComparison.OrdinalIgnoreCase) && SyncState.Under(folder, k))) return (true, true);
