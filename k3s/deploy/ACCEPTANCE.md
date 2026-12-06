@@ -19,8 +19,8 @@ is already applied.
 - [ ] **Only for the cloudflared add-on** (not needed for the fixture proof): **Beau** has created the staging tunnel
       (locally managed) and its DNS routes for the `*-k3s-staging` hostnames in `cloudflared/cloudflared.yaml`, and the
       Secret `cloudflared-tunnel` (keys `credentials.json`: the tunnel's credentials file; `tunnel-id`: its UUID). B ships
-      no tunnel, token or credential. Hermes has granted the proposed quota
-      (`COMPOSITION.md`), including 1 NodePort for the add-on's metrics (30820, Local; C's choice).
+      no tunnel, token or credential. Hermes's 1-NodePort exception (8a0837f7; Beau c92a731f r2) is applied for the
+      add-on's metrics (30820, Local, from 192.168.50.80/32). With it the add-on fits the recorded quota (`COMPOSITION.md`).
 - [ ] cloudflared (B's `cloudflared/` add-on) routes ops and incoming to `ltds-ops-workers:8080`, portal and
       delivery to `:8081`, ops-sync to `:8082`, files to `files-sync:8080`, with `keepAliveTimeout: 4s` (workerd
       closes idle connections at 5 s, unconfigurable). Every dry run checks it with `check-origin-keepalive.py`.
@@ -47,9 +47,9 @@ PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --d
 Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
 The cloudflared add-on is rendered and checked on every run, its keep-alive ordering included;
 `CLOUDFLARED_CONFIG=<file>` checks another config instead.
-If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml>
-FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. Until Hermes raises the quota, that dry
-run is refused: it needs 6100m CPU against the recorded 6000m (`COMPOSITION.md`).
+If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml @ fd4afca66043>
+FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. It and E's backup Job are checked against E's
+PROPOSED, NOT APPLIED raise (14 of 15 pods, 6450m of 7000m): run them only after Hermes applies that raise.
 
 ## 3. Seed the staff tester (gate 3)
 ```sh

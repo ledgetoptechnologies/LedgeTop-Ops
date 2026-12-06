@@ -26,31 +26,31 @@ any other render. To verify, render both overlays and compare the hashes.
 | *add-on:* `cloudflared` (B) | 1 | 50m / 64Mi | 150m / 128Mi | Recreate |
 | *not B's:* `files-sync` (#907) | 1 | 50m / 64Mi | 250m / 256Mi | Recreate |
 
-## Totals against the quota (limits)
-**Recorded** (Hermes, in force): 12 pods, 8 Services, 6 PVCs, 0 NodePorts, 6000m CPU, 6144Mi. The composition
-without the add-on must fit it, and `check-render.py` holds it to it.
-**Proposed, not applied** (E's ask 956c6ef9, plus B's ask for 1 NodePort): 15 pods, 7000m, 6656Mi, 1 NodePort.
-`check-render.py` checks it only for the composition with the cloudflared add-on. The add-on can't be applied
-until Hermes grants it.
+## Totals against the quota (limits), in three tiers (`check-render.py` checks each)
+1. **Recorded** (Hermes, in force): 12 pods, 8 Services, 6 PVCs, 0 NodePorts, 6000m CPU, 6144Mi. The fixture proof
+   (no add-on, no files-sync) must fit it.
+2. **Recorded plus Hermes's 1-NodePort exception** (8a0837f7; covered by Beau's decision c92a731f r2): NodePort
+   30820, Local, from 192.168.50.80/32. It is applied only at bounded apply time, after source qualification. The
+   cloudflared add-on fits this tier and needs no raise.
+3. **E's raise, PROPOSED, NOT APPLIED** (956c6ef9): 15 pods, 7000m, 6656Mi, with the same NodePort exception. Only
+   files-sync and E's #905 backup Job, running beside the test Job, need it.
 
-| Composition | Pods | Limits CPU / memory | Requests CPU / memory | Services | PVCs | NodePorts | Fits |
+| Composition | Pods | Limits CPU / memory | Requests CPU / memory | Services | PVCs | NodePorts | Tier |
 |---|---|---|---|---|---|---|---|
-| **Fixture proof:** B + E + C + 1 Job | **11** | **5850m / 5632Mi** | 1150m / 2112Mi | 5 | 6 | 0 | recorded |
-| + cloudflared add-on | 12 | 6000m / 5760Mi | 1200m / 2176Mi | 6 | 6 | 1 | proposed only (NodePort) |
-| + files-sync (emptyDir, #907 `4f3e18b65898`) | 13 | 6250m / 6016Mi | 1250m / 2240Mi | 7 | 6 | 1 | proposed only |
-| + E's #905 backup Job at the same time (E's count) | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | proposed only |
+| **Fixture proof:** B + E + C + 1 Job | **11** | **5850m / 5632Mi** | 1150m / 2112Mi | 5 | 6 | 0 | 1 recorded |
+| + cloudflared add-on | 12 | 6000m / 5760Mi | 1200m / 2176Mi | 6 | 6 | 1 | 2 recorded + NodePort exception |
+| + files-sync (emptyDir, #907 `fd4afca66043`) + E's #905 backup Job | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | 3 E's raise, not applied |
 
-files-sync without the add-on is 12 pods at 6100m. That is over the recorded 6000m, so files-sync also waits
-for the raise.
+Every tier is checked at its peak (below), which today equals the steady state.
 
 ## Concurrency
-- **Jobs:** on the recorded quota, one at a time. Under the proposed quota, E's #905 backup Job may run alongside it.
+- **Jobs:** in tiers 1 and 2, one at a time. Only under E's raise (tier 3) may E's #905 backup Job run alongside it.
   `seed-staff.mjs` runs off-cluster through a port-forward and adds no pod.
 - **Rollouts never add a pod.** The Workers and C's renderer use maxSurge 0 with one pod down at a time; the
   stand-in, cloudflared and files-sync use Recreate; rqlite updates one member at a time. So the peak is the
   steady state plus the one Job. `check-render.py` computes it: steady plus the largest single rollout surge, which
   is 0 for every workload, the renderer included.
 - **files-sync** (#907) adds no PVC (emptyDir). Its manifest input is pinned by sha256 in `composition.sha256`
-  (identical at `4f3e18b65898` and `1840f6447e37`).
+  (Hermes PASS at `fd4afca66043`; byte-identical at `4f3e18b65898`).
 - **Order:** E's rqlite pair, then C's renderer, then B (`apply-staging.sh`, under A's clock gate), then the add-on
   if the tunnel exists.

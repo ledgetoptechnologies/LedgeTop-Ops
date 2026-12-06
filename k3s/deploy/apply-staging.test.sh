@@ -75,9 +75,9 @@ fresh; good; sed -i 's|^  selector: { app.kubernetes.io/name: ltds-ops-workers }
 run "a NodePort on the composition (recorded NodePort quota 0): refused" 1 no
 grep -q 'Service/ltds-ops-workers: type NodePort: only the cloudflared add-on may' "$T/out" && echo "ok:   ...names the Service" || { echo "FAIL: NodePort not named"; fail=1; }
 fresh; good; sed -i 's|replicas: 1 # a second connector|replicas: 5 # a second connector|' "$D/cloudflared/cloudflared.yaml"
-run "add-on over the proposed quota (16 pods of 15): refused" 1 no
-grep -q 'quota with cloudflared add-on pods: 16 exceeds the proposed 15' "$T/out" && grep -q 'quota pods: rendered 3 + A(constant)/C/Job 8 = 11 of 12' "$T/out" \
-  && echo "ok:   ...the composition alone stays on the recorded quota" || { echo "FAIL: proposed quota not named"; grep quota "$T/out"; fail=1; }
+run "add-on over the recorded quota with its NodePort exception (16 pods of 12): refused" 1 no
+grep -q 'quota with cloudflared add-on pods: 16 exceeds 12 (recorded + NodePort exception)' "$T/out" && grep -q 'quota pods: rendered 3 + A(constant)/C/Job 8 = 11 of 12' "$T/out" \
+  && echo "ok:   ...the composition alone still fits the recorded quota" || { echo "FAIL: add-on tier not named"; grep quota "$T/out"; fail=1; }
 fresh; good; sed -i 's|^RENDERER_SURGE = .*|RENDERER_SURGE = {"pods": 1, "services": 0, "pvcs": 0, "nodeports": 0, "cpu_m": 1000, "mem_mi": 1024}|' "$D/check-render.py"
 run "C's renderer on the default strategy (surges 1 pod at 1 CPU / 1Gi): refused on the peak" 1 no
 grep -q 'quota peak cpu_m: 6850 exceeds 6000 during a rollout that surges (Deployment/thumbnail-renderer' "$T/out" && grep -q 'quota cpu_m: rendered 2250 + A(constant)/C/Job 3600 = 5850 of 6000' "$T/out" \
@@ -110,8 +110,8 @@ rq() { rm -rf "${T:?}/e"; mkdir -p "$T/e"; git -C "$SRC/../.." archive "$E_REF:k
 E=$T/e
 fresh; good; rq; RQLITE_OVERLAY=$E/staging run "with E's rqlite @$E_REF: apply runs" 0 yes
 grep -q 'quota pods: rendered 9 + C/Job 2 = 11 of 12' "$T/out" && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" \
-  && grep -q 'quota with cloudflared add-on pods: 11 + add-on 1 = 12 of 15 (PROPOSED, NOT APPLIED)' "$T/out" \
-  && echo "ok:   ...rqlite counted once (11/12 pods recorded; 12 of 15 proposed with the add-on; 6/6 PVCs)" || { echo "FAIL: rqlite double counted"; grep quota "$T/out"; fail=1; }
+  && grep -q 'quota with cloudflared add-on pods: 11 + add-on 1 = 12 of 12 (recorded + NodePort exception)' "$T/out" \
+  && echo "ok:   ...rqlite counted once (11/12 pods; 12/12 with the add-on on the recorded quota + NodePort exception; 6/6 PVCs)" || { echo "FAIL: rqlite double counted"; grep quota "$T/out"; fail=1; }
 fresh; good; rq; sed -i 's/values: \[ltds-ops-workers, rqlite-verify, files-sync\]/values: [rqlite-verify, files-sync]/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "E's policies refuse the Workers on 4001 (one-sided flow): refused" 1 no
 grep -q 'ltds-ops-workers -> StatefulSet/rqlite-ops :4001 is allowed on one side' "$T/out" && echo "ok:   ...names the one-sided flow" || { echo "FAIL: one-sided flow not named"; fail=1; }
@@ -121,17 +121,17 @@ fresh; good; rq; sed -i '0,/updateStrategy: { type: RollingUpdate }/s//updateStr
 RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: refused" 1 no
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
 # With the Files session's files-sync (PR #907 manifest @F_REF, emptyDir, image tag F_TAG): checked, never applied by B. E admits it on
-# rqlite-ops 4001; cloudflared -> files-sync :8080 holds on both sides. Refused on the recorded quota (CPU 6100m of 6000m) only.
-F_REF=${F_REF:-4f3e18b65898847068a40f03b1fce66825289ff0}; F_TAG=${F_TAG:-cb2a462d3517}
+# rqlite-ops 4001; cloudflared -> files-sync :8080 holds on both sides. Tier 3: with the add-on and E's backup Job, on E's proposed raise.
+F_REF=${F_REF:-fd4afca66043365293216c07e163a1fa7558d94d}; F_TAG=${F_TAG:-cb2a462d3517}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
 sed 's|sizeLimit: 1Gi|sizeLimit: 2Gi|' "$T/fs.yaml" > "$T/fs2.yaml"
 FILES_SYNC_MANIFEST=$T/fs2.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "a files-sync manifest other than the pinned one: refused" 1 no
 grep -q 'not the pinned files-sync manifest' "$T/out" && echo "ok:   ...names the pin" || { echo "FAIL: files-sync pin not named"; fail=1; }
-FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E on the recorded quota: refused" 1 no
-[ "$(grep -c '^FAIL: ' "$T/out")" = 1 ] && grep -q 'quota cpu_m: 6100 exceeds 6000' "$T/out" && grep -q 'quota pods: rendered 10 + C/Job 2 = 12 of 12' "$T/out" \
-  && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" && grep -q 'quota with cloudflared add-on cpu_m: 6100 + add-on 150 = 6250 of 7000' "$T/out" \
-  && echo "ok:   ...only CPU 6100/6000 (recorded) fails; 6/6 PVCs; with the add-on 6250 of 7000 proposed" || { echo "FAIL: unexpected refusals"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_REF with E: checked on E's proposed raise, apply runs" 0 yes
+grep -q 'quota pods: rendered 9 + C/Job 2 = 11 of 12' "$T/out" && grep -q "quota with files-sync and E's backup Job pods: 12 + files-sync 1 + backup Job 1 = 14 of 15 (PROPOSED, NOT APPLIED)" "$T/out" \
+  && grep -q "quota with files-sync and E's backup Job cpu_m: 6000 + files-sync 250 + backup Job 200 = 6450 of 7000" "$T/out" && grep -q "backup Job 0 = 6 of 6 (PROPOSED" "$T/out" \
+  && echo "ok:   ...composition 11/12 recorded; + files-sync + backup Job 14/15, 6450/7000m, 6 PVCs (proposed, not applied)" || { echo "FAIL: files-sync tier"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
 
 fresh
 SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove

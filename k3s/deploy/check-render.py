@@ -14,10 +14,13 @@ Fails on:
 - a LoadBalancer Service, or a NodePort Service outside the cloudflared add-on;
 - a flow between two rendered workloads that one side's policies allow and the other side's refuse;
 - the peak (steady state plus the largest single rollout surge, C's renderer included) over the quota;
-- the recorded namespace quota (12 pods, 8 Services, 6 PVCs, 0 NodePorts, limits 6 CPU / 6 GiB), for everything
-  but the cloudflared add-on; with the add-on, the PROPOSED, NOT APPLIED quota (15 pods, 7000m, 6656Mi from E's
-  ask 956c6ef9, and 1 NodePort for the add-on's metrics, B's ask). The add-on is its objects labelled
-  app.kubernetes.io/name=cloudflared.
+- the quota, in three tiers (COMPOSITION.md):
+  1. the composition (no add-on, no files-sync): the recorded quota, 12 pods, 8 Services, 6 PVCs, 0 NodePorts,
+     limits 6 CPU / 6 GiB;
+  2. plus the cloudflared add-on (objects labelled app.kubernetes.io/name=cloudflared): the recorded quota with
+     Hermes's 1-NodePort exception (8a0837f7, Beau c92a731f r2; applied only at bounded apply time);
+  3. plus files-sync (when rendered) and E's #905 backup Job at the same time: E's PROPOSED, NOT APPLIED raise
+     (956c6ef9: 15 pods, 7000m, 6656Mi), with the same NodePort exception.
 Stream A's rqlite objects are counted from the rqlite render when given (both StatefulSets, their PVCs and
 Services, never twice), else from the constants below. C's renderer and one test Job are always constants.
 Prints what `kubectl apply` would create, and each workload's replicas, requests, limits and update strategy.
@@ -29,8 +32,11 @@ import yaml
 
 NS = "ltops-staging"
 QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "nodeports": 0, "cpu_m": 6000, "mem_mi": 6144}  # recorded (Hermes)
-# Proposed, NOT APPLIED: checked only with the cloudflared add-on, which must not be applied before Hermes grants it.
+# Tier 2: the cloudflared add-on's NodePort 30820 is Hermes's exception (8a0837f7), applied only at bounded apply time.
+ADDON_QUOTA = dict(QUOTA, nodeports=1)
+# Tier 3: E's raise for files-sync and its concurrent backup Job (956c6ef9): PROPOSED, NOT APPLIED.
 PROPOSED = {"pods": 15, "services": 8, "pvcs": 6, "nodeports": 1, "cpu_m": 7000, "mem_mi": 6656}
+BACKUP_JOB = {"pods": 1, "services": 0, "pvcs": 0, "nodeports": 0, "cpu_m": 200, "mem_mi": 128}  # E #905, beside the test Job
 # Not rendered here (staging-images.md): C = 1 renderer (limits 1 CPU / 1 GiB, Service thumbnail-renderer);
 # one test Job at a time (limits 200m / 128Mi). A, only when its render is not given: 2 rqlite clusters of 3
 # (limits 400m / 448Mi each, 1 PVC each, at most 4 Services).
@@ -108,7 +114,7 @@ def surge_pods(d):
 
 def main(paths):
     docs = [d for p in paths for d in yaml.safe_load_all(sys.stdin if p == "-" else open(p, encoding="utf-8")) if d]
-    errs, base, addon = [], dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0)
+    errs, base, addon, fsync = [], dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0)
     surges = {"Deployment/thumbnail-renderer (C, constant)": RENDERER_SURGE}  # rollouts run one at a time
     workloads = [d for d in docs if d["kind"] in ("Deployment", "StatefulSet")]
     labels_of = {id(w): w["spec"]["template"]["metadata"].get("labels", {}) for w in workloads}
@@ -128,7 +134,8 @@ def main(paths):
         kind, name = d["kind"], d["metadata"]["name"]
         where = f"{kind}/{name}"
         print(f"would apply: {where}")
-        use = addon if d["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "cloudflared" else base
+        app = d["metadata"].get("labels", {}).get("app.kubernetes.io/name")
+        use = addon if app == "cloudflared" else fsync if "files-sync" in (app, name) else base
         if kind in ("Namespace", "LimitRange", "ResourceQuota"):
             errs.append(f"{where}: Hermes owns the namespace and its limits; streams must not ship this")
         if d["metadata"].get("namespace") != NS:
@@ -248,27 +255,33 @@ def main(paths):
 
     others = {k: C_AND_JOB[k] + (0 if rq_rendered else A_CONST[k]) for k in QUOTA}
     label = "C/Job" if rq_rendered else "A(constant)/C/Job"
-    for k, q in QUOTA.items():
-        total = base[k] + others[k]
-        print(f"quota {k}: rendered {base[k]} + {label} {others[k]} = {total} of {q}")
-        if total > q:
-            errs.append(f"quota {k}: {total} exceeds {q}")
     # Peak: steady state plus the largest single rollout surge (one rollout at a time, COMPOSITION.md).
     peak = {k: max(sv[k] for sv in surges.values()) for k in QUOTA}
     who = ", ".join(w for w, sv in surges.items() if any(sv.values())) or "none"
+
+    def tier(name, totals, q, note):
+        for k in QUOTA:
+            if totals[k] > q[k]:
+                errs.append(f"{name} {k}: {totals[k]} exceeds {q[k]}{note}")
+            elif peak[k] and totals[k] + peak[k] > q[k]:  # with no surge the steady check already says it
+                errs.append(f"{name} peak {k}: {totals[k] + peak[k]} exceeds {q[k]} during a rollout that surges ({who}){note}")
+
+    t1 = {k: base[k] + others[k] for k in QUOTA}
     for k, q in QUOTA.items():
-        total = base[k] + others[k] + peak[k]
-        print(f"quota peak {k}: steady {base[k] + others[k]} + rollout surge {peak[k]} = {total} of {q}")
-        if peak[k] and total > q:  # with no surge the steady check above already says it
-            errs.append(f"quota peak {k}: {total} exceeds {q} during a rollout that surges ({who})")
+        print(f"quota {k}: rendered {base[k]} + {label} {others[k]} = {t1[k]} of {q}")
+        print(f"quota peak {k}: steady {t1[k]} + rollout surge {peak[k]} = {t1[k] + peak[k]} of {q}")
+    tier("quota", t1, QUOTA, "")
+    t2 = {k: t1[k] + addon[k] for k in QUOTA}
     if any(addon.values()):
+        for k, q in ADDON_QUOTA.items():
+            print(f"quota with cloudflared add-on {k}: {t1[k]} + add-on {addon[k]} = {t2[k]} of {q} (recorded + NodePort exception)")
+        tier("quota with cloudflared add-on", t2, ADDON_QUOTA, " (recorded + NodePort exception)")
+    if any(fsync.values()):
+        t3 = {k: t2[k] + fsync[k] + BACKUP_JOB[k] for k in QUOTA}
         for k, q in PROPOSED.items():
-            total = base[k] + addon[k] + others[k]
-            print(f"quota with cloudflared add-on {k}: {total - addon[k]} + add-on {addon[k]} = {total} of {q} (PROPOSED, NOT APPLIED)")
-            if total > q:
-                errs.append(f"quota with cloudflared add-on {k}: {total} exceeds the proposed {q}")
-            if peak[k] and total + peak[k] > q:
-                errs.append(f"quota peak with cloudflared add-on {k}: {total + peak[k]} exceeds the proposed {q} ({who})")
+            print(f"quota with files-sync and E's backup Job {k}: {t2[k]} + files-sync {fsync[k]} + backup Job {BACKUP_JOB[k]}"
+                  f" = {t3[k]} of {q} (PROPOSED, NOT APPLIED)")
+        tier("quota with files-sync and E's backup Job", t3, PROPOSED, " (E's PROPOSED, NOT APPLIED raise)")
     for e in errs:
         print(f"FAIL: {e}")
     print(f"render check: {'FAIL' if errs else 'ok'} ({len(docs)} objects{', rqlite rendered' if rq_rendered else ''})")
