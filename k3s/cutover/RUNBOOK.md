@@ -534,6 +534,8 @@ relative to the run directory.
 
 ```bash
 set -euo pipefail
+RUNDIR=<absolute path of the shared run-<run> directory>
+trap '[ $? = 0 ] || touch "$RUNDIR/STOP"' EXIT                              # first: ANY failure from here stops the peer
 REPO=$(git rev-parse --show-toplevel)                                        # the checkout, before the cd
 P() { python -I "$REPO/k3s/cutover/cutover.py" "$@"; }
 WJS=<absolute path>/wrangler.js                                              # one Wrangler for every call
@@ -545,8 +547,7 @@ D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
     --config "$CFG" "${W[@]}" --production-go "Beau <date> Hub <ref>")
 V=ops-1,ops-2,ops-3                                                          # intended voters
 RUN=(--run-id <run> --fence fence.json)                                      # this run's fence record
-cd run-<run>                                                                 # the fresh shared run directory
-trap '[ $? = 0 ] || touch STOP' EXIT                                         # first: any failure from here stops the peer
+cd "$RUNDIR"                                                                 # the fresh shared run directory
 [ -s cron-not-before.txt ] && [ -s stop-deadline.txt ] || { echo "release marker or deadline missing"; exit 1; }
 DEADLINE=$(cat stop-deadline.txt)
 before() { [ ! -e STOP ] && [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "STOP or past the deadline: join or abort"; exit 1; }; }
@@ -686,24 +687,27 @@ cd run-<run>                                                                 # s
 1. **Fence K3s.**
    1. Set the ingress for all 10 hosts and the smoke host to `http_status:503`. That one
       change covers HTTP, the PA/NAS callbacks and Access logins.
-   2. R2 event notifications, as they actually are:
-      - Removed in 3.3: re-add exactly those, from the configuration recorded there, and
-        record that UTC time as `T_rb`.
-      - Never removed (B before 3.3): leave them as they are; `T_rb` = `T_events`. Every
-        event since the freeze is already in the queue.
+   2. R2 event notifications, **per bucket and rule** (`client-data`, `ltds-incoming`), as
+      each actually is:
+      - Removed in 3.3: re-add exactly that rule, from the configuration recorded there,
+        and record that UTC time as its `T_rb`.
+      - Never removed (B before 3.3, or 3.3 stopped before it): leave it; its `T_rb` =
+        `T_events`. Every event for it since the freeze is already in the queue.
 
       The queues have no consumer yet, so the events wait there (4-day retention) for
       the D1 Workers.
    3. Bump the lease epoch and scale the schedulers, job workers and `BucketScanner` to 0.
       Then account for the scanner's **actual** progress:
       - It never ran (B before 3.3): K3s handled no object; the queue holds them all.
-      - It ran: read how far it got (its last handled object time). Objects up to there
-        were handled on K3s; objects after `T_rb` are in the queue. If its progress
-        stops before `T_rb`, the objects between the two are in neither: list them from
-        R2 by upload time and hand them to the D1 consumer once after step 5.
+      - It ran: its last handled object time does **not** prove that every earlier object
+        was handled. So for each bucket and rule whose `T_rb` is after `T_events`, treat
+        the whole window from the scanner's `since` (`T_events` - 5 min) to that `T_rb`
+        as unknown: list every object in it from R2 and hand them all to the D1 consumer
+        once after step 5. Do not skip an object because it is older than the newest
+        one handled.
 
-      Any overlap reaches the D1 consumer twice: confirm in pre-checks that it is
-      idempotent per object version.
+      Objects K3s already handled reach the D1 consumer again: its per-object-version
+      idempotency (confirmed in pre-checks) drops them.
    4. RPC runs in-process, so it is fenced with the above.
    5. Check: two `RQ rqlite-backup` runs a few minutes apart give the same result
       (`compare`).
