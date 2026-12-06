@@ -44,7 +44,7 @@ internal static class SyncRootTests
         ("real root: opening a file from another program counts as keep-offline activity, the client's own opens don't; an expired folder frees its open files once closed", ActivityAndRelease),
         ("real root: shutdown refuses new work at once, answers in-flight downloads, and keeps a refused disconnect owned until a retry succeeds", Shutdown),
         ("real root: --clear-test-root takes only a leftover run root, never another folder, a link or a registered sync root", ClearRefusals),
-        ("real root: developer --unregister acts only on our recorded root and deletes nothing", Unregister),
+        ("real root: developer --unregister acts only on our own id, recorded binding and exact root folder, and deletes nothing", Unregister),
     ];
 
     // Windows doesn't list sync roots registered under %TEMP% (seen on 26300), so test roots live in one folder in the profile.
@@ -708,7 +708,8 @@ internal static class SyncRootTests
         // Nothing registered under the id: nothing anywhere is touched.
         var plain = NewFolder();
         await File.WriteAllTextAsync(Path.Combine(plain, "ordinary.txt"), "ordinary");
-        Assert(App.UnregisterDeveloperRoot("LedgeTop.Files.Test!" + Sid + "!none") == 0 && File.Exists(Path.Combine(plain, "ordinary.txt")), "An ordinary folder was touched.");
+        Assert(App.UnregisterDeveloperRoot("LedgeTop.Files.Test!" + Sid + "!none", plain) == 0 && File.Exists(Path.Combine(plain, "ordinary.txt")), "An ordinary folder was touched.");
+        Assert(App.UnregisterDeveloperRoot("OneDrive!" + Sid + "!Personal", plain) == 1, "Another provider's id wasn't refused.");
 
         // A registration this app didn't record (no binding) is left alone.
         var foreignId = "LedgeTop.Files.Test!" + Sid + "!" + Guid.NewGuid().ToString("N")[..8];
@@ -717,7 +718,7 @@ internal static class SyncRootTests
         await File.WriteAllTextAsync(Path.Combine(foreign, "theirs.txt"), "theirs");
         await RawRegisterAsync(foreignId, foreign);
         Assert(SyncRoot.Registered(foreignId) is { Binding: null }, "The foreign registration isn't visible.");
-        Assert(App.UnregisterDeveloperRoot(foreignId) == 1 && SyncRoot.Registered(foreignId) is not null && File.Exists(Path.Combine(foreign, "theirs.txt")),
+        Assert(App.UnregisterDeveloperRoot(foreignId, foreign) == 1 && SyncRoot.Registered(foreignId) is not null && File.Exists(Path.Combine(foreign, "theirs.txt")),
             "A registration without our binding was acted on.");
 
         // Our root: only the registration goes; downloaded, changed and local-only files all stay with their bytes.
@@ -727,7 +728,9 @@ internal static class SyncRootTests
         await File.WriteAllTextAsync(f.Local("mine.txt"), "local only");
         f.Engine!.Dispose();
         f.Engine = null; // the app isn't running when a developer unregisters
-        Assert(App.UnregisterDeveloperRoot(f.Id) == 0, "Unregister failed.");
+        Assert(App.UnregisterDeveloperRoot(f.Id, Path.Combine(f.Folder, "elsewhere")) == 1 && SyncRoot.Registered(f.Id) is not null,
+            "Our registration was acted on for a folder other than the one the app uses.");
+        Assert(App.UnregisterDeveloperRoot(f.Id, f.Root) == 0, "Unregister failed.");
         Assert(SyncRoot.Registered(f.Id) is null, "Still registered.");
         Assert(Directory.Exists(f.Root) && await Read(f.Local("mine.txt")) == "local only" && await Read(f.Local("changed.txt")) == "changed here",
             "Unregister deleted or changed local data.");

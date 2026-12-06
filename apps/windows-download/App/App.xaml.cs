@@ -25,7 +25,7 @@ public partial class App : Application
             return;
         }
         if (!compiled.Packaged && e.Args.Contains("--unregister")) {
-            Shutdown(UnregisterDeveloperRoot(plan.SyncRootId));
+            Shutdown(UnregisterDeveloperRoot(plan.SyncRootId, plan.Root));
             return;
         }
         tray = new SyncTray(plan, () => Shutdown(0));
@@ -33,16 +33,23 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Developer cleanup. Acts only on a root this app registered under <paramref name="id"/> (with its recorded binding),
-    /// never on a plain folder, and only unregisters it: nothing is deleted, freed or sent, so every file that has its bytes
+    /// Developer cleanup. Acts only on this app's own id for this Windows user, and only on a root this app registered there
+    /// (with its recorded binding) at exactly <paramref name="root"/>, reached without a link; never on a plain folder or any
+    /// other registration. It only unregisters: nothing is deleted, freed or sent, so every file that has its bytes
     /// here keeps them (freeing them first made Windows drop those files at unregister). 0 done (or nothing registered),
     /// 1 refused or failed.
     /// </summary>
-    internal static int UnregisterDeveloperRoot(string id)
+    internal static int UnregisterDeveloperRoot(string id, string root)
     {
         try {
+            var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+            if (!id.StartsWith("LedgeTop.Files!" + sid + "!", StringComparison.Ordinal) && !id.StartsWith("LedgeTop.Files.Test!" + sid + "!", StringComparison.Ordinal))
+                return 1; // not this app's id for this user
             if (SyncRoot.Registered(id) is not { } registered) return 0;
             if (registered.Binding is null) return 1; // not recorded by this app: left alone
+            if (!string.Equals(Path.TrimEndingDirectorySeparator(registered.Path), Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), StringComparison.OrdinalIgnoreCase)
+                || LedgeTop.WindowsDownload.Sync.SyncEngine.HasLink(registered.Path))
+                return 1; // registered elsewhere (or behind a link) than the folder this app uses: left alone
             SyncRoot.Unregister(id);
             return 0;
         } catch (Exception) { return 1; }
