@@ -319,6 +319,8 @@ test("probe: a missing or mistyped pin cell, a contradictory answer or an inexac
     ["pin missing", (r) => { r[0] = {}; }, true],
     ["pin a string", (r) => { r[0] = { columns: ["rq_pin"], values: [["1"]] }; }, true],
     ["pin two cells", (r) => { r[0] = { columns: ["a", "b"], values: [[1, 1]] }; }, true],
+    ["pin missing before a SQL error", (_r, b) => { b.results = [{}, { error: "no such table: t" }]; b.raft_index = 9; }, true],
+    ["pin a string before a SQL error", (_r, b) => { b.results = [{ columns: ["rq_pin"], values: [["1"]] }, { error: "no such table: t" }]; b.raft_index = 9; }, true],
     ["statement error then a marker", (r) => { r[0] = { error: "no such table: t" }; }, false],
     ["envelope error beside results", (_r, b) => { b.error = "synthetic refusal"; }, false],
     ["raft_index 1e309", (_r, b) => { b.raft_index = "OVERFLOW"; }, false],
@@ -342,17 +344,20 @@ test("probe controls: signed rowID, genuine rollback prefix, envelope-only refus
   const rollback = await consumed((r, b) => { b.results = [{ error: "no such table: t" }]; });
   assert.match(rollback.error.message, /no such table: t/);
   assert.deepEqual([rollback.error.code, rollback.error.statementIndex, rollback.fences], [undefined, 0, 0]);
-  const pinnedRollback = await consumed((r, b) => { b.results = [r[0], { error: "no such table: t" }]; }, true);
-  assert.deepEqual([pinnedRollback.error.code, pinnedRollback.error.statementIndex, pinnedRollback.fences], [undefined, 0, 0]);
+  const pinnedRollback = await consumed((r, b) => { b.results = [r[0], { error: "no such table: t" }]; b.raft_index = 9; }, true);
+  assert.deepEqual([pinnedRollback.error.code, pinnedRollback.error.statementIndex, pinnedRollback.fences, pinnedRollback.bookmark], [undefined, 0, 0, "rqlite-0000000000000009"]);
+  // A failed pin is a rollback with no pin cell to check.
+  const pinErr = await consumed((_r, b) => { b.results = [{ error: "synthetic pin SQL error" }]; b.raft_index = 9; }, true);
+  assert.deepEqual([pinErr.error.code, pinErr.fences, pinErr.bookmark], [undefined, 0, "rqlite-0000000000000009"]);
   // A failed final statement (the marker or prune) is the last result too: a known rollback.
   const finalErr = await consumed((r) => { r[r.length - 1] = { error: "UNIQUE constraint failed: _cf_KV.key" }; });
   assert.deepEqual([finalErr.error.code, finalErr.fences], [undefined, 0]);
   const refusal = await consumed((_r, b) => { delete b.results; b.error = "synthetic refusal"; });
   assert.match(refusal.error.message, /synthetic refusal/);
   assert.deepEqual([refusal.error.code, refusal.fences], [undefined, 0]);
-  const unpinned = await consumed((r) => { r[0] = { columns: ["rq_pin(?, ?)"], values: [[0]] }; }, true);
+  const unpinned = await consumed((r, b) => { r[0] = { columns: ["rq_pin(?, ?)"], values: [[0]] }; b.raft_index = 9; }, true);
   assert.match(unpinned.error.message, /rq_pin was not applied to a write/);
-  assert.equal(unpinned.fences, 0);
+  assert.deepEqual([unpinned.fences, unpinned.bookmark], [0, null]); // a diagnostic, not done: no bookmark
   // The fence's own index advances the bookmark only when exact; an inexact one is asked again, then unknown.
   const fenced = await consumed((_r, b) => { b.raft_index = 1.5; }, false, { raft_index: 12, results: [{}, {}, { values: [[0]] }] });
   assert.equal(fenced.bookmark, "rqlite-000000000000000c");
