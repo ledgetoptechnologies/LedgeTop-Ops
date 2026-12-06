@@ -94,7 +94,7 @@ class AuthTests(unittest.TestCase):
         rsa = lambda n, e: json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": uint(n), "e": uint(e)}]}).encode()
         for bad in (b"{}", b'{"keys": "x"}', b'{"keys": [1]}', b'{"keys": [{"kty": "RSA", "kid": "k1"}]}', b"[]",
                     b'{"keys":[{"kty":"RSA","kid":"k1","n":"AA","e":"AA"}]}', rsa(0, e), rsa(n >> 1100, e),
-                    rsa(n, 1), rsa(n, 65536), rsa(n, 0), b'{"keys": [{"kty": "EC", "kid": "k2"}]}'):
+                    rsa(n, 1), rsa(n, 65536), rsa(n, 0)):
             with self.subTest(document=bad):
                 keys = jwks()
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)
@@ -103,14 +103,17 @@ class AuthTests(unittest.TestCase):
                 keys.fetch = lambda url, bad=bad: bad
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)  # still signed by the last good key
                 self.assertTrue(keys.failed)
-        keys = jwks()
-        verify_access_jwt(good, keys, ISSUER, AUDIENCE)
-        keys.loaded -= 601
-        keys.attempted -= 601
-        keys.fetch = lambda url: b'{"keys": []}'  # the issuer withdrew every key on purpose
-        with self.assertRaises(AuthError) as withdrawn:
-            verify_access_jwt(good, keys, ISSUER, AUDIENCE)
-        self.assertEqual(withdrawn.exception.status, 503)
+        for withdrawal in (b'{"keys": []}', b'{"keys": [{"kty": "EC", "kid": "k2", "crv": "P-256", "x": "AA", "y": "AA"}]}'):
+            with self.subTest(withdrawal=withdrawal):  # the issuer withdrew every RS256 key on purpose
+                keys = jwks()
+                verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+                keys.loaded -= 601
+                keys.attempted -= 601
+                keys.fetch = lambda url, w=withdrawal: w
+                with self.assertRaises(AuthError) as withdrawn:
+                    verify_access_jwt(good, keys, ISSUER, AUDIENCE)
+                self.assertEqual(withdrawn.exception.status, 503)
+                self.assertFalse(keys.failed)
 
     def test_staff_lookup_is_parameterized_and_cached(self):
         calls = []

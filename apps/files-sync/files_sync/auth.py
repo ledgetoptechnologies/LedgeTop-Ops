@@ -41,9 +41,9 @@ def rsa_pkcs1_sha256_verify(n: int, e: int, message: bytes, signature: bytes) ->
 
 
 def parse_jwks(document) -> dict[str, tuple[int, int]]:
-    """RS256 keys by kid. Raises ValueError unless it is {"keys": [...]} with every RSA key sound (n of 2048 bits or more,
-    e odd and above 1) and at least one RS256 key; other key types and algorithms are skipped. {"keys": []} is a valid
-    withdrawal of every key."""
+    """RS256 keys by kid. Raises ValueError (the last good keys stay) unless it is {"keys": [...]} with every RS256 key
+    sound: n of 2048 bits or more, e odd and above 1. Other key types and algorithms are skipped, so a set with none
+    left (like {"keys": []}) is a valid withdrawal of every key."""
     if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
         raise ValueError("not a JWKS")
     keys = {}
@@ -59,8 +59,6 @@ def parse_jwks(document) -> dict[str, tuple[int, int]]:
         if n.bit_length() < 2048 or e <= 1 or e % 2 == 0:
             raise ValueError("unusable RSA key")
         keys[kid] = (n, e)
-    if document["keys"] and not keys:
-        raise ValueError("no RS256 key")
     return keys
 
 
