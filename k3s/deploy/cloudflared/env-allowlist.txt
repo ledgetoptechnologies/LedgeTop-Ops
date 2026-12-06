@@ -1,0 +1,3 @@
+# Exact env of the cloudflared add-on (check-env-allowlist.py, as for ../staging/env-allowlist.txt).
+# Only the tunnel UUID, by reference to the Secret Beau creates; its credentials file is mounted, not env.
+cloudflared/cloudflared TUNNEL_ID=secret:cloudflared-tunnel/tunnel-id

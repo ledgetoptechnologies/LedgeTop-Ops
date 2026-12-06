@@ -249,5 +249,3 @@ ltds-ops-workers/workerd SYNC__EXPECTED_HOST=ops-sync-k3s-staging.ledgetop.app
 ltds-ops-workers/workerd SYNC__PROJECT_ALPHA_ALLOW_LEGACY_HMAC=false
 ltds-ops-workers/workerd SYNC__PROJECT_ALPHA_CONNECTOR_SOURCES_REQUIRED=false
 ltds-ops-workers/workerd SYNC__TEAM_DOMAIN=https://ltops-staging-synthetic.cloudflareaccess.com
-# cloudflared: only the tunnel UUID, by reference to the Secret Beau creates (its credentials file is mounted, not env).
-cloudflared/cloudflared TUNNEL_ID=secret:cloudflared-tunnel/tunnel-id

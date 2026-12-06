@@ -8,14 +8,17 @@
 # counted from constants. It is checked here, never applied by B. PYTHON names a Python with PyYAML (default python3).
 # FILES_SYNC_MANIFEST names the Files session's apps/files-sync/deploy/staging.yaml and FILES_SYNC_TAG its image
 # tag; checked with the rest (quota, both ends of its flows), never applied by B.
-# cloudflared's keepAliveTimeout for ltds-ops-workers must be under workerd's 5 s idle close (check-origin-keepalive.py).
-# It is checked on every run, in the overlay's own cloudflared ConfigMap; CLOUDFLARED_CONFIG names another file to check.
+# The optional cloudflared add-on (k3s/deploy/cloudflared) is rendered and checked on every run, with the composition
+# (quota counted with it), though apply-staging.sh applies it only with --cloudflared. Its keepAliveTimeout for
+# ltds-ops-workers must be under workerd's 5 s idle close (check-origin-keepalive.py); CLOUDFLARED_CONFIG checks another file.
+# Last, both renders must hash to composition.sha256: the pinned composition Hermes verifies (COMPOSITION.md).
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 PY=${PYTHON:-python3}
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
-kubectl kustomize "$DIR/staging" > "$T/b.yaml"
-renders=("$T/b.yaml")
+kubectl kustomize "$DIR/staging" > "$T/staging.yaml"
+kubectl kustomize "$DIR/cloudflared" > "$T/cloudflared.yaml"
+renders=("$T/staging.yaml" "$T/cloudflared.yaml")
 if [ -n "${RQLITE_OVERLAY:-}" ]; then
   kubectl kustomize "$RQLITE_OVERLAY" > "$T/rqlite.yaml"; renders+=("$T/rqlite.yaml")
 else
@@ -28,8 +31,13 @@ if [ -n "${FILES_SYNC_MANIFEST:-}" ]; then
   renders+=("$T/files-sync.yaml")
 fi
 bash "$DIR/check-staging.sh"
-"$PY" -I "$DIR/check-env-allowlist.py" "$T/b.yaml" "$DIR/staging/env-allowlist.txt"
+"$PY" -I "$DIR/check-env-allowlist.py" "$T/staging.yaml" "$DIR/staging/env-allowlist.txt"
+"$PY" -I "$DIR/check-env-allowlist.py" "$T/cloudflared.yaml" "$DIR/cloudflared/env-allowlist.txt"
 "$PY" -I "$DIR/check-render.py" "${renders[@]}"
-"$PY" -I "$DIR/check-origin-keepalive.py" "${CLOUDFLARED_CONFIG:-$T/b.yaml}"
-[ "${1:-}" = --server ] && kubectl apply --dry-run=server -k "$DIR/staging"
+"$PY" -I "$DIR/check-origin-keepalive.py" "${CLOUDFLARED_CONFIG:-$T/cloudflared.yaml}"
+pins=$(for o in staging cloudflared; do printf '%s  %s\n' "$(sha256sum < "$T/$o.yaml" | cut -d' ' -f1)" "$o"; done)
+echo "$pins"
+[ "$pins" = "$(grep -v '^#' "$DIR/composition.sha256")" ] \
+  || { echo "dry run: the render is not the pinned composition (composition.sha256); review the change, then re-pin it" >&2; exit 1; }
+[ "${1:-}" = --server ] && for k in staging cloudflared; do kubectl apply --dry-run=server -k "$DIR/$k"; done
 echo "dry run: ok"

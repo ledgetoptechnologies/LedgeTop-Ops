@@ -4,7 +4,7 @@
 # placeholders also fail unless --allow-placeholders (for reviewing before a target exists).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT=$(kubectl kustomize "$DIR/staging")
+OUT=$(kubectl kustomize "$DIR/staging"; kubectl kustomize "$DIR/cloudflared") # the composition and its optional add-on
 fail=0
 leaks=$(grep -nE '(^|[^-a-z0-9])(ops|portal|delivery|client|incoming|ops-sync|project-alpha|viewer)?\.?(ledgetop\.app|ledgetopdroneservices\.com|ledgetoptechnologies\.com)' <<<"$OUT" | grep -v 'k3s-staging\.ledgetop\.app' || true)
 [ -n "$leaks" ] && { echo "production hostnames in staging:"; echo "$leaks"; fail=1; }

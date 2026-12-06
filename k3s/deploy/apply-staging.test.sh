@@ -8,7 +8,7 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 REAL_KUBECTL=$(command -v kubectl) || { echo "needs kubectl (for kustomize)"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin"
-printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\necho "$*" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" > "$T/bin/kubectl"
+printf '#!/bin/sh\n[ "$1" = kustomize ] && exec "%s" "$@"\necho "$*" >> "%s/kubectl.calls"\ncase "$*" in *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$REAL_KUBECTL" "$T" > "$T/bin/kubectl"
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
 prom() { # node synced source_offset [age_s] [read_ok]
@@ -57,16 +57,36 @@ fresh; good; CLOUDFLARED_CONFIG=$T/cfd.yaml run "cloudflared keepAliveTimeout le
 calls_are "  ...and kubectl was never called" ""
 sed -i '1i originRequest: { keepAliveTimeout: 4s }' "$T/cfd.yaml"
 fresh; good; CLOUDFLARED_CONFIG=$T/cfd.yaml run "cloudflared keepAliveTimeout 4s (under workerd's 5 s): apply runs" 0 yes
-# The overlay's own cloudflared (staging/cloudflared.yaml) is checked on every run, and its address peers are held to two shapes.
-fresh; good; sed -i 's|keepAliveTimeout: 4s|keepAliveTimeout: 90s|' "$D/staging/cloudflared.yaml"
+# The cloudflared add-on (cloudflared/) is checked on every run, and its address peers are held to two shapes.
+fresh; good; sed -i 's|keepAliveTimeout: 4s|keepAliveTimeout: 90s|' "$D/cloudflared/cloudflared.yaml"
 run "overlay's cloudflared keepAliveTimeout 90s (over workerd's 5 s): refused" 1 no; calls_are "  ...and kubectl was never called" ""
-fresh; good; sed -i 's|port: 7844 }, { protocol: TCP, port: 7844 }|port: 7844 }, { protocol: TCP, port: 443 }|' "$D/staging/cloudflared.yaml"
+fresh; good; sed -i 's|port: 7844 }, { protocol: TCP, port: 7844 }|port: 7844 }, { protocol: TCP, port: 443 }|' "$D/cloudflared/cloudflared.yaml"
 run "cloudflared egress to the internet on 443: refused" 1 no
 grep -q 'may carry port 7844 only' "$T/out" && echo "ok:   ...names the port" || { echo "FAIL: port not named"; fail=1; }
-fresh; good; sed -i 's|100.64.0.0/10, ||' "$D/staging/cloudflared.yaml"
+fresh; good; sed -i 's|100.64.0.0/10, ||' "$D/cloudflared/cloudflared.yaml"
 run "cloudflared egress without the CGNAT exception: refused" 1 no
-fresh; good; sed -i 's|cidr: 192.168.70.20/32|cidr: 192.168.70.0/24|' "$D/staging/cloudflared.yaml"
-run "metrics ingress from a /24, not a node address: refused" 1 no
+fresh; good; sed -i 's|cidr: 192.168.50.80/32|cidr: 192.168.70.20/32|' "$D/cloudflared/cloudflared.yaml"
+run "metrics ingress from a node address, not the NAS: refused" 1 no
+grep -q 'must be the NAS alone (192.168.50.80/32)' "$T/out" && echo "ok:   ...names the NAS" || { echo "FAIL: NAS not named"; fail=1; }
+fresh; good; sed -i 's|^  selector: { app.kubernetes.io/name: cloudflared }|  type: NodePort\n&|' "$D/cloudflared/cloudflared.yaml"
+run "metrics on a NodePort (ltops-staging NodePort quota 0): refused" 1 no
+grep -q 'Service/cloudflared-metrics: type NodePort' "$T/out" && echo "ok:   ...names the Service" || { echo "FAIL: NodePort not named"; fail=1; }
+fresh; good; sed -i 's|periodSeconds: 20, failureThreshold: 6|periodSeconds: 30, failureThreshold: 6|' "$D/cloudflared/cloudflared.yaml"
+run "a change that passes every other check but is not the pinned composition: refused" 1 no
+grep -q 'not the pinned composition (composition.sha256)' "$T/out" && echo "ok:   ...names composition.sha256" || { echo "FAIL: pin not named"; fail=1; }
+calls_are "  ...and kubectl was never called" ""
+
+# The add-on is applied only with --cloudflared, and only once Beau's Secret cloudflared-tunnel exists.
+fresh; good; run "--cloudflared with the Secret present: both applied" 0 yes --cloudflared
+calls_are "  ...Secret checked by name, server dry run of both, then both applied" "-n ltops-staging get secret cloudflared-tunnel -o name
+apply --dry-run=server -k $D/staging
+apply --dry-run=server -k $D/cloudflared
+apply -k $D/staging
+apply -k $D/cloudflared"
+KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudflared
+calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
+good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
+run "unknown flag: usage, nothing called" 2 no --tunnel; calls_are "  ...kubectl was never called" ""
 fresh; good; sed -i 's|    - to: \[{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-d1-standin } } }\]|    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8] } }]|' "$D/base/network-policy.yaml"
 run "an address peer on the Workers' policy: refused" 1 no
 grep -q 'is allowed only on cloudflared' "$T/out" && echo "ok:   ...names the rule" || { echo "FAIL: rule not named"; fail=1; }
@@ -99,7 +119,8 @@ FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging r
 
 fresh
 SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove
-calls_are "  ...deletes only the overlay's objects" "delete -k $D/staging --ignore-not-found=true --wait=true"
+calls_are "  ...deletes only the add-on's and the overlay's objects" "delete -k $D/cloudflared --ignore-not-found=true --wait=true
+delete -k $D/staging --ignore-not-found=true --wait=true"
 SCRIPT=$D/rollback-staging.sh run "rollback --undo" 0 no --undo
 calls_are "  ...undoes both Deployments, then waits for them" "-n ltops-staging rollout undo deployment/ltds-ops-workers
 -n ltops-staging rollout undo deployment/ltds-d1-standin

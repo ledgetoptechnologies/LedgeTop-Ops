@@ -8,7 +8,7 @@ metadata: { name: cloudflared-config, labels: { app.kubernetes.io/name: cloudfla
 data:
   config.yaml: |
     credentials-file: /etc/cloudflared/creds/credentials.json
-    metrics: 0.0.0.0:2000 # C's job cloudflared scrapes it through NodePort 30820
+    metrics: 0.0.0.0:2000 # C's job cloudflared (#906)
     no-autoupdate: true
     originRequest:
       # workerd closes idle connections at 5 s, unconfigurable; cloudflared must drop them first, or it can send
@@ -27,7 +27,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: { name: cloudflared, labels: { app.kubernetes.io/name: cloudflared } }
 spec:
-  replicas: 1 # the namespace quota is full at 12 pods / 6 CPU with this one; a second connector needs Hermes's quota
+  replicas: 1 # a second connector needs Hermes's quota (COMPOSITION.md)
   strategy: { type: Recreate }
   selector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
   template:
@@ -58,19 +58,19 @@ spec:
         - { name: config, configMap: { name: cloudflared-config } }
         - { name: creds, secret: { secretName: cloudflared-tunnel, items: [{ key: credentials.json, path: credentials.json }] } }
 ---
-# C's monitoring (k3s/monitoring, job cloudflared): NodePort 30820, Local so each node answers for its own connector.
+# Metrics for C's monitoring (#906, job cloudflared). ClusterIP: ltops-staging's NodePort quota is 0, so nothing
+# here publishes a node port. How the NAS (192.168.50.80) reaches it is C's route; see the policy below.
 apiVersion: v1
 kind: Service
 metadata: { name: cloudflared-metrics, labels: { app.kubernetes.io/name: cloudflared } }
 spec:
-  type: NodePort
-  externalTrafficPolicy: Local
   selector: { app.kubernetes.io/name: cloudflared }
   ports:
-    - { name: metrics, port: 2000, targetPort: metrics, nodePort: 30820 }
+    - { name: metrics, port: 2000, targetPort: metrics }
 ---
 # Out: the Workers (flow 1), DNS, and the Cloudflare edge on 7844 (QUIC and HTTP/2) only, never a private address.
-# In: C's scrape on 2000 from the node addresses only. Nothing else may reach cloudflared.
+# In: the NAS scrape on 2000 only, from its own address (the NAS contract keeps the source: externalTrafficPolicy
+# Local on C's side). Nothing else may reach cloudflared.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: cloudflared }
@@ -78,7 +78,7 @@ spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
   policyTypes: [Ingress, Egress]
   ingress:
-    - from: [{ ipBlock: { cidr: 192.168.70.20/32 } }, { ipBlock: { cidr: 192.168.70.21/32 } }, { ipBlock: { cidr: 192.168.70.22/32 } }]
+    - from: [{ ipBlock: { cidr: 192.168.50.80/32 } }]
       ports: [{ protocol: TCP, port: 2000 }]
   egress:
     - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: ltds-ops-workers } } }]

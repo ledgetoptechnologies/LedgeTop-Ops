@@ -1,0 +1,7 @@
+# Optional add-on to the staging composition (../staging): the tunnel connector. The composition renders, applies
+# and passes its private fixture proof without it. Apply it (apply-staging.sh --cloudflared) only once Beau has
+# created the tunnel, its DNS routes and the Secret cloudflared-tunnel (Hub task 2aa39601).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ltops-staging
+resources: [cloudflared.yaml]

@@ -15,10 +15,11 @@ Hermes and Beau set.
 | `check-staging.sh` | Renders the staging overlay and fails on production hostnames, the production account id, SMTP notifications on, or `REPLACE_` placeholders (`--allow-placeholders` to skip the last). This is a denylist. |
 | `staging/env-allowlist.txt`, `check-env-allowlist.py` | Gate 1: every env var of every rendered container must equal its allowlisted line exactly, and every allowlisted line must be rendered. `--secrets` checks a Secret env file (exact names, synthetic 32-byte hex values, never printed). |
 | `check-render.py`, `dry-run-staging.sh` | The dry run: render, denylist, allowlist, then structure (namespace, pinned images, limits, selectors, ports, no any-pod policy peers) and the namespace quota with A's and C's objects added. `--server` adds `kubectl apply --dry-run=server`. |
-| `check-origin-keepalive.py` | cloudflared's `keepAliveTimeout` for `ltds-ops-workers` must be at most 4 s, under workerd's fixed 5 s idle close (every dry run, on `staging/cloudflared.yaml`). The smoke checks the 5 s side. |
-| `staging/cloudflared.yaml` | The staging tunnel connector: one replica (quota), the `*-k3s-staging` ingress, `keepAliveTimeout: 4s`, metrics on NodePort 30820 for C, egress only to the Workers, files-sync, DNS and the Cloudflare edge on 7844. Beau creates the tunnel and the Secret `cloudflared-tunnel`. |
+| `check-origin-keepalive.py` | cloudflared's `keepAliveTimeout` for `ltds-ops-workers` must be at most 4 s, under workerd's fixed 5 s idle close (every dry run, on `cloudflared/`). The smoke checks the 5 s side. |
+| `cloudflared/` | **Optional add-on**, applied only with `apply-staging.sh --cloudflared` once Beau has created the tunnel and the Secret `cloudflared-tunnel`. The composition runs without it. One replica, the `*-k3s-staging` ingress, `keepAliveTimeout: 4s`, its own env allowlist. Metrics :2000 on a ClusterIP Service (NodePort quota 0), admitted only from the NAS 192.168.50.80/32. Egress only to the Workers, files-sync, DNS and the Cloudflare edge on 7844. |
+| `COMPOSITION.md`, `composition.sha256` | The pinned synthetic composition: every pod's requests, limits and update strategy, totals against the quota, Job and rollout concurrency. The dry run refuses any render whose sha256 is not pinned. |
 | `seed-staff.mjs` | Gate 3: seeds the synthetic staff tester with its Access `sub` already bound, through A's pinned adapter. |
-| `apply-staging.sh`, `rollback-staging.sh` | Step 5 and its rollback (`--remove` the first time, `--undo` after). `apply-staging.test.sh` is a dry run of both. |
+| `apply-staging.sh`, `rollback-staging.sh` | Step 5 (`--cloudflared` adds the add-on) and its rollback (`--remove` the first time, add-on included; `--undo` after). `apply-staging.test.sh` is a dry run of both. |
 | `ACCEPTANCE.md` | First staging deploy: run sheet, acceptance checks, rollback. |
 | `staging/` | Namespace `ltops-staging` (Hermes creates it: restricted, default-deny, quota), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
 | `extract-env.sh` | Copies the production `vars` out of the built image into `base/generated/` (git-ignored), so the ConfigMaps match the image. |
@@ -62,5 +63,5 @@ Hermes and Beau set.
 6. **Accept, or roll back,** with [`ACCEPTANCE.md`](ACCEPTANCE.md): its health, route, DB and renderer checks,
    and `rollback-staging.sh`.
 
-Not included: cloudflared connectors and their tunnel (Hermes), crons and queue consumers
+Not included: the tunnel and its credentials (Beau), crons and queue consumers
 (stream C), and the rqlite cluster (stream A).

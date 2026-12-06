@@ -9,12 +9,15 @@ Fails on:
 - an image not pinned to a tag or digest, or a container without CPU and memory limits;
 - a Deployment that may surge (needs maxSurge 0 or Recreate), or a StatefulSet that is not RollingUpdate/OnDelete;
 - a Service, PDB or NetworkPolicy selecting no pod, or a Service targetPort no selected pod declares;
-- a NetworkPolicy peer that is any pod, any namespace or an address, or a rule with no peers or no ports;
+- a NetworkPolicy peer that is any pod, any namespace or an address (except cloudflared's two), or a rule with
+  no peers or no ports;
+- a NodePort or LoadBalancer Service (ltops-staging's NodePort quota is 0);
 - a flow between two rendered workloads that one side's policies allow and the other side's refuse;
 - the namespace quota (12 pods, 8 Services, 6 PVCs, limits 6 CPU / 6 GiB).
 Stream A's rqlite objects are counted from the rqlite render when given (both StatefulSets, their PVCs and
 Services, never twice), else from the constants below. C's renderer and one test Job are always constants.
-Prints what `kubectl apply` would create. Needs PyYAML.
+Prints what `kubectl apply` would create, and each workload's replicas, requests, limits and update strategy.
+Needs PyYAML.
 """
 import sys
 
@@ -60,12 +63,13 @@ def matches(sel, labels):
 
 
 CLOUDFLARED = {"matchLabels": {"app.kubernetes.io/name": "cloudflared"}}
+NAS = "192.168.50.80/32"  # C's Prometheus (the NAS scrape contract)
 PRIVATE = {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"}
 
 
 def ipblock_problem(pod_selector, direction, block, ports):
     """Address peers exist only for cloudflared: out to the public Cloudflare edge on 7844, never to a private
-    range; in from single node addresses on its metrics port 2000. Anything else is refused."""
+    range; in from the NAS alone on its metrics port 2000. Anything else is refused."""
     nums = {p.get("port") for p in ports}
     if pod_selector != CLOUDFLARED:
         return "is allowed only on cloudflared's policy"
@@ -73,8 +77,8 @@ def ipblock_problem(pod_selector, direction, block, ports):
         if block.get("cidr") != "0.0.0.0/0" or not PRIVATE <= set(block.get("except", [])):
             return "must be 0.0.0.0/0 except every private, CGNAT, link-local and loopback range"
         return None if nums == {7844} else "may carry port 7844 only (the Cloudflare edge)"
-    if not block.get("cidr", "").endswith("/32") or block.get("except"):
-        return "must be a single node address (/32)"
+    if block.get("cidr") != NAS or block.get("except"):
+        return f"must be the NAS alone ({NAS})"
     return None if nums == {2000} else "may carry port 2000 only (metrics)"
 
 
@@ -105,6 +109,8 @@ def main(paths):
             errs.append(f"{where}: namespace {d['metadata'].get('namespace')!r}, want {NS}")
         if kind == "Service":
             use["services"] += 1
+            if d["spec"].get("type", "ClusterIP") not in ("ClusterIP",):
+                errs.append(f"{where}: type {d['spec']['type']}: ltops-staging's NodePort quota is 0; use ClusterIP")
             pods = selects({"matchLabels": d["spec"].get("selector")})
             if not pods:
                 errs.append(f"{where}: selects no pod")
@@ -151,6 +157,14 @@ def main(paths):
                 strat = d["spec"].get("updateStrategy", {"type": "RollingUpdate"})
                 if strat.get("type") not in ("RollingUpdate", "OnDelete") or strat.get("rollingUpdate", {}).get("maxUnavailable", 1) != 1:
                     errs.append(f"{where}: updateStrategy must be RollingUpdate (one pod at a time) or OnDelete")
+            req_cpu = req_mem = lim_cpu = lim_mem = 0
+            for c in d["spec"]["template"]["spec"]["containers"]:
+                rq, lm = c.get("resources", {}).get("requests", {}), c.get("resources", {}).get("limits", {})
+                req_cpu += cpu_m(rq.get("cpu", lm.get("cpu", 0))); req_mem += mem_mi(rq.get("memory", lm.get("memory", "0Mi")))
+                lim_cpu += cpu_m(lm.get("cpu", 0)); lim_mem += mem_mi(lm.get("memory", "0Mi"))
+            upd = d["spec"].get("strategy" if kind == "Deployment" else "updateStrategy", {})
+            print(f"workload: {where} replicas={replicas} requests={req_cpu}m/{req_mem}Mi limits={lim_cpu}m/{lim_mem}Mi "
+                  f"update={upd.get('type', 'RollingUpdate')}{' ' + str(upd['rollingUpdate']) if 'rollingUpdate' in upd else ''}")
             for c in d["spec"]["template"]["spec"]["containers"]:
                 img = c["image"]
                 if ":" not in img.rsplit("/", 1)[-1] and "@sha256:" not in img:
