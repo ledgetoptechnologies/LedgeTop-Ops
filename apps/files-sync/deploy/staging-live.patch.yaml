@@ -1,0 +1,23 @@
+# JSON patch (RFC 6902) for the files-sync Deployment from staging.yaml: the live staging setup (Hub decision e791e9fe).
+# staging.yaml stays unchanged because B's composition pins its bytes. Apply it with
+#   kubectl -n ltops-staging patch deployment files-sync --type json --patch-file <filled copy>
+# The `test` ops refuse a Deployment whose volumes are not in the expected order.
+# - /data is the Jobs dataset over NFS, read-only twice: in the mount and in the volume. The NAS export is also read-only.
+# - fsGroup is dropped so that the kubelet never re-owns the dataset (README, "Production mount").
+# - The synthetic issuer volume is dropped: the real Access app's keys come from jwksUrl (staging-live-egress.yaml).
+# Fill in REPLACE_WITH_NAS_SERVER and REPLACE_WITH_JOBS_EXPORT from Beau's export (STAGING-LIVE.md step 2) in a copy
+# outside git. Don't guess them.
+- {op: test, path: /spec/template/spec/volumes/2/name, value: issuer}
+- {op: test, path: /spec/template/spec/volumes/3/name, value: data}
+- {op: test, path: /spec/template/spec/containers/0/volumeMounts/2/name, value: issuer}
+- {op: test, path: /spec/template/spec/containers/0/volumeMounts/3/name, value: data}
+- op: replace
+  path: /spec/template/spec/volumes/3
+  value: {name: data, nfs: {server: REPLACE_WITH_NAS_SERVER, path: /REPLACE_WITH_JOBS_EXPORT, readOnly: true}}
+- op: replace
+  path: /spec/template/spec/containers/0/volumeMounts/3
+  value: {name: data, mountPath: /data, readOnly: true}
+- {op: remove, path: /spec/template/spec/volumes/2}
+- {op: remove, path: /spec/template/spec/containers/0/volumeMounts/2}
+- {op: remove, path: /spec/template/spec/securityContext/fsGroup}
+- {op: remove, path: /spec/template/spec/securityContext/fsGroupChangePolicy}
