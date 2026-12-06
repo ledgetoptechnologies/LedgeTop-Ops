@@ -30,11 +30,11 @@ import { createInstalledSchemaPreservationSession, isProductionInstalledSchemaPr
 import { createInstalledSchemaPreservationV2Session, isProductionInstalledSchemaPreservationV2Admission }
   from './production-auto-migration-profile/installed-schema-preservation-v2/installed-schema-preservation-v2.mjs';
 import { ProductionAutoJournal, loadPinnedProductionAutoRecipient, readVerifiedProductionAutoPredecessor,
-  projectVerifiedProductionAutoPredecessorTagSettings } from './production-auto-journal.mjs';
+  readDeferredProductionAutoPredecessor, projectVerifiedProductionAutoPredecessorTagSettings } from './production-auto-journal.mjs';
 import { readOwnedUploadTagBaseline, projectOwnedUploadTagSettings } from './production-auto-upload-tag.mjs';
 import { verifyOwnedInactiveLiveState, ownedInactiveV5BaselineAllowed } from './production-auto-owned-inactive-v5.mjs';
 import { parseProductionAutoPredecessorHandoff, validateLiveProductionAutoPredecessor,
-  validateProductionAutoPredecessorProof } from './production-auto-predecessor.mjs';
+  validateProductionAutoPredecessorProof, validateDeferredProductionAutoPredecessor } from './production-auto-predecessor.mjs';
 import { coordinateProductionAutoRelease } from './production-auto-coordinate.mjs';
 import { guardReadonlyDiagnosticRuntime } from './production-auto-readonly-guard.mjs';
 import { isProviderUtcTimestamp } from './production-auto-time.mjs';
@@ -252,6 +252,7 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
   schemaPreservationSessionFactory,
   schemaPreservationAdmissionCheck,
   assetBootstrapReader = readPinnedAssetInventoryBootstrap, predecessorReader = readVerifiedProductionAutoPredecessor,
+  deferredPredecessorReader = readDeferredProductionAutoPredecessor,
   cloudflarePacerFactory = fetchImpl === globalThis.fetch ? createProductionAutoCloudflarePacer : null, readonlyRefusals = null } = {}) {
   need(Object.values(WORKERS).some(row => row.name === workerName) && /^[a-f0-9]{40}$/u.test(sourceCommit ?? '')
     && typeof fetchImpl === 'function' && (profile === PROFILE || isProductionAutoProfile(profile)), 'runtime_target_or_profile_refused');
@@ -304,7 +305,7 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
   need(triggerRun.sourceCommit === sourceCommit, 'runtime_trigger_source_mismatch');
   const predecessorHandoff = workerName === 'ledgetop-ops'
     ? parseProductionAutoPredecessorHandoff(env, { workerName, sourceCommit, triggerRun }) : null;
-  need(typeof predecessorReader === 'function', 'runtime_predecessor_reader_invalid');
+  need(typeof predecessorReader === 'function' && typeof deferredPredecessorReader === 'function', 'runtime_predecessor_reader_invalid');
   const token = env.CLOUDFLARE_API_TOKEN;
   const post0226Policy = workerName === 'ledgetop-ops' ? loadPinnedProductionAutoPost0226PreservationPolicy() : null;
   const preservationReceipts = [];
@@ -354,7 +355,7 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
   let provider, journal, build, baselineCapture, expectedCapture, previousLedger, assetBootstrap, candidateVersionId, verifiedCI;
   let acknowledgedCandidateUpload = null;
   let durableRuntime = null, candidateReadbackVerified = false;
-  let predecessorOwnState, predecessorProof;
+  let predecessorOwnState, predecessorProof, deferredPredecessor;
   let pendingCoordinatorFence = null, pendingTransition = null, verifiedDeploymentVersions = null;
   let preflightLease = null, dispatchLease = null, verifiedCIStartedMono = null;
   let postBuildStaffRefreshUsed = false;
@@ -430,6 +431,17 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
   };
   const verifyPredecessor = async snapshot => {
     if (!predecessorHandoff) return;
+    if (predecessorHandoff.deferred) {
+      // Client deferred to this lane's own held candidate: this job must hold that same custody (read before any
+      // capture), and Client must still be exactly as the deferral saw it. Its own v5 checks then prove the rest.
+      need(ownedInactiveV5Custody, 'runtime_predecessor_proof_invalid');
+      deferredPredecessor ??= await deferredPredecessorReader({ token: env.GITHUB_TOKEN, sourceCommit,
+        releaseId: predecessorHandoff.releaseId, ciRunId: predecessorHandoff.ciRunId, ciRunAttempt: predecessorHandoff.ciRunAttempt,
+        workflowRunId: predecessorHandoff.workflowRunId, workflowRunAttempt: predecessorHandoff.workflowRunAttempt, fetchImpl: githubFetch });
+      validateDeferredProductionAutoPredecessor({ record: deferredPredecessor, expected: predecessorHandoff,
+        custody: ownedInactiveV5Custody, snapshot });
+      return;
+    }
     predecessorProof ??= validateProductionAutoPredecessorProof(await predecessorReader({ token: env.GITHUB_TOKEN,
       ...predecessorHandoff, fetchImpl: githubFetch }), predecessorHandoff);
     const proof = predecessorProof;
@@ -646,6 +658,57 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
     // Until this run's own transition, every capture expects exactly that held stage's weights.
     if (stagedLatest) verifiedDeploymentVersions = [{ versionId: ownedInactiveV5Custody.parentVersionId, percentage: 100 },
       { versionId: ownedInactiveV5Custody.candidateVersionId, percentage: 0 }];
+  };
+  const journalFor = name => journalFactory({ token: env.GITHUB_TOKEN, workerName: name, sourceCommit,
+    ciRunId: triggerRun.runId, ciRunAttempt: triggerRun.runAttempt,
+    workflowRunId: Number(env.GITHUB_RUN_ID), workflowRunAttempt: Number(env.GITHUB_RUN_ATTEMPT),
+    recipient: recipientLoader(), responseDirectory: path.join(ROOT, '.backups', 'production-auto-release', name, sourceCommit),
+    fetchImpl: githubFetch });
+  /** Client, v5 only, read-only: when Operations serves its parent at 100% with its own held candidate at 0%
+   * (docs/production-auto-held-candidate-recovery.md), prove that custody and return the exact deferral record.
+   * Returns null when Operations shows no such stage, so the ordinary release runs unchanged. Any failed check throws.
+   * GETs only (Cloudflare, the Ops journal, the held run, main CI). */
+  const proveHeldOperationsDeferral = async () => {
+    if (workerName !== 'ledgetop-clients' || !usesV5SchemaPreservation || ownedInactiveEnabled) return null;
+    ensureProvider();
+    const pre = '/workers/scripts/ledgetop-ops';
+    const deployed = (await provider.get(`${pre}/deployments?per_page=1`))?.deployments?.[0]?.versions;
+    const latest = (await provider.get(`${pre}/versions?per_page=1`))?.items?.[0]?.id;
+    if (!(UUID.test(latest ?? '') && Array.isArray(deployed) && deployed.length === 2
+      && deployed.some(row => row?.percentage === 100 && row.version_id !== latest)
+      && deployed.some(row => row?.percentage === 0 && row.version_id === latest))) return null;
+    need(sourceReader(ROOT, env) === sourceCommit, 'runtime_source_or_main_drift');
+    const ci = await mainCI.verify(sourceCommit);
+    need(ci?.passed === true && ci.sourceCommit === sourceCommit && ci.runId === triggerRun.runId
+      && ci.runAttempt === triggerRun.runAttempt, 'runtime_trigger_ci_run_superseded');
+    const custody = await journalFor('ledgetop-ops').readOwnedInactiveV5Custody({ latestVersionId: latest });
+    need(custody?.workerName === 'ledgetop-ops' && custody.stagedDeploymentId !== null, 'owned_inactive_v5_custody_refused');
+    const rows = [{ versionId: custody.parentVersionId, percentage: 100 }, { versionId: custody.candidateVersionId, percentage: 0 }];
+    const snapshot = await capture(provider, { expectedDeploymentVersions: { operations: rows }, allowUnselectedRecapture: false });
+    // The strict all-Workers check with exactly one exception, the held Operations candidate: a held Client or any held
+    // Sync (the pinned Sync allowance included) refuses, so a deferral only ever covers a single held lane.
+    validateInstallation(snapshot, { profile: structuredClone(profile), ...productionAutoInstalledPreflight(profile, 'client'),
+      allowLatest: { operations: custody.candidateVersionId },
+      expectedDeploymentVersions: { operations: rows } });
+    const projected = { ...snapshot, operations: { ...snapshot.operations, settings: projectOwnedUploadTagSettings(snapshot.operations,
+      { workerName: 'ledgetop-ops', sourceCommit: custody.oldSourceCommit, candidateVersionId: custody.candidateVersionId },
+      custody.ownedUploadTagBaseline) } };
+    verifyOwnedInactiveLiveState(custody, { snapshot, projectedControlsSHA256: productionAutoControlsSHA256(projected, 'operations') });
+    return Object.freeze({ heldWorkerName: 'ledgetop-ops',
+      heldReleaseId: custody.oldReleaseId, heldSourceCommit: custody.oldSourceCommit, heldWorkflowRunId: custody.oldWorkflowRunId,
+      heldJournalHead: custody.journalHead, heldOperationSHA256: custody.operationSHA256,
+      parentVersionId: custody.parentVersionId, candidateVersionId: custody.candidateVersionId,
+      stagedDeploymentId: custody.stagedDeploymentId, controlsSHA256: custody.controlsSHA256,
+      clientVersionId: snapshot.client.version.id, clientDeploymentId: snapshot.client.deployment.id });
+  };
+  /** The proof above, then its one write: the audited Client journal record. Null means release normally. */
+  const deferToHeldOperations = async () => {
+    const deferral = await proveHeldOperationsDeferral();
+    if (!deferral) return null;
+    const record = await journalFor('ledgetop-clients').recordClientDeferral({ ...deferral });
+    need(record?.releaseId === hash(`${workerName}\n${sourceCommit}`), 'runtime_deferral_record_refused');
+    return Object.freeze({ status: 'deferred', deferredTo: 'ledgetop-ops', releaseId: record.releaseId,
+      heldReleaseId: deferral.heldReleaseId, candidateVersionId: deferral.candidateVersionId });
   };
   const adapter = {
     ...(ownedInactiveEnabled ? { ownedInactiveInitialStateAllowed: ({ ci, baseline }) =>
@@ -969,7 +1032,7 @@ export function createProductionAutoReleaseAdapter({ workerName, sourceCommit, e
       return receipt;
     } } : {}),
   };
-  return Object.freeze({ adapter, readonlyTransport: readonlyRefusals !== null && cloudflarePacer?.readonly === true,
+  return Object.freeze({ adapter, proveHeldOperationsDeferral, deferToHeldOperations, readonlyTransport: readonlyRefusals !== null && cloudflarePacer?.readonly === true,
     getJournal: () => journal, getReleaseId: () => hash(`${workerName}\n${sourceCommit}`),
     close: () => schemaPreservationSession?.close() });
 }
@@ -991,6 +1054,20 @@ function emitOwnedInactiveCompletionOutput(journal, env) {
   try {
     const stat = fs.fstatSync(fd); need(stat.isFile() && stat.nlink === 1, 'runtime_owned_inactive_output_refused');
     fs.writeFileSync(fd, `owned_inactive_supersession=true\nowned_inactive_journal_head=${proof.expectedJournalHead}\nowned_inactive_admission_sha256=${proof.admissionSHA256}\n`);
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
+/** The Client job's deferral handoff: the workflow's next job reads these two outputs only. */
+function emitDeferralOutput(deferral, env) {
+  need(deferral?.status === 'deferred' && deferral.deferredTo === 'ledgetop-ops' && SHA.test(deferral.releaseId ?? ''),
+    'runtime_deferral_record_refused');
+  if (!env.GITHUB_OUTPUT) return;
+  need(path.isAbsolute(env.GITHUB_OUTPUT), 'runtime_deferral_record_refused');
+  const fd = fs.openSync(env.GITHUB_OUTPUT, fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd); need(stat.isFile() && stat.nlink === 1, 'runtime_deferral_record_refused');
+    fs.writeFileSync(fd, `deferred_to=${deferral.deferredTo}\ndeferred_release_id=${deferral.releaseId}\n`);
     fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
 }
@@ -1038,6 +1115,8 @@ export async function runProductionAutoRelease({ mode = 'release', diagnostic = 
   const adapter = runtime.adapter;
   return trackProductionAutoStartupStageAsync('coordination', async () => {
     try {
+      const deferral = readonly ? null : await runtime.deferToHeldOperations?.();
+      if (deferral) { emitDeferralOutput(deferral, env); return deferral; }
       return await coordinateProductionAutoRelease({ accountId: NATIVE_STAFF_PRODUCTION_TARGET.accountId,
         workerName, sourceCommit, adapter });
     } finally {

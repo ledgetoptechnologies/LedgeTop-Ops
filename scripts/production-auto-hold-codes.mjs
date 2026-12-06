@@ -247,6 +247,7 @@ export const PRODUCTION_AUTO_HOLD_CODES = Object.freeze([
   'runtime_cloudflare_reserved_time_invalid',
   'runtime_coordinator_fence_refused',
   'runtime_credentials_or_run_identity_missing',
+  'runtime_deferral_record_refused',
   'runtime_deployment_intent_invalid',
   'runtime_deployment_readback_refused',
   'runtime_deployment_shape_refused',

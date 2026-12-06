@@ -208,7 +208,10 @@ function verifyRun(op, run, jobs, artifact, worker) {
     && own.steps.filter(step => step.name === UPLOAD_STEP && step.conclusion === 'success').length === 1
     && own.steps.filter(step => step.name === BIND_STEP
       && step.conclusion === (op.artifact === null ? 'failure' : 'success')).length === 1);
-  for (const [name, { job }] of byName) if (name !== worker.job) need(job.conclusion === 'skipped');
+  // Operations runs only after its Client job succeeds in the same run; every other job never ran.
+  for (const [name, { job }] of byName) if (name !== worker.job)
+    need(job.conclusion === (worker.app === 'operations' && name === 'release-client' ? 'success' : 'skipped'));
+  need(worker.app !== 'operations' || byName.get('release-client')?.job.conclusion === 'success');
   const name = `production-auto-${op.releaseId}`;
   plain(artifact);
   if (op.artifact === null) {

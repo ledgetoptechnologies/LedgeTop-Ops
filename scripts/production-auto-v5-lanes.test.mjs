@@ -9,7 +9,9 @@ import { PROFILE, canonical, hash, validateInstallation, readCanonicalInstalledP
   ORDINARY_FRONTEND_CANONICAL_V4_PREFLIGHT_MODE, ORDINARY_FRONTEND_CANONICAL_V5_PREFLIGHT_MODE,
   OPS_STAFF_DIRECTORY_ENTRYPOINT_CONTRACT } from './production-deploy.mjs';
 import { AUTO_PROFILE, isProductionAutoProfile, productionAutoInstalledPreflight, productionAutoHeldSyncAllowance,
-  createProductionAutoReleaseAdapter } from './production-auto-runtime.mjs';
+  createProductionAutoReleaseAdapter, runProductionAutoRelease } from './production-auto-runtime.mjs';
+import os from 'node:os';
+import path from 'node:path';
 import { syntheticCanonicalV4Installation } from './test-fixtures/ops-staff-directory-synthetic-installation.mjs';
 import { createProductionAutoSyncAdapter, syncHeldLatestAdmission, syncReconciliationLatestOwner } from './production-auto-sync-runtime.mjs';
 import { ProductionCloudflareProvider } from './production-auto-provider.mjs';
@@ -304,4 +306,112 @@ test('the Sync provider uploads over a held latest only when told to and only fo
   assert.ok(reused.error, 'a response naming the held version is not a fresh candidate');
   const plain = await upload({ state: heldSyncState({ held: false }) });
   assert.equal(plain.error, undefined, 'the ordinary latest-equals-parent upload is unchanged');
+});
+
+// The Client deferral to an Operations-held zero-percent candidate (docs/production-auto-held-candidate-recovery.md).
+const OPS_PARENT = '11111111-1111-4111-8111-111111111111', OPS_HELD = '22222222-2222-4222-8222-222222222222';
+function deferralAdapter({ workerName = 'ledgetop-clients', profile = AUTO_PROFILE, opsRows, opsLatest = OPS_HELD, custody,
+  ci = { sourceCommit: commit, passed: true, runId, runAttempt }, snapshotState = null } = {}) {
+  const calls = { gets: [], writes: [], ci: 0, journals: [], records: 0 };
+  const provider = { get: async suffix => {
+    calls.gets.push(suffix);
+    if (suffix === '/workers/scripts/ledgetop-ops/deployments?per_page=1')
+      return { deployments: [{ id: '44444444-4444-4444-8444-444444444444', versions: opsRows }] };
+    if (suffix === '/workers/scripts/ledgetop-ops/versions?per_page=1') return { items: [{ id: opsLatest }] };
+    if (snapshotState) return snapshotState(suffix);
+    throw Error('unexpected capture read');
+  } };
+  const runtime = createProductionAutoReleaseAdapter({ workerName, sourceCommit: commit,
+    env: { ...env, PRODUCTION_AUTO_PREDECESSOR_RELEASE_ID: sha(`ledgetop-clients\n${commit}`) },
+    triggerRun: { sourceCommit: commit, runId, runAttempt }, profile, sourceReader: () => commit,
+    ciFactory: () => ({ verify: async () => { calls.ci++; return ci; } }),
+    providerFactory: () => new Proxy(provider, { get: (target, key) => key === 'get' ? target.get
+      : () => { calls.writes.push(String(key)); throw Error('no provider write'); } }),
+    journalFactory: options => { calls.journals.push(options.workerName); return {
+      readOwnedInactiveV5Custody: async () => { if (custody instanceof Error) throw custody; return custody; },
+      recordClientDeferral: async () => { calls.records++; throw Error('must not record'); } }; } });
+  return { runtime, calls };
+}
+const staged = [{ version_id: OPS_PARENT, percentage: 100 }, { version_id: OPS_HELD, percentage: 0 }];
+
+test('the Client lane defers only on an Operations held zero-percent stage; any other state releases normally', async () => {
+  for (const [why, opsRows, opsLatest] of [
+    ['a clean Operations deployment', [{ version_id: OPS_PARENT, percentage: 100 }], OPS_PARENT],
+    ['a parent-only held upload', [{ version_id: OPS_PARENT, percentage: 100 }], OPS_HELD],
+    ['a held candidate already live', [{ version_id: OPS_PARENT, percentage: 0 }, { version_id: OPS_HELD, percentage: 100 }], OPS_HELD],
+    ['a partial rollout', [{ version_id: OPS_PARENT, percentage: 90 }, { version_id: OPS_HELD, percentage: 10 }], OPS_HELD],
+  ]) {
+    const { runtime, calls } = deferralAdapter({ opsRows, opsLatest });
+    assert.equal(await runtime.proveHeldOperationsDeferral(), null, why);
+    assert.equal(await runtime.deferToHeldOperations(), null, why);
+    assert.deepEqual([calls.ci, calls.journals.length, calls.writes.length, calls.records], [0, 0, 0, 0], why);
+  }
+  // Not the Client lane, or not v5: never even reads.
+  for (const options of [{ workerName: 'ledgetop-ops' }, { profile: PROFILE }]) {
+    const { runtime, calls } = deferralAdapter({ ...options, opsRows: staged });
+    assert.equal(await runtime.deferToHeldOperations(), null);
+    assert.equal(calls.gets.length, 0);
+  }
+});
+
+test('a staged Operations hold that the Client lane cannot fully prove holds the release and records nothing', async () => {
+  const stagedCustody = { workerName: 'ledgetop-ops', stagedDeploymentId: '44444444-4444-4444-8444-444444444444',
+    parentVersionId: OPS_PARENT, candidateVersionId: OPS_HELD };
+  for (const [why, options, expected] of [
+    ['superseded CI', { ci: { sourceCommit: commit, passed: true, runId: runId + 1, runAttempt } }, /runtime_trigger_ci_run_superseded/u],
+    ['no journal custody', { custody: Error('owned_inactive_v5_custody_refused') }, /owned_inactive_v5_custody_refused/u],
+    ['a parent-only custody', { custody: { ...stagedCustody, stagedDeploymentId: null } }, /owned_inactive_v5_custody_refused/u],
+    ['a Client custody', { custody: { ...stagedCustody, workerName: 'ledgetop-clients' } }, /owned_inactive_v5_custody_refused/u],
+    // A synthetic installation never matches the pinned production profile: the strict all-Workers check refuses.
+    ['an installation outside the strict profile', { custody: stagedCustody, snapshotState: () => ({ deployments: [], items: [] }) }, /./u],
+  ]) {
+    const { runtime, calls } = deferralAdapter({ opsRows: staged, ...options });
+    await assert.rejects(runtime.deferToHeldOperations(), expected, why);
+    assert.deepEqual([calls.writes.length, calls.records], [0, 0], `${why}: no provider write and no deferral record`);
+    assert.ok(!calls.journals.includes('ledgetop-clients'), `${why}: the Client journal is never opened`);
+  }
+});
+
+test('the runtime entry point publishes a deferral as exactly two outputs and never starts the coordinator', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-runtime-deferral-'));
+  try {
+    const output = path.join(directory, 'output'); fs.writeFileSync(output, '');
+    const releaseId = sha(`ledgetop-clients\n${commit}`);
+    const run = deferral => runProductionAutoRelease({ workerName: 'ledgetop-clients',
+      env: { ...env, PRODUCTION_AUTO_RELEASE_ENABLED: 'true', GITHUB_OUTPUT: output },
+      fetchImpl: async () => { throw Error('unexpected network'); }, recipientLoader: () => ({}), sourceReader: () => commit,
+      triggerReader: () => ({ sourceCommit: commit, runId, runAttempt }),
+      runtimeFactory: () => ({ deferToHeldOperations: async () => deferral,
+        adapter: new Proxy({}, { get: () => () => { throw Error('coordinator_started'); } }) }) });
+    const deferral = { status: 'deferred', deferredTo: 'ledgetop-ops', releaseId, heldReleaseId: 'e'.repeat(64), candidateVersionId: OPS_HELD };
+    assert.equal(await run(deferral), deferral);
+    assert.equal(fs.readFileSync(output, 'utf8'), `deferred_to=ledgetop-ops\ndeferred_release_id=${releaseId}\n`);
+    // No deferral: the ordinary coordinator runs (here it reaches the fake adapter at once).
+    await assert.rejects(run(null));
+    assert.equal(fs.readFileSync(output, 'utf8'), `deferred_to=ledgetop-ops\ndeferred_release_id=${releaseId}\n`);
+    // A malformed deferral never becomes an output.
+    fs.writeFileSync(output, '');
+    await assert.rejects(run({ ...deferral, deferredTo: 'ledgetop-ops-sync' }), /runtime_deferral_record_refused/u);
+    assert.equal(fs.readFileSync(output, 'utf8'), '');
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the Client deferral admits exactly one held lane: the pinned Sync allowance never applies to it', () => {
+  const source = fs.readFileSync(new URL('./production-auto-runtime.mjs', import.meta.url), 'utf8').replace(/\r\n/gu, '\n');
+  const body = source.slice(source.indexOf('const proveHeldOperationsDeferral = async () => {'),
+    source.indexOf('const deferToHeldOperations = async () => {'));
+  assert.ok(body.length > 0);
+  assert.doesNotMatch(body, /productionAutoHeldSyncAllowance|HELD_OPS_SYNC/u);
+  const strict = body.match(/validateInstallation\(snapshot, \{[\s\S]*?\}\);/u)?.[0];
+  assert.ok(strict, 'one strict all-Workers check');
+  assert.match(strict, /allowLatest: \{ operations: custody\.candidateVersionId \}/u);
+  assert.doesNotMatch(strict, /selectedApp/u, 'never selects an app, so every other Worker must be exactly its active version');
+  // The same capture with a held Sync refuses, whatever pins it would otherwise match.
+  const { profile, snapshot, reviewedPreflightProfiles } = syntheticCanonicalV4Installation();
+  const held = '66666666-6666-4666-8666-666666666666';
+  Object.assign(snapshot['ops-sync'], { latest: held, latestVersion: { id: held, resources: clone(snapshot['ops-sync'].version.resources) },
+    latestModern: { id: held, modules: [{ name: 'index.js', content_base64: Buffer.from('held sync').toString('base64') }] } });
+  assert.throws(() => validateInstallation(snapshot, { profile, reviewedPreflightProfiles,
+    ordinaryFrontendPreflightMode: ORDINARY_FRONTEND_CANONICAL_V4_PREFLIGHT_MODE, ordinaryFrontendApp: 'client',
+    allowLatest: { operations: snapshot.operations.version.id } }), /Latest must equal/u);
 });
