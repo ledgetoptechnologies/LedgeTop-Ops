@@ -3,6 +3,6 @@
 # checked when FILES_SYNC_MANIFEST is given, with FILES_SYNC_TAG equal to the image below (loaded from that tarball,
 # never rebuilt). Change a line only with its manifests, and send Hermes the new hashes.
 # files-sync image: files-sync:7d963248b08f manifest sha256:9e1639cd7b76cf28d2aa69493ff63b7e64326bd636d2de7bc42faf202578de72 (OCI tar sha256:9fe42b841fa09a33b2e10488272572d3df5264b56cc821c01bfb7ab1aa26f188, #910 merge-commit build)
-afe390da7067018f0afc40ea2604ed51db57d3ebbe795fff4cd53c7ce31d1957  staging
+73a7c50247cd05ebe896e2ff79d86d3ae386f1acddd23461d43dc6c8ed5c6837  staging
 3f780e7ce9e2acabb516f884c39e5642996c066663adb5b3ac70591d846c7da0  cloudflared
 ad25d55ad8525a5f9a410616206a57747f76459abec6cb0afd6dd5abac5d96c4  files-sync

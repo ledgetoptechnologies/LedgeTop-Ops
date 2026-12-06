@@ -36,6 +36,7 @@ spec:
       containers:
         - name: workerd
           image: ltds-ops-workers # pinned to a commit tag/digest by the overlay
+          imagePullPolicy: Never # imported on each node from the pinned tarball; never pulled, never a stale tag
           ports:
             - { name: ops, containerPort: 8080 }
             - { name: clients, containerPort: 8081 }
