@@ -146,7 +146,7 @@ RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: r
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
 # With the Files session's files-sync (main @F_REF after #909, emptyDir, image tag F_TAG): checked, never applied by B. E admits it on
 # rqlite-ops 4001; cloudflared -> files-sync :8080 holds on both sides. Tier 3: with the add-on and E's backup Job, on E's proposed raise.
-F_REF=${F_REF:-84cf77ec00cc62e6434299f5f52c683edf60c8a7}; F_TAG=${F_TAG:-84cf77ec00cc}
+F_REF=${F_REF:-7d963248b08f68c25ac7ddaddd12c3a587244ccb}; F_TAG=${F_TAG:-7d963248b08f}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
 sed 's|sizeLimit: 1Gi|sizeLimit: 2Gi|' "$T/fs.yaml" > "$T/fs2.yaml"
@@ -161,6 +161,7 @@ grep -q "quota secrets: 6 distinct of 8" "$T/out" && grep -q "quota secrets with
   && echo "ok:   ...Secrets 6, 7, 8 of 8 by tier" || { echo "FAIL: Secret tiers"; grep secrets "$T/out"; fail=1; }
 FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=cb2a462d3517 RQLITE_OVERLAY=$E/staging run "files-sync with the pre-#909 image tag: refused" 1 no
 grep -q 'not the pinned files-sync image' "$T/out" && echo "ok:   ...names the image pin" || { echo "FAIL: image pin not named"; fail=1; }
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=84cf77ec00cc RQLITE_OVERLAY=$E/staging run "files-sync with the superseded 84cf77ec00cc image (c53a1f9e): refused" 1 no
 git -C "$SRC/../.." show fd4afca66043365293216c07e163a1fa7558d94d:apps/files-sync/deploy/staging.yaml > "$T/fs-old.yaml"
 FILES_SYNC_MANIFEST=$T/fs-old.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "the pre-#909 files-sync manifest (c57fbf93): refused" 1 no
 fresh; good; rq; sed -i 's|{ secretKeyRef: { name: rqlite-ops-auth, key: app-header, optional: true } }|{ secretKeyRef: { name: ltds-rqlite-auth, key: ops, optional: true } }|' "$D/base/workers.yaml"
@@ -170,7 +171,7 @@ grep -q "quota secrets with files-sync: 9 distinct Secrets exceed 8" "$T/out" &&
 # Tier membership is the input, not a label: a NodePort or address peer in the files-sync input is refused.
 fresh; good; rq; sed 's|spec: {selector: {app.kubernetes.io/name: files-sync}, ports: \[{port: 8080, targetPort: 8080}\]}|spec: {type: NodePort, externalTrafficPolicy: Local, selector: {app.kubernetes.io/name: files-sync}, ports: [{port: 8080, targetPort: 8080}]}|' "$T/fs.yaml" > "$T/fs3.yaml"
 grep -q 'type: NodePort' "$T/fs3.yaml" || { echo "FAIL: fs3 sed"; fail=1; }
-kubectl kustomize "$D/staging" > "$T/b.yaml"; sed 's|files-sync:TAG|files-sync:84cf77ec00cc|' "$T/fs3.yaml" > "$T/fs3r.yaml"
+kubectl kustomize "$D/staging" > "$T/b.yaml"; sed 's|files-sync:TAG|files-sync:7d963248b08f|' "$T/fs3.yaml" > "$T/fs3r.yaml"
 "${PYTHON:-python3}" -I "$D/check-render.py" "$T/b.yaml" "fsync=$T/fs3r.yaml" > "$T/out" 2>&1
 grep -q 'Service/files-sync: type NodePort: only the cloudflared add-on may' "$T/out" && echo "ok: a NodePort in the files-sync input is refused, whatever its labels" || { echo "FAIL: fsync NodePort"; cat "$T/out"; fail=1; }
 kubectl kustomize "$D/cloudflared" > "$T/cf.yaml"

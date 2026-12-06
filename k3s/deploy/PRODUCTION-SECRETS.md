@@ -42,19 +42,21 @@ The `PREVIOUS_*` keys only exist during a rotation. If Cloudflare doesn't hold o
 
 | Secret | Key | Built from (env on Beau's PC) | Reuse or new |
 |---|---|---|---|
-| `rqlite-ops-auth` | `auth.json` | RQLITE_OPS_APP_PASSWORD, _PEER_, _PROBE_, _OPERATOR_ | new |
-| `rqlite-ops-auth` | `probe-password` | RQLITE_OPS_PROBE_PASSWORD | new |
+| `rqlite-ops-auth` | `auth.json` | RQLITE_OPS_APP_PASSWORD, _PEER_, _PROBE_, _OPERATOR_, _BACKUP_, _RESTORE_ | new |
+| `rqlite-ops-auth` | `probe-password`, `backup-password`, `restore-password` | RQLITE_OPS_{PROBE,BACKUP,RESTORE}_PASSWORD (backup: E's #905 CronJobs; restore: a restore or its drill only, no workload mounts it) | new |
 | `rqlite-ops-auth` | `app-header` | `Basic base64(app:<RQLITE_OPS_APP_PASSWORD>)`, the Workers' header; rqlite does not mount it | derived, so it always matches `auth.json` |
-| `rqlite-delivery-auth` | `auth.json`, `probe-password`, `app-header` | RQLITE_DELIVERY_{APP,PEER,PROBE,OPERATOR}_PASSWORD | new; `app-header` derived as above |
+| `rqlite-delivery-auth` | `auth.json`, `probe-password`, `backup-password`, `restore-password`, `app-header` | RQLITE_DELIVERY_{APP,PEER,PROBE,OPERATOR,BACKUP,RESTORE}_PASSWORD | new; `app-header` derived as above |
 
-`auth.json` follows stream E's format (`k3s/d1-rqlite/manifests/local-pods.sh` @9eefd1d3b):
+`auth.json` follows stream E's format (`k3s/d1-rqlite/manifests/local-pods.sh` @127f1bf46, #905; keys documented at #904 `ab2c0ca50`):
 - `app`: query, execute (used by the Workers);
 - `peer`: join, status, nodes, ready (raft join);
 - `probe`: query, status, ready (A's rq-ready.sh reads `/status`);
 - `operator`: query, execute, nodes, status, ready, remove;
+- `backup`: backup, ready (E's #905 backup CronJobs);
+- `restore`: load, backup, query, nodes, status, ready (a restore, its drill, or cutover step 2 with RQLITE_USER=restore);
 - anonymous: ready only.
 
-Use four different passwords per cluster, and different ones for the two clusters.
+Use six different passwords per cluster, and different ones for the two clusters.
 
 ## 3. Thumbnail renderer: no Secret
 

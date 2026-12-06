@@ -13,7 +13,7 @@
 #                     workerd would never see that value.
 # --check             validate and print what would be created; call no kubectl.
 # Values: Worker key K of ledgetop-ops / ledgetop-clients / ledgetop-ops-sync comes from env OPS__K / CLIENTS__K /
-# SYNC__K; rqlite users from RQLITE_<OPS|DELIVERY>_<APP|PEER|PROBE|OPERATOR>_PASSWORD; the tunnel from
+# SYNC__K; rqlite users from RQLITE_<OPS|DELIVERY>_<APP|PEER|PROBE|OPERATOR|BACKUP|RESTORE>_PASSWORD; the tunnel from
 # CLOUDFLARED_TUNNEL_TOKEN. Unset ones are asked for on the terminal without echo. PYTHON: a Python 3.
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -60,21 +60,24 @@ done
 # rqlite (stream E's Secrets) and the Workers' matching rqlite client headers.
 for c in ops delivery; do
   C=$(echo "$c" | tr a-z A-Z); mkdir -p "$T/s/rqlite-$c-auth" "$T/in/$c"
-  for u in app peer probe operator; do value "RQLITE_${C}_$(echo "$u" | tr a-z A-Z)_PASSWORD" "$T/in/$c/$u" || :; done
+  for u in app peer probe operator backup restore; do value "RQLITE_${C}_$(echo "$u" | tr a-z A-Z)_PASSWORD" "$T/in/$c/$u" || :; done
 done
 mkdir -p "$T/s/ltops-cloudflared"; value CLOUDFLARED_TUNNEL_TOKEN "$T/s/ltops-cloudflared/token" || :
 [ "$fail" = 0 ] || { echo "create-prod-secrets: REFUSED, nothing created" >&2; exit 1; }
 
 for c in ops delivery; do
-  # The auth file in stream E's shape (k3s/d1-rqlite/manifests/local-pods.sh @9eefd1d3b: rq-ready.sh reads /status); passwords go by file, never argv.
+  # The auth file in stream E's shape (k3s/d1-rqlite/manifests/local-pods.sh @127f1bf46 (#905), documented at #904 ab2c0ca50: rq-ready.sh reads /status; the backup CronJobs read backup-password); passwords go by file, never argv.
   "$PY" -I -c '
 import json, sys
 d = sys.argv[1]; pw = lambda u: open(f"{d}/{u}", encoding="utf-8").read()
 perms = {"app": ["query", "execute"], "peer": ["join", "status", "nodes", "ready"], "probe": ["query", "status", "ready"],
-         "operator": ["query", "execute", "nodes", "status", "ready", "remove"]}
+         "operator": ["query", "execute", "nodes", "status", "ready", "remove"], "backup": ["backup", "ready"],
+         "restore": ["load", "backup", "query", "nodes", "status", "ready"]}
 users = [{"username": u, "password": pw(u), "perms": p} for u, p in perms.items()] + [{"username": "*", "perms": ["ready"]}]
 open(sys.argv[2], "w", encoding="utf-8", newline="").write(json.dumps(users))' "$T/in/$c" "$T/s/rqlite-$c-auth/auth.json"
   cp "$T/in/$c/probe" "$T/s/rqlite-$c-auth/probe-password"
+  cp "$T/in/$c/backup" "$T/s/rqlite-$c-auth/backup-password"   # E's #905 backup CronJobs read it by key
+  cp "$T/in/$c/restore" "$T/s/rqlite-$c-auth/restore-password" # restore or its drill only; no workload mounts it
   printf 'Basic %s' "$({ printf 'app:'; cat "$T/in/$c/app"; } | base64 | tr -d '\n')" > "$T/s/rqlite-$c-auth/app-header"
 done
 

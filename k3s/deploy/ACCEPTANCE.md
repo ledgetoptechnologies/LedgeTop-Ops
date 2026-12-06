@@ -29,8 +29,8 @@ is already applied.
       `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`; for the add-on only, `docker.io/cloudflare/cloudflared:2026.10.3`
       (`imagePullPolicy: Never`), whose download and digest Hermes records with Beau's OK. **The add-on is not accepted
       until `cloudflared/cloudflared.yaml` names that approved image by digest** (it names the mutable tag today).
-- [ ] For tier 3 (files-sync): files-sync is applied by the Files session from main `84cf77ec00cc` (manifest sha256
-      `ad25d55a…`, image `files-sync:84cf77ec00cc`, manifest `sha256:c53a1f9e…`, loaded from its pinned tarball).
+- [ ] For tier 3 (files-sync): files-sync is applied by the Files session from main `7d963248b08f` (manifest sha256
+      `ad25d55a…`, image `files-sync:7d963248b08f`, manifest `sha256:9e1639cd…`, loaded from its pinned tarball).
 
 ## 1. Secrets (synthetic only, never in git, never printed)
 For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync`:
@@ -58,8 +58,8 @@ the API server accepts B's objects; it does not admit the pods and PVCs controll
 aggregate quota or other owners' objects.
 The cloudflared add-on is rendered and checked on every run, its keep-alive ordering included, in the config its
 Deployment mounts; `CLOUDFLARED_CONFIG=<file>` checks another config in addition, never instead.
-If files-sync is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml @ 84cf77ec00cc>
-FILES_SYNC_TAG=84cf77ec00cc` to both. B checks it but does not apply it. It and E's backup Job are checked against E's
+If files-sync is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml @ 7d963248b08f>
+FILES_SYNC_TAG=7d963248b08f` to both. B checks it but does not apply it. It and E's backup Job are checked against E's
 PROPOSED, NOT APPLIED raise (14 of 15 pods, 6450m of 7000m): run them only after Hermes applies that raise.
 
 ## 3. Seed the staff tester (gate 3)

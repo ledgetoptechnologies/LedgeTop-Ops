@@ -24,7 +24,7 @@ any other render. To verify, render both overlays and compare the hashes.
 | `thumbnail-renderer` (C) | 1 | 250m / 256Mi | 1 CPU / 1Gi | RollingUpdate maxSurge 0, maxUnavailable 1 (C @`306d43f0a`) |
 | Test Job | 1 | 50m / 64Mi | 200m / 128Mi | one at a time |
 | *add-on:* `cloudflared` (B) | 1 | 50m / 64Mi | 150m / 128Mi | Recreate |
-| *not B's:* `files-sync` (main `84cf77ec00cc`) | 1 | 50m / 64Mi | 250m / 256Mi | Recreate |
+| *not B's:* `files-sync` (main `7d963248b08f`) | 1 | 50m / 64Mi | 250m / 256Mi | Recreate |
 
 ## Totals against the quota (limits), in three tiers (`check-render.py` checks each)
 1. **Recorded** (Hermes, in force): 12 pods, 8 Services, 6 PVCs, 0 NodePorts, 8 Secrets, 6000m CPU, 6144Mi. The fixture proof
@@ -39,7 +39,7 @@ any other render. To verify, render both overlays and compare the hashes.
 |---|---|---|---|---|---|---|---|---|
 | **Fixture proof:** B + E + C + 1 Job | **11** | **5850m / 5632Mi** | 1150m / 2112Mi | 5 | 6 | 0 | 6 | 1 recorded |
 | + cloudflared add-on | 12 | 6000m / 5760Mi | 1200m / 2176Mi | 6 | 6 | 1 | 7 | 2 recorded + NodePort exception |
-| + files-sync (emptyDir, main `84cf77ec00cc`) + E's #905 backup Job | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | 8 | 3 E's raise, not applied |
+| + files-sync (emptyDir, main `7d963248b08f`) + E's #905 backup Job | 14 | 6450m / 6144Mi | 1300m / 2304Mi | 7 | 6 | 1 | 8 | 3 E's raise, not applied |
 
 Every tier is checked at its peak (below), which today equals the steady state.
 
@@ -60,9 +60,9 @@ came from, never a label. A server dry run admits B's objects only, not the name
   stand-in, cloudflared and files-sync use Recreate; rqlite updates one member at a time. So the peak is the
   steady state plus the one Job. `check-render.py` computes it: steady plus the largest single rollout surge, which
   is 0 for every workload, the renderer included.
-- **files-sync** adds no PVC (emptyDir). Its manifest input (main `84cf77ec00cc`, #909: probe port 8081, policy
-  unchanged) is pinned by sha256 in `composition.sha256`, with its image `files-sync:84cf77ec00cc` (manifest
-  `sha256:c53a1f9e…`, loaded from the pinned tarball, never rebuilt). The dry run reads the manifest once, hashes
+- **files-sync** adds no PVC (emptyDir). Its manifest input (main `7d963248b08f`, unchanged since #909: probe port 8081, policy
+  unchanged) is pinned by sha256 in `composition.sha256`, with its image `files-sync:7d963248b08f` (#910 merge-commit build, manifest
+  `sha256:9e1639cd…`, loaded from the pinned tarball, never rebuilt). The dry run reads the manifest once, hashes
   those bytes and renders from them.
 - **Order:** E's rqlite pair, then C's renderer, then B (`apply-staging.sh`, under A's clock gate), then the add-on
   if the tunnel exists.

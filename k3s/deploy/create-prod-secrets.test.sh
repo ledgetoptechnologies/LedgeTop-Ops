@@ -25,7 +25,7 @@ cf() { printf '%s\n' $2 | "$PY" -I -c 'import json,sys; print(json.dumps([{"name
 cf ledgetop-ops "$OPS"; cf ledgetop-clients "$CLIENTS"; cf ledgetop-ops-sync "$SYNC"
 # One distinct synthetic 32-byte hex value per variable, in a file sourced per run (never printed).
 { for k in $OPS; do echo "OPS__$k"; done; for k in $CLIENTS; do echo "CLIENTS__$k"; done; for k in $SYNC; do echo "SYNC__$k"; done
-  for c in OPS DELIVERY; do for u in APP PEER PROBE OPERATOR; do echo "RQLITE_${c}_${u}_PASSWORD"; done; done; echo CLOUDFLARED_TUNNEL_TOKEN; } \
+  for c in OPS DELIVERY; do for u in APP PEER PROBE OPERATOR BACKUP RESTORE; do echo "RQLITE_${c}_${u}_PASSWORD"; done; done; echo CLOUDFLARED_TUNNEL_TOKEN; } \
   | "$PY" -I -c 'import secrets,sys; [print(f"export {l.strip()}={secrets.token_hex(32)}") for l in sys.stdin]' > "$T/env.sh"
 fail=0
 run() { # name expected_exit [args...]; env tweaks come in $PRE (shell code run after sourcing env.sh)
@@ -47,13 +47,13 @@ for wp in ledgetop-ops:OPS ledgetop-clients:CLIENTS ledgetop-ops-sync:SYNC; do
   check "$w: values are exactly the ${p}__ env values" \
     '( . "$T/env.sh"; for f in "$T/cap/$w-secrets"/*; do v="${p}__$(basename "$f")"; [ "$(cat "$f")" = "${!v}" ] || exit 1; done )'
 done
-check "rqlite auth.json: E's 4 users and permissions @9eefd1d3b plus anonymous ready, passwords as given; probe-password matches" '( . "$T/env.sh"; "$PY" -I -c "
+check "rqlite auth.json: E's 6 users and permissions @127f1bf46 (backup, restore included) plus anonymous ready, passwords as given; probe-, backup- and restore-password match" '( . "$T/env.sh"; "$PY" -I -c "
 import json, os, sys
 for c in (\"ops\", \"delivery\"):
     u = {x[\"username\"]: x for x in json.load(open(sys.argv[1] + f\"/rqlite-{c}-auth/auth.json\"))}
-    assert {n: x[\"perms\"] for n, x in u.items()} == {\"app\": [\"query\", \"execute\"], \"peer\": [\"join\", \"status\", \"nodes\", \"ready\"], \"probe\": [\"query\", \"status\", \"ready\"], \"operator\": [\"query\", \"execute\", \"nodes\", \"status\", \"ready\", \"remove\"], \"*\": [\"ready\"]}
-    for n in (\"app\", \"peer\", \"probe\", \"operator\"): assert u[n][\"password\"] == os.environ[f\"RQLITE_{c.upper()}_{n.upper()}_PASSWORD\"]
-    assert open(sys.argv[1] + f\"/rqlite-{c}-auth/probe-password\").read() == u[\"probe\"][\"password\"]
+    assert {n: x[\"perms\"] for n, x in u.items()} == {\"app\": [\"query\", \"execute\"], \"peer\": [\"join\", \"status\", \"nodes\", \"ready\"], \"probe\": [\"query\", \"status\", \"ready\"], \"operator\": [\"query\", \"execute\", \"nodes\", \"status\", \"ready\", \"remove\"], \"backup\": [\"backup\", \"ready\"], \"restore\": [\"load\", \"backup\", \"query\", \"nodes\", \"status\", \"ready\"], \"*\": [\"ready\"]}
+    for n in (\"app\", \"peer\", \"probe\", \"operator\", \"backup\", \"restore\"): assert u[n][\"password\"] == os.environ[f\"RQLITE_{c.upper()}_{n.upper()}_PASSWORD\"]
+    for n in (\"probe\", \"backup\", \"restore\"): assert open(sys.argv[1] + f\"/rqlite-{c}-auth/{n}-password\").read() == u[n][\"password\"]
 " "$T/cap" )'
 check "rqlite-ops-auth / rqlite-delivery-auth app-header = Basic base64(app:<app password>)" \
   '( . "$T/env.sh"; [ "$(cat "$T/cap/rqlite-ops-auth/app-header")" = "Basic $(printf "app:%s" "$RQLITE_OPS_APP_PASSWORD" | base64 | tr -d "\n")" ] && [ "$(cat "$T/cap/rqlite-delivery-auth/app-header")" = "Basic $(printf "app:%s" "$RQLITE_DELIVERY_APP_PASSWORD" | base64 | tr -d "\n")" ] )'
