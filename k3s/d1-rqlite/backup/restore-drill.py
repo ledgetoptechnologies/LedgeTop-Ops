@@ -109,7 +109,17 @@ class Rq:
         if ctype:
             req.add_header("Content-Type", ctype)
         with OPENER.open(req, timeout=left(timeout)) as r:
-            return r.read()
+            # The open timeout bounds each socket wait, not the whole body: a slow body could run past the
+            # deadline. So every wait is re-capped by what is left of the run (SocketIO's socket: stdlib internals).
+            sock, chunks = r.fp.raw._sock, []
+            while not r.isclosed():  # http.client closes it once the whole body is read
+                sock.settimeout(left(timeout))
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        left(timeout)  # an answer completed after the deadline is never used
+        return b"".join(chunks)
 
     def json(self, path, data=None):
         return json.loads(self.call(path, data, "application/json" if data is not None else None))
@@ -195,6 +205,8 @@ def main(argv):
         if problems:
             report["problems"] = problems
         report["seconds"] = round(time.monotonic() - t0, 2)
+    if time.monotonic() > deadline:  # a result finished after the deadline is not reported as one
+        raise SystemExit(f"deadline of {DEADLINE_S} s passed")
     print(json.dumps(report))
     return 0 if report["ok"] else 1
 
@@ -248,6 +260,34 @@ def self_test():
     assert "exactly these" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", ["r3", "x", "y"])])
     assert "not empty" in refused([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster, empty=False)])
     fresh([Fake("http://a:1", "r1", roster), Fake("http://b:1", "r2", roster), Fake("http://c:1", "r3", roster)])
+
+    # The run deadline bounds a whole read: a body that keeps dripping is cut off, not returned late
+    # (Hermes probe E905-4b5e1188c: 12 bytes, one every 0.2 s, against a 1.3 s budget).
+    import http.server
+    import threading
+    global deadline
+
+    class Drip(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Length", "12"); self.end_headers()
+            try:
+                for _ in range(12):
+                    self.wfile.write(b"x"); self.wfile.flush(); time.sleep(0.2)
+            except OSError:
+                pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Drip)
+    t = threading.Thread(target=srv.handle_request, daemon=True); t.start()
+    start = time.monotonic(); deadline = start + 1.3
+    try:
+        Rq(f"http://127.0.0.1:{srv.server_port}").call("/drip")
+        raise AssertionError("a dripping body was returned past the deadline")
+    except SystemExit as e:
+        assert "deadline" in str(e) and time.monotonic() - start < 1.4, (str(e), time.monotonic() - start)
+    finally:
+        t.join(4); srv.server_close()
     print("self-test ok")
 
 
