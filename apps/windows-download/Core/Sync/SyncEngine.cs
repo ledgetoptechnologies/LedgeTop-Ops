@@ -76,6 +76,10 @@ public sealed class SyncEngine : IDisposable
     internal Func<CallbackInfo, CallbackInfo>? FailHook;
     /// <summary>Tests: a check's placeholder create for that name fails, as Windows can refuse one.</summary>
     internal Func<string, bool>? FailCreate;
+    /// <summary>Tests: runs as a listing refused at admission is about to be answered, so Windows' cancel can come first.</summary>
+    internal Action<CallbackInfo>? Unadmitted;
+    /// <summary>Test harness only: folders the client still has to fill itself.</summary>
+    internal ICollection<string> Filling => filling.Keys;
     /// <summary>A download body must make progress within this, however large the file.</summary>
     internal static TimeSpan StallLimit = TimeSpan.FromSeconds(60);
 
@@ -372,9 +376,11 @@ public sealed class SyncEngine : IDisposable
         if (Admit(async () => {
             try { await PopulateAsync(callback, listing); } finally { listings.TryRemove(id, out _); cancel.Dispose(); }
         })) return;
+        Unadmitted?.Invoke(callback);
+        // Claimed while still registered, so Windows' cancel is latched against it: once Windows ended it nothing is sent.
+        if (listing.Claim()) Acked(RefusePlaceholders(callback, Canceled), "Opening a folder");
         listings.TryRemove(id, out _);
         cancel.Dispose();
-        Acked(RefusePlaceholders(callback, Canceled), "Opening a folder");
     }
 
     /// <summary>
@@ -416,11 +422,12 @@ public sealed class SyncEngine : IDisposable
             }
             if (!created) // kept as an error until each one is shown
                 problems[callback.Path] = ($"not everything in \"{Path.GetFileName(callback.Path)}\" could be shown yet", DateTime.UtcNow.AddMinutes(1));
-            if (whole && (!created || !represented)) { filling[callback.Path] = 0; Touch(callback.Path, 5); } // the client fills it again
-            if (!created || !represented || !whole) return;
-            MarkFull(callback.Path, folder);
-            filling.TryRemove(callback.Path, out _);
+            // Something shown failed or collided: the client fills it again, filtered or not.
+            if (!created || !represented) { filling[callback.Path] = 0; Touch(callback.Path, 5); return; }
+            filling.TryRemove(callback.Path, out _); // everything it shows is here
             problems.TryRemove(callback.Path, out _);
+            if (!whole) return; // a filtered folder isn't marked filled
+            MarkFull(callback.Path, folder);
             state.Populate(folder);
             Save();
         } catch (Exception error) {
@@ -460,8 +467,13 @@ public sealed class SyncEngine : IDisposable
     private void OnCancelFetchPlaceholders(nint info, nint parameters)
     {
         var callback = CallbackInfo.Read(info);
+        EndListings(callback.Transfer, callback.Request);
+    }
+
+    internal void EndListings(long transfer, long request)
+    {
         // A named request reaches only that request (nothing once it has finished); none named reaches the transfer's.
-        var mine = listings.Values.Where(l => l.Transfer == callback.Transfer && (callback.Request == 0 || l.Request == callback.Request)).ToList();
+        var mine = listings.Values.Where(l => l.Transfer == transfer && (request == 0 || l.Request == request)).ToList();
         foreach (var listing in mine) if (listing.End()) try { listing.Cancel.Cancel(); } catch (ObjectDisposedException) { }
     }
 
@@ -616,13 +628,24 @@ public sealed class SyncEngine : IDisposable
             try { result = to is null ? await RemoveRemoteAsync(callback.Path, folder, etag, budget.Token) : await MoveRemoteAsync(callback.Path, target, to, folder, etag, budget.Token); }
             catch (Exception error) { result = StatusFor(error); }
             if (result == Ok) Unsettle(callback.Path, to is null ? null : target);
+            // Published before the ACK (a check may see the move as soon as Windows finishes it). A hint that ended where
+            // this one starts, for the same folder, now ends at the new target: records follow only once it is seen there.
+            var from = Remote(callback.Path);
+            var redirected = new List<string>();
+            if (result == Ok && to is not null && moving is { } id) {
+                foreach (var (key, hint) in moves)
+                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id); redirected.Add(key); }
+                moves[from] = (to, id);
+            }
             var acked = Ack(AckRename, callback, result, "A rename");
             if (result != Ok) return;
-            if (!acked) { Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
+            if (!acked) { // Windows didn't move it: the hints end where they did before
+                moves.TryRemove(from, out _);
+                if (moving is { } kept) foreach (var key in redirected) moves[key] = (from, kept);
+                Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
             // Records change only once a check sees Windows finished it (the folders stay unsettled until then).
             Touch(Path.GetDirectoryName(callback.Path)!, 0);
             if (to is null) return;
-            if (moving is { } id) moves[Remote(callback.Path)] = (to, id);
             Touch(Path.GetDirectoryName(target)!, 0);
             Touch(target); // a renamed file with local edits still has to upload
         })) return;
@@ -694,7 +717,7 @@ public sealed class SyncEngine : IDisposable
             return Ok;
         } catch (Exception error) {
             // A 404 is gone only once checked; a check that fails is reported as itself, not as the 404.
-            var outcome = error is FilesApiException { Status: 404 } ? await GoneAsync(path, error, token) : Late(error);
+            var outcome = error is FilesApiException { Status: 404 } ? await GoneAsync(path, folder, error, token) : Late(error);
             return outcome is null ? Ok : Refused(outcome, path, "deleted");
         }
     }
@@ -702,16 +725,17 @@ public sealed class SyncEngine : IDisposable
     /// <summary>A 404 means gone only if the parent can be listed in full (an edit listing) and doesn't have the name, or
     /// the parent is gone too by the same proof further up; hidden from this account looks the same, and is refused.
     /// Null: gone; otherwise the error to report.</summary>
-    private async Task<Exception?> GoneAsync(string path, Exception notFound, CancellationToken token)
+    private async Task<Exception?> GoneAsync(string path, bool folder, Exception notFound, CancellationToken token)
     {
         try {
             var parent = SyncRules.Parent(Remote(path));
             RemoteListing listing;
             try { listing = await api.ListAsync(parent, token); }
             catch (FilesApiException error) when (error.Status == 404 && parent.Length > 0) {
-                return await GoneAsync(Path.GetDirectoryName(path)!, notFound, token); // the parent too: proved further up, or not at all
+                return await GoneAsync(Path.GetDirectoryName(path)!, true, notFound, token); // the parent too: proved further up, or not at all
             }
-            return SyncRules.ShowsEverything(listing) && !listing.Entries.Any(e => e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) ? null : notFound;
+            // Only an entry of the same type holds it: a file now under a folder's name doesn't.
+            return SyncRules.ShowsEverything(listing) && !listing.Entries.Any(e => e.Dir == folder && e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase)) ? null : notFound;
         } catch (Exception error) { return Late(error); }
     }
 
@@ -746,7 +770,7 @@ public sealed class SyncEngine : IDisposable
     {
         var remote = SyncRules.ToRemote(root, path);
         if (remote is null || IsOwn(path) || remote.Split('/').Any(SyncRules.IsJunk)) return;
-        if (!Path.Exists(path)) return;
+        if (!Path.Exists(path)) { filling.TryRemove(path, out _); return; } // removed or moved here: its own check follows it
         await work.WaitAsync(token);
         try {
             PlaceholderInfo? info;
@@ -1212,10 +1236,12 @@ public sealed class SyncEngine : IDisposable
             // A delete or move recorded here isn't settled by the folder being missing here: only once the server lacks it too.
             if (state.UnsettledAt(folder) != 0) {
                 var present = new IOException($"\"{Path.GetFileName(path)}\" isn't here yet");
-                var outcome = await GoneAsync(path, present, token);
+                var outcome = await GoneAsync(path, true, present, token);
                 if (outcome == present) { Touch(Path.GetDirectoryName(path)!, 0); return (true, false); }
                 if (outcome is not null) throw outcome;
             }
+            // Inside a moved folder: that folder's own check carries it.
+            if (moves.Keys.Any(k => !k.Equals(folder, StringComparison.OrdinalIgnoreCase) && SyncState.Under(folder, k))) return (true, true);
             // Moved: its records follow only once the same folder is seen at the target; otherwise it is gone.
             if (moves.TryRemove(folder, out var moved) && IsAt(moved.To, moved.Id)) state.Rename(folder, moved.To);
             else state.Forget(folder);
@@ -1415,12 +1441,12 @@ public sealed class SyncEngine : IDisposable
             }
             if (failed > 0 || collided) { filling[path] = 0; Touch(path, 5); } // filled again once that is settled
             if (failed > 0) throw new IOException($"{failed} item{(failed == 1 ? "" : "s")} in it couldn't be shown yet"); // retried
-            if (!whole) return;
-            MarkFull(path, remote);
+            if (collided) return;
+            if (whole) MarkFull(path, remote);
         }
-        filling.TryRemove(path, out _);
+        filling.TryRemove(path, out _); // everything it shows is here; a filtered folder still isn't marked filled
         problems.TryRemove(path, out _);
-        state.Populate(remote);
+        if (whole) state.Populate(remote);
     }
 
     /// <summary>Removed on the server: a file goes if it is unchanged and nobody has it open; a folder goes only if nothing
