@@ -2,6 +2,7 @@
 # Local stand-in for one cluster of base/rqlite.yaml: the same image (read from it), args, member names,
 # uid, read-only root, dropped caps, limits, GOMEMLIMIT, data mount, auth file and probes. Docker only.
 #   bash k3s/d1-rqlite/manifests/local-pods.sh up|check|secret <key>|restart1|stop1|down
+#   restart1 needs NETID=<the ID `up` printed>, verified before member 1 is removed.
 #   SVC=rqlite-delivery for the other cluster; PORT=<base> (default 4301) maps members to PORT, +10, +20.
 # `up` writes a throwaway synthetic auth file (random passwords) into a Docker volume; nothing leaves Docker.
 # `check` runs the readiness and liveness probes in every member and prints the voters as `operator`.
@@ -9,7 +10,8 @@
 # ltops.run=$PFX. A volume that exists without that label is refused, never used. The network is used only by
 # ID: NETID=<id> (a network labelled for this PFX, verified), or one created now (its ID is printed: pass it as
 # NETID to the second cluster). It is never looked up by name. With ACQ=<file>, each acquired resource is
-# recorded there ("<kind> <id or name>") before it is used or started; failing to record stops the script.
+# recorded there ("<kind> <id or name>") before it is used or started; if it cannot be recorded, that resource
+# (just created, and for a volume carrying this PFX's label) is removed again and the script stops.
 # Every docker run uses --pull never: the pinned image must already be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -17,8 +19,15 @@ IMG=$(sed -n "s|^ *image: ||p" "$(dirname "$0")/base/rqlite.yaml" | head -1)
 PFX=${PFX:-rqm}
 [[ $PFX =~ ^[a-z][a-z0-9]{1,15}$ ]] || { echo "bad PFX '$PFX'" >&2; exit 1; }
 LBL=ltops.run=$PFX
-acq() {  # acq <kind> <id>: record what this PFX acquired; no recording, no use
-  [ -z "${ACQ:-}" ] || echo "$1 $2" >> "$ACQ" || { echo "cannot record $1 $2 in $ACQ" >&2; exit 1; }
+acq() {  # acq <kind> <id>: record what this PFX just acquired; no recording, no use: it is removed again
+  { [ -z "${ACQ:-}" ] || echo "$1 $2" 2>/dev/null >> "$ACQ"; } && return
+  echo "cannot record $1 $2 in $ACQ: removing it" >&2
+  case $1 in
+    network) docker network rm "$2" ;;
+    volume) docker volume rm "$2" ;;  # own_volume checked its label first
+    container) docker rm -f "$2" ;;
+  esac >/dev/null 2>&1 || echo "could not remove $1 $2" >&2
+  exit 1
 }
 own_volume() {  # create, or reuse only if this PFX created it (docker volume create reuses any existing name)
   docker volume create --label "$LBL" "$1" >/dev/null
@@ -27,15 +36,15 @@ own_volume() {  # create, or reuse only if this PFX created it (docker volume cr
   acq volume "$1"
 }
 own_network() {  # sets NETID: the caller's, verified, or one created now by this PFX; never resolved by name
+  local id lbl new=
   if [ -z "${NETID:-}" ]; then
     NETID=$(docker network create --label "$LBL" "$NET") ||
       { echo "network $NET exists and is not $PFX's to reuse here: refusing it (pass NETID=<its id> if it is)" >&2; exit 1; }
-    acq network "$NETID"
-    echo "NETID=$NETID" >&2
+    acq network "$NETID"; new=1
   fi
-  local id lbl
   read -r id lbl <<<"$(docker network inspect -f '{{.Id}} {{index .Labels "ltops.run"}}' "$NETID")"
   [ "$id" = "$NETID" ] && [ "$lbl" = "$PFX" ] || { echo "network $NETID is not $PFX's: refusing it" >&2; exit 1; }
+  [ -z "$new" ] || echo "NETID=$NETID" >&2
 }
 NET=$PFX-ltops-staging
 SVC=${SVC:-rqlite-ops}
@@ -85,7 +94,9 @@ case $1 in
     curl -s --noproxy '*' -u "operator:$(secret operator-password)" "localhost:$PORT/nodes" | tr -d ' '; echo ;;
   secret)
     secret "$2" ;;
-  restart1)
+  restart1)  # the network is verified by the ID `up` printed before the member is removed
+    [ -n "${NETID:-}" ] || { echo "restart1 needs NETID=<the ID up printed>" >&2; exit 1; }
+    own_network
     docker rm -f "$PFX-$SVC-1" >/dev/null; start 1 ;;
   stop1)
     docker rm -f "$PFX-$SVC-1" >/dev/null ;;

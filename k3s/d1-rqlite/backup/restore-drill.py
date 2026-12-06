@@ -154,6 +154,8 @@ class Rq:
             raise SystemExit(f"{self.base}: only http:// member URLs (a port-forward); https is not supported")
         host = "127.0.0.1" if u.hostname == "localhost" else u.hostname
         try:
+            if "%" in host:  # a scoped IPv6 literal goes through the native resolver: refused like a name
+                raise ValueError
             ipaddress.ip_address(host)
         except ValueError:
             raise SystemExit(f"{self.base}: give numeric member addresses (port-forwards on 127.0.0.1)") from None
@@ -432,11 +434,12 @@ def self_test():
             except (SystemExit, OSError):
                 pass
             assert time.monotonic() - start < 0.09, (url, time.monotonic() - start)
-        try:
-            Rq("http://member.example:4001").call("/readyz")
-            raise AssertionError("a host name was accepted")
-        except SystemExit as e:
-            assert "numeric" in str(e)
+        for url in ("http://member.example:4001", "http://[fe80::1%25eth0]:4001", "http://[fe80::1%eth0]:4001"):
+            try:
+                Rq(url).call("/readyz")
+                raise AssertionError(f"{url} was accepted")
+            except SystemExit as e:
+                assert "numeric" in str(e), (url, e)
     finally:
         socket.getaddrinfo = original_gai
     print("self-test ok")

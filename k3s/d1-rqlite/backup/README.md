@@ -103,9 +103,10 @@ RQLITE_USER=restore RQLITE_PASSWORD=... python -I restore-drill.py <backup>.sqli
    left of the call; nothing is sent after a slow connect passed it; an answer or EOF at or after it is refused,
    as is a body shorter than its `Content-Length` or a chunked body that ends early (stdlib `http.client`: it
    does not validate every chunk delimiter or trailer). Members are numeric `http://` addresses (port-forwards;
-   `localhost` means 127.0.0.1), so no name lookup runs inside a call; https and host names are refused. The
-   local phases (checksum, gunzip, SQLite reads, the final report) are checked against the deadline between
-   steps; a local file read in progress is not interrupted. Never a late load or a late success; no load starts after it, and a result finished after it is
+   `localhost` means 127.0.0.1), so no name lookup runs inside a call; https, host names and scoped IPv6
+   (`%zone`) are refused. The local phases (checksum, gunzip, SQLite reads, the final report) are checked
+   against the deadline at its existing checkpoints, not at every local step; a local file read in progress is
+   not interrupted. Never a late load or a late success; no load starts after it, and a result finished after it is
    not reported as a success. Calls go direct to the member (no proxy). If the load call fails or times out,
    its outcome is unknown: discard that target cluster, never reload it.
 5. One JSON line; exit 1 on any mismatch. `--self-test` checks the hashing (value, type, rowid, missing row,
@@ -133,7 +134,8 @@ checks, no redirects, one deadline): ops and delivery both pass, restore + verif
 The drill uses Docker names under its own random prefix (`PFX` in `../manifests/local-pods.sh`, validated),
 refuses to start if any exists, and labels everything it creates `ltops.run=<PFX>`; a volume that exists
 without that label is refused, never used. It creates one network and uses it only by ID (both clusters and the
-backup runner). Each container is recorded before it starts; cleanup, installed before any refusal, removes
+backup runner). Each member container is recorded before it starts (helper containers run with `--rm`); a
+resource that cannot be recorded is removed again at once; cleanup, installed before the first write, removes
 exactly what was recorded (containers and the network by ID, volumes by name only while they still carry this
 run's label), nothing found by search. It never pulls (`--pull never`), calls the members proxy-free, and keeps
 each readiness attempt, its kill grace and its sleep inside the 180 s budget, on bash's whole-second clock

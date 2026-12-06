@@ -5,6 +5,8 @@
 # 2. A NETID that is not this run's network is refused. Neither starts or records anything.
 # 3. Two clusters of one run share one network by ID (never looked up by name) and record what they acquired.
 # 4. A container that was created but failed to start is already recorded, so the caller's cleanup removes it.
+# 5. restart1 without NETID, or with a NETID that is not this run's, refuses before it removes the member.
+# 6. A network created but not recordable (the ledger is a directory) is removed again (Hermes aa25 probe).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
@@ -61,4 +63,21 @@ NETID=$id SVC=rqlite-drill PORT=4401 bash "$here/local-pods.sh" up </dev/null ||
 export DS=$W/s4 ACQ=$W/s4/acq PFX=rqt4 FAIL_START=1; mkdir "$DS"; unset NETID
 SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "4: a failed start passed"
 [ "$(grep -c "^container cid-" "$ACQ")" = 1 ] || fail "4: the created container was not recorded: $(cat "$ACQ")"
+unset FAIL_START
+
+# 5. restart1 refuses before removing member 1: no NETID (a network with the name exists), then a foreign one.
+export DS=$W/s5 ACQ=$W/s5/acq PFX=rqt5; mkdir "$DS"; unset NETID
+: > "$DS/name.rqt5-ltops-staging"; echo "id-rqt5-ltops-staging rqt5" > "$DS/net.id-rqt5-ltops-staging"
+echo "id-foreign " > "$DS/net.id-foreign"
+SVC=rqlite-ops bash "$here/local-pods.sh" restart1 2>/dev/null </dev/null && fail "5: restart1 without NETID passed"
+NETID=id-foreign SVC=rqlite-ops bash "$here/local-pods.sh" restart1 2>/dev/null </dev/null && fail "5: foreign NETID passed"
+! grep -q "^rm " "$DS/log" 2>/dev/null || fail "5: member removed before the network was verified"
+NETID=id-rqt5-ltops-staging SVC=rqlite-ops bash "$here/local-pods.sh" restart1 </dev/null || fail "5: restart1 by NETID"
+grep -q "^rm -f rqt5-rqlite-ops-1$" "$DS/log" || fail "5: restart1 did not replace the member"
+
+# 6. The ledger cannot be written: the network just created is removed again, nothing else is created.
+export DS=$W/s6 ACQ=$W/s6/acq PFX=rqt6; mkdir "$DS" "$W/s6/acq"; unset NETID
+SVC=rqlite-ops bash "$here/local-pods.sh" up 2>/dev/null </dev/null && fail "6: an unrecordable acquisition passed"
+grep -q "^network rm id-rqt6-ltops-staging$" "$DS/log" || fail "6: the unrecorded network was left: $(cat "$DS/log")"
+! grep -q "^create \|^volume create" "$DS/log" || fail "6: went on after the failed record"
 echo ok

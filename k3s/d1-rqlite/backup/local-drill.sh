@@ -20,22 +20,22 @@ export PFX=rqd$rnd  # this run's own name prefix and label value (local-pods.sh)
 NAS=$PFX-nas
 work=$(mktemp -d)
 export ACQ=$work/acquired  # local-pods.sh appends "<kind> <id>" for each container, volume and network it acquires
-: > "$ACQ"
 cleanup() {  # exactly what this run recorded: containers and the network by ID; volumes by name, only while they
   local x    # still carry this run's label. Installed before any refusal, so every path cleans up.
-  for x in $(awk '$1 == "container" { print $2 }' "$ACQ" | sort -u); do
+  for x in $(awk '$1 == "container" { print $2 }' "$ACQ" 2>/dev/null | sort -u); do
     docker rm -f "$x" >/dev/null 2>&1 || echo "cleanup: container $x not removed" >&2
   done
-  for x in $(awk '$1 == "volume" { print $2 }' "$ACQ" | sort -u); do
+  for x in $(awk '$1 == "volume" { print $2 }' "$ACQ" 2>/dev/null | sort -u); do
     [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' "$x" 2>/dev/null)" = "$PFX" ] &&
       docker volume rm "$x" >/dev/null 2>&1 || echo "cleanup: volume $x kept" >&2
   done
-  for x in $(awk '$1 == "network" { print $2 }' "$ACQ" | sort -u); do
+  for x in $(awk '$1 == "network" { print $2 }' "$ACQ" 2>/dev/null | sort -u); do
     docker network rm "$x" >/dev/null 2>&1 || echo "cleanup: network $x not removed" >&2
   done
   rm -rf "$work"
 }
-trap cleanup EXIT
+trap cleanup EXIT  # before the first write, so even a failed ledger leaves no scratch directory
+: > "$ACQ"
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
 ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within READY_S (180 s)
@@ -70,7 +70,7 @@ done
 ! docker network inspect "$PFX-ltops-staging" >/dev/null 2>&1 || { echo "network $PFX-ltops-staging exists" >&2; exit 1; }
 # One network for the whole run, by ID: both clusters and the backup runner attach to it, never by name.
 NETID=$(docker network create --label "ltops.run=$PFX" "$PFX-ltops-staging")
-echo "network $NETID" >> "$ACQ"
+echo "network $NETID" >> "$ACQ" || { docker network rm "$NETID" >/dev/null; echo "cannot record network $NETID" >&2; exit 1; }
 export NETID
 
 t=$(now); SVC=rqlite-$db PORT=4501 bash "$pods" up; ready "rqlite-$db"; step "source cluster up" "$t"
@@ -82,7 +82,7 @@ step "source loaded" "$t"
 t=$(now)
 docker volume create --label "ltops.run=$PFX" $NAS >/dev/null
 [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' $NAS)" = "$PFX" ] || { echo "volume $NAS is not this run's" >&2; exit 1; }
-echo "volume $NAS" >> "$ACQ"
+echo "volume $NAS" >> "$ACQ" || { docker volume rm $NAS >/dev/null; echo "cannot record volume $NAS" >&2; exit 1; }
 docker run --rm --pull never --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
 docker run --rm --pull never --network "$NETID" --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
   --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \
