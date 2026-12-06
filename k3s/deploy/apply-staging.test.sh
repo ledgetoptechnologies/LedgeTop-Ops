@@ -52,6 +52,11 @@ fresh; good; printf '    - to: [{ podSelector: {} }]\n      ports: [{ protocol: 
 run "NetworkPolicy widened to any pod: refused" 1 no
 fresh; good; sed -i 's|value: 2 }|value: 4 }|' "$D/staging/kustomization.yaml"
 run "4 Workers replicas (pod quota): refused" 1 no
+printf 'ingress:\n  - hostname: ops.example.test\n    service: http://ltds-ops-workers:8080\n  - service: http_status:404\n' > "$T/cfd.yaml"
+fresh; good; CLOUDFLARED_CONFIG=$T/cfd.yaml run "cloudflared keepAliveTimeout left at its 1m30s default: refused" 1 no
+calls_are "  ...and kubectl was never called" ""
+sed -i '1i originRequest: { keepAliveTimeout: 4s }' "$T/cfd.yaml"
+fresh; good; CLOUDFLARED_CONFIG=$T/cfd.yaml run "cloudflared keepAliveTimeout 4s (under workerd's 5 s): apply runs" 0 yes
 
 # With E's real rqlite render (RQLITE_OVERLAY, pinned to E's commit): counted once, flows checked from both sides.
 E_REF=${E_REF:-9eefd1d3b}

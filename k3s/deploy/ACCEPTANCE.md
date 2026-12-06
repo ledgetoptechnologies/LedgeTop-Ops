@@ -17,6 +17,9 @@ is already applied.
       (config `791f98f0…`; tarball `bacd41bd…`, 281,600,000 bytes; source `7a51a77a1`; Hermes PASS).
 - [ ] The cloudflared pods carry `app.kubernetes.io/name: cloudflared`. They route the staging hostnames to
       `ltds-ops-workers:8080` (ops), `:8081` (portal/delivery) and `:8082` (ops-sync).
+- [ ] cloudflared's `originRequest.keepAliveTimeout` for those rules is at most `4s`. workerd closes idle
+      connections at 5 s and cannot be configured otherwise; with cloudflared's 1m30s default, a request on a
+      closing connection fails. `check-origin-keepalive.py` checks the config (step 2, `CLOUDFLARED_CONFIG`).
 - [ ] Images are imported on every node from tarballs whose hashes match `staging-images.md`:
       `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`.
 
@@ -37,6 +40,8 @@ RQLITE_OVERLAY=<E's k3s/d1-rqlite/manifests/staging> PYTHON=python3 k3s/deploy/d
 PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --dry-run=server
 ```
 Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
+Add `CLOUDFLARED_CONFIG=<cloudflared's config.yaml, or the manifest with its ConfigMap>` to both; without it the
+keep-alive ordering is not checked, and the dry run says so.
 If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml>
 FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. Until E's rqlite-ops policy admits
 `files-sync` and Hermes raises the quota (it needs 6100m CPU and 7 PVCs), that dry run is refused.
