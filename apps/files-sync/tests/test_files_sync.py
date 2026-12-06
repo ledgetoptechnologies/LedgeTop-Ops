@@ -88,7 +88,13 @@ class AuthTests(unittest.TestCase):
 
     def test_a_malformed_jwks_keeps_the_good_keys_and_an_empty_one_withdraws_them(self):
         good = token(KEY)
-        for bad in (b"{}", b'{"keys": "x"}', b'{"keys": [1]}', b'{"keys": [{"kty": "RSA", "kid": "k1"}]}', b"[]"):
+        import base64
+        n, e = KEY[0], KEY[1]  # the good key's numbers; each bad one below changes just one thing
+        uint = lambda v: base64.urlsafe_b64encode(v.to_bytes((v.bit_length() + 7) // 8 or 1, "big")).rstrip(b"=").decode()
+        rsa = lambda n, e: json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": uint(n), "e": uint(e)}]}).encode()
+        for bad in (b"{}", b'{"keys": "x"}', b'{"keys": [1]}', b'{"keys": [{"kty": "RSA", "kid": "k1"}]}', b"[]",
+                    b'{"keys":[{"kty":"RSA","kid":"k1","n":"AA","e":"AA"}]}', rsa(0, e), rsa(n >> 1100, e),
+                    rsa(n, 1), rsa(n, 65536), rsa(n, 0), b'{"keys": [{"kty": "EC", "kid": "k2"}]}'):
             with self.subTest(document=bad):
                 keys = jwks()
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)
