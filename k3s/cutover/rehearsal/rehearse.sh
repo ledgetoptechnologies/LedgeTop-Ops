@@ -18,7 +18,9 @@ REPO=$(cd "$HERE/../../.." && (pwd -W 2>/dev/null || pwd))  # native path for wr
 PY=${PY:-"C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe"}
 WRANGLER=${WRANGLER:?set WRANGLER="node <path>/wrangler.js"}
 BASE=${BASE:-4201}
-GAP=${GAP:-300}  # freeze-check gap between exports A and B, seconds (RUNBOOK step 2)
+GAP=${GAP:-300}  # freeze-check gap: seconds after export A completes, before export B (RUNBOOK step 2)
+case $GAP in ''|*[!0-9]*) echo "GAP must be whole seconds"; exit 1 ;; esac
+[ "$GAP" -ge 300 ] || { echo "GAP must be at least 300 (the adopted policy)"; exit 1; }
 SOURCE=${SOURCE:-local}
 case $SOURCE in local|remote) ;; *) echo "SOURCE must be local or remote"; exit 1 ;; esac
 if [ "$SOURCE" = remote ]; then
@@ -91,18 +93,19 @@ cat > fence.json <<FENCE
   "release_workflow_disabled": true, "hub_ref": "rehearsal $RID (not a production fence)" }
 FENCE
 # Step 2 for one DB. The two DBs run side by side, as the RUNBOOK's step 2 does.
-copy_db() {  # copy_db <name> <rollback id suffix> <port>
-  local name=$1 rb=$2 port=$3 ta tf
+copy_db() {  # copy_db <name> <port>
+  local name=$1 port=$2 ta tf gap
   local nodes="http://localhost:$port,http://localhost:$((port+10)),http://localhost:$((port+20))"
   local voters="$name-1,$name-2,$name-3"
   if [ "$name" = ops ]; then D1=("${OPS_SRC[@]}"); else D1=("${DEL_SRC[@]}"); fi
   D1+=(--wrangler "$WRANGLER")
   ta=$(date +%s)
   step "$name export A"      d1-export "${D1[@]}" --out "$name-a.sql"
+  sleep "$GAP" & gap=$!  # the gap starts when A has completed; sleep counts elapsed time, not the wall clock
   step "$name build A"       build "$name-a.sql" "$name-a.sqlite"
   # Live rowids are read inside the gap: D1 is frozen, and export B must equal A, so they hold for B too.
   step "$name d1 rowids"     d1-rowids "${D1[@]}" --copy "$name-a.sqlite" --out "$name-rowids.json"
-  sleep $(( GAP - ($(date +%s) - ta) > 0 ? GAP - ($(date +%s) - ta) : 0 ))
+  wait $gap
   step "$name export B"      d1-export "${D1[@]}" --out "$name-b.sql"
   step "$name build B"       build "$name-b.sql" "$name-b.sqlite"
   step "$name exports equal" compare "$name-a.sqlite.manifest.json" "$name-b.sqlite.manifest.json"
@@ -119,8 +122,13 @@ rollback_db() {  # rollback_db <name> <rollback id suffix> <port>
   local name=$1 rb=$2 port=$3 tf
   tf=$(date +%s)
   # Stand-in for writes accepted on K3s after cutover (explicit value: no rqlite clock rewrite).
-  curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \
-    -d "[[\"INSERT INTO d1_migrations(name, applied_at) VALUES(?, ?)\", \"9999_k3s_rehearsal_$RID.sql\", \"2026-12-04 00:00:00\"]]" >/dev/null
+  local res
+  res=$(curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \
+    -d "[[\"INSERT INTO d1_migrations(name, applied_at) VALUES(?, ?)\", \"9999_k3s_rehearsal_$RID.sql\", \"2026-12-04 00:00:00\"]]") || res=
+  case $res in  # exactly one row written, or the reconcile list below proves nothing
+    *'"rows_affected":1'*) ;;
+    *) echo "$name simulated K3s write failed: $res" | tee -a "$LOG"; exit 1 ;;
+  esac
   step "$name rqlite backup" rqlite-backup --url "http://localhost:$port" --out "$name-rollback.sqlite"
   step "$name reconcile list" compare "$name-copy.sqlite.manifest.json" "$name-rollback.sqlite.manifest.json" --report-only
   step "$name d1-sql"        d1-sql "$name-rollback.sqlite" "$name-rollback"
@@ -137,12 +145,12 @@ rollback_db() {  # rollback_db <name> <rollback id suffix> <port>
 T0=$(date +%s)
 rc=0
 if [ "$SOURCE" = remote ]; then  # side by side; a local source would lock (see rollback_db)
-  ( set -e; copy_db ops a2 "$BASE" ) & p1=$!
-  ( set -e; copy_db delivery b2 "$((BASE+100))" ) & p2=$!
-  wait $p1 || rc=1; wait $p2 || rc=1
+  ( copy_db ops "$BASE" ) & p1=$!
+  ( copy_db delivery "$((BASE+100))" ) & p2=$!
+  wait $p1 || rc=1; wait $p2 || rc=1  # join: both copies and both voter checks before any rollback
 else
-  ( set -e; copy_db ops a2 "$BASE" ) && ( set -e; copy_db delivery b2 "$((BASE+100))" ) || rc=1
+  ( copy_db ops "$BASE" ) && ( copy_db delivery "$((BASE+100))" ) || rc=1
 fi
-[ $rc = 0 ] && ( set -e; rollback_db ops a2 "$BASE" ) && ( set -e; rollback_db delivery b2 "$((BASE+100))" ) || rc=1
+[ $rc = 0 ] && ( rollback_db ops a2 "$BASE" ) && ( rollback_db delivery b2 "$((BASE+100))" ) || rc=1
 echo "total_s=$(( $(date +%s) - T0 ))" | tee -a "$LOG"
 exit $rc

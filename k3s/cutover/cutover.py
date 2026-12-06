@@ -356,14 +356,20 @@ def wrangler_cmd(spec: str) -> list[str]:
     return cmd
 
 
+RQLITE_ENV = ("RQLITE_USER", "RQLITE_PASSWORD")
+
+
 def wrangler_run(a, *args: str) -> tuple[int, str]:
+    """Never fails itself (it runs in pool workers): errors come back as (rc, text)."""
     cmd = wrangler_cmd(a.wrangler) + ["d1", *args, a.db, "--config", a.config,
                                       "--local" if a.local else "--remote"]
-    env = dict(os.environ, CI="1")  # non-interactive
+    # The rqlite credentials are for rqlite calls only: Wrangler never sees them.
+    env = {k: v for k, v in os.environ.items() if k not in RQLITE_ENV}
+    env["CI"] = "1"  # non-interactive
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
     except FileNotFoundError:
-        fail(f"cannot run {cmd[0]}; pass --wrangler 'node <path>/wrangler.js'")
+        return 127, f"cannot run {cmd[0]}; pass --wrangler 'node <path>/wrangler.js'"
     return r.returncode, r.stdout if r.returncode == 0 else (r.stderr or r.stdout)[-800:]
 
 
@@ -396,6 +402,7 @@ def d1_batched(a, queries: list[str]) -> list[dict]:
         if q is not None:
             batch.append(q)
     jobs = 1 if a.local else getattr(a, "jobs", 1)  # local D1 (Miniflare) locks under concurrent processes
+    wrangler_cmd(a.wrangler)  # refuse a bad --wrangler here, once: fail() in a worker would not reach the caller
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(pool.map(lambda sql: wrangler_run(a, "execute", "--json", "--command", sql), batches))
     rows = []
@@ -862,6 +869,11 @@ def http(url: str, data: bytes | None = None, ctype: str | None = None, timeout:
         req.add_header("Content-Type", ctype)
     auth = rqlite_auth()
     if auth:
+        # Basic auth is not encryption: credentials go only over https or a loopback
+        # tunnel (kubectl port-forward, SSH), the existing protected operator transport.
+        p = urllib.parse.urlsplit(url)
+        if p.scheme != "https" and p.hostname not in ("localhost", "127.0.0.1", "::1"):
+            fail(f"rqlite credentials need https or a loopback port-forward/tunnel, not {p.scheme}://{p.hostname}")
         req.add_unredirected_header("Authorization", auth)  # never follows a redirect to another host
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

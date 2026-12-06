@@ -437,8 +437,6 @@ with tempfile.TemporaryDirectory() as d:
     live.executescript(ddl + rows.replace("INSERT INTO t117(rowid, column_with_a_rather_long_name_00) VALUES(2,",
                                           "INSERT INTO t117(rowid, column_with_a_rather_long_name_00) VALUES(7,"))
     live.close()
-    sys.path.insert(0, HERE)
-    import cutover as cut
     conn = sqlite3.connect(j("par.sqlite")); meta = cut.tables(conn)
     assert sum(len(cut.readback_sql(conn, n, meta[n])) for n in meta) > 3 * 24_000, "need several batches"
     conn.close()
@@ -446,6 +444,32 @@ with tempfile.TemporaryDirectory() as d:
     many = run("d1-rowids", *P, *W, "--copy", j("par.sqlite"), "--out", j("r8.json"))
     assert one["renumbered_by_export"] == many["renumbered_by_export"] == ["t117"], (one, many)
     assert open(j("r1.json")).read() == open(j("r8.json")).read()
+
+    # Wrangler children never inherit the rqlite credentials (Hermes child-env probe).
+    import argparse, contextlib, io
+    conn = sqlite3.connect(j("par.sqlite"))
+    qs = [cut.readback_sql(conn, n, meta[n]) for n in meta]; conn.close()
+    ns = argparse.Namespace(wrangler=W[1], db="par-staging", config=j("cfg.json"), local=False, remote=True, jobs=8)
+    envs, real = [], cut.subprocess.run
+    cut.subprocess.run = lambda cmd, **k: envs.append(k["env"]) or real(cmd, **k)
+    os.environ.update(RQLITE_USER="restore", RQLITE_PASSWORD="dummy-pw")
+    try:
+        assert cut.d1_batched(ns, qs)
+    finally:
+        cut.subprocess.run = real; os.environ.pop("RQLITE_USER"); os.environ.pop("RQLITE_PASSWORD")
+    assert len(envs) > 3 and not any(k in e for e in envs for k in ("RQLITE_USER", "RQLITE_PASSWORD")), "rqlite env reached wrangler"
+
+    # A bad --wrangler or a missing executable across many batches: exactly one JSON error,
+    # from the caller, not one per worker.
+    for spec, want in (("wrangler.cmd", "node directly"), ('"' + j("no-such-node.exe") + '" w.js', "cannot run")):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                cut.d1_batched(argparse.Namespace(**dict(vars(ns), wrangler=spec)), qs)
+            except SystemExit as e:
+                assert e.code == 1
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == 1 and want in json.loads(lines[0])["error"], (spec, lines)
 
 # rqlite Basic auth: RQLITE_USER / RQLITE_PASSWORD on every request, never in output or URLs.
 import base64, http.server, threading
@@ -485,6 +509,10 @@ with tempfile.TemporaryDirectory() as d:
     assert rc and "both" in res["error"] and len(seen) == n, res
     rc, res = env_run({}, "rqlite-backup", "--url", f"http://backup:s3cret-pw@127.0.0.1:{srv.server_port}", "--out", next(outs))
     assert rc and "credentials in a URL" in res["error"] and len(seen) == n, res
+    # Credentials only over https or loopback: plain http to any other host is refused before connecting.
+    rc, res = env_run({"RQLITE_USER": "backup", "RQLITE_PASSWORD": "s3cret-pw"}, "rqlite-backup",
+                      "--url", "http://rqlite-ops.invalid:4001", "--out", next(outs))
+    assert rc and "loopback" in res["error"] and len(seen) == n, res
 srv.shutdown()
 
 print("ok")

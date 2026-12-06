@@ -5,8 +5,9 @@ Hub task `209f352b` (k3s-production, stream E).
 **Status:** rehearsed on this PC against real staging data (R5/R6), plus one remote
 rollback drill into scratch staging D1s. After Hermes's review (`agent-bus`
 `reviews/k3s-system/ae-source-assist-20261204.md`, section E) the gates below were
-added. This staging lane now rehearses **locally only**, from a synthetic source built
-from the migration chain: no remote D1 exports. The production run needs:
+added. By default the rehearsal builds a synthetic source in local D1 from the migration
+chain. With `SOURCE=remote` it reads the staging D1s, read only (the lead allowed this for
+R7 and R9); every write goes to the local rehearsal stack only. The production run needs:
 - Beau's explicit go, recorded in the Hub
 - Hermes's sign-off on the host steps
 
@@ -64,8 +65,9 @@ Built-in guards. Each one fails closed:
       operator's call), checked again immediately before `/db/load` is sent
     - the receipt is not dated more than 120 s in the future (clock-skew limit)
     - `--voters` names at least 3 voters
-  - The receipt is still **not** a writer fence. It proves the copy equalled live D1 at
-    one moment after a recorded fence; the fence evidence itself is the operator's.
+  - The receipt is still **not** a writer fence. It shows that every live row read back
+    after a recorded fence matched the copy: a scoped readback under the operator's fence,
+    not a provider snapshot. The fence evidence itself is the operator's.
 - **No blind replace.**
   - `rqlite-load` only loads an empty cluster. There is no `--replace`.
   - `d1-import` only imports into an empty D1, and fails unless the target's object
@@ -214,9 +216,9 @@ and its undo, or a write after export B, leave them equal. The copy may start on
 2. **The drain is complete**: queues at 0, Workflows finished or terminated.
 3. **Exports A and B are equal** (the tripwire).
 4. **`d1-counts` after export B** reads every live row back for **both** databases under
-   the same run and fence record. Each matches its copy, so each copy is exactly what D1
-   held at that moment after the fence. That writes the live receipts `rqlite-load`
-   requires, which expire after `--max-age-min`.
+   the same run and fence record. Each matches its copy: a scoped readback under the
+   operator's continuous fence, not an atomic snapshot. That writes the live receipts
+   `rqlite-load` requires, which expire after `--max-age-min`.
 
 If any of these fails, stop. Find the writer, fence it, and start step 2 again.
 
@@ -430,9 +432,12 @@ simulated K3s write, and the rollback compare showed no differences.
 | **Step 2, wall clock** | **373 s** | **349 s** |
 
 **Step 2 for both DBs: about 6.2 min with a 5 min gap** (R7: 32 min). It is the gap plus about 73 s.
+- **Gap policy (Hermes, 2026-12-06): at least 300 s elapsed after export A completes successfully**, before
+  export B starts. `build` and `d1-rowids` against A may overlap the gap, and must succeed before B. R9
+  counted 300 s from the start of export A, so its 373 / 349 s are not this policy's timing: add about
+  export A's own duration (5–9 s). 120 s and the start-to-start count are **not** approved.
 - The gap is a tripwire, not the proof. The proof is the fence evidence (1.3–1.5, the second-operator
-  check) plus the live readback after export B. A 2 min gap gives step 2 ≈ **3.2 min**. **Hermes decides**
-  the gap; this runbook proposes at least 120 s.
+  check) plus the live readback after export B. A longer gap does not fence a writer.
 - Rollback B, R9, local D1 (so one call at a time, DBs in turn): ops 246 s, of which `d1-rowids` 190.6 s.
   Remote it runs at `--jobs 8`; the remote import drill (2026-12-04) took 22 s / 16.5 s. Expect about
   1–2 min per DB remote, not measured.
@@ -445,8 +450,8 @@ for both DBs. Production row counts are not known here, and production was not r
 - The live checks cost per call, not per MB, and the call count follows table count and row width. The
   schema, and so the table count, is the same, so expect about the same calls: + 0–50 %.
 - Export: about 9 s plus 0.3 s per MB, so about +5 s.
-- Step 2 in production: **about 7 min with a 5 min gap, about 4–5 min with a 2 min gap**. The 0.5
-  production dry run (read only, its own go) measures it before the window is booked.
+- Step 2 in production: **about 7 min with the 300 s gap after A**. The 0.5 production dry run (read
+  only, its own go) measures it before the window is booked.
 
 **Expected forward downtime, revised (estimates except step 2):**
 
@@ -456,10 +461,10 @@ for both DBs. Production row counts are not known here, and production was not r
 | 10 hostnames → 503 (1.3) | 10 | **2**: scripted switch (not written yet; Cloudflare token is Beau's) |
 | Queue drain, consumers off (1.4) | 5 | 3 |
 | Fence record, second operator (1.5) | 5–15 | 5 |
-| Step 2, both DBs side by side | 6–7 (gap 5 min) | 3–6 (gap 2–5 min, Hermes) |
+| Step 2, both DBs side by side | 6–7 (gap ≥ 300 s after A) | 6–7 (same gap) |
 | Smoke 3.1 | 10 | 5 |
 | 10 hostnames → K3s (3.2) | 10 | **2**: same script |
-| **Total** | **≈ 47–56 min** | **≈ 20–25 min** |
+| **Total** | **≈ 47–56 min** | **≈ 23–25 min** |
 
 **Under 30 min needs both changes:** the cron deploy before the downtime starts, and a scripted, checked
 hostname switch both ways. Without them, plan for about 1 h and book a 2 h window.
@@ -496,33 +501,50 @@ hostname switch both ways. Without them, plan for about 1 h and book a 2 h windo
 Run it as a script, never by pasting lines: `set -euo pipefail` stops at the first
 failed gate. Run the same script for delivery (`client-data`, its id, config, voters and
 cluster) **at the same time in a second shell**, after the shared fence record exists. Each
-shell stops only its own DB. Any failure in either → Rollback A for both.
+shell stops only its own DB. Any failure in either → "Join or abort" below, then Rollback A
+for both.
+
+Before releasing either shell, the designated operator writes two files **once** for this
+run, in the shared run directory. Both shells require them; neither writes them.
+- `cron-not-before.txt`: `date -u +%FT%TZ`, written immediately before releasing both
+  export A commands. It is the common release marker for the K3s `notBefore` (step 3.3),
+  not a measurement of D1's first snapshot.
+- `stop-deadline.txt`: the absolute stop / no-new-load time (Unix seconds), agreed before
+  the window, with a rollback reserve. No shell starts a new step after it.
+
+The credential-bearing rqlite calls go only through the existing protected operator
+transport: `kubectl port-forward` to loopback (or trusted direct https). `cutover.py`
+refuses `RQLITE_USER`/`RQLITE_PASSWORD` over plain http to any other host, and never
+passes them to Wrangler.
 
 ```bash
 set -euo pipefail
 P="python -I k3s/cutover/cutover.py"; W=(--wrangler "node <path>/wrangler.js")
-export RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)"  # never echo it; user `restore` has
-                                                    # load, backup, query, nodes, status: every call below
+# rqlite calls only, never exported or echoed; user `restore` has load, backup, query, nodes, status.
+RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" $P "$@"; }
 D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
     --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
 V=ops-1,ops-2,ops-3                                                          # intended voters
 RUN=(--run-id <run> --fence fence.json)                                      # this run's fence record
-[ -f cron-not-before.txt ] || date -u +%FT%TZ > cron-not-before.txt          # notBefore: first DB's export A
-GAP=300                                     # tripwire gap, seconds: Hermes sets it (>= 120 proposed)
-t0=$(date +%s)
-$P d1-export "${D1[@]}" --out ops-a.sql
-$P build ops-a.sql ops-a.sqlite
-$P d1-rowids "${D1[@]}" --copy ops-a.sqlite --out ops-rowids.json     # live, 8 calls at a time (--jobs)
-sleep $(( GAP - ($(date +%s) - t0) > 0 ? GAP - ($(date +%s) - t0) : 0 ))   # rest of the gap
-$P d1-export "${D1[@]}" --out ops-b.sql
+[ -s cron-not-before.txt ] && [ -s stop-deadline.txt ] || { echo "release marker or deadline missing"; exit 1; }
+DEADLINE=$(cat stop-deadline.txt)
+before() { [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "past the stop deadline: join or abort"; exit 1; }; }
+GAP=300                    # seconds after export A completes; the adopted minimum, never less
+before; $P d1-export "${D1[@]}" --out ops-a.sql
+sleep "$GAP" & gap=$!      # starts when A has completed; sleep counts elapsed time, not the wall clock
+$P build ops-a.sql ops-a.sqlite                                        # may overlap the gap,
+$P d1-rowids "${D1[@]}" --copy ops-a.sqlite --out ops-rowids.json     # and must succeed before B (--jobs 8)
+wait $gap
+before; $P d1-export "${D1[@]}" --out ops-b.sql
 $P build ops-b.sql ops-b.sqlite
 $P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire: A must equal B,
 wrangler d1 time-travel info ltds-ops                                        # so A's rowids hold for B; bookmark NOW
 $P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
-$P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
-$P rqlite-load ops-copy.sqlite --url http://<ops-rqlite>:4001 --voters $V "${RUN[@]}"  # fresh cluster only
-$P rqlite-verify --nodes http://<n1>:4001,http://<n2>:4001,http://<n3>:4001 \
-   --voters $V --expect ops-copy.sqlite.manifest.json                        # every intended voter
+before; $P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
+before; RQ rqlite-load ops-copy.sqlite --url http://127.0.0.1:<fwd-ops> --voters $V "${RUN[@]}"  # fresh cluster only
+RQ rqlite-verify --nodes http://127.0.0.1:<fwd-n1>,http://127.0.0.1:<fwd-n2>,http://127.0.0.1:<fwd-n3> \
+   --voters $V --expect ops-copy.sqlite.manifest.json                        # every intended voter, each forwarded directly
+date -u +%FT%TZ > ops.done                                                   # this DB copied and verified
 ```
 
 What each step proves:
@@ -542,6 +564,16 @@ receipt: they are the cutover baseline. A failed or interrupted `rqlite-load` le
 cluster doubtful. Do not reload it: recreate the cluster empty, prove its voters again,
 and load once.
 
+**Join or abort** (two operators and this checklist; no coordinator service):
+- Open nothing, not even the smoke host (3.1), until **both** shells have finished with
+  every intended voter verified: `ops.done` **and** `delivery.done` exist.
+- If either shell fails, or the stop deadline passes: start no new step in either shell.
+  Then settle the other shell. A running read may finish or be stopped. A `rqlite-load`
+  that is running, or whose outcome is unknown, is waited for or killed, and that cluster
+  is marked doubtful (discard, recreate empty, never reload).
+- Only when both shells have stopped and every target is accounted for, follow Rollback A
+  for both DBs. Never restore the D1 writers while either shell could still load.
+
 ## 3. Opening
 
 1. Enable K3s reads and writes for the **non-public smoke-test hostname only**. Smoke
@@ -557,9 +589,9 @@ and load once.
 2. Point the 10 public hostnames' ingress at the K3s Service.
 3. Enable the K3s schedulers and consumers with lease epoch 1.
    - Set the `CronScheduler` `notBefore` (stream C, PR #900) so that no slot runs on both
-     sides. Use the **start of freeze-check export A** (step 2), not the end of the
-     step 1.2 deploys: trigger removal can take up to 15 min to propagate, so Cloudflare
-     may still fire after the deploy.
+     sides. Use `cron-not-before.txt`, the common release marker written once just before
+     both shells' export A (step 2), not the end of the step 1.2 deploys: trigger removal
+     can take up to 15 min to propagate, so Cloudflare may still fire after the deploy.
      - Anything Cloudflare ran before export A is already in the copy.
      - The fence evidence and drain (Write freeze, "What counts as frozen") show nothing
        wrote after export A; the live readback ties the copy to D1 after the fence.
@@ -667,11 +699,11 @@ There is nothing to reconcile.
 WRANGLER="node <path>/wrangler.js" k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>
 # Real staging data, read only (R7, R9). The config names ltds-ops-staging and client-data-staging:
 SOURCE=remote STAGING_CFG=apps/operations/wrangler.staging.json WRANGLER=... rehearse.sh <workdir> <run-id>
-# GAP=<seconds> sets the freeze-check gap (default 300)
+# GAP=<seconds>: freeze-check gap after export A completes (default and minimum 300)
 python -I k3s/cutover/test_cutover.py   # edge cases, plus D1 commands against fake_wrangler.py
 ```
 
-The script never touches remote D1. It:
+The script writes only to local D1 and its own Docker clusters. It:
 1. Builds a synthetic source in local D1 (state under the run's workdir) from the
    repo's migration chain. It deletes one `role_permissions` row so that the export
    renumbers a table.
@@ -681,8 +713,9 @@ The script never touches remote D1. It:
 
    The default `BASE` is 4201; stream A uses 4001–4021. The script removes only its own
    run's projects, when it exits.
-3. Runs step 2 for both DBs side by side, as above.
-4. Writes one simulated K3s row.
+3. Runs step 2 for both DBs: side by side with `SOURCE=remote`, one after the other
+   with a local source (local D1 locks). Rollback starts only after both have passed.
+4. Writes one simulated K3s row, and stops unless rqlite reports exactly one row written.
 5. Runs Rollback B steps 2 and 4 into fresh local D1s, one DB after the other (local D1
    locks under concurrent processes).
 
@@ -709,7 +742,7 @@ R5/R6, R7, R9 and the remote drill used real staging data; the lead allowed read
 
 These stay open. The tool does not claim them.
 - **The writer fence is attested, not observed.** The fence record and receipts bind the
-  copy to one run and one moment. Whether every writer was really fenced, and both
+  copy to one run and one fence record. Whether every writer was really fenced, and both
   databases drained together, rests on the operator's Cloudflare evidence and the
   second operator's check.
 - **D1 target identity is read from the local config.** For `--remote`, compare the id
