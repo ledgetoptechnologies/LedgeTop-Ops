@@ -1,4 +1,4 @@
-// Vendored from stream A: PR #902 @ 40842e17d, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 27fc6864…53513d).
+// Vendored from stream A: PR #902 @ d9d7bb8c4, k3s/d1-rqlite/src/d1-rqlite.ts (sha256 43172652…dfddb43).
 // Do not edit here. Replace with the k3s/d1-rqlite copy once stream A merges.
 // D1Database over rqlite's HTTP API (/db/request). Runs in workerd and Node (fetch only).
 // Contract and limits: k3s/d1-rqlite/README.md. Erasable TypeScript only, so Node can run it directly.
@@ -331,7 +331,15 @@ class Client {
       const advance = () => { if (body.raft_index) this.lastRaftIndex = Math.max(this.lastRaftIndex, body.raft_index); };
       // A statement error means the whole transaction rolled back: rqlite stops at the first error, so a genuine one is
       // the last result, within the statements sent. Anything after it contradicts that, and is not evidence.
+      // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
+      // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
+      // The pin cell must be one number, checked before anything after it is believed; a pin that itself failed has none.
+      const pinCell = (): number | undefined => {
+        const pv = results[0]?.values;
+        return Array.isArray(pv) && pv.length === 1 && pv[0].length === 1 && typeof pv[0][0] === "number" && Number.isFinite(pv[0][0]) ? pv[0][0] : undefined;
+      };
       const e = results.findIndex((r) => r.error !== undefined || r.error_v2 !== undefined);
+      if (pin && endpoint === "request" && e !== 0 && pinCell() === undefined) return malformed("rq_pin result not one number");
       if (e >= 0) {
         if (e !== results.length - 1 || results.length > want) return malformed(`result after a statement error (${e + 1} of ${results.length})`);
         advance();
@@ -341,14 +349,9 @@ class Client {
       if (results.length !== want) return malformed(`${results.length} results for ${want} statements`);
       if (writes && results[want - (prune ? 2 : 1)].rows_affected !== 1) return malformed("no outcome marker result");
       if (pin) {
-        // rqlite runs every /db/request with ?transaction inside a transaction (writes on the writable connection, reads
-        // on either), where rq_pin v4 returns 1. (/db/execute returns no rows, so the check applies to /db/request.)
-        // The pin cell must be one number; anything else is not evidence. A number other than 1 is a known unpinned run.
+        // A number other than 1 is a known unpinned run: reported, but neither done nor a rollback, so no bookmark.
         if (endpoint === "request") {
-          const pv = results[0].values;
-          if (!(Array.isArray(pv) && pv.length === 1 && pv[0].length === 1 && typeof pv[0][0] === "number" && Number.isFinite(pv[0][0]))) return malformed("rq_pin result not one number");
-          if (pv[0][0] !== 1) {
-            advance();
+          if (pinCell() !== 1) {
             return { fail: d1Error(writes ? "rq_pin was not applied to a write (rqlite routing changed, or rq_pin older than v4?); the write may have been applied unpinned"
               : "rq_pin was not applied to a read (rq_pin older than v4 on this node?)") };
           }
