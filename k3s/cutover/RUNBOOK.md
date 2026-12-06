@@ -27,7 +27,9 @@ notifications (stream C, PR #900).
 
 Every command prints one JSON line. A non-zero exit means **stop**.
 
-D1 commands need `--wrangler "node <path>/wrangler.js"`. The tool refuses `.cmd`/`.bat`
+D1 commands need `--wrangler "node <path>/wrangler.js"`, with an **absolute** path (the
+scripts below `cd` into a run directory), quoted inside the spec if it has spaces:
+`--wrangler "node \"$WJS\""`. The tool refuses `.cmd`/`.bat`
 shims such as `npx.cmd`: cmd.exe would re-parse `--command` SQL, which carries client
 data, so `&` or `%VAR%` in a row could run or expand on the operator PC.
 
@@ -534,7 +536,9 @@ relative to the run directory.
 set -euo pipefail
 REPO=$(git rev-parse --show-toplevel)                                        # the checkout, before the cd
 P() { python -I "$REPO/k3s/cutover/cutover.py" "$@"; }
-W=(--wrangler "node <path>/wrangler.js"); CFG="$REPO/apps/operations/wrangler.jsonc"
+WJS=<absolute path>/wrangler.js                                              # one Wrangler for every call
+case $WJS in /*|[A-Za-z]:/*) [ -f "$WJS" ] ;; *) false ;; esac || { echo "WJS must be an absolute wrangler.js"; exit 1; }
+W=(--wrangler "node \"$WJS\""); CFG="$REPO/apps/operations/wrangler.jsonc"
 # rqlite calls only, never exported or echoed; user `restore` has load, backup, query, nodes, status.
 RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" P "$@"; }
 D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
@@ -555,7 +559,7 @@ wait $gap || exit 1        # the full gap, or no export B
 before; P d1-export "${D1[@]}" --out ops-b.sql
 P build ops-b.sql ops-b.sqlite
 P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire: A must equal B,
-before; CI=1 node "<path>/wrangler.js" d1 time-travel info ltds-ops --config "$CFG"  # so A's rowids hold for B; bookmark NOW
+before; CI=1 node "$WJS" d1 time-travel info ltds-ops --config "$CFG"  # so A's rowids hold for B; bookmark NOW
 P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
 before; P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
 before; RQ rqlite-load ops-copy.sqlite --url http://127.0.0.1:<fwd-n1> --voters $V "${RUN[@]}" \
@@ -598,6 +602,13 @@ and load once.
   - **Rollback A** only if no K3s write can have happened: 3.1 was never admitted.
   - **Rollback B** once 3.1 was admitted, or if writes cannot be ruled out.
 
+  Which B depends on how far step 3 actually got (check, don't assume):
+  - `STOP` before 3.1: Rollback A.
+  - After 3.1, before 3.3: Rollback B. The R2 notifications were never removed and
+    `BucketScanner` never ran: B 1.2 and 1.3 say what that changes.
+  - After 3.3 started: Rollback B with the recorded notification configuration and the
+    scanner's actual progress.
+
   Never restore the D1 writers while either shell could still load. Starting step 2 again
   goes through this same accounting first.
 
@@ -610,9 +621,9 @@ and load once.
    - a share link
    - an `incoming` page
 
-   This writes to rqlite: last-seen, audit. **If it fails, use Rollback B.** The D1
-   copy is unchanged, so B reduces to A plus a reconcile list. Review that list before
-   discarding.
+   This writes to rqlite: last-seen, audit. **If it fails:** create `STOP` and go through
+   "Join or abort" (step 2). Smoke was admitted, so it selects Rollback B, in full: the
+   reconcile list, the copy back into a fresh D1 and the full `compare` before D1 resumes.
 2. Point the 10 public hostnames' ingress at the K3s Service.
 3. Enable the K3s schedulers and consumers with lease epoch 1, after the same
    two-operator stop ("Join or abort").
@@ -665,7 +676,9 @@ step 2 script's functions ended with it, so define them again first.
 set -euo pipefail
 REPO=$(git rev-parse --show-toplevel)                                        # the checkout, before the cd
 P() { python -I "$REPO/k3s/cutover/cutover.py" "$@"; }
-W=(--wrangler "node <path>/wrangler.js")
+WJS=<absolute path>/wrangler.js                                              # the same one as step 2
+case $WJS in /*|[A-Za-z]:/*) [ -f "$WJS" ] ;; *) false ;; esac || { echo "WJS must be an absolute wrangler.js"; exit 1; }
+W=(--wrangler "node \"$WJS\"")
 RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" P "$@"; }  # rqlite calls only
 cd run-<run>                                                                 # step 2's run directory
 ```
@@ -673,13 +686,24 @@ cd run-<run>                                                                 # s
 1. **Fence K3s.**
    1. Set the ingress for all 10 hosts and the smoke host to `http_status:503`. That one
       change covers HTTP, the PA/NAS callbacks and Access logins.
-   2. Re-add the R2 event notifications from the configuration recorded in step 3.3
-      and record that UTC time as `T_rb`. The queues have no consumer yet, so the events
-      wait there (4-day retention) for the D1 Workers.
+   2. R2 event notifications, as they actually are:
+      - Removed in 3.3: re-add exactly those, from the configuration recorded there, and
+        record that UTC time as `T_rb`.
+      - Never removed (B before 3.3): leave them as they are; `T_rb` = `T_events`. Every
+        event since the freeze is already in the queue.
+
+      The queues have no consumer yet, so the events wait there (4-day retention) for
+      the D1 Workers.
    3. Bump the lease epoch and scale the schedulers, job workers and `BucketScanner` to 0.
-      Objects that land after `T_rb` are in the queue. Objects up to the fence were
-      handled by `BucketScanner`. The few minutes of overlap reach the D1 consumer
-      twice: confirm in pre-checks that it is idempotent per object version.
+      Then account for the scanner's **actual** progress:
+      - It never ran (B before 3.3): K3s handled no object; the queue holds them all.
+      - It ran: read how far it got (its last handled object time). Objects up to there
+        were handled on K3s; objects after `T_rb` are in the queue. If its progress
+        stops before `T_rb`, the objects between the two are in neither: list them from
+        R2 by upload time and hand them to the D1 consumer once after step 5.
+
+      Any overlap reaches the D1 consumer twice: confirm in pre-checks that it is
+      idempotent per object version.
    4. RPC runs in-process, so it is fenced with the above.
    5. Check: two `RQ rqlite-backup` runs a few minutes apart give the same result
       (`compare`).
@@ -701,7 +725,7 @@ cd run-<run>                                                                 # s
    last resort.
    ```bash
    P d1-sql ops-rollback.sqlite ops-rollback            # -> ops-rollback.001.sql, ...002.query.sql ...
-   CI=1 node "<path>/wrangler.js" d1 create ltds-ops-rollback-<date>
+   CI=1 node "$WJS" d1 create ltds-ops-rollback-<date>
    R=(--db ltds-ops-rollback-<date> --database-id <new-id> --remote --config <absolute path of a cfg with the new id>
       "${W[@]}" --production-go "...")
    P d1-import "${R[@]}" --parts ops-rollback.parts.json --source ops-rollback.sqlite
@@ -736,9 +760,9 @@ cd run-<run>                                                                 # s
 ## 5. Rehearsal procedure (this PC, local only)
 
 ```bash
-WRANGLER="node <path>/wrangler.js" k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>
+WRANGLER_JS=<path>/wrangler.js k3s/cutover/rehearsal/rehearse.sh <workdir> <new-run-id>  # made absolute
 # Real staging data, read only (R7, R9). The config names ltds-ops-staging and client-data-staging:
-SOURCE=remote STAGING_CFG=apps/operations/wrangler.staging.json WRANGLER=... rehearse.sh <workdir> <run-id>
+SOURCE=remote STAGING_CFG=apps/operations/wrangler.staging.json WRANGLER_JS=... rehearse.sh <workdir> <run-id>
 # GAP=<seconds>: freeze-check gap after export A completes (default and minimum 300)
 python -I k3s/cutover/test_cutover.py   # edge cases, plus D1 commands against fake_wrangler.py
 ```

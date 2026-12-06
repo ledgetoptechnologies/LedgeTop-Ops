@@ -6,7 +6,7 @@
 #   the real staging D1s, READ ONLY (export, rowids, readback). Never production: cutover.py
 #   refuses any database without "staging" in its name or with a production id.
 #
-#   WRANGLER="node <path>/wrangler.js" [SOURCE=remote STAGING_CFG=...] rehearse.sh <workdir> <run-id>
+#   WRANGLER_JS=<path>/wrangler.js [SOURCE=remote STAGING_CFG=...] rehearse.sh <workdir> <run-id>
 #
 # Compose projects are cut-<run-id>-ops / -delivery: this script only ever creates and
 # removes its own run's projects. Ports: BASE (default 4201) and BASE+100.
@@ -17,7 +17,11 @@ RID=$(printf %s "$RUN" | tr "A-Z" "a-z" | tr -c "a-z0-9\n" "-")  # names: lowerc
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && (pwd -W 2>/dev/null || pwd))  # native path for wrangler on Windows
 PY=${PY:-"C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe"}
-WRANGLER=${WRANGLER:?set WRANGLER="node <path>/wrangler.js"}
+WRANGLER_JS=${WRANGLER_JS:?set WRANGLER_JS=<path>/wrangler.js}
+[ -f "$WRANGLER_JS" ] || { echo "WRANGLER_JS $WRANGLER_JS is not a file"; exit 1; }
+# Absolute (native), before the cd below; every call is `node "$WJS"`, and the --wrangler spec quotes it.
+WJS="$(cd "$(dirname "$WRANGLER_JS")" && (pwd -W 2>/dev/null || pwd))/$(basename "$WRANGLER_JS")"
+WRANGLER="node \"$WJS\""
 BASE=${BASE:-4201}
 GAP=${GAP:-300}  # freeze-check gap: seconds after export A completes, before export B (RUNBOOK step 2)
 case $GAP in ''|*[!0-9]*) echo "GAP must be whole seconds"; exit 1 ;; esac
@@ -69,11 +73,11 @@ EOF
 echo "export default {}" > w.js
 if [ "$SOURCE" = local ]; then  # never write to a remote source
   for db in "src-ops-staging-$RID" "src-delivery-staging-$RID"; do
-    CI=1 $WRANGLER d1 migrations apply "$db" --local --config d1.wrangler.jsonc >/dev/null
+    CI=1 node "$WJS" d1 migrations apply "$db" --local --config d1.wrangler.jsonc >/dev/null
   done
   # A rowid gap in a table without INTEGER PRIMARY KEY, so the export renumbers it and
   # d1-rowids/build --rowids are exercised (staging had three such tables).
-  CI=1 $WRANGLER d1 execute "src-ops-staging-$RID" --local --config d1.wrangler.jsonc \
+  CI=1 node "$WJS" d1 execute "src-ops-staging-$RID" --local --config d1.wrangler.jsonc \
     --command "DELETE FROM role_permissions WHERE rowid = (SELECT min(rowid) FROM role_permissions)" >/dev/null
 fi
 
