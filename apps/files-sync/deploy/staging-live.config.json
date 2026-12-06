@@ -1,0 +1,10 @@
+{
+  "listen": "0.0.0.0:8080",
+  "dataRoot": "/data",
+  "issuer": "https://REPLACE_WITH_TEAM.cloudflareaccess.com",
+  "audience": "REPLACE_WITH_ACCESS_AUD",
+  "jwksUrl": "https://REPLACE_WITH_TEAM.cloudflareaccess.com/cdn-cgi/access/certs",
+  "rqliteUrl": "http://rqlite-ops:4001",
+  "rqliteAuthFile": "/secrets/rqlite-auth",
+  "ownerStaffIds": ["REPLACE_WITH_BEAU_STAGING_STAFF_ID"]
+}

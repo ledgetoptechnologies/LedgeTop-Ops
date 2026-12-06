@@ -31,7 +31,8 @@ gives staff the folders Beau grants them. Standard library only.
 - **Hidden:** `.ledgetop`, `Thumbs.db`, `.DS_Store`, `.stfolder`, `.stignore` and upload temp files. Granted staff
   see everything else, Dump, Raw, Map, Proxy and Archive included; the R2 exclude list is for the client view only.
 
-Config: see `files_sync/__main__.py`. Staging manifest: `deploy/staging.yaml`.
+Config: see `files_sync/__main__.py`. Staging manifest: `deploy/staging.yaml`; the live staging setup (real Access app,
+Jobs read-only, read-only rqlite user): `deploy/STAGING-LIVE.md`.
 
 Tests (Linux; the store uses fd-relative calls), then the grant page script under Node's built-in runner:
 

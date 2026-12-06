@@ -1,0 +1,30 @@
+# Live staging only (STAGING-LIVE.md step 4): files-sync fetches the real Access app's signing keys from
+# https://<team>.cloudflareaccess.com/cdn-cgi/access/certs. Cloudflare rotates those keys, so a mounted copy would
+# go stale. This adds egress on TCP 443 to Cloudflare's published IPv4 ranges. NetworkPolicies are additive, so the
+# rest of staging.yaml's policy is unchanged (DNS is already allowed there).
+# Limit: these ranges cover every site behind Cloudflare, not just the issuer. NetworkPolicy can't select by name.
+# Check the list against https://www.cloudflare.com/ips-v4 right before the apply.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: files-sync-access-keys, namespace: ltops-staging}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: files-sync}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - {ipBlock: {cidr: 173.245.48.0/20}}
+        - {ipBlock: {cidr: 103.21.244.0/22}}
+        - {ipBlock: {cidr: 103.22.200.0/22}}
+        - {ipBlock: {cidr: 103.31.4.0/22}}
+        - {ipBlock: {cidr: 141.101.64.0/18}}
+        - {ipBlock: {cidr: 108.162.192.0/18}}
+        - {ipBlock: {cidr: 190.93.240.0/20}}
+        - {ipBlock: {cidr: 188.114.96.0/20}}
+        - {ipBlock: {cidr: 197.234.240.0/22}}
+        - {ipBlock: {cidr: 198.41.128.0/17}}
+        - {ipBlock: {cidr: 162.158.0.0/15}}
+        - {ipBlock: {cidr: 104.16.0.0/13}}
+        - {ipBlock: {cidr: 104.24.0.0/14}}
+        - {ipBlock: {cidr: 172.64.0.0/13}}
+        - {ipBlock: {cidr: 131.0.72.0/22}}
+      ports: [{protocol: TCP, port: 443}]
