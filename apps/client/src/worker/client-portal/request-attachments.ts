@@ -433,6 +433,19 @@ export async function requestAttachmentCheckpoints(env: Env, attachmentId: strin
   return rows.results.map(row => ({ partNumber: row.part_number, etag: row.etag, size: row.size }));
 }
 
+// These writes embed the native request guard, whose recursive CTE sits inside a subquery. rqlite (k3s) cannot parse
+// that shape, so it would run the write but drop RETURNING rows. Instead the write and a read of its one row go in one
+// atomic batch: changes()=1 holds only right after the write changed that row, so the read returns what RETURNING
+// would have (the row as written), or nothing. Same result on D1 and rqlite.
+async function writeThenRead<T>(env: Env, write: D1PreparedStatement, read: D1PreparedStatement): Promise<T | null> {
+  const [, result] = await database(env).batch([write, read]);
+  return (result?.results[0] as T | undefined) ?? null;
+}
+function partTicketReadBack(env: Env, attachmentId: string, partNumber: number): D1PreparedStatement {
+  return database(env).prepare(`SELECT nonce,issued_at issuedAt,expires_at expiresAt FROM portal_native_request_attachment_part_tickets
+    WHERE changes()=1 AND attachment_id=? AND part_number=?`).bind(attachmentId, partNumber);
+}
+
 export async function issueNativeRequestAttachmentPartLease(
   env: Env,
   row: RequestAttachmentRow,
@@ -441,7 +454,7 @@ export async function issueNativeRequestAttachmentPartLease(
   now = new Date(),
 ): Promise<NativeRequestAttachmentPartLease | null> {
   const guard = nativeRequestMutationGuardSql(proof);
-  const reused = await database(env).prepare(`UPDATE portal_native_request_attachment_part_tickets
+  const reused = await writeThenRead<NativeRequestAttachmentPartLease>(env, database(env).prepare(`UPDATE portal_native_request_attachment_part_tickets
     SET last_issued_at=?
     WHERE attachment_id=? AND part_number=? AND workspace_id=? AND identity_id=? AND source_id=?
       AND consumed_at IS NULL AND datetime(expires_at)>datetime(?)
@@ -451,17 +464,16 @@ export async function issueNativeRequestAttachmentPartLease(
           AND attachment.id=? AND attachment.status='uploading' AND attachment.submitted_request_id IS NULL
           AND draft.state='draft' AND draft.portal_workspace_id=? AND draft.portal_identity_id=?
           AND draft.catalog_source_id=?)
-      AND ${guard.sql}
-    RETURNING nonce,issued_at issuedAt,expires_at expiresAt`)
+      AND ${guard.sql}`)
     .bind(now.toISOString(), row.id, partNumber, proof.workspaceId, proof.identityId, proof.sourceId,
-      now.toISOString(), row.id, proof.workspaceId, proof.identityId, proof.sourceId, ...guard.bindings)
-    .first<NativeRequestAttachmentPartLease>();
+      now.toISOString(), row.id, proof.workspaceId, proof.identityId, proof.sourceId, ...guard.bindings),
+    partTicketReadBack(env, row.id, partNumber));
   if (reused) return reused;
 
   const nonce = crypto.randomUUID();
   const issuedAt = now.toISOString();
   const expiresAt = new Date(now.getTime() + REQUEST_ATTACHMENT_TICKET_SECONDS * 1000).toISOString();
-  return database(env).prepare(`INSERT INTO portal_native_request_attachment_part_tickets
+  return writeThenRead<NativeRequestAttachmentPartLease>(env, database(env).prepare(`INSERT INTO portal_native_request_attachment_part_tickets
       (attachment_id,part_number,nonce,workspace_id,identity_id,source_id,issued_at,expires_at,last_issued_at)
     SELECT attachment.id,?,?,?,?,?,?,?,? FROM client_service_request_attachments attachment
     JOIN client_service_request_drafts draft ON draft.id=attachment.draft_id
@@ -473,11 +485,10 @@ export async function issueNativeRequestAttachmentPartLease(
       source_id=excluded.source_id,issued_at=excluded.issued_at,expires_at=excluded.expires_at,
       consumed_at=NULL,last_issued_at=excluded.last_issued_at
     WHERE portal_native_request_attachment_part_tickets.consumed_at IS NOT NULL
-      OR datetime(portal_native_request_attachment_part_tickets.expires_at)<=datetime(?)
-    RETURNING nonce,issued_at issuedAt,expires_at expiresAt`)
+      OR datetime(portal_native_request_attachment_part_tickets.expires_at)<=datetime(?)`)
     .bind(partNumber, nonce, proof.workspaceId, proof.identityId, proof.sourceId, issuedAt, expiresAt, issuedAt,
-      row.id, proof.workspaceId, proof.identityId, proof.sourceId, ...guard.bindings, issuedAt)
-    .first<NativeRequestAttachmentPartLease>();
+      row.id, proof.workspaceId, proof.identityId, proof.sourceId, ...guard.bindings, issuedAt),
+    partTicketReadBack(env, row.id, partNumber));
 }
 
 export async function checkpointRequestAttachment(
@@ -665,16 +676,16 @@ export async function completeRequestAttachment(
     throw new HTTPException(409, { message: "All attachment parts must be uploaded before completion" });
   const guard = nativeProof ? nativeRequestMutationGuardSql(nativeProof) : null;
   const completionClaim = crypto.randomUUID();
-  const claim = await database(env).prepare(`UPDATE client_service_request_attachments
+  const claim = await writeThenRead<{ id: string }>(env, database(env).prepare(`UPDATE client_service_request_attachments
     SET completion_claimed_at=?,updated_at=datetime('now')
     WHERE id=? AND status='uploading' AND completion_claimed_at IS NULL
       ${guard ? `AND EXISTS(SELECT 1 FROM client_service_request_drafts draft
         WHERE draft.id=client_service_request_attachments.draft_id AND draft.state='draft'
           AND draft.portal_workspace_id=? AND draft.portal_identity_id=? AND draft.catalog_source_id=?)
-        AND ${guard.sql}` : ""}
-    RETURNING id`)
+        AND ${guard.sql}` : ""}`)
     .bind(completionClaim, row.id, ...(nativeProof ? [nativeProof.workspaceId, nativeProof.identityId, nativeProof.sourceId] : []),
-      ...(guard?.bindings ?? [])).first<{ id: string }>();
+      ...(guard?.bindings ?? [])),
+    database(env).prepare("SELECT id FROM client_service_request_attachments WHERE changes()=1 AND id=?").bind(row.id));
   if (!claim) throw new HTTPException(409, { message: nativeProof
     ? "Attachment access changed before completion"
     : "Attachment completion is already in progress" });

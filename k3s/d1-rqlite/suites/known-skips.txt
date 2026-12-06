@@ -1,0 +1,6 @@
+# Tests allowed to be skipped in a suite run (scripts/suite-summary.mjs). Any other skipped, pending, todo or
+# cancelled test fails the suite. One "<test file relative to the app>|<vitest full test name>" per line.
+# operations: it.skip, a known backend gap the test documents.
+test/team-own-users-mounted-access.test.ts|team own-users: mounted Team API with real Access JWT and full local D1 R3 (backend gap): a roles.manage holder cannot grant a permission they do not hold themselves
+# operations: it.runIf(peerNotePath), needs an external peer-note fixture that is not in the repository.
+test/owner-intel-v2-observation.test.ts|reconciles the 23 available canonical draft3 fixtures without hiding the known prose conflict

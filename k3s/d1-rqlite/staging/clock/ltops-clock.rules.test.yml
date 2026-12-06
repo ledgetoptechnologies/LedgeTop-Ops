@@ -1,0 +1,237 @@
+# promtool test rules ltops-clock.rules.test.yml  (injected series; no host clock is touched). Not run by its author
+# (no promtool here); run it with promtool before loading the rules.
+rule_files: [ltops-clock.rules.yml]
+evaluation_interval: 30s
+tests:
+  # Fresh data on all three nodes: .20 is 7 ms from its source, .21 reports unsynchronised, .22's chrony read failed.
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0.007x15' }
+      # diagnostic: .20 measures .21 at 12 ms (+0.3 ms error); .21 has no measurement of .20
+      - { series: 'ltops_clock_peer_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.012x15' }
+      - { series: 'ltops_clock_peer_error_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.0003x15' }
+      - { series: 'ltops_clock_peer_age_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '20x15' }
+      - { series: 'ltops_clock_peer_up{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.20"}', values: '0x15' }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodeClockSourceOffsetOverBound
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100" }
+            exp_annotations: { summary: "192.168.70.20:9100: offset to chrony's selected time source 7ms, over 5 ms" }
+      - eval_time: 3m
+        alertname: NodeClockUnsynchronised
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: chrony reports not synchronised (leap not Normal, old reference, high upstream error, or no reachable fresh selected source)" }
+      - eval_time: 3m
+        alertname: NodeClockReadFailed
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
+            exp_annotations: { summary: "192.168.70.22:9100: chronyc could not be read: clock state UNKNOWN (not proven bad, not healthy)" }
+      - eval_time: 3m
+        alertname: NodePairSkewOverBound
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.20:9100", peer: "192.168.70.21" }
+            exp_annotations: { summary: "192.168.70.20:9100 vs 192.168.70.21: clock skew bound 12.3ms over 10 ms (|offset| + error)" }
+      - eval_time: 6m
+        alertname: NodePairSkewUnmeasured
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", peer: "192.168.70.20" }
+            exp_annotations: { summary: "192.168.70.21:9100 has no fresh clock measurement of 192.168.70.20: node-to-node skew is not being watched" }
+      - { eval_time: 3m, alertname: NodeClockStatusIncomplete, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockDuplicateSeries, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockMetricsStale, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockTimestampFuture, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockWriterAbsent, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeExporterDown, exp_alerts: [] }
+
+  # Unknown data: .20 stale with a duplicate synced series; .21 timestamped an hour ahead; .22 exporter down and no
+  # writer timestamp while synced is still present; .23 fresh, synced, but no source offset. Clock-state alerts stay
+  # quiet on non-fresh data; the unknown alerts fire instead.
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100",replica="b"}', values: '0x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0.009x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '3600+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '1x15' }
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: NodeClockMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100" }
+            exp_annotations: { summary: "192.168.70.20:9100: clock observations over 2 min old" }
+      - eval_time: 4m
+        alertname: NodeClockTimestampFuture
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: clock observations timestamped over 5 s in the future" }
+      - eval_time: 4m
+        alertname: NodeClockDuplicateSeries
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100", metric: ltops_clock_synced }
+            exp_annotations: { summary: "192.168.70.20:9100: ltops_clock_synced has more than one series: ambiguous, the cordon job treats the node as UNKNOWN" }
+      - eval_time: 4m
+        alertname: NodeClockWriterAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100", job: k3s-nodes }
+            exp_annotations: { summary: "prod3 (192.168.70.22): no clock writer timestamp in Prometheus (writer, textfile collector or scrape missing): the clock is not being watched" }
+      - eval_time: 4m
+        alertname: NodeExporterDown
+        exp_alerts:
+          - exp_labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100", job: k3s-nodes }
+            exp_annotations: { summary: "prod3 (192.168.70.22): node-exporter not scraped: the clock is not being watched" }
+      - eval_time: 4m
+        alertname: NodeClockStatusIncomplete
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.23:9100" }
+            exp_annotations: { summary: "192.168.70.23:9100: clock status incomplete (no read status, no synced, or synced without a source offset): the 5 ms gate cannot be checked" }
+      # stale .20 (9 ms) and future .21 (synced 0) are not reported as clock faults: their data is not fresh
+      - { eval_time: 4m, alertname: NodeClockSourceOffsetOverBound, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockUnsynchronised, exp_alerts: [] }
+
+  # The 5 ms bound, with every other alert quiet on healthy fresh data. .20 exactly 5 ms (not over), .21 -5.01 ms
+  # (over: the bound is on |offset|), .22 4 ms. Pair diagnostic: .20 measures .21 at 9 ms + 0.5 ms error (under
+  # 10 ms, no alert); .21's measurement of .22 is 301 s old (unmeasured).
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0.005x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '-0.00501x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0.004x15' }
+      - { series: 'ltops_clock_peer_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.009x15' }
+      - { series: 'ltops_clock_peer_error_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '0.0005x15' }
+      - { series: 'ltops_clock_peer_age_seconds{job="k3s-nodes",instance="192.168.70.20:9100",peer="192.168.70.21"}', values: '20x15' }
+      - { series: 'ltops_clock_peer_age_seconds{job="k3s-nodes",instance="192.168.70.21:9100",peer="192.168.70.22"}', values: '301x15' }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodeClockSourceOffsetOverBound
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: offset to chrony's selected time source 5.01ms, over 5 ms" }
+      - eval_time: 6m
+        alertname: NodePairSkewUnmeasured
+        exp_alerts:
+          - exp_labels: { severity: warning, job: k3s-nodes, instance: "192.168.70.21:9100", peer: "192.168.70.22" }
+            exp_annotations: { summary: "192.168.70.21:9100 has no fresh clock measurement of 192.168.70.22: node-to-node skew is not being watched" }
+      - { eval_time: 3m, alertname: NodePairSkewOverBound, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockUnsynchronised, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockReadFailed, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockStatusIncomplete, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockDuplicateSeries, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockMetricsStale, exp_alerts: [] }
+      - { eval_time: 3m, alertname: NodeClockTimestampFuture, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockWriterAbsent, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeExporterDown, exp_alerts: [] }
+
+  # Freshness boundaries, all nodes 9 ms off: .20 exactly 120 s old (fresh: offset alert fires), .21 121 s old (stale:
+  # stale alert, no offset alert), .22 exactly 5 s ahead (fresh: offset alert), .23 6 s ahead (future alert only).
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '-120+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '-121+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '5+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '6+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0.009x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0.009x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0.009x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.23:9100"}', values: '0.009x15' }
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NodeClockSourceOffsetOverBound
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100" }
+            exp_annotations: { summary: "192.168.70.20:9100: offset to chrony's selected time source 9ms, over 5 ms" }
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.22:9100" }
+            exp_annotations: { summary: "192.168.70.22:9100: offset to chrony's selected time source 9ms, over 5 ms" }
+      - eval_time: 3m
+        alertname: NodeClockMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: clock observations over 2 min old" }
+      - eval_time: 3m
+        alertname: NodeClockTimestampFuture
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.23:9100" }
+            exp_annotations: { summary: "192.168.70.23:9100: clock observations timestamped over 5 s in the future" }
+      - { eval_time: 4m, alertname: NodeClockStatusIncomplete, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockWriterAbsent, exp_alerts: [] }
+      # no peer series here: the pair diagnostics stay quiet (group 1 shows a fresh pair under 10 ms not alerting)
+      - { eval_time: 6m, alertname: NodePairSkewUnmeasured, exp_alerts: [] }
+
+  # Missing series: .20 fresh with no read status; .21 fresh, read OK, no synced; .22 healthy; prod2's exporter has no
+  # `up` series at all (absent, not 0). A read status of 0 never counts as unsynchronised.
+  - interval: 30s
+    input_series:
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '1x15' }
+      - { series: 'up{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0+30x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.21:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_read_ok{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.20:9100"}', values: '0x15' }
+      - { series: 'ltops_clock_synced{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '1x15' }
+      - { series: 'ltops_clock_source_offset_seconds{job="k3s-nodes",instance="192.168.70.22:9100"}', values: '0.001x15' }
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: NodeClockStatusIncomplete
+        exp_alerts:
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.20:9100" }
+            exp_annotations: { summary: "192.168.70.20:9100: clock status incomplete (no read status, no synced, or synced without a source offset): the 5 ms gate cannot be checked" }
+          - exp_labels: { severity: critical, job: k3s-nodes, instance: "192.168.70.21:9100" }
+            exp_annotations: { summary: "192.168.70.21:9100: clock status incomplete (no read status, no synced, or synced without a source offset): the 5 ms gate cannot be checked" }
+      - eval_time: 4m
+        alertname: NodeExporterDown
+        exp_alerts:
+          - exp_labels: { severity: critical, node: prod2, instance: "192.168.70.21:9100", job: k3s-nodes }
+            exp_annotations: { summary: "prod2 (192.168.70.21): node-exporter not scraped: the clock is not being watched" }
+      # .20 says synced 0 but has no read status: unknown, so not reported as unsynchronised
+      - { eval_time: 4m, alertname: NodeClockUnsynchronised, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockReadFailed, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockSourceOffsetOverBound, exp_alerts: [] }
+      - { eval_time: 4m, alertname: NodeClockWriterAbsent, exp_alerts: [] }

@@ -1,0 +1,132 @@
+# Prometheus rule file for the NAS Prometheus (job k3s-nodes scrapes node-exporter :9100 on the 3 staging nodes).
+# Hub decision dbf5847a. Metrics: ltops_clock_* from clock-textfile.sh via node-exporter's textfile collector.
+# Add to rule_files, then: promtool check rules ltops-clock.rules.yml && promtool test rules ltops-clock.rules.test.yml
+# Freshness limits match check-clock.sh and clock-cordon.mjs: a writer timestamp counts as fresh if it is at most
+# 120 s old and at most 5 s in the future. Clock-state alerts only fire on fresh data; stale, future, absent and
+# unreadable data have their own alerts, so nothing goes quiet when the data is missing.
+groups:
+  - name: ltops-clock
+    rules:
+      # Age of each fresh writer timestamp (series exist only while fresh); used to gate the alerts below.
+      - record: ltops_clock:fresh_age_seconds
+        expr: >
+          (time() - ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} <= 120)
+          and (ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} - time() <= 5)
+
+      # ---- primary gate (Hub dbf5847a): offset to chrony's selected source within 5 ms ----
+      - alert: NodeClockSourceOffsetOverBound
+        expr: >
+          abs(ltops_clock_source_offset_seconds{job="k3s-nodes"}) > 0.005
+          and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: offset to chrony's selected time source {{ $value | humanize }}s, over 5 ms"
+      - alert: NodeClockUnsynchronised
+        expr: >
+          ltops_clock_synced{job="k3s-nodes"} == 0
+          and on(instance, job) ltops_clock_read_ok{job="k3s-nodes"} == 1
+          and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: chrony reports not synchronised (leap not Normal, old reference, high upstream error, or no reachable fresh selected source)"
+
+      # ---- unknown: the gate cannot be checked ----
+      - alert: NodeClockReadFailed
+        expr: >
+          ltops_clock_read_ok{job="k3s-nodes"} != 1
+          and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: chronyc could not be read: clock state UNKNOWN (not proven bad, not healthy)"
+      - alert: NodeClockStatusIncomplete
+        expr: >
+          (
+            (ltops_clock:fresh_age_seconds unless on(instance, job) ltops_clock_read_ok{job="k3s-nodes"})
+            or on(instance, job) ((ltops_clock_read_ok{job="k3s-nodes"} == 1) unless on(instance, job) ltops_clock_synced{job="k3s-nodes"})
+            or on(instance, job) ((ltops_clock_synced{job="k3s-nodes"} == 1) unless on(instance, job) ltops_clock_source_offset_seconds{job="k3s-nodes"})
+          ) and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: clock status incomplete (no read status, no synced, or synced without a source offset): the 5 ms gate cannot be checked"
+      - alert: NodeClockDuplicateSeries
+        expr: >
+          label_replace(count by (instance, job, __name__) ({__name__=~"ltops_clock_(read_ok|synced|source_offset_seconds|updated_timestamp_seconds)", job="k3s-nodes"}),
+            "metric", "$1", "__name__", "(.+)") > 1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $labels.metric }} has more than one series: ambiguous, the cordon job treats the node as UNKNOWN"
+      - alert: NodeClockMetricsStale
+        expr: time() - ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} > 120
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: clock observations over 2 min old"
+      - alert: NodeClockTimestampFuture
+        expr: ltops_clock_updated_timestamp_seconds{job="k3s-nodes"} - time() > 5
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }}: clock observations timestamped over 5 s in the future"
+
+      # ---- diagnostic: node-to-node skew, |offset| + chrony's error estimate per measured pair, <= 10 ms ----
+      - alert: NodePairSkewOverBound
+        expr: >
+          (abs(ltops_clock_peer_offset_seconds{job="k3s-nodes"}) + on(instance, job, peer) ltops_clock_peer_error_seconds{job="k3s-nodes"}) > 0.010
+          and on(instance, job, peer) ltops_clock_peer_age_seconds{job="k3s-nodes"} <= 300
+          and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} vs {{ $labels.peer }}: clock skew bound {{ $value | humanize }}s over 10 ms (|offset| + error)"
+      - alert: NodePairSkewUnmeasured
+        expr: >
+          (ltops_clock_peer_up{job="k3s-nodes"} == 0
+           or on(instance, job, peer) ltops_clock_peer_age_seconds{job="k3s-nodes"} > 300)
+          and on(instance, job) ltops_clock:fresh_age_seconds
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has no fresh clock measurement of {{ $labels.peer }}: node-to-node skew is not being watched"
+
+      # ---- one rule per expected node: a global absent() or count() would miss or not name one missing node ----
+      - alert: NodeClockWriterAbsent
+        expr: absent(ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.20:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod1, instance: "192.168.70.20:9100" }
+        annotations:
+          summary: "prod1 (192.168.70.20): no clock writer timestamp in Prometheus (writer, textfile collector or scrape missing): the clock is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.20:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.20:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod1, instance: "192.168.70.20:9100" }
+        annotations:
+          summary: "prod1 (192.168.70.20): node-exporter not scraped: the clock is not being watched"
+      - alert: NodeClockWriterAbsent
+        expr: absent(ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.21:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod2, instance: "192.168.70.21:9100" }
+        annotations:
+          summary: "prod2 (192.168.70.21): no clock writer timestamp in Prometheus (writer, textfile collector or scrape missing): the clock is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.21:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.21:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod2, instance: "192.168.70.21:9100" }
+        annotations:
+          summary: "prod2 (192.168.70.21): node-exporter not scraped: the clock is not being watched"
+      - alert: NodeClockWriterAbsent
+        expr: absent(ltops_clock_updated_timestamp_seconds{job="k3s-nodes",instance="192.168.70.22:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100" }
+        annotations:
+          summary: "prod3 (192.168.70.22): no clock writer timestamp in Prometheus (writer, textfile collector or scrape missing): the clock is not being watched"
+      - alert: NodeExporterDown
+        expr: up{job="k3s-nodes",instance="192.168.70.22:9100"} == 0 or absent(up{job="k3s-nodes",instance="192.168.70.22:9100"})
+        for: 2m
+        labels: { severity: critical, node: prod3, instance: "192.168.70.22:9100" }
+        annotations:
+          summary: "prod3 (192.168.70.22): node-exporter not scraped: the clock is not being watched"
