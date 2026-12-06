@@ -220,7 +220,9 @@ and its undo, or a write after export B, leave them equal. The copy may start on
    operator's continuous fence, not an atomic snapshot. That writes the live receipts
    `rqlite-load` requires, which expire after `--max-age-min`.
 
-If any of these fails, stop. Find the writer, fence it, and start step 2 again.
+If any of these fails, stop: "Join or abort" (step 2) first, with both shells settled and
+every target accounted for, and the rollback it selects. Only then find the writer, fence
+it, and start step 2 again: a new run directory, recreated empty clusters.
 
 ## Timings
 
@@ -501,8 +503,8 @@ hostname switch both ways. Without them, plan for about 1 h and book a 2 h windo
 Run it as a script, never by pasting lines: `set -euo pipefail` stops at the first
 failed gate. Run the same script for delivery (`client-data`, its id, config, voters and
 cluster) **at the same time in a second shell**, after the shared fence record exists. Each
-shell stops only its own DB. Any failure in either → "Join or abort" below, then Rollback A
-for both.
+shell stops only its own DB. Any failure in either → "Join or abort" below, then the
+rollback it selects, for both.
 
 Before releasing either shell, the designated operator creates a **fresh** shared run
 directory (`mkdir run-<run>`, never reused: `mkdir` fails if it exists) and writes two
@@ -524,35 +526,41 @@ passes them to Wrangler, and ignores `HTTP(S)_PROXY`: every call goes direct. Fo
 member pod on its own port (`kubectl port-forward pod/rqlite-ops-0 <fwd-n1>:4001`, ...) and
 the load target to one of them.
 
+Start it from the repo checkout. Everything from the checkout (the tool, the configs) is
+made absolute before the `cd`; every artifact (`fence.json`, exports, copies, markers) is
+relative to the run directory.
+
 ```bash
 set -euo pipefail
-P="python -I k3s/cutover/cutover.py"; W=(--wrangler "node <path>/wrangler.js")
+REPO=$(git rev-parse --show-toplevel)                                        # the checkout, before the cd
+P() { python -I "$REPO/k3s/cutover/cutover.py" "$@"; }
+W=(--wrangler "node <path>/wrangler.js"); CFG="$REPO/apps/operations/wrangler.jsonc"
 # rqlite calls only, never exported or echoed; user `restore` has load, backup, query, nodes, status.
-RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" $P "$@"; }
+RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" P "$@"; }
 D1=(--db ltds-ops --database-id 6ebf7514-d306-4615-ae56-ad869c874dbd --remote
-    --config apps/operations/wrangler.jsonc "${W[@]}" --production-go "Beau <date> Hub <ref>")
+    --config "$CFG" "${W[@]}" --production-go "Beau <date> Hub <ref>")
 V=ops-1,ops-2,ops-3                                                          # intended voters
 RUN=(--run-id <run> --fence fence.json)                                      # this run's fence record
 cd run-<run>                                                                 # the fresh shared run directory
+trap '[ $? = 0 ] || touch STOP' EXIT                                         # first: any failure from here stops the peer
 [ -s cron-not-before.txt ] && [ -s stop-deadline.txt ] || { echo "release marker or deadline missing"; exit 1; }
-trap '[ $? = 0 ] || touch STOP' EXIT                                         # this shell failed: stop the peer
 DEADLINE=$(cat stop-deadline.txt)
 before() { [ ! -e STOP ] && [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "STOP or past the deadline: join or abort"; exit 1; }; }
 GAP=300                    # seconds after export A completes; the adopted minimum, never less
-before; $P d1-export "${D1[@]}" --out ops-a.sql
+before; P d1-export "${D1[@]}" --out ops-a.sql
 sleep "$GAP" & gap=$!      # starts when A has completed; sleep counts elapsed time, not the wall clock
-$P build ops-a.sql ops-a.sqlite                                        # may overlap the gap,
-$P d1-rowids "${D1[@]}" --copy ops-a.sqlite --out ops-rowids.json     # and must succeed before B (--jobs 8)
+P build ops-a.sql ops-a.sqlite                                        # may overlap the gap,
+before; P d1-rowids "${D1[@]}" --copy ops-a.sqlite --out ops-rowids.json  # and must succeed before B (--jobs 8)
 wait $gap || exit 1        # the full gap, or no export B
-before; $P d1-export "${D1[@]}" --out ops-b.sql
-$P build ops-b.sql ops-b.sqlite
-$P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire: A must equal B,
-wrangler d1 time-travel info ltds-ops                                        # so A's rowids hold for B; bookmark NOW
-$P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
-before; $P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
+before; P d1-export "${D1[@]}" --out ops-b.sql
+P build ops-b.sql ops-b.sqlite
+P compare ops-a.sqlite.manifest.json ops-b.sqlite.manifest.json             # tripwire: A must equal B,
+before; CI=1 node "<path>/wrangler.js" d1 time-travel info ltds-ops --config "$CFG"  # so A's rowids hold for B; bookmark NOW
+P build ops-b.sql ops-copy.sqlite --rowids ops-rowids.json
+before; P d1-counts "${D1[@]}" --expect ops-copy.sqlite.manifest.json "${RUN[@]}"  # live readback -> receipt
 before; RQ rqlite-load ops-copy.sqlite --url http://127.0.0.1:<fwd-n1> --voters $V "${RUN[@]}" \
    --deadline "$DEADLINE" --stop-file "$PWD/STOP"                            # fresh cluster only; checked again pre-POST
-RQ rqlite-verify --nodes http://127.0.0.1:<fwd-n1>,http://127.0.0.1:<fwd-n2>,http://127.0.0.1:<fwd-n3> \
+before; RQ rqlite-verify --nodes http://127.0.0.1:<fwd-n1>,http://127.0.0.1:<fwd-n2>,http://127.0.0.1:<fwd-n3> \
    --voters $V --expect ops-copy.sqlite.manifest.json                        # every intended voter, each forwarded directly
 date -u +%FT%TZ > ops.done                                                   # this DB copied and verified
 ```
@@ -569,7 +577,7 @@ What each step proves:
   - per table: rows, rowid stats and a SHA-256 over `rowid, *`, keeping storage class
     (`1`, `'1'` and `1.0` differ)
 
-**Any failure → "Join or abort" first, then Rollback A.** Keep `ops-copy.sqlite`, its manifest and its live
+**Any failure → "Join or abort" first, then the rollback it selects.** Keep `ops-copy.sqlite`, its manifest and its live
 receipt: they are the cutover baseline. A failed or interrupted `rqlite-load` leaves the
 cluster doubtful. Do not reload it: recreate the cluster empty, prove its voters again,
 and load once.
@@ -577,15 +585,21 @@ and load once.
 **Join or abort** (two operators and this checklist; no coordinator service):
 - Open nothing, not even the smoke host (3.1), until **both** shells have finished with
   every intended voter verified: `ops.done` **and** `delivery.done` exist, and `STOP` does
-  not. Each external admission (3.1, 3.2) is a two-operator stop: both check the run
-  directory, the deadline and each other's shell before it.
-- If either shell fails, or the stop deadline passes: `STOP` exists (or create it); start no
-  new step in either shell.
+  not. Each external admission (3.1 smoke, 3.2 public ingress, 3.3 schedulers and
+  consumers) is a two-operator stop: both check the run directory (`STOP`), the deadline
+  and each other's shell before it, and record the time it was admitted.
+- If either shell fails, `STOP` appears, or the stop deadline passes, at any point before
+  or during step 3: `STOP` exists (or create it); start no new step or admission.
   Then settle the other shell. A running read may finish or be stopped. A `rqlite-load`
   that is running, or whose outcome is unknown, is waited for or killed, and that cluster
   is marked doubtful (discard, recreate empty, never reload).
-- Only when both shells have stopped and every target is accounted for, follow Rollback A
-  for both DBs. Never restore the D1 writers while either shell could still load.
+- Only when both shells have stopped and every target is accounted for, pick the rollback
+  for both DBs:
+  - **Rollback A** only if no K3s write can have happened: 3.1 was never admitted.
+  - **Rollback B** once 3.1 was admitted, or if writes cannot be ruled out.
+
+  Never restore the D1 writers while either shell could still load. Starting step 2 again
+  goes through this same accounting first.
 
 ## 3. Opening
 
@@ -600,7 +614,8 @@ and load once.
    copy is unchanged, so B reduces to A plus a reconcile list. Review that list before
    discarding.
 2. Point the 10 public hostnames' ingress at the K3s Service.
-3. Enable the K3s schedulers and consumers with lease epoch 1.
+3. Enable the K3s schedulers and consumers with lease epoch 1, after the same
+   two-operator stop ("Join or abort").
    - Set the `CronScheduler` `notBefore` (stream C, PR #900) so that no slot runs on both
      sides. Use `cron-not-before.txt`, the common release marker written once just before
      both shells' export A (step 2), not the end of the step 1.2 deploys: trigger removal
@@ -644,6 +659,17 @@ There is nothing to reconcile.
 
 ### B. After K3s writes (rehearsed end to end)
 
+Run steps 1.5 to 4 in one rollback shell from the repo checkout. It is a new shell: the
+step 2 script's functions ended with it, so define them again first.
+```bash
+set -euo pipefail
+REPO=$(git rev-parse --show-toplevel)                                        # the checkout, before the cd
+P() { python -I "$REPO/k3s/cutover/cutover.py" "$@"; }
+W=(--wrangler "node <path>/wrangler.js")
+RQ() { RQLITE_USER=restore RQLITE_PASSWORD="$(cat <restore-password file>)" P "$@"; }  # rqlite calls only
+cd run-<run>                                                                 # step 2's run directory
+```
+
 1. **Fence K3s.**
    1. Set the ingress for all 10 hosts and the smoke host to `http_status:503`. That one
       change covers HTTP, the PA/NAS callbacks and Access logins.
@@ -657,11 +683,11 @@ There is nothing to reconcile.
    4. RPC runs in-process, so it is fenced with the above.
    5. Check: two `RQ rqlite-backup` runs a few minutes apart give the same result
       (`compare`).
-2. Back up and list what changed, with the same `RQ` (user `restore`) over the same
-   direct, proxy-free port-forward as step 2:
+2. Back up and list what changed, with the rollback shell's `RQ` (user `restore`) over
+   the same direct, proxy-free port-forward as step 2:
    ```bash
    RQ rqlite-backup --url http://127.0.0.1:<fwd-n1> --out ops-rollback.sqlite
-   $P compare ops-copy.sqlite.manifest.json ops-rollback.sqlite.manifest.json --report-only
+   P compare ops-copy.sqlite.manifest.json ops-rollback.sqlite.manifest.json --report-only
    ```
    The `compare` output is the **reconciliation list**: every table K3s changed.
 3. **Reconcile side effects** before D1 takes over. The rows copy back exactly, so the
@@ -674,15 +700,15 @@ There is nothing to reconcile.
 4. **Copy into a fresh D1.** Never import into the original: its Time Travel is the
    last resort.
    ```bash
-   $P d1-sql ops-rollback.sqlite ops-rollback            # -> ops-rollback.001.sql, ...002.query.sql ...
-   wrangler d1 create ltds-ops-rollback-<date>
-   R=(--db ltds-ops-rollback-<date> --database-id <new-id> --remote --config <cfg-with-new-id>
+   P d1-sql ops-rollback.sqlite ops-rollback            # -> ops-rollback.001.sql, ...002.query.sql ...
+   CI=1 node "<path>/wrangler.js" d1 create ltds-ops-rollback-<date>
+   R=(--db ltds-ops-rollback-<date> --database-id <new-id> --remote --config <absolute path of a cfg with the new id>
       "${W[@]}" --production-go "...")
-   $P d1-import "${R[@]}" --parts ops-rollback.parts.json --source ops-rollback.sqlite
-   $P d1-export "${R[@]}" --out check.sql && $P build check.sql check.sqlite
-   $P d1-rowids "${R[@]}" --copy check.sqlite --out check-rowids.json
-   $P build check.sql check-final.sqlite --rowids check-rowids.json
-   $P compare ops-rollback.sqlite.manifest.json check-final.sqlite.manifest.json   # required
+   P d1-import "${R[@]}" --parts ops-rollback.parts.json --source ops-rollback.sqlite
+   P d1-export "${R[@]}" --out check.sql && P build check.sql check.sqlite
+   P d1-rowids "${R[@]}" --copy check.sqlite --out check-rowids.json
+   P build check.sql check-final.sqlite --rowids check-rowids.json
+   P compare ops-rollback.sqlite.manifest.json check-final.sqlite.manifest.json   # required
    ```
    `--source` is the closed backup from step 2, unchanged. `d1-import`'s `complete`
    covers objects and row counts only; the final `compare` is the full check, and it

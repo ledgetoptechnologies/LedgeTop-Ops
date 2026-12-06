@@ -26,6 +26,9 @@ SOURCE=${SOURCE:-local}
 case $SOURCE in local|remote) ;; *) echo "SOURCE must be local or remote"; exit 1 ;; esac
 if [ "$SOURCE" = remote ]; then
   STAGING_CFG=${STAGING_CFG:?set STAGING_CFG to the staging wrangler config}
+  [ -f "$STAGING_CFG" ] || { echo "STAGING_CFG $STAGING_CFG is not a file"; exit 1; }
+  # Absolute (native for wrangler/python) before the cd into the run directory below.
+  STAGING_CFG="$(cd "$(dirname "$STAGING_CFG")" && (pwd -W 2>/dev/null || pwd))/$(basename "$STAGING_CFG")"
   ids() {  # the database_id the config binds to name $1
     "$PY" -I -c 'import json,re,sys
 c=json.loads(re.sub(r"^\s*//.*$","",open(sys.argv[1],encoding="utf-8").read(),flags=re.M))
@@ -40,6 +43,7 @@ else
   SRC_DBS="\"src-ops-staging-$RID\", \"src-delivery-staging-$RID\""
 fi
 CUT="$HERE/../cutover.py"
+mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd)  # absolute: LOG and the paths below survive the cd
 [ -e "$WORK/$RUN" ] && { echo "$WORK/$RUN exists: pick a new run id"; exit 1; }
 mkdir -p "$WORK/$RUN"; cd "$WORK/$RUN"
 LOG="$WORK/$RUN/rehearsal.log"
@@ -127,10 +131,12 @@ rollback_db() {  # rollback_db <name> <rollback id suffix> <port>
   local res
   res=$(curl -sf -XPOST "localhost:$port/db/execute" -H 'Content-Type: application/json' \
     -d "[[\"INSERT INTO d1_migrations(name, applied_at) VALUES(?, ?)\", \"9999_k3s_rehearsal_$RID.sql\", \"2026-12-04 00:00:00\"]]") || res=
-  # Exactly one statement result, no error, rows_affected the integer 1; else the reconcile list proves nothing.
+  # No envelope error, exactly one statement result with no error, rows_affected the integer 1; else the
+  # reconcile list proves nothing.
   "$PY" -I -c 'import json, sys
-r = json.loads(sys.argv[1])["results"]
-sys.exit(not (len(r) == 1 and "error" not in r[0] and type(r[0].get("rows_affected")) is int and r[0]["rows_affected"] == 1))' "$res" 2>/dev/null ||
+d = json.loads(sys.argv[1]); r = d["results"]
+sys.exit(not ("error" not in d and "error_v2" not in d and len(r) == 1 and "error" not in r[0] and "error_v2" not in r[0]
+              and type(r[0].get("rows_affected")) is int and r[0]["rows_affected"] == 1))' "$res" 2>/dev/null ||
     { echo "$name simulated K3s write failed: $res" | tee -a "$LOG"; exit 1; }
   step "$name rqlite backup" rqlite-backup --url "http://localhost:$port" --out "$name-rollback.sqlite"
   step "$name reconcile list" compare "$name-copy.sqlite.manifest.json" "$name-rollback.sqlite.manifest.json" --report-only
