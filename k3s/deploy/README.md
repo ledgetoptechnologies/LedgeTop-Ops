@@ -16,11 +16,11 @@ Hermes and Beau set.
 | `staging/env-allowlist.txt`, `check-env-allowlist.py` | Gate 1: every env var of every rendered container must equal its allowlisted line exactly, and every allowlisted line must be rendered. `--secrets` checks a Secret env file (exact names, synthetic 32-byte hex values, never printed). |
 | `check-render.py`, `dry-run-staging.sh` | The dry run: render, denylist, allowlist, then structure (namespace, pinned images, limits, selectors, ports, no any-pod policy peers) and the namespace quota (PARTIAL model, three tiers by input, Secrets counted) with A's and C's objects added. `--server` adds `kubectl apply --dry-run=server` of the verified render of the composition (with `--cloudflared`, the add-on's too): exactly what the apply would apply. |
 | `check-origin-keepalive.py` | cloudflared's `keepAliveTimeout` for `ltds-ops-workers` must be at most 4 s, under workerd's fixed 5 s idle close (every dry run, in the config the add-on's Deployment mounts, with exactly the approved ingress in order, since cloudflared takes the first matching rule; `--detached` checks a loose file in addition only). The smoke checks the 5 s side (`runtime/smoke/idle-witness.mjs`: a complete 200, then a monotonic idle clock; its controls are `idle-witness.test.mjs`). |
-| `cloudflared/` | **Optional add-on**, applied only with `apply-staging.sh --cloudflared` once Beau has created the tunnel and the Secret `cloudflared-tunnel`. The composition runs without it. One replica, the `*-k3s-staging` ingress, `keepAliveTimeout: 4s`, its own env allowlist. Metrics :2000 on NodePort 30820 with `externalTrafficPolicy: Local` (C's scrape), admitted only from the NAS 192.168.50.80/32. The recorded NodePort quota is 0: Hermes's 1-NodePort exception (8a0837f7) covers it, applied only at apply time; with it the add-on fits the recorded quota. Egress only to the Workers, files-sync, DNS and Cloudflare's tunnel ranges 198.41.192.0/24 and 198.41.200.0/24 on TCP/UDP 7844. Config is the generated `cloudflared-config-<hash>` (from `cloudflared/config.yaml`), so a rollback restores it. Not accepted until its image is pinned by the digest Hermes records with Beau's OK. |
+| `cloudflared/` | **Optional add-on**, applied only with `apply-staging.sh --cloudflared` once Beau has created the tunnel and the Secret `cloudflared-tunnel`. The composition runs without it. One replica, the `*-k3s-staging` ingress, `keepAliveTimeout: 4s`, its own env allowlist. Metrics :2000 on NodePort 30820 with `externalTrafficPolicy: Local` (C's scrape), admitted only from the NAS 192.168.50.80/32. The recorded NodePort quota is 0: Hermes's 1-NodePort exception (8a0837f7) covers it, applied only at apply time; with it the add-on fits the recorded quota. Egress only to the Workers, files-sync, DNS and Cloudflare's tunnel ranges 198.41.192.0/24 and 198.41.200.0/24 on TCP/UDP 7844. Config is the generated `cloudflared-config-<hash>` (from `cloudflared/config.yaml`), so re-applying the last good overlay restores it. Not accepted until its image is pinned by the digest Hermes records with Beau's OK. |
 | `COMPOSITION.md`, `composition.sha256` | The pinned synthetic composition: every pod's requests, limits and update strategy, totals against the quota, Job and rollout concurrency. The dry run refuses any render whose sha256 is not pinned. |
 | `seed-staff.mjs` | Gate 3: seeds the synthetic staff tester with its Access `sub` already bound, through A's pinned adapter. |
-| `apply-staging.sh`, `rollback-staging.sh` | Step 5 (`--cloudflared` adds the add-on) and its rollback (`rollback-staging.sh RECORD`: undoes exactly that attempt's recorded effects, each fenced by UID and generation/resourceVersion, refusing with a reconciliation report on any mismatch; `rollback-record.py`). `apply-staging.test.sh` is a dry run of both. |
-| `ACCEPTANCE.md` | First staging deploy: run sheet, acceptance checks, rollback. |
+| `apply-staging.sh`, `apply-receipt.py` | Step 5 (`--cloudflared` adds the add-on). Every attempt leaves a receipt: effects only from acknowledged apply responses, UNKNOWN where none came back. No automatic rollback: a failure exits non-zero (keeping the first failure's code) with a reconciliation report; recovery is manual (ACCEPTANCE.md section 7). `apply-staging.test.sh` is a dry run of every outcome. |
+| `ACCEPTANCE.md` | First staging deploy: run sheet, acceptance checks, manual recovery. |
 | `staging/` | Namespace `ltops-staging` (Hermes creates it: restricted, default-deny, quota), image tags, staging hostnames, Access audiences, probe `Host` headers. **Hostnames and audiences are placeholders.** |
 | `extract-env.sh` | Copies the production `vars` out of the built image into `base/generated/` (git-ignored), so the ConfigMaps match the image. |
 
@@ -59,11 +59,11 @@ Hermes and Beau set.
    - is more than 5 ms from its chrony source.
 
    On a refusal before the first apply, nothing is applied and the script exits non-zero; an apply that fails part
-   way leaves what was already applied (roll back with the record it printed). What is applied is the
+   way leaves what was already applied, rolls nothing back and prints a reconciliation report. What is applied is the
    verified render `composition.sha256` pins, never a second render. `apply-staging.test.sh` is a dry run of
-   every outcome and of the rollback.
-6. **Accept, or roll back,** with [`ACCEPTANCE.md`](ACCEPTANCE.md): its health, route, DB and renderer checks,
-   and `rollback-staging.sh`.
+   every outcome and of the receipt.
+6. **Accept, or recover by hand,** with [`ACCEPTANCE.md`](ACCEPTANCE.md): its health, route, DB and renderer checks,
+   and manual recovery (section 7).
 
 Not included: the tunnel and its credentials (Beau), crons and queue consumers
 (stream C), and the rqlite cluster (stream A).

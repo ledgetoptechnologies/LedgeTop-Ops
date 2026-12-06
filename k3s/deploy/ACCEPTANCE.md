@@ -1,8 +1,8 @@
 # First staging deploy: run sheet and acceptance checklist (stream B)
 
 Staging only (`ltops-staging`). Nothing here touches production. Every credential and identity is synthetic.
-Run each step only after the lead's go. Stop at the first failed check, and roll back (step 7) if anything
-is already applied.
+Run each step only after the lead's go. Stop at the first failed check, and recover by hand (step 7) if
+anything is already applied.
 
 ## 0. Preconditions (all must hold; each is someone else's PASS)
 - [ ] Hermes PASS on the clock check (Hub decision dbf5847a). Chrony is running on every node and writes
@@ -78,8 +78,8 @@ kubectl -n ltops-staging rollout status deployment/ltds-ops-workers deployment/l
 ```
 It runs the local checks, then the clock gate, then the server-side dry run of each selected render, then applies
 each in turn. A refusal before the first apply exits non-zero with nothing applied. **An apply that fails part way
-(the second overlay, or one object) leaves what was already applied:** check with `kubectl -n ltops-staging get all`,
-then roll back (step 7) with the same `--cloudflared` choice.
+(the second overlay, or one object) leaves what was already applied, and nothing is rolled back automatically:** it
+exits non-zero and prints a reconciliation report from its receipt; recover by hand with step 7.
 
 ## 5. Acceptance checks
 The tester mints tokens with the synthetic issuer's private key: issuer
@@ -132,20 +132,22 @@ Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
   about 30–50 s. The rate limiter is not HA.
 - Kubelet probes passing through kube-router's policy: confirmed only if step 5's Ready checks pass.
 
-## 7. Rollback
-```sh
-k3s/deploy/rollback-staging.sh RECORD   # RECORD: the rollback record apply-staging.sh printed (ROLLBACK_RECORD)
-```
-Just before the gate, apply-staging.sh records the state and identity (UID; generation, else resourceVersion) of
-every object in the snapshots it is about to apply, in a new record bound to their sha256 (a Secret is refused); after
-the attempt, whatever its outcome, it records each object's identity then, so each is created, changed, untouched or
-unknown. The rollback acts only on what the attempt did and only while the live identity is still what the attempt
-left: a created object is deleted; a changed one is replaced by its recorded state (a Deployment by its recorded pod
-template, so its recorded `cloudflared-config-<hash>` too), the write fenced by its live UID and resourceVersion.
-Anything unknown, recreated, written again or terminating refuses the whole rollback before any write, with a
-reconciliation report. PVCs are never deleted or replaced, only reported (exit 4). It re-reads every object, fails
-unless each matches the record, then checks every Deployment the attempt changed with `rollout status`, on every run,
-so a retry re-checks the same targets. No relative `rollout undo`, no `delete -k`, no label-wide delete. Not atomic:
-it stops at the first failure, and running it again continues from wherever the cluster is. It does not wait for the
-clock gate, because it writes no data. It never touches the namespace, Secrets, rqlite (A) or the renderer (C). If the seeded tester row must go too, ask stream A for a pinned delete as user
-`operator`.
+## 7. Manual recovery (no automatic rollback)
+There is no rollback script: a failed apply fails closed and a human reconciles. Every attempt of apply-staging.sh
+leaves a receipt (`APPLY_RECEIPT`, default `~/.ltops-staging/apply-<UTC time>-<pid>.json`, never overwritten): each
+object's identity (UID; generation, else resourceVersion) just before the gate, then the attempt's effects, taken only
+from the acknowledged `kubectl apply -o json` responses. An object is created, changed or unchanged when a response
+acknowledges it; UNKNOWN (writes may be live) when its apply started but no usable response came back; not applied
+when its apply never started (the gate or a server dry run refused first). A failure exits non-zero, keeping the
+first failure's code (else 3), and prints the reconciliation report: what was applied, what is unknown, and the last
+good pinned overlay (`last-good` beside the receipts, written only after a clean apply). Recover by forward fix:
+1. Stop. Read the report and the receipt; check each applied and UNKNOWN object in the cluster
+   (`kubectl -n ltops-staging get <kind> <name> -o yaml`, `kubectl -n ltops-staging get events`).
+2. Have a second person review the plan before any write.
+3. Forward-fix to the last good overlay: check out the commit `last-good` names, confirm the dry run reproduces its
+   snapshot sha256s (`composition.sha256`), then run `apply-staging.sh` with the same selection. That is a new,
+   gated attempt with its own receipt.
+4. No last good overlay (a first deploy): after the review, delete by hand only the objects the report lists as
+   applied, created, one by one by name, never `delete -k` or by label; resolve UNKNOWN objects by inspection first.
+Never touch the namespace, Secrets, PVCs, rqlite (A) or the renderer (C) here. If the seeded tester row must go too,
+ask stream A for a pinned delete as user `operator`.

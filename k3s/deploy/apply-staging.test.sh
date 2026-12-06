@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dry run of step 5 (apply-staging.sh) and of rollback-staging.sh, on a copy of k3s/deploy. kubectl is a stub
+# Dry run of step 5 (apply-staging.sh) and its receipt (apply-receipt.py), on a copy of k3s/deploy. kubectl is a stub
 # that renders with the real `kubectl kustomize` and records every other call; the clock files are fixtures.
 # Needs base/generated (extract-env.sh) and PYTHON pointing at a Python with PyYAML (default python3).
 #   bash k3s/deploy/apply-staging.test.sh
@@ -9,7 +9,31 @@ REAL_KUBECTL=$(command -v kubectl) || { echo "needs kubectl (for kustomize)"; ex
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
 mkdir -p "$T/bin"
 # A file given with -f is recorded as SNAP/<name> and its sha256 kept (files.sha), so a test can show it was the pinned render.
-printf '#!/bin/sh\n[ "$1" = kustomize ] && { echo "$2" >> "%s/kustomize.calls"; exec "%s" "$@"; }\nfor a; do f=$a; done\ncase "$*" in *" -f "*) sha256sum < "$f" | sed "s| .*|  $(basename "$f" .yaml)|" >> "%s/files.sha" ;; esac\necho "$*" | sed "s| -f [^ ]*/| -f SNAP/|" >> "%s/kubectl.calls"\ncase "$*" in "get -o json --ignore-not-found -f "*) exit 0 ;; *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;; *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;; "apply -f "*"${KUBECTL_FAIL_FILE:-@none@}") exit 5 ;; esac\nexit "${KUBECTL_EXIT:-0}"\n' "$T" "$REAL_KUBECTL" "$T" "$T" > "$T/bin/kubectl"
+# A real apply (-o json) is acknowledged like the API server would: each object of the file with a uid (ack.py), unless
+# KUBECTL_ACK=0 (exit 0, no response) or the apply fails (KUBECTL_EXIT, KUBECTL_FAIL_FILE: no response).
+{ printf "#!/bin/sh\nT='%s'\nREAL='%s'\n" "$T" "$REAL_KUBECTL"; cat <<'STUB'
+[ "$1" = kustomize ] && { echo "$2" >> "$T/kustomize.calls"; exec "$REAL" "$@"; }
+for a; do f=$a; done
+case "$*" in *" -f "*) sha256sum < "$f" | sed "s| .*|  $(basename "$f" .yaml)|" >> "$T/files.sha" ;; esac
+echo "$*" | sed "s| -f [^ ]*/| -f SNAP/|" >> "$T/kubectl.calls"
+case "$*" in
+  "get -o json --ignore-not-found -f "*) exit 0 ;;
+  *--dry-run=server*) exit "${KUBECTL_DRYRUN_EXIT:-0}" ;;
+  *"get secret"*) exit "${KUBECTL_GET_EXIT:-0}" ;;
+  "apply -o json -f "*"${KUBECTL_FAIL_FILE:-@none@}") exit 5 ;;
+  "apply -o json -f "*) [ "${KUBECTL_EXIT:-0}" = 0 ] || exit "$KUBECTL_EXIT"; [ "${KUBECTL_ACK:-1}" = 0 ] || exec "${PYTHON:-python3}" -I "$T/ack.py" "$f" ;;
+esac
+exit "${KUBECTL_EXIT:-0}"
+STUB
+} > "$T/bin/kubectl"
+cat > "$T/ack.py" <<'ACK'
+import json, sys, yaml
+with open(sys.argv[1], encoding="utf-8") as f:
+    docs = [d for d in yaml.safe_load_all(f) if isinstance(d, dict)]
+for i, d in enumerate(docs):
+    d["metadata"].update(uid=f"uid-{i}", generation=1)
+print(json.dumps({"kind": "List", "items": docs}))
+ACK
 printf '#!/bin/sh\n[ -f "%s/$1.prom" ] && cat "%s/$1.prom"\n' "$T" "$T" > "$T/read.sh"
 chmod +x "$T/bin/kubectl" "$T/read.sh"
 prom() { # node synced source_offset [age_s] [read_ok]
@@ -19,9 +43,9 @@ D=$T/deploy
 fail=0
 run() { # name expected_exit expect_apply(yes|no) [script args...]
   local name=$1 want=$2 want_apply=$3; shift 3
-  rm -f "$T/kubectl.calls" "$T/files.sha" "$T/kustomize.calls" "$T/rollback.json"
-  ROLLBACK_RECORD=$T/rollback.json PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
-  applied=no; grep -qx "apply -f SNAP/staging.yaml" "$T/kubectl.calls" 2>/dev/null && applied=yes
+  rm -f "$T/kubectl.calls" "$T/files.sha" "$T/kustomize.calls" "$T/receipt.json"
+  APPLY_RECEIPT=${RECEIPT:-$T/receipt.json} PATH="$T/bin:$PATH" CLOCK_GATE_NODES="prod1 prod2 prod3" CLOCK_GATE_READ="sh $T/read.sh" bash "${SCRIPT:-$D/apply-staging.sh}" "$@" > "$T/out" 2>&1; rc=$?
+  applied=no; grep -qx "apply -o json -f SNAP/staging.yaml" "$T/kubectl.calls" 2>/dev/null && applied=yes
   if [ "$rc" = "$want" ] && [ "$applied" = "$want_apply" ]; then echo "ok: $name (exit $rc, applied $applied)"
   else echo "FAIL: $name: exit $rc (want $want), applied $applied (want $want_apply)"; cat "$T/out"; fail=1; fi
 }
@@ -30,15 +54,20 @@ calls_are() { # name expected-calls (newline separated)
 good() { prom prod1 1 0.0001; prom prod2 1 -0.0049; prom prod3 1 0.0012; }
 
 fresh; good;                            run "all checks pass, all nodes within 5 ms: apply runs" 0 yes
-calls_are "pre-apply state read, server dry run, the apply, then the effects read, all of the verified snapshot" "get -o json --ignore-not-found -f SNAP/staging.yaml
+calls_are "pre-apply state read, server dry run, then the apply, all of the verified snapshot; no read after it" "get -o json --ignore-not-found -f SNAP/staging.yaml
 apply --dry-run=server -f SNAP/staging.yaml
-apply -f SNAP/staging.yaml
-get -o json --ignore-not-found -f SNAP/staging.yaml"
+apply -o json -f SNAP/staging.yaml"
 [ "$(sort "$T/kustomize.calls")" = "$(printf '%s
 ' "$D/cloudflared" "$D/staging")" ] && echo "ok:   ...each overlay rendered once: the denylist, every check and the apply read the same snapshot" || { echo "FAIL: overlays rendered more than once"; cat "$T/kustomize.calls"; fail=1; }
-grep -q '"pre": null' "$T/rollback.json" && grep -q '"effect": "none"' "$T/rollback.json" && echo "ok:   ...the rollback record names the snapshot's objects and the attempt's effects" || { echo "FAIL: no rollback record"; fail=1; }
+grep -q '"pre": null' "$T/receipt.json" && [ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "created"' ] \
+  && echo "ok:   ...the receipt names each object and its effect, taken from the acknowledged apply response (created)" || { echo "FAIL: receipt effects"; cat "$T/receipt.json"; fail=1; }
+grep -q "^$(grep '  staging$' "$SRC/composition.sha256")\$" "$T/last-good" && grep -qx "receipt $T/receipt.json" "$T/last-good" && grep -q 'selection: composition only' "$T/last-good" \
+  && echo "ok:   ...last-good records the pinned overlay, its selection and receipt" || { echo "FAIL: last-good"; cat "$T/last-good"; fail=1; }
 [ "$(sort -u "$T/files.sha")" = "$(grep '  staging$' "$SRC/composition.sha256")" ] && echo "ok:   ...the file applied is the pinned staging render"   || { echo "FAIL: applied file is not the pinned render"; cat "$T/files.sha"; fail=1; }
 good; prom prod2 1 0.0051;              run "prod2 offset 5.1 ms: refused" 1 no
+[ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "none"' ] && calls_are "  ...only the pre-apply read" "get -o json --ignore-not-found -f SNAP/staging.yaml" \
+  && grep -q 'not applied (its apply never started): ' "$T/out" && ! grep -qE 'applied, |UNKNOWN' "$T/out" && grep -q 'FAILED, exit 1 (clock' "$T/out" \
+  && echo "ok:   ...the clock refused before any apply (Hermes countercase): zero effects, the gate's exit 1 kept, report says not applied" || { echo "FAIL: clock-refused effects"; cat "$T/receipt.json" "$T/out"; fail=1; }
 good; prom prod3 0 0.0001;              run "prod3 unsynchronised: refused" 1 no
 good; prom prod1 1 0.0001 600;          run "prod1 metrics stale (600 s): refused" 1 no
 good; rm "$T/prod2.prom";               run "prod2 unreadable: refused" 1 no
@@ -46,7 +75,18 @@ good; prom prod3 1 0.0001 10 0;         run "prod3 chrony query failed (read_ok 
 good; sed -i /read_ok/d "$T/prod1.prom"; run "prod1 read_ok missing (UNKNOWN): refused" 1 no
 good; echo "ltops_clock_source_offset_seconds 0.0001" >> "$T/prod2.prom"; run "prod2 duplicate offset line (ambiguous): refused" 1 no
 good; KUBECTL_DRYRUN_EXIT=4 run "server dry run fails: apply never runs, exit passes through" 4 no
-good; KUBECTL_EXIT=3 run "gate and dry run pass but kubectl apply fails: exit passes through" 3 yes
+good; KUBECTL_EXIT=7 run "gate and dry run pass but kubectl apply fails: its exit 7 passes through" 7 yes
+grep -q 'UNKNOWN, writes may be live: ' "$T/out" && grep -q 'FAILED, exit 7 (effects unresolved' "$T/out" && grep -q 'last good pinned overlay (forward-fix to it after review):' "$T/out" \
+  && echo "ok:   ...report: its objects UNKNOWN, and the last good overlay to forward-fix to" || { echo "FAIL: failed-apply report"; cat "$T/out"; fail=1; }
+good; KUBECTL_ACK=0 run "apply exits 0 but acknowledges nothing (Hermes ack 0): exit 3, never 0 with no effects" 3 yes
+[ "$(tail -1 "$T/kubectl.calls")" = "apply -o json -f SNAP/staging.yaml" ] && [ "$(grep -o '"effect": "[a-z]*"' "$T/receipt.json" | sort -u)" = '"effect": "unknown"' ] \
+  && grep -q 'UNKNOWN, writes may be live: ' "$T/out" && ! grep -q 'applied, ' "$T/out" \
+  && echo "ok:   ...no read after the apply can stand in for its response: every object unknown" || { echo "FAIL: ack 0"; cat "$T/receipt.json" "$T/out"; fail=1; }
+rm -f "$T/last-good"; good; KUBECTL_ACK=0 run "no earlier good apply recorded: exit 3" 3 yes
+grep -q 'no earlier good apply is recorded here: treat this as a first deploy' "$T/out" && echo "ok:   ...report says first deploy" || { echo "FAIL: first-deploy report"; cat "$T/out"; fail=1; }
+rm -f "$T/kept.json"; good; RECEIPT=$T/kept.json run "receipt at an explicit path: apply runs" 0 yes
+RECEIPT=$T/kept.json run "a second attempt on the same receipt: refused before the gate" 1 no
+grep -q 'already exists; each attempt needs its own receipt' "$T/out" && calls_are "  ...only the pre-apply read" "get -o json --ignore-not-found -f SNAP/staging.yaml" || { echo "FAIL: receipt reuse"; cat "$T/out"; fail=1; }
 
 # Local checks refuse before the cluster is touched at all (no kubectl call, not even the dry run).
 fresh; good; sed -i '/SYNC__CF_ACCESS_GROUP_NAME=/d' "$D/staging/env-allowlist.txt"
@@ -113,15 +153,15 @@ get -o json --ignore-not-found -f SNAP/staging.yaml
 get -o json --ignore-not-found -f SNAP/cloudflared.yaml
 apply --dry-run=server -f SNAP/staging.yaml
 apply --dry-run=server -f SNAP/cloudflared.yaml
-apply -f SNAP/staging.yaml
-apply -f SNAP/cloudflared.yaml
-get -o json --ignore-not-found -f SNAP/staging.yaml
-get -o json --ignore-not-found -f SNAP/cloudflared.yaml"
+apply -o json -f SNAP/staging.yaml
+apply -o json -f SNAP/cloudflared.yaml"
 KUBECTL_GET_EXIT=1 run "--cloudflared without the Secret: refused" 1 no --cloudflared
 calls_are "  ...nothing but the Secret lookup" "-n ltops-staging get secret cloudflared-tunnel -o name"
 good; KUBECTL_DRYRUN_EXIT=4 run "--cloudflared, server dry run fails: nothing applied" 4 no --cloudflared
 good; KUBECTL_FAIL_FILE=cloudflared.yaml run "--cloudflared, the add-on's apply fails after the composition's: exit passes through" 5 yes --cloudflared
-grep -qF "what it applied stays: check, then rollback-staging.sh $T/rollback.json" "$T/out" && echo "ok:   ...says the composition stays applied and how to roll back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
+grep -q 'applied, created: Deployment/ltops-staging/' "$T/out" && grep -q 'UNKNOWN, writes may be live: Deployment/ltops-staging/cloudflared' "$T/out" && grep -q 'FAILED, exit 5 (effects unresolved' "$T/out" \
+  && grep -q 'Nothing is rolled back: reconcile by hand from the report' "$T/out" \
+  && echo "ok:   ...the earlier failure's exit 5 kept; report: composition applied, add-on unknown; nothing rolled back" || { echo "FAIL: partial apply not named"; cat "$T/out"; fail=1; }
 run "unknown flag: usage, nothing called" 2 no --tunnel; calls_are "  ...kubectl was never called" ""
 # The private preflight (dry-run-staging.sh --server) selects exactly what the apply would: the composition alone,
 # or with --cloudflared the add-on too; and it sends the verified render, never a second one from the source.
@@ -188,79 +228,20 @@ kubectl kustomize "$D/cloudflared" > "$T/cf.yaml"
 grep -q "is allowed only on cloudflared's policy (the add-on input)" "$T/out" && grep -q 'Service/cloudflared-metrics: type NodePort: only the cloudflared add-on may' "$T/out" \
   && echo "ok: the add-on's objects given as composition input are refused (its label does not make it the add-on)" || { echo "FAIL: addon-by-label"; cat "$T/out"; fail=1; }
 
-# Rollback (rollback-record.py, rollback-staging.sh) on a record-only fake cluster (fake-kubectl.py: UIDs per
-# incarnation, resourceVersions, generations, write preconditions; not real Kubernetes): only what this attempt did
-# is undone, only while each object is still what the attempt left; anything else refuses before any write.
-fresh; PY=${PYTHON:-python3}; mkdir -p "$T/fbin"
-printf '#!/bin/sh\nexec "%s" -I "%s/fake-kubectl.py" "%s/state.json" "%s/fcalls" "$@"\n' "$PY" "$D" "$T" "$T" > "$T/fbin/kubectl"; chmod +x "$T/fbin/kubectl"
-fk() { PATH="$T/fbin:$PATH" kubectl "$@"; }
-seed() { echo '{}' > "$T/state.json"; for f; do fk apply -f "$f" > /dev/null; done; rm -f "$T/fcalls" "$T/rec.json"; }
-rec() { local v=$1 p=(); shift; for f; do fk get -o json --ignore-not-found -f "$f" > "$f.$v"; p+=("$f" "$f.$v"); done; "$PY" -I "$D/rollback-record.py" "$v" "$T/rec.json" "${p[@]}" > "$T/out" 2>&1; }
-attempt() { # "snapshots" files-the-attempt-applies...: capture, apply, effects (as apply-staging.sh does)
-  local snaps=$1; shift; rec capture $snaps; for f; do fk apply -f "$f" > /dev/null; done; rec effects $snaps; }
-rollback() { rm -f "$T/fcalls"; PATH="$T/fbin:$PATH" bash "$D/rollback-staging.sh" "$@" > "$T/out" 2>&1; }
-obj() { "$PY" -I -c 'import json,sys; s=json.load(open(sys.argv[1])); o=s.get(sys.argv[2]); print("absent" if o is None else "%s writes=%d" % (o["obj"]["spec"]["template"]["spec"]["containers"][0]["image"] if o["obj"]["kind"] == "Deployment" else "present", o["writes"]))' "$T/state.json" "$1"; }
-keys() { "$PY" -I -c 'import json,sys; print(sorted(k for k in json.load(open(sys.argv[1])) if not k.startswith("_")))' "$T/state.json"; }
-writes() { grep -c -E '^(replace|delete|create|apply) ' "$T/fcalls"; }
-check() { if [ "$2" = "$3" ]; then echo "ok:   ...$1"; else echo "FAIL: $1: got '$2', want '$3'"; cat "$T/out"; fail=1; fi; }
-kubectl kustomize "$D/staging" > "$T/snap.yaml"; kubectl kustomize "$D/cloudflared" > "$T/snapcf.yaml"
-NEW=$(grep -o 'ltds-ops-workers:[0-9a-f]*-[0-9a-f]*' "$T/snap.yaml" | head -1 | cut -d: -f2)
-sed "s|:$NEW|:pre000000000-pre0000000|g" "$T/snap.yaml" > "$T/pre.yaml"
-wonly() { "$PY" -I -c 'import sys,yaml; print(yaml.safe_dump([d for d in yaml.safe_load_all(open(sys.argv[1])) if d and d["kind"] == "Deployment" and d["metadata"]["name"] == "ltds-ops-workers"][0]))' "$1"; }
-wonly "$T/snap.yaml" > "$T/workers-only.yaml"; sed "s|:$NEW|:third00000000-third000000|" "$T/workers-only.yaml" > "$T/workers-third.yaml"
-printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: unrelated, namespace: ltops-staging }\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: { name: cloudflared-config-older, namespace: ltops-staging, labels: { app.kubernetes.io/name: cloudflared } }\n' > "$T/unrelated.yaml"
-W=Deployment/ltops-staging/ltds-ops-workers; SI=Deployment/ltops-staging/ltds-d1-standin
-# Hermes's model (pre Workers 3 / stand-in 7, partial Workers 4 / stand-in 7): only the Workers changed. Status
-# updates afterwards move resourceVersions but not generations: they are not a later write.
-seed "$T/pre.yaml" "$T/unrelated.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"; fk _status $W; fk _status $SI
-rollback "$T/rec.json"; check "partial apply (only the Workers changed): rollback exits 0" "$?" 0
-check "the Workers are back to the recorded template" "$(obj $W)" "ltds-ops-workers:pre000000000-pre0000000 writes=3"
-check "the stand-in, untouched by the attempt, is never written" "$(obj $SI)" "ltds-ops-standin:pre000000000-pre0000000 writes=1"
-check "kubectl calls: read, replace the Workers alone (fenced), re-read, health of the Workers" "$(sed 's|-f [^ ]*/|-f W/|' "$T/fcalls")" "get -o json --ignore-not-found -f W/inventory.json
-replace -f W/replace.json
-get -o json --ignore-not-found -f W/inventory.json
--n ltops-staging rollout status deployment/ltds-ops-workers --timeout=300s"
-check "objects outside the inventory are untouched" "$(obj ConfigMap/ltops-staging/unrelated) $(obj ConfigMap/ltops-staging/cloudflared-config-older)" "present writes=1 present writes=1"
-# Health: a retry keeps the restored targets and checks their health again (Hermes: 1 health call, retry exit 0).
-seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"
-FAKE_UNHEALTHY=1 rollback "$T/rec.json"; check "restored but unhealthy: rollback fails" "$?:$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "1:1"
-FAKE_UNHEALTHY=1 rollback "$T/rec.json"; check "retry, still unhealthy: no write, the same target checked again, still fails" "$?:$(writes):$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "1:0:1"
-grep -q "already restored: $W" "$T/out" && echo "ok:   ...reports the Workers as already restored" || { echo "FAIL: already restored not reported"; cat "$T/out"; fail=1; }
-rollback "$T/rec.json"; check "retry, healthy: no write, health checked, exit 0" "$?:$(writes):$(grep -c 'rollout status deployment/ltds-ops-workers' "$T/fcalls")" "0:0:1"
-# An attempt that wrote nothing, then a later deploy of the same names: none of it is this attempt's.
-seed; attempt "$T/snap.yaml"; fk apply -f "$T/snap.yaml" > /dev/null
-rollback "$T/rec.json"; check "no-write attempt, later objects with the same names: exit 0, nothing written" "$?:$(writes)" "0:0"
-check "the later objects stay" "$(obj $W)" "ltds-ops-workers:$NEW writes=1"
-# Identity changed after the attempt: refuse the whole rollback before any write, with a report.
-seed; attempt "$T/snap.yaml" "$T/snap.yaml"; fk delete -f "$T/workers-only.yaml" > /dev/null; fk apply -f "$T/workers-only.yaml" > /dev/null
-rollback "$T/rec.json"; check "created by the attempt, then recreated (another UID): refused, nothing written" "$?:$(writes)" "1:0"
-grep -q "REFUSED before any write" "$T/out" && grep -q "$W: created by this attempt as uid" "$T/out" && echo "ok:   ...the reconciliation report names it" || { echo "FAIL: report"; cat "$T/out"; fail=1; }
-seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"; fk apply -f "$T/workers-third.yaml" > /dev/null
-rollback "$T/rec.json"; check "changed by the attempt, then written again: refused, nothing written" "$?:$(writes)" "1:0"
-grep -q "$W: changed again since the attempt" "$T/out" && echo "ok:   ...the report names the later write" || { echo "FAIL: report"; cat "$T/out"; fail=1; }
-check "the later write stays" "$(obj $W)" "ltds-ops-workers:third00000000-third000000 writes=3"
-# First deploy, with the add-on: everything it created is deleted, by name and fenced UID, and nothing else.
-seed "$T/unrelated.yaml"; attempt "$T/snap.yaml $T/snapcf.yaml" "$T/snap.yaml" "$T/snapcf.yaml"
-rollback "$T/rec.json"; check "first deploy: rollback exits 0" "$?" 0
-check "only the two unrelated ConfigMaps are left" "$(keys)" "['ConfigMap/ltops-staging/cloudflared-config-older', 'ConfigMap/ltops-staging/unrelated']"
-check "one delete of exactly the created objects; no -k, no label selector, no rollout undo" "$(grep -c -E ' -k | -l |rollout undo' "$T/fcalls"):$(grep -c '^delete ' "$T/fcalls")" "0:1"
-# A restore that does not take is reported, not passed.
-seed "$T/pre.yaml"; attempt "$T/snap.yaml" "$T/workers-only.yaml"
-FAKE_REPLACE_NOOP=1 rollback "$T/rec.json"; check "a replace that changes nothing: rollback fails" "$?" 1
-grep -q "NOT restored: $W does not match its record" "$T/out" && echo "ok:   ...names the object" || { echo "FAIL: unrestored object not named"; cat "$T/out"; fail=1; }
-# PVCs are never deleted or recreated: reported, exit 4.
-printf 'apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: { name: data, namespace: ltops-staging }\nspec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }\n' > "$T/pvc.yaml"
-seed; attempt "$T/pvc.yaml" "$T/pvc.yaml"; rollback "$T/rec.json"
-check "a PVC the attempt created: left, reported, exit 4" "$?:$(writes):$(obj PersistentVolumeClaim/ltops-staging/data)" "4:0:present writes=1"
-grep -q "rollback never deletes or replaces a PVC" "$T/out" && echo "ok:   ...the PVC is in the report" || { echo "FAIL: PVC report"; cat "$T/out"; fail=1; }
-# Records: one per attempt, effects once, bound to the snapshot bytes; no effects means refuse.
-seed; rec capture "$T/snap.yaml"; rollback "$T/rec.json"; check "no effects recorded: refused, nothing written" "$?:$(writes)" "1:0"
-grep -q "the record has no effects" "$T/out" && echo "ok:   ...says why" || { echo "FAIL: no-effects reason"; cat "$T/out"; fail=1; }
-rec capture "$T/snap.yaml"; check "a second capture onto the same record: refused" "$?:$(grep -c 'already exists' "$T/out")" "1:1"
-rec effects "$T/snapcf.yaml"; check "effects for other snapshot bytes: refused" "$?:$(grep -c 'not the ones' "$T/out")" "1:1"
-rec effects "$T/snap.yaml"; rec effects "$T/snap.yaml"; check "effects recorded twice: refused" "$?:$(grep -c 'already has its effects' "$T/out")" "1:1"
-printf 'apiVersion: v1\nkind: Secret\nmetadata: { name: s, namespace: ltops-staging }\n' > "$T/secret.yaml"; seed
-rec capture "$T/secret.yaml"; check "a Secret in the inventory: capture refused (the record never holds Secret content)" "$?:$(grep -c 'never holds Secret content' "$T/out")" "1:1"
-rollback; check "rollback without a record: usage" "$?" 2
-rollback "$T/no-such.json"; check "rollback with a missing record: usage" "$?" 2
+# The receipt alone (apply-receipt.py): never holds a Secret, never overwritten, effects written once.
+printf 'apiVersion: v1\nkind: Secret\nmetadata: { name: s, namespace: ltops-staging }\n' > "$T/secret.yaml"; : > "$T/secret.live"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/r1.json" "$T/secret.yaml" "$T/secret.live" > "$T/out" 2>&1
+[ $? != 0 ] && [ ! -e "$T/r1.json" ] && grep -q 'never holds Secret content' "$T/out" && echo "ok: a Secret in the inventory: capture refused, no receipt" || { echo "FAIL: Secret capture"; cat "$T/out"; fail=1; }
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: c, namespace: ltops-staging }\n' > "$T/c.yaml"; : > "$T/c.live"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/r2.json" "$T/c.yaml" "$T/c.live" > /dev/null 2>&1
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/r2.json" "$T/c.yaml" > /dev/null 2>&1; e1=$?
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/r2.json" "$T/c.yaml" > "$T/out" 2>&1; e2=$?
+[ "$e1:$e2" = 0:1 ] && grep -q 'already has its effects' "$T/out" && echo "ok: effects recorded once (never started: none, exit 0); a second write refused" || { echo "FAIL: effects twice ($e1:$e2)"; cat "$T/out"; fail=1; }
+: > "$T/c.yaml.started"; echo '{"kind": "List", "items": [{"kind": "ConfigMap", "metadata": {"name": "c", "namespace": "ltops-staging"}}]}' > "$T/c.yaml.applied"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/r3.json" "$T/c.yaml" "$T/c.live" > /dev/null 2>&1
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/r3.json" "$T/c.yaml" > "$T/out" 2>&1; e=$?
+[ "$e" = 3 ] && grep -q '"effect": "unknown"' "$T/r3.json" && echo "ok: a response without a uid acknowledges nothing: unknown, exit 3" || { echo "FAIL: uid-less ack ($e)"; cat "$T/out"; fail=1; }
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" capture "$T/r4.json" "$T/c.yaml" "$T/c.live" > /dev/null 2>&1; echo "# changed" >> "$T/c.yaml"
+"${PYTHON:-python3}" -I "$SRC/apply-receipt.py" effects "$T/r4.json" "$T/c.yaml" > "$T/out" 2>&1
+[ $? = 1 ] && grep -q 'not the ones' "$T/out" && echo "ok: effects for other snapshot bytes: refused" || { echo "FAIL: snapshot check"; cat "$T/out"; fail=1; }
 exit $fail
