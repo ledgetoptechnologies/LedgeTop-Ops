@@ -94,7 +94,9 @@ class AuthTests(unittest.TestCase):
         rsa = lambda n, e: json.dumps({"keys": [{"kty": "RSA", "kid": "k1", "n": uint(n), "e": uint(e)}]}).encode()
         for bad in (b"{}", b'{"keys": "x"}', b'{"keys": [1]}', b'{"keys": [{"kty": "RSA", "kid": "k1"}]}', b"[]",
                     b'{"keys":[{"kty":"RSA","kid":"k1","n":"AA","e":"AA"}]}', rsa(0, e), rsa(n >> 1100, e),
-                    rsa(n, 1), rsa(n, 65536), rsa(n, 0)):
+                    rsa(n, 1), rsa(n, 65536), rsa(n, 0), b'{"keys": [{}]}', b'{"keys": [{"kty": null}]}',
+                    b'{"keys": [{"kty": 7}]}', b'{"keys": [{"kty": ""}]}', b'{"keys": [{"kty": "RSA", "alg": null}]}',
+                    b'{"keys": [{"kty": "RSA", "alg": 7}]}', b'{"keys": [{"kty": "RSA", "alg": ""}]}'):
             with self.subTest(document=bad):
                 keys = jwks()
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)

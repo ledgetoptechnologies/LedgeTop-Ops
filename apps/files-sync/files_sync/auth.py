@@ -48,9 +48,11 @@ def parse_jwks(document) -> dict[str, tuple[int, int]]:
         raise ValueError("not a JWKS")
     keys = {}
     for k in document["keys"]:
-        if not isinstance(k, dict):
+        if not isinstance(k, dict) or not isinstance(k.get("kty"), str) or not k["kty"]:
             raise ValueError("bad key")
-        if k.get("kty") != "RSA" or k.get("alg", "RS256") != "RS256":
+        if k["kty"] == "RSA" and "alg" in k and not (isinstance(k["alg"], str) and k["alg"]):
+            raise ValueError("bad alg")  # absent alg is fine; a present one must say something
+        if k["kty"] != "RSA" or k.get("alg", "RS256") != "RS256":
             continue
         kid, n, e = k.get("kid"), k.get("n"), k.get("e")
         if not all(isinstance(v, str) and v for v in (kid, n, e)):
