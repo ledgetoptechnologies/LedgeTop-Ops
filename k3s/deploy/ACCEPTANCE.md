@@ -15,13 +15,15 @@ is already applied.
 - [ ] Stream C's renderer is applied from C's `k3s/bindings/manifests/staging` at `5adf3e57e`. The image is
       `docker.io/ltops-staging/thumbnail-renderer@sha256:448d240ba4019b3af52dde528fefe924380e486fff4d9c98ad714688d8fbbe5c`
       (config `791f98f0…`; tarball `bacd41bd…`, 281,600,000 bytes; source `7a51a77a1`; Hermes PASS).
-- [ ] The cloudflared pods carry `app.kubernetes.io/name: cloudflared`. They route the staging hostnames to
-      `ltds-ops-workers:8080` (ops), `:8081` (portal/delivery) and `:8082` (ops-sync).
-- [ ] cloudflared's `originRequest.keepAliveTimeout` for those rules is at most `4s`. workerd closes idle
-      connections at 5 s and cannot be configured otherwise; with cloudflared's 1m30s default, a request on a
-      closing connection fails. `check-origin-keepalive.py` checks the config (step 2, `CLOUDFLARED_CONFIG`).
+- [ ] **Beau** has created the staging tunnel (locally managed) and its DNS routes for the `*-k3s-staging`
+      hostnames in `staging/cloudflared.yaml`, and the Secret `cloudflared-tunnel` (keys `credentials.json`: the
+      tunnel's credentials file; `tunnel-id`: its UUID). B ships no tunnel, token or credential.
+- [ ] cloudflared (B's `staging/cloudflared.yaml`) routes ops and incoming to `ltds-ops-workers:8080`, portal and
+      delivery to `:8081`, ops-sync to `:8082`, files to `files-sync:8080`, with `keepAliveTimeout: 4s` (workerd
+      closes idle connections at 5 s, unconfigurable). Every dry run checks it with `check-origin-keepalive.py`.
 - [ ] Images are imported on every node from tarballs whose hashes match `staging-images.md`:
-      `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`.
+      `ltds-ops-workers` / `ltds-ops-standin` `bd072e2f2074-ceff22bff6`; and `docker.io/cloudflare/cloudflared:2026.10.3`
+      (`imagePullPolicy: Never`), whose download and digest Hermes records with Beau's OK.
 
 ## 1. Secrets (synthetic only, never in git, never printed)
 For each Worker `w` in `ledgetop-ops`, `ledgetop-clients` and `ledgetop-ops-sync`:
@@ -40,8 +42,8 @@ RQLITE_OVERLAY=<E's k3s/d1-rqlite/manifests/staging> PYTHON=python3 k3s/deploy/d
 PYTHON=python3 k3s/deploy/dry-run-staging.sh --server   # adds kubectl apply --dry-run=server
 ```
 Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
-Add `CLOUDFLARED_CONFIG=<cloudflared's config.yaml, or the manifest with its ConfigMap>` to both; without it the
-keep-alive ordering is not checked, and the dry run says so.
+The keep-alive ordering is checked in the overlay's own cloudflared ConfigMap on every run;
+`CLOUDFLARED_CONFIG=<file>` checks another config instead.
 If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml>
 FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. Until E's rqlite-ops policy admits
 `files-sync` and Hermes raises the quota (it needs 6100m CPU and 7 PVCs), that dry run is refused.
@@ -71,7 +73,9 @@ For each Workers pod `P` (repeat every check on both):
 Send every request with `Host` set to that Worker's `EXPECTED_HOST`.
 
 **Health and identity**
-- [ ] 2/2 Workers pods are Ready, on different nodes; 1/1 stand-in is Ready; there are no restarts.
+- [ ] 2/2 Workers pods are Ready, on different nodes; 1/1 stand-in and 1/1 cloudflared are Ready; there are no restarts.
+- [ ] cloudflared's log shows registered tunnel connections, and `GET https://ops-k3s-staging.ledgetop.app/health`
+      through the tunnel returns 200 (Access in front, if Hermes has set it, may answer first).
 - [ ] Each pod's `status.containerStatuses[].imageID` is `…ltds-ops-workers@sha256:ac394f9c…`
       (stand-in: `…@sha256:bd356e92…`; renderer: `…@sha256:448d240b…`).
 - [ ] `GET :18080/health` (Host `ops-k3s-staging.ledgetop.app`) returns 200, and

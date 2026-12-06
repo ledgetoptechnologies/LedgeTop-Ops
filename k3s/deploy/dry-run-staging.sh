@@ -8,8 +8,8 @@
 # counted from constants. It is checked here, never applied by B. PYTHON names a Python with PyYAML (default python3).
 # FILES_SYNC_MANIFEST names the Files session's apps/files-sync/deploy/staging.yaml and FILES_SYNC_TAG its image
 # tag; checked with the rest (quota, both ends of its flows), never applied by B.
-# CLOUDFLARED_CONFIG names cloudflared's config.yaml (or the manifest holding its ConfigMap): its keepAliveTimeout
-# for ltds-ops-workers must be under workerd's 5 s idle close (check-origin-keepalive.py). Not B's file; checked only.
+# cloudflared's keepAliveTimeout for ltds-ops-workers must be under workerd's 5 s idle close (check-origin-keepalive.py).
+# It is checked on every run, in the overlay's own cloudflared ConfigMap; CLOUDFLARED_CONFIG names another file to check.
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 PY=${PYTHON:-python3}
@@ -30,7 +30,6 @@ fi
 bash "$DIR/check-staging.sh"
 "$PY" -I "$DIR/check-env-allowlist.py" "$T/b.yaml" "$DIR/staging/env-allowlist.txt"
 "$PY" -I "$DIR/check-render.py" "${renders[@]}"
-if [ -n "${CLOUDFLARED_CONFIG:-}" ]; then "$PY" -I "$DIR/check-origin-keepalive.py" "$CLOUDFLARED_CONFIG"
-else echo "dry run: CLOUDFLARED_CONFIG not set; cloudflared's origin keepAliveTimeout (must be under 5 s) not checked"; fi
+"$PY" -I "$DIR/check-origin-keepalive.py" "${CLOUDFLARED_CONFIG:-$T/b.yaml}"
 [ "${1:-}" = --server ] && kubectl apply --dry-run=server -k "$DIR/staging"
 echo "dry run: ok"

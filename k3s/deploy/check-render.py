@@ -28,7 +28,7 @@ QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "cpu_m": 6000, "mem_mi": 6144}
 C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
 A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
 RQLITE = {"rqlite-ops", "rqlite-delivery"}
-EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify"}  # pods of workloads never rendered here
+EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify", "files-sync"}  # pods of workloads never rendered here
 
 
 def cpu_m(v):
@@ -57,6 +57,25 @@ def matches(sel, labels):
         if not ok:
             return False
     return True
+
+
+CLOUDFLARED = {"matchLabels": {"app.kubernetes.io/name": "cloudflared"}}
+PRIVATE = {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"}
+
+
+def ipblock_problem(pod_selector, direction, block, ports):
+    """Address peers exist only for cloudflared: out to the public Cloudflare edge on 7844, never to a private
+    range; in from single node addresses on its metrics port 2000. Anything else is refused."""
+    nums = {p.get("port") for p in ports}
+    if pod_selector != CLOUDFLARED:
+        return "is allowed only on cloudflared's policy"
+    if direction == "egress":
+        if block.get("cidr") != "0.0.0.0/0" or not PRIVATE <= set(block.get("except", [])):
+            return "must be 0.0.0.0/0 except every private, CGNAT, link-local and loopback range"
+        return None if nums == {7844} else "may carry port 7844 only (the Cloudflare edge)"
+    if not block.get("cidr", "").endswith("/32") or block.get("except"):
+        return "must be a single node address (/32)"
+    return None if nums == {2000} else "may carry port 2000 only (metrics)"
 
 
 def main(paths):
@@ -106,9 +125,15 @@ def main(paths):
                     errs.append(f"{where}: a rule with no peers allows every peer")
                 if not r.get("ports"):
                     errs.append(f"{where}: a rule with no ports allows every port")
-            for peer in [p for r in rules for p in r.get("from", r.get("to", []))]:
+            peers = [(dirn, r, p) for dirn in ("ingress", "egress") for r in d["spec"].get(dirn, []) for p in r.get("from", r.get("to", []))]
+            for dirn, r, peer in peers:
                 ps, ns = peer.get("podSelector"), peer.get("namespaceSelector")
-                if "ipBlock" in peer or ps in (None, {}) or ns == {}:
+                if "ipBlock" in peer:
+                    bad = ipblock_problem(d["spec"]["podSelector"], dirn, peer["ipBlock"], r.get("ports", []))
+                    if bad:
+                        errs.append(f"{where}: address peer {peer['ipBlock']} {bad}")
+                    continue
+                if ps in (None, {}) or ns == {}:
                     errs.append(f"{where}: peer {peer} matches any pod, namespace or address")
                     continue
                 named = set((ps.get("matchLabels") or {}).values()) | {v for e in ps.get("matchExpressions", []) for v in e.get("values", [])}

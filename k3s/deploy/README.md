@@ -15,7 +15,8 @@ Hermes and Beau set.
 | `check-staging.sh` | Renders the staging overlay and fails on production hostnames, the production account id, SMTP notifications on, or `REPLACE_` placeholders (`--allow-placeholders` to skip the last). This is a denylist. |
 | `staging/env-allowlist.txt`, `check-env-allowlist.py` | Gate 1: every env var of every rendered container must equal its allowlisted line exactly, and every allowlisted line must be rendered. `--secrets` checks a Secret env file (exact names, synthetic 32-byte hex values, never printed). |
 | `check-render.py`, `dry-run-staging.sh` | The dry run: render, denylist, allowlist, then structure (namespace, pinned images, limits, selectors, ports, no any-pod policy peers) and the namespace quota with A's and C's objects added. `--server` adds `kubectl apply --dry-run=server`. |
-| `check-origin-keepalive.py` | cloudflared's `keepAliveTimeout` for `ltds-ops-workers` must be at most 4 s, under workerd's fixed 5 s idle close (run by the dry run with `CLOUDFLARED_CONFIG`). The smoke checks the 5 s side. |
+| `check-origin-keepalive.py` | cloudflared's `keepAliveTimeout` for `ltds-ops-workers` must be at most 4 s, under workerd's fixed 5 s idle close (every dry run, on `staging/cloudflared.yaml`). The smoke checks the 5 s side. |
+| `staging/cloudflared.yaml` | The staging tunnel connector: one replica (quota), the `*-k3s-staging` ingress, `keepAliveTimeout: 4s`, metrics on NodePort 30820 for C, egress only to the Workers, files-sync, DNS and the Cloudflare edge on 7844. Beau creates the tunnel and the Secret `cloudflared-tunnel`. |
 | `seed-staff.mjs` | Gate 3: seeds the synthetic staff tester with its Access `sub` already bound, through A's pinned adapter. |
 | `apply-staging.sh`, `rollback-staging.sh` | Step 5 and its rollback (`--remove` the first time, `--undo` after). `apply-staging.test.sh` is a dry run of both. |
 | `ACCEPTANCE.md` | First staging deploy: run sheet, acceptance checks, rollback. |
