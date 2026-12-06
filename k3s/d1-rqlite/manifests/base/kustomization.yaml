@@ -1,0 +1,4 @@
+# rqlite members for D1 on rqlite (stream A's proof). Overlays set the namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [rqlite.yaml]
