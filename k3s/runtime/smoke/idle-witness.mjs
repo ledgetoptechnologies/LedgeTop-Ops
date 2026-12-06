@@ -21,20 +21,33 @@ export function responseEnd(buf) {
   const lines = buf.subarray(0, head).toString("latin1").split("\r\n");
   const m = /^HTTP\/1\.1 (\d{3}) /.exec(lines[0] + " ");
   if (!m) throw new Error(`not an HTTP/1.1 status line: ${JSON.stringify(lines[0].slice(0, 80))}`);
-  const h = Object.fromEntries(lines.slice(1).map((l) => [l.slice(0, l.indexOf(":")).trim().toLowerCase(), l.slice(l.indexOf(":") + 1).trim()]));
+  const h = {};
+  for (const l of lines.slice(1)) {
+    const c = l.indexOf(":");
+    if (c < 1) throw new Error(`malformed header line: ${JSON.stringify(l.slice(0, 80))}`);
+    const k = l.slice(0, c).trim().toLowerCase();
+    if (k in h && (k === "content-length" || k === "transfer-encoding")) throw new Error(`duplicate ${k}`);
+    h[k] = l.slice(c + 1).trim();
+  }
   let at = head + 4;
-  if (/chunked/i.test(h["transfer-encoding"] ?? "")) {
+  if ("transfer-encoding" in h) {
+    if (h["transfer-encoding"].toLowerCase() !== "chunked") throw new Error(`unsupported Transfer-Encoding: ${h["transfer-encoding"]}`);
+    if ("content-length" in h) throw new Error("both Content-Length and Transfer-Encoding");
     for (;;) {
       const eol = buf.indexOf("\r\n", at);
       if (eol < 0) return -1;
-      const size = parseInt(buf.subarray(at, eol).toString("latin1").split(";")[0], 16);
-      if (!Number.isFinite(size)) throw new Error("bad chunk size");
+      const m = /^([0-9A-Fa-f]{1,8})(;[^\r\n]*)?$/.exec(buf.subarray(at, eol).toString("latin1"));
+      if (!m) throw new Error("bad chunk size line");
+      const size = parseInt(m[1], 16);
       if (size === 0) { const end = buf.indexOf("\r\n\r\n", eol); return end < 0 ? -1 : end + 4; } // "0\r\n", any trailers, "\r\n"
-      at = eol + 2 + size + 2;
-      if (at > buf.length) return -1;
+      at = eol + 2 + size;
+      if (at + 2 > buf.length) return -1;
+      if (buf[at] !== 13 || buf[at + 1] !== 10) throw new Error("chunk data not followed by CRLF");
+      at += 2;
     }
   }
   if (!("content-length" in h)) throw new Error("response has neither Content-Length nor chunked framing");
+  if (!/^\d{1,15}$/.test(h["content-length"])) throw new Error(`bad Content-Length: ${JSON.stringify(h["content-length"].slice(0, 40))}`);
   const end = at + Number(h["content-length"]);
   return buf.length >= end ? end : -1;
 }

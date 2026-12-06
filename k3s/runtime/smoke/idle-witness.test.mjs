@@ -49,6 +49,20 @@ test("complete 200 but idle close after 0.1 s (short idle): fails", async () => 
 test("no framing (neither Content-Length nor chunked): fails", async () => {
   await assert.rejects(witness((c) => c.write("HTTP/1.1 200 OK\r\n\r\nok")), /neither Content-Length nor chunked/);
 });
+// Malformed framing must refuse, never certify a complete 200 (Hermes probe B901-79e764-main-idle-framing).
+for (const [name, res, why] of [
+  ["Content-Length: -1, no body", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", /bad Content-Length/],
+  ["Content-Length: 2x", "HTTP/1.1 200 OK\r\nContent-Length: 2x\r\n\r\nok", /bad Content-Length/],
+  ["empty Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n", /bad Content-Length/],
+  ["duplicate Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 0\r\n\r\nok", /duplicate content-length/],
+  ["chunk terminator 0garbage", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0garbage\r\n\r\n", /bad chunk size line/],
+  ["chunk size -1", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n\r\n", /bad chunk size line/],
+  ["chunk data without CRLF", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokXX0\r\n\r\n", /not followed by CRLF/],
+  ["Transfer-Encoding: notchunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\nContent-Length: 2\r\n\r\nok", /unsupported Transfer-Encoding/],
+  ["Content-Length with chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n", /both Content-Length/],
+  ["header line without colon", "HTTP/1.1 200 OK\r\nContent-Length 2\r\n\r\nok", /malformed header line/],
+]) test(`malformed framing (${name}), left open: fails`, async () => { await assert.rejects(witness((c) => c.write(res)), why); });
+
 test("responseEnd: incomplete chunked is not complete; complete chunked ends after the last CRLF", () => {
   const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n";
   assert.equal(responseEnd(Buffer.from(head)), -1);
