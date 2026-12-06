@@ -20,7 +20,8 @@ namespace LedgeTop.WindowsDownload.Sync;
 public sealed class SyncEngine : IDisposable
 {
     private readonly FilesApi api;
-    private readonly string root, statePath, pendingFolder;
+    private readonly string root, statePath, pendingFolder, binding;
+    private readonly string[] controlFiles;
     private readonly Action<string, bool> status;
     private readonly CancellationTokenSource stop = new();
     private readonly ConcurrentDictionary<long, Fetch> fetches = new();
@@ -34,7 +35,7 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<string, DateTime> due = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> own = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim work = new(1, 1);
-    private string rootFinal = "";
+    private Anchor? anchor;
     private Connection? connection;
     private FileSystemWatcher? watcher;
     private Task? loop;
@@ -43,6 +44,8 @@ public sealed class SyncEngine : IDisposable
     internal volatile bool HoldBackground;
     /// <summary>Test harness only: local paths this client is changing itself.</summary>
     internal ConcurrentDictionary<string, byte> Own => own;
+    /// <summary>Test harness only: runs just before a local item is uploaded, so a test can swap it meanwhile.</summary>
+    internal Action<string>? BeforeChange;
 
     private sealed record Fetch(long Transfer, long Start, long End, CancellationTokenSource Cancel);
 
@@ -50,14 +53,18 @@ public sealed class SyncEngine : IDisposable
     /// <param name="user">The signed-in person's name, used in conflict copy names.</param>
     /// <param name="status">A short line for the tray, and whether the person has to sign in again.</param>
     /// <param name="offlineIdleDays">A kept-offline folder with no activity for this many days is released.</param>
-    public SyncEngine(FilesApi api, string root, string statePath, string binding, string user, int offlineIdleDays, Action<string, bool> status)
+    /// <param name="controls">Other files this client reads its settings or sign-in from; never synced, never inside the root.</param>
+    public SyncEngine(FilesApi api, string root, string statePath, string binding, string user, int offlineIdleDays, Action<string, bool> status,
+        IReadOnlyCollection<string>? controls = null)
     {
         this.api = api; this.root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        this.statePath = Path.GetFullPath(statePath); this.user = user; this.status = status;
+        this.statePath = Path.GetFullPath(statePath); this.user = user; this.status = status; this.binding = binding;
         this.offlineIdleDays = offlineIdleDays;
+        controlFiles = [this.statePath, .. (controls ?? []).Select(Path.GetFullPath)];
         // Control files live outside the synced folder and never behind a link.
         var control = Path.GetDirectoryName(this.statePath)!;
-        if (SyncRules.ToRemote(this.root, control) is not null) throw new IOException("The sync state can't be inside the synced folder.");
+        if (controlFiles.Append(control).Any(file => SyncRules.ToRemote(this.root, file) is not null))
+            throw new IOException("Ledge Top Files' own settings can't be inside the synced folder.");
         Directory.CreateDirectory(control);
         if (LinkOnPath(this.statePath)) throw new LinkRefusedException(this.statePath);
         pendingFolder = Path.Combine(control, "pending");
@@ -66,7 +73,7 @@ public sealed class SyncEngine : IDisposable
 
     public void Start()
     {
-        rootFinal = RootFinalPath(root);
+        anchor = new Anchor(root);
         connection = new Connection(root, [
             (CallbackType.FetchPlaceholders, Guard(OnFetchPlaceholders)), (CallbackType.FetchData, Guard(OnFetchData)),
             (CallbackType.CancelFetchData, Guard(OnCancelFetchData)), (CallbackType.NotifyDelete, Guard(OnNotifyDelete)),
@@ -79,8 +86,6 @@ public sealed class SyncEngine : IDisposable
         watcher.Renamed += (_, e) => Touch(e.FullPath);
         watcher.Error += (_, _) => state.Populated().ForEach(folder => Touch(SyncRules.ToLocal(root, folder))); // missed events: recheck
         watcher.EnableRaisingEvents = true;
-        if (Directory.Exists(pendingFolder) && Directory.EnumerateFiles(pendingFolder).Any())
-            status($"Some conflict copies weren't confirmed by the server. Their bytes are kept in {pendingFolder}.", false);
         loop = Task.Run(() => RunAsync(stop.Token));
     }
 
@@ -90,7 +95,10 @@ public sealed class SyncEngine : IDisposable
     private bool IsOwn(string path) =>
         own.Keys.Any(mine => path.Equals(mine, StringComparison.OrdinalIgnoreCase) || path.StartsWith(mine + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
 
-    private SafeFileHandle OpenIn(string path, uint access = ReadAttributes, uint share = ShareAll) => Open(path, rootFinal, access, share);
+    private SafeFileHandle OpenIn(string path, uint access = ReadAttributes, uint share = ShareAll) => Open(path, anchor!, access, share);
+
+    /// <summary>The same object as one of this client's own control files (another name for it: a hard link).</summary>
+    private bool IsControl(ObjectId id) => controlFiles.Any(file => IdOfPath(file) is { } control && control.Same(id));
 
     private async Task RunAsync(CancellationToken token)
     {
@@ -105,6 +113,7 @@ public sealed class SyncEngine : IDisposable
             }
             if (now >= poll) {
                 poll = now.AddSeconds(60);
+                await Safely(() => PublishPendingAsync(token), "Uploading conflict copies");
                 if (await Safely(() => PollAsync(token), "Checking for changes")) status("Up to date", false);
                 if (DateTimeOffset.UtcNow - state.LastExpiry >= TimeSpan.FromDays(1)) await Safely(() => ExpireAsync(token), "Releasing idle folders");
                 Save();
@@ -159,9 +168,8 @@ public sealed class SyncEngine : IDisposable
             try {
                 var folder = Remote(callback.Path);
                 using (OpenIn(callback.Path)) { } // the folder really is inside the root
-                IReadOnlyList<RemoteEntry> entries;
-                try { entries = (await api.ListAsync(folder, stop.Token)).Entries; }
-                catch (FilesApiException error) when (error.Status == 404) { entries = []; } // gone or no longer shared: show it empty
+                // A 404 (gone, or not shared with this account: files-sync answers both alike) is refused, never shown as empty.
+                IReadOnlyList<RemoteEntry> entries = (await api.ListAsync(folder, stop.Token)).Entries;
                 var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 // Items already on disk (kept from an earlier connection, or made here) are not sent again: Windows rejects them and asks again.
                 entries = entries.Where(e => !SyncRules.IsJunk(e.Name) && SyncRules.IsWindowsName(e.Name) && names.Add(e.Name)
@@ -264,11 +272,23 @@ public sealed class SyncEngine : IDisposable
             await api.DeleteAsync(remote, folder ? null : etag, stop.Token);
             state.Forget(remote);
             return Ok;
-        } catch (FilesApiException error) when (error.Status == 404) {
-            return Ok; // already gone (or hidden from this account: files-sync answers both the same way)
         } catch (Exception error) {
+            if (error is FilesApiException { Status: 404 } && await GoneAsync(path)) {
+                state.Forget(Remote(path));
+                return Ok; // already gone: the parent's full listing doesn't have it
+            }
             return Refused(error, path, "deleted");
         }
+    }
+
+    /// <summary>A 404 means gone only if the parent can be listed in full (an edit listing) and doesn't have the name;
+    /// hidden from this account looks the same, and is refused.</summary>
+    private async Task<bool> GoneAsync(string path)
+    {
+        try {
+            var listing = await api.ListAsync(SyncRules.Parent(Remote(path)), stop.Token);
+            return SyncRules.ShowsEverything(listing) && !listing.Entries.Any(e => e.Name.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase));
+        } catch (Exception error) when (error is FilesApiException or HttpRequestException) { return false; }
     }
 
     private async Task<int> MoveRemoteAsync(string path, string target, string to, bool folder, string? etag)
@@ -288,6 +308,7 @@ public sealed class SyncEngine : IDisposable
     {
         var name = Path.GetFileName(path);
         if (error is FilesApiException { Status: 403 }) status($"\"{name}\" is a shared folder and can't be {verb} here.", false);
+        else if (error is FilesApiException { Status: 404 }) status($"\"{name}\" isn't available to you on the server, so it wasn't {verb} there.", false);
         else if (error is FilesApiException { Status: 412 }) {
             status($"\"{name}\" changed on the server, so it wasn't {verb}. It has been refreshed.", false);
             Touch(Path.GetDirectoryName(path)!, 0); // refresh that folder from the server
@@ -305,15 +326,15 @@ public sealed class SyncEngine : IDisposable
         await work.WaitAsync(token);
         try {
             PlaceholderInfo? info;
-            using (var handle = OpenIn(path)) info = CloudFilesApi.Info(handle);
-            var folder = Directory.Exists(path);
+            bool folder;
+            using (var handle = OpenIn(path)) { info = CloudFilesApi.Info(handle); folder = IdOf(handle).IsDirectory; }
             if (folder && state.IsPopulated(remote)) await RefreshAsync(remote, token); // filled already: compare now
             if (remote.Length == 0) return;
             if (folder) {
                 if (info is null) await AdoptFolderAsync(path, remote, token);
                 else if (WantsOffline(path)) foreach (var child in Directory.EnumerateFileSystemEntries(path)) Touch(child, 0); // fills it, then each item
             }
-            else if (info is null || !info.InSync) await UploadAsync(path, remote, info, token);
+            else if (info is null || !info.InSync) await UploadAsync(path, remote, token); // decided again on its own handle
             else KeepAvailability(path);
         } catch (FileNotFoundException) { } catch (DirectoryNotFoundException) { }
         catch (LinkRefusedException error) { status(error.Message, false); } // a refusal, not a failure to retry
@@ -350,11 +371,9 @@ public sealed class SyncEngine : IDisposable
     }
 
     /// <summary>Frees a file's local bytes only if nobody has it open and it is still the in-sync server version.</summary>
-    private bool FreeIfUnchanged(string path) => FreeIfUnchanged(path, rootFinal);
-
-    private static bool FreeIfUnchanged(string path, string rootFinal)
+    private bool FreeIfUnchanged(string path)
     {
-        using var handle = Open(path, rootFinal, WriteData | WriteAttributes, ShareNone);
+        using var handle = OpenIn(path, WriteData | WriteAttributes, ShareNone);
         if (CloudFilesApi.Info(handle) is not { InSync: true }) return false;
         DehydrateFile(handle);
         return true;
@@ -376,14 +395,14 @@ public sealed class SyncEngine : IDisposable
     }
 
     /// <summary>Files under a folder, never through a link (links and vanished items are skipped).</summary>
-    private static IEnumerable<string> FilesUnder(string folder, string rootFinal)
+    private IEnumerable<string> FilesUnder(string folder)
     {
         foreach (var item in Directory.EnumerateFileSystemEntries(folder)) {
             bool directory;
-            try { using (Open(item, rootFinal)) directory = Directory.Exists(item); }
+            try { using (var handle = OpenIn(item)) directory = IdOf(handle).IsDirectory; }
             catch (IOException) { continue; }
             if (!directory) yield return item;
-            else foreach (var file in FilesUnder(item, rootFinal)) yield return file;
+            else foreach (var file in FilesUnder(item)) yield return file;
         }
     }
 
@@ -405,7 +424,7 @@ public sealed class SyncEngine : IDisposable
                 if (!SyncRules.IdleExpired(last, now, offlineIdleDays)) continue;
                 var path = SyncRules.ToLocal(root, folder);
                 using (var handle = OpenIn(path, WriteAttributes)) SetPinState(handle, 0 /* UNSPECIFIED */, recurse: true);
-                foreach (var file in FilesUnder(path, rootFinal)) {
+                foreach (var file in FilesUnder(path)) {
                     try { if ((File.GetAttributes(file) & Dehydrated) == 0) FreeIfUnchanged(file); }
                     catch (IOException) { } // open right now: stays until the next day
                 }
@@ -436,22 +455,35 @@ public sealed class SyncEngine : IDisposable
         foreach (var child in Directory.EnumerateFileSystemEntries(path)) Touch(child, 0);
     }
 
-    private async Task UploadAsync(string path, string remote, PlaceholderInfo? info, CancellationToken token)
+    private async Task UploadAsync(string path, string remote, CancellationToken token)
     {
+        BeforeChange?.Invoke(path);
+        var name = Path.GetFileName(path);
         SafeFileHandle handle;
-        // Read+write with only readers allowed: fails while anyone still has it open for writing, and blocks writers during the upload.
+        // Read+write with only readers allowed: fails while anyone still has it open for writing, and blocks writers (and a
+        // rename or replace of this name) during the upload.
         try { handle = OpenIn(path, ReadData | WriteData | WriteAttributes, ShareRead); }
         catch (IOException error) when (error is not (LinkRefusedException or FileNotFoundException or DirectoryNotFoundException)) {
             Touch(path, error.HResult == unchecked((int)0x80070005) ? 60 : 5); // read-only or locked down: later; in use: soon
             return;
         }
-        string etag;
-        using (var file = new FileStream(handle, FileAccess.ReadWrite, 1)) {
+        PlaceholderInfo? info;
+        using (handle) {
+            // What is uploaded, its type and the server version it replaces all come from this one handle.
+            var id = IdOf(handle);
+            if (id.IsDirectory) { Touch(path, 0); return; } // replaced by a folder meanwhile: decided again
+            info = CloudFilesApi.Info(handle);
+            if (info is { InSync: true }) return;
+            if (IsControl(id)) { status($"\"{name}\" is one of Ledge Top Files' own control files, so it isn't synced.", false); return; }
+            if (info is null && id.Links > 1) { status($"\"{name}\" also has another name on this PC (a hard link), so it isn't synced.", false); return; }
+            if (PendingConflictNames(pendingFolder).Contains(remote)) return; // a kept conflict copy: uploaded from its pending bytes
+            using var file = new FileStream(handle, FileAccess.ReadWrite, 1);
+            string etag;
             try { etag = await PutAsync(remote, file, info?.Etag, token); }
             catch (FilesApiException error) when (error.Status == 412) { etag = ""; }
             if (etag.Length > 0) {
                 var identity = SyncRules.Identity(etag, remote);
-                if (info is null) Convert(file.SafeFileHandle, identity); else Update(file.SafeFileHandle, identity, MarkInSync);
+                if (info is null) Convert(handle, identity); else Update(handle, identity, MarkInSync);
                 RecordActivity(path);
                 status("Up to date", false);
                 return;
@@ -470,24 +502,61 @@ public sealed class SyncEngine : IDisposable
     }
 
     /// <summary>
-    /// The server has a different version (or none, or a same-named new file). The local file is kept and uploaded under a
-    /// conflict name; the original name then shows the server's version (downloaded when opened).
+    /// The server has a different version (or none, or a same-named new file). The local bytes are kept as a conflict copy
+    /// and the original name shows the server's version again, whether or not the copy reaches the server now. A copy the
+    /// server didn't take is uploaded again from its pending bytes on each check.
     /// </summary>
     private async Task KeepConflictAsync(string path, string remote, bool placeholder, CancellationToken token)
     {
         var marked = new ConcurrentBag<string>();
-        string copy;
-        try {
-            copy = await KeepConflictCopyAsync(api, root, rootFinal, pendingFolder, path, user, DateTime.Now,
-                placeholder ? RevertAt : null, (file, identity) => Convert(file.SafeFileHandle, identity),
-                mine => { own[mine] = 0; marked.Add(mine); }, token);
-        }
-        finally { foreach (var mine in marked) own.TryRemove(mine, out _); }
-        var parent = SyncRules.Parent(remote);
+        void Mine(string mine) { own[mine] = 0; marked.Add(mine); }
         var name = Path.GetFileName(path);
-        var server = (await api.ListAsync(parent, token)).Entries.FirstOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if (server is not null && !Path.Exists(path)) CloudFilesApi.Create(Path.GetDirectoryName(path)!, parent, server);
-        status($"\"{name}\" was changed by someone else too. Your version is kept as \"{Path.GetFileName(copy)}\".", false);
+        try {
+            var (copy, id) = await KeepConflictCopyAsync(anchor!, pendingFolder, binding, path, user, DateTime.Now, placeholder ? RevertAt : null, Mine, token);
+            await ShowServerVersionAsync(path, remote, token);
+            try { copy = await PublishAsync(api, anchor!, pendingFolder, id, (file, identity) => Convert(file.SafeFileHandle, identity), Mine, token); }
+            catch (Exception error) when (error is not OperationCanceledException) {
+                status($"\"{name}\" was changed by someone else too. Your version is kept as \"{Path.GetFileName(copy)}\" and will be uploaded when the server takes it.", false);
+                return;
+            }
+            status($"\"{name}\" was changed by someone else too. Your version is kept as \"{Path.GetFileName(copy)}\".", false);
+        } finally { foreach (var mine in marked) own.TryRemove(mine, out _); }
+    }
+
+    /// <summary>Puts the server's entry back under the original name, if the server has one and the name is free here.</summary>
+    private async Task ShowServerVersionAsync(string path, string remote, CancellationToken token)
+    {
+        try {
+            var parent = SyncRules.Parent(remote);
+            var name = Path.GetFileName(path);
+            var server = (await api.ListAsync(parent, token)).Entries.FirstOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            var folder = Path.GetDirectoryName(path)!;
+            if (server is null) return;
+            using (Hold(folder, anchor!)) if (!Path.Exists(path)) CloudFilesApi.Create(folder, parent, server);
+        } catch (Exception error) when (error is FilesApiException or HttpRequestException or IOException) { } // the next refresh shows it
+    }
+
+    /// <summary>Uploads every kept conflict copy of this account that the server hasn't confirmed yet.</summary>
+    internal async Task PublishPendingAsync(CancellationToken token)
+    {
+        foreach (var (id, record) in PendingRecords(pendingFolder)) {
+            if (record.Binding != binding) {
+                status($"Conflict copies from another Ledge Top account are kept in {pendingFolder}. Nothing was uploaded.", false);
+                continue;
+            }
+            if (record.Conflict is null) {
+                status($"A conflict copy couldn't be made, so its bytes are kept in {pendingFolder}.", false);
+                continue;
+            }
+            await work.WaitAsync(token);
+            var marked = new ConcurrentBag<string>();
+            try {
+                await PublishAsync(api, anchor!, pendingFolder, id, (file, identity) => Convert(file.SafeFileHandle, identity),
+                    mine => { own[mine] = 0; marked.Add(mine); }, token);
+            } catch (Exception error) when (error is not OperationCanceledException) {
+                status($"A conflict copy (\"{Path.GetFileName(record.Conflict)}\") is still waiting to upload. It's kept on this PC.", false);
+            } finally { foreach (var mine in marked) own.TryRemove(mine, out _); work.Release(); }
+        }
     }
 
     private void RevertAt(string path)
@@ -496,76 +565,171 @@ public sealed class SyncEngine : IDisposable
         Revert(handle);
     }
 
+    /// <summary>A conflict copy's bytes, kept outside the synced folder until the server has them ("&lt;id&gt;.bytes"), and this
+    /// record ("&lt;id&gt;.json"): the account and server they belong to, the original server path, the conflict name once the
+    /// file has it, their SHA-256 and length, and how the name is made (so a taken name moves on to the next).</summary>
+    internal sealed record PendingCopy(string Binding, string Original, string? Conflict, string Sha256, long Length, string User, DateTime When, int N);
+
+    private static string BytesPath(string folder, string id) => Path.Combine(folder, id + ".bytes");
+    private static string RecordPath(string folder, string id) => Path.Combine(folder, id + ".json");
+
+    private static void WriteRecord(string folder, string id, PendingCopy record)
+    {
+        var temporary = RecordPath(folder, id) + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough)) {
+            file.Write(JsonSerializer.SerializeToUtf8Bytes(record));
+            file.Flush(flushToDisk: true);
+        }
+        File.Move(temporary, RecordPath(folder, id), overwrite: true);
+    }
+
+    /// <summary>Drops a pending copy: only once the server confirmed it, or its exact bytes are verifiably back in place.</summary>
+    private static void Retire(string folder, string id)
+    {
+        File.Delete(RecordPath(folder, id));
+        File.Delete(BytesPath(folder, id));
+    }
+
+    internal static List<(string Id, PendingCopy Record)> PendingRecords(string folder)
+    {
+        var records = new List<(string, PendingCopy)>();
+        if (!Directory.Exists(folder) || LinkOnPath(folder)) return records;
+        foreach (var file in Directory.EnumerateFiles(folder, "*.json")) {
+            try {
+                if (JsonSerializer.Deserialize<PendingCopy>(File.ReadAllBytes(file)) is { } record)
+                    records.Add((Path.GetFileNameWithoutExtension(file), record));
+            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        }
+        return records;
+    }
+
+    private static HashSet<string> PendingConflictNames(string folder) =>
+        PendingRecords(folder).Select(r => r.Record.Conflict).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static async Task<string> Sha256Of(Stream stream, CancellationToken token)
+    {
+        stream.Position = 0;
+        return System.Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
+    }
+
     /// <summary>
-    /// Keeps the local bytes as a conflict copy on the server, never losing them:
-    /// 1. a durable copy goes to <paramref name="pendingFolder"/> (outside the synced folder);
-    /// 2. the file is renamed to a conflict name and (a placeholder) reverted to a plain file;
-    /// 3. it uploads as a new file (If-None-Match: *), taking the next name while the server already has one.
-    /// Only the server's confirmation drops the pending copy. If the rename, revert or upload fails, the file goes back to
-    /// its original name (or, if its bytes went missing, is restored there from the pending copy) and the error is rethrown.
+    /// Keeps the local bytes of <paramref name="path"/> as a conflict copy, never losing them:
+    /// 1. all of its bytes, read through one handle, go to a new pending copy outside the synced folder, with its record
+    ///    (if they can't all be read, nothing else happens: the file stays as it is and this throws);
+    /// 2. the file is renamed to a free conflict name and (a placeholder) reverted to a plain file.
+    /// If the rename or revert fails, the file goes back to its name; the pending copy is dropped only if exactly its bytes are
+    /// back there. Returns the conflict path and the pending copy's id; <see cref="PublishAsync"/> uploads it.
     /// <paramref name="mine"/> learns each local path this changes first, so its own renames aren't sent to the server.
     /// </summary>
-    internal static async Task<string> KeepConflictCopyAsync(FilesApi api, string root, string rootFinal, string pendingFolder, string path,
-        string user, DateTime now, Action<string>? revert, Action<FileStream, byte[]> convert, Action<string> mine, CancellationToken token)
+    internal static async Task<(string Copy, string Id)> KeepConflictCopyAsync(Anchor anchor, string pendingFolder, string binding, string path,
+        string user, DateTime now, Action<string>? revert, Action<string> mine, CancellationToken token)
     {
         var folder = Path.GetDirectoryName(path)!;
         var name = Path.GetFileName(path);
-        string Candidate(int n) => Path.Combine(folder, SyncRules.ConflictName(name, n == 1 ? user : $"{user} {n}", now));
+        var original = SyncRules.ToRemote(anchor.Path, path) ?? throw new LinkRefusedException(name);
         Directory.CreateDirectory(pendingFolder);
         if (LinkOnPath(pendingFolder)) throw new LinkRefusedException(pendingFolder);
-        var pending = Path.Combine(pendingFolder, System.Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(SyncRules.ToRemote(root, path) ?? path)))[..32] + ".pending");
+        var id = Guid.NewGuid().ToString("N");
+        string sha;
         long length;
-        using (var source = new FileStream(Open(path, rootFinal, ReadData, ShareRead), FileAccess.Read, 1)) {
-            var temporary = pending + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            await using (var target = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.WriteThrough)) {
+        var temporary = BytesPath(pendingFolder, id) + ".tmp";
+        try {
+            using (var source = new FileStream(Open(path, anchor, ReadData, ShareRead), FileAccess.Read, 1))
+            await using (var target = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.WriteThrough)) {
+                var expected = source.Length;
                 await source.CopyToAsync(target, token);
                 target.Flush(flushToDisk: true);
                 length = target.Length;
+                if (length != expected) throw new IOException($"Only part of \"{name}\" could be read, so it was left as it is.");
+                sha = await Sha256Of(target, token);
             }
-            File.Move(temporary, pending, overwrite: true);
-        }
+            File.Move(temporary, BytesPath(pendingFolder, id));
+        } catch { File.Delete(temporary); throw; }
+        var record = new PendingCopy(binding, original, null, sha, length, user, now, 1);
+        WriteRecord(pendingFolder, id, record);
         var n = 1;
-        while (Path.Exists(Candidate(n))) n++;
-        var copy = Candidate(n);
+        while (Path.Exists(Path.Combine(folder, SyncRules.ConflictName(name, user, now, n)))) n++;
+        var copy = Path.Combine(folder, SyncRules.ConflictName(name, user, now, n));
         mine(path); mine(copy);
-        var confirmed = false;
-        FileStream? uploaded = null;
         try {
-            File.Move(path, copy);
+            using (Hold(folder, anchor)) File.Move(path, copy);
             revert?.Invoke(copy); // a placeholder becomes a plain file again, so it uploads as new
-            for (var attempt = 0; ; attempt++) {
-                var remote = SyncRules.ToRemote(root, copy)!;
-                var file = new FileStream(Open(copy, rootFinal, ReadData | WriteData | WriteAttributes, ShareRead), FileAccess.ReadWrite, 1);
-                try {
-                    var etag = await api.PutAsync(remote, file, file.Length, null, token);
-                    confirmed = true;
-                    uploaded = file;
-                    File.Delete(pending);
-                    convert(file, SyncRules.Identity(etag, remote));
-                    return copy;
-                } catch (FilesApiException error) when (error.Status == 412 && attempt < 20) {
-                    await file.DisposeAsync();
-                    for (n++; Path.Exists(Candidate(n)); n++) { }
-                    mine(Candidate(n));
-                    File.Move(copy, Candidate(n));
-                    copy = Candidate(n);
-                } finally { if (!confirmed) await file.DisposeAsync(); }
-            }
-        } catch when (!confirmed) {
-            Restore(copy, path, pending, length);
+        } catch {
+            await RestoreAsync(anchor, copy, path, pendingFolder, id, sha, token);
             throw;
-        } finally { if (uploaded is not null) await uploaded.DisposeAsync(); }
+        }
+        WriteRecord(pendingFolder, id, record with { Conflict = SyncRules.ToRemote(anchor.Path, copy), N = n });
+        return (copy, id);
     }
 
-    /// <summary>Puts the local bytes back under their original name. The pending copy goes only once they verifiably are somewhere.</summary>
-    private static void Restore(string copy, string path, string pending, long length)
+    /// <summary>
+    /// Uploads a pending copy under its conflict name, only as a new file (If-None-Match: *). A name the server already has
+    /// counts as this copy only if it holds exactly these bytes (an earlier upload whose answer was lost); otherwise the local
+    /// file moves on to the next name. After the server confirms, the pending copy goes, and the local file under that name
+    /// becomes the in-sync copy if it still has exactly those bytes (otherwise it stays a local file and uploads as a change).
+    /// </summary>
+    internal static async Task<string> PublishAsync(FilesApi api, Anchor anchor, string pendingFolder, string id,
+        Action<FileStream, byte[]> convert, Action<string> mine, CancellationToken token)
     {
-        try { if (File.Exists(copy) && !Path.Exists(path)) File.Move(copy, path); }
+        var record = JsonSerializer.Deserialize<PendingCopy>(File.ReadAllBytes(RecordPath(pendingFolder, id)))!;
+        for (var attempt = 0; attempt < 20; attempt++) {
+            var remote = record.Conflict ?? throw new IOException("This conflict copy has no name yet.");
+            string? etag;
+            await using (var bytes = new FileStream(BytesPath(pendingFolder, id), FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                if (bytes.Length != record.Length || await Sha256Of(bytes, token) != record.Sha256) throw new IOException("A kept conflict copy is damaged.");
+                try { etag = await api.PutAsync(remote, bytes, record.Length, null, token); }
+                catch (FilesApiException error) when (error.Status == 412) { etag = await ServerHoldsAsync(api, remote, record, token); }
+            }
+            var local = SyncRules.ToLocal(anchor.Path, remote);
+            if (etag is null) { // the name is taken by something else: the next one
+                var folder = Path.GetDirectoryName(local)!;
+                var name = Path.GetFileName(SyncRules.ToLocal(anchor.Path, record.Original));
+                var n = record.N + 1;
+                while (Path.Exists(Path.Combine(folder, SyncRules.ConflictName(name, record.User, record.When, n)))) n++;
+                var next = Path.Combine(folder, SyncRules.ConflictName(name, record.User, record.When, n));
+                mine(local); mine(next);
+                using (Hold(folder, anchor)) if (File.Exists(local)) File.Move(local, next);
+                record = record with { Conflict = SyncRules.ToRemote(anchor.Path, next), N = n };
+                WriteRecord(pendingFolder, id, record);
+                continue;
+            }
+            try {
+                if (File.Exists(local)) {
+                    using var file = new FileStream(Open(local, anchor, ReadData | WriteData | WriteAttributes, ShareRead), FileAccess.ReadWrite, 1);
+                    if (CloudFilesApi.Info(file.SafeFileHandle) is null && await Sha256Of(file, token) == record.Sha256) convert(file, SyncRules.Identity(etag, remote));
+                }
+            } catch (IOException) { } // in use or changed meanwhile: it stays a local file and is checked again later
+            Retire(pendingFolder, id);
+            return local;
+        }
+        throw new IOException("No free conflict name was found.");
+    }
+
+    /// <summary>The server's etag when <paramref name="remote"/> holds exactly the pending bytes; null when it holds something else.</summary>
+    private static async Task<string?> ServerHoldsAsync(FilesApi api, string remote, PendingCopy record, CancellationToken token)
+    {
+        var name = remote[(remote.LastIndexOf('/') + 1)..];
+        var entry = (await api.ListAsync(SyncRules.Parent(remote), token)).Entries.FirstOrDefault(e => e.Name == name);
+        if (entry is not { Dir: false, Etag: { } etag } || entry.Size != record.Length) return null;
+        if (record.Length == 0) return etag;
+        await using var body = await api.ReadRangeAsync(remote, etag, 0, record.Length, token);
+        return System.Convert.ToHexStringLower(await SHA256.HashDataAsync(body, token)) == record.Sha256 ? etag : null;
+    }
+
+    /// <summary>Puts the file back under its original name. The pending copy goes only if exactly its bytes are back there;
+    /// if nothing is there any more, its bytes are copied back (and the pending copy stays too).</summary>
+    private static async Task RestoreAsync(Anchor anchor, string copy, string path, string pendingFolder, string id, string sha, CancellationToken token)
+    {
+        try { using (Hold(Path.GetDirectoryName(path)!, anchor)) if (File.Exists(copy) && !Path.Exists(path)) File.Move(copy, path); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         try {
-            var kept = File.Exists(path) && new FileInfo(path).Length == length ? path : File.Exists(copy) && new FileInfo(copy).Length == length ? copy : null;
-            if (kept is not null) File.Delete(pending);
-            else if (!Path.Exists(path)) File.Copy(pending, path); // the bytes went missing: bring them back (the pending copy stays too)
+            var same = false;
+            if (File.Exists(path)) {
+                using var file = new FileStream(Open(path, anchor, ReadData, ShareRead), FileAccess.Read, 1);
+                same = await Sha256Of(file, token) == sha;
+            }
+            if (same) Retire(pendingFolder, id);
+            else if (!Path.Exists(path)) File.Copy(BytesPath(pendingFolder, id), path);
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
@@ -576,15 +740,19 @@ public sealed class SyncEngine : IDisposable
         if (!Directory.Exists(path)) { state.Forget(folder); return; }
         RemoteListing listing;
         try { listing = await api.ListAsync(folder, token); }
-        catch (FilesApiException error) when (error.Status == 404) { return; } // removed: its parent's refresh handles it
+        catch (FilesApiException error) when (error.Status == 404) { return; } // removed or hidden: its parent's refresh decides
+        // Only a full listing proves an item is gone; a filtered one ("traverse") never removes anything here.
+        var full = SyncRules.ShowsEverything(listing);
+        using var held = Hold(path, anchor!); // the folder compared is the folder changed
         var local = new List<LocalItem>();
         foreach (var item in Directory.EnumerateFileSystemEntries(path)) {
             try {
                 using var handle = OpenIn(item);
                 var info = CloudFilesApi.Info(handle);
-                local.Add(new LocalItem(Path.GetFileName(item), Directory.Exists(item), info is not null, info?.InSync ?? false, info?.Etag));
+                local.Add(new LocalItem(Path.GetFileName(item), IdOf(handle).IsDirectory, info is not null, info?.InSync ?? false, info?.Etag));
             } catch (IOException) { } // a link (never synced) or gone meanwhile
         }
+        var kept = false;
         foreach (var (name, server, item, action) in SyncRules.Diff(listing.Entries, local)) {
             var child = Path.Combine(path, item?.Name ?? name);
             var remote = folder.Length == 0 ? name : folder + "/" + name;
@@ -592,7 +760,8 @@ public sealed class SyncEngine : IDisposable
                 switch (action) {
                     case SyncAction.CreatePlaceholder: CloudFilesApi.Create(path, folder, server!); break;
                     case SyncAction.UpdatePlaceholder: ReplaceIfUnchanged(child, remote, item!.Etag, server!); break;
-                    case SyncAction.DeleteLocal: DeleteLocal(child, remote, item!.Etag); break;
+                    case SyncAction.DeleteLocal or SyncAction.ConflictCopy when !full: kept = true; break;
+                    case SyncAction.DeleteLocal: DeleteLocal(child, remote, item!); break;
                     case SyncAction.ConflictCopy: await KeepConflictAsync(child, remote, placeholder: true, token); break;
                     case SyncAction.Upload: Touch(child, 0); break;
                     case SyncAction.None when item is { Placeholder: true, InSync: true, Dir: false } && NeedsAvailabilityChange(child): Touch(child, 0); break;
@@ -600,6 +769,7 @@ public sealed class SyncEngine : IDisposable
                 }
             } catch (IOException) { } // in use: the next refresh tries again
         }
+        if (kept) status($"Some items in \"{Path.GetFileName(path)}\" aren't shown to you on the server any more. They're kept on this PC.", false);
     }
 
     /// <summary>A newer server version: the placeholder takes it (its old bytes are freed) only if nobody has it open and
@@ -607,7 +777,7 @@ public sealed class SyncEngine : IDisposable
     private void ReplaceIfUnchanged(string path, string remote, string? etag, RemoteEntry server)
     {
         using (var handle = OpenIn(path, WriteData | WriteAttributes, ShareNone)) {
-            if (CloudFilesApi.Info(handle) is not { InSync: true } now || now.Etag != etag) return; // changed meanwhile: the next pass decides
+            if (IdOf(handle).IsDirectory || CloudFilesApi.Info(handle) is not { InSync: true } now || now.Etag != etag) return; // changed meanwhile: the next pass decides
             Update(handle, SyncRules.Identity(server.Etag, remote), VerifyInSync | MarkInSync | Dehydrate, server);
         }
         Touch(path, 0);
@@ -622,15 +792,16 @@ public sealed class SyncEngine : IDisposable
     }
 
     /// <summary>Removed on the server: a file goes if it is unchanged and nobody has it open; a folder goes only if nothing
-    /// in it changed here (otherwise it is created on the server again, with the local changes).</summary>
-    private void DeleteLocal(string path, string remote, string? etag)
+    /// in it changed here (otherwise it is created on the server again, with the local changes). Nothing goes if it isn't
+    /// the type it was when compared.</summary>
+    private void DeleteLocal(string path, string remote, LocalItem item)
     {
-        if (!Directory.Exists(path)) {
-            if (DeleteIfUnchanged(path, etag, rootFinal)) state.Forget(remote);
+        if (!item.Dir) {
+            if (DeleteIfUnchanged(path, dir: false, item.Etag)) state.Forget(remote);
             return;
         }
         if (ChangedHere(path)) {
-            foreach (var item in Directory.EnumerateFileSystemEntries(path)) Touch(item, 0);
+            foreach (var child in Directory.EnumerateFileSystemEntries(path)) Touch(child, 0);
             Touch(path, 0);
             return;
         }
@@ -641,32 +812,39 @@ public sealed class SyncEngine : IDisposable
     {
         foreach (var item in Directory.EnumerateFileSystemEntries(folder)) {
             PlaceholderInfo? info;
-            try { using var handle = OpenIn(item); info = CloudFilesApi.Info(handle); }
+            bool directory;
+            try { using var handle = OpenIn(item); info = CloudFilesApi.Info(handle); directory = IdOf(handle).IsDirectory; }
             catch (LinkRefusedException) { return true; } // never removed through a link, and never followed
-            if (Directory.Exists(item) ? info is null || ChangedHere(item) : info is not { InSync: true }) return true;
+            if (directory ? info is null || ChangedHere(item) : info is not { InSync: true }) return true;
         }
         return false;
     }
 
-    /// <summary>Bottom-up, one exclusive handle at a time. Stops (leaving the rest) at the first item that changed or is open.</summary>
+    /// <summary>Bottom-up, one exclusive handle at a time. Stops (leaving the rest) at the first item that changed or is open.
+    /// Each folder is held while its items are listed and removed, then released so it can go itself.</summary>
     private bool DeleteTree(string folder)
     {
-        foreach (var item in Directory.EnumerateFileSystemEntries(folder).ToList()) {
-            if (Directory.Exists(item) ? !DeleteTree(item) : !DeleteIfUnchanged(item, null, rootFinal)) return false;
+        using (Hold(folder, anchor!)) {
+            foreach (var item in Directory.EnumerateFileSystemEntries(folder).ToList()) {
+                bool directory;
+                try { using var handle = OpenIn(item); directory = IdOf(handle).IsDirectory; }
+                catch (IOException) { return false; }
+                if (directory ? !DeleteTree(item) : !DeleteIfUnchanged(item, dir: false, null)) return false;
+            }
         }
-        return DeleteIfUnchanged(folder, null, rootFinal);
+        return DeleteIfUnchanged(folder, dir: true, null);
     }
 
-    /// <summary>Deletes one placeholder through an exclusive handle, after checking on that handle that it is still in sync
-    /// (and still <paramref name="etag"/>, when given). A folder must be empty by then.</summary>
-    private bool DeleteIfUnchanged(string path, string? etag, string rootFinal)
+    /// <summary>Deletes one placeholder through an exclusive handle, after checking on that handle that it is still the type
+    /// expected, in sync (and still <paramref name="etag"/>, when given). A folder must be empty by then.</summary>
+    private bool DeleteIfUnchanged(string path, bool dir, string? etag)
     {
         own[path] = 0;
         try {
-            using var handle = Open(path, rootFinal, Delete, ShareNone);
+            using var handle = OpenIn(path, Delete, ShareNone);
             var info = CloudFilesApi.Info(handle);
-            if (info is null || (!Directory.Exists(path) && (!info.InSync || (etag is not null && info.Etag != etag)))) return false;
-            DeleteOnClose(handle);
+            if (info is null || IdOf(handle).IsDirectory != dir || (!dir && (!info.InSync || (etag is not null && info.Etag != etag)))) return false;
+            try { DeleteOnClose(handle); } catch (IOException) { return false; } // a folder that isn't empty any more
             return true;
         } finally { own.TryRemove(path, out _); }
     }
@@ -678,6 +856,9 @@ public sealed class SyncEngine : IDisposable
 
     /// <summary>Throws <see cref="LinkRefusedException"/> unless <paramref name="root"/> is a folder reached without any link.</summary>
     public static void CheckRoot(string root) => RootFinalPath(root);
+
+    /// <summary>True when any existing part of a control path (settings, token, state) is a link.</summary>
+    public static bool HasLink(string path) => LinkOnPath(path);
 
     // The transfer flag alone left folders asking again on every listing; marking the folder full stops that.
     private void MarkFull(string path, string folder)
@@ -704,6 +885,7 @@ public sealed class SyncEngine : IDisposable
         catch (IOException error) { status("Ledge Top Files couldn't disconnect its folder cleanly: " + error.Message, false); }
         Drain(TimeSpan.FromSeconds(5)); // work Windows started just before the disconnect
         Save();
+        anchor?.Dispose();
     }
 
     /// <summary>Waits for running callback work. True when none is left.</summary>

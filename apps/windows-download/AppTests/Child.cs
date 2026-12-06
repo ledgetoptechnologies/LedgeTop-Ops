@@ -8,7 +8,7 @@ using System.Text;
 /// </summary>
 internal static class Child
 {
-    /// <summary>Child side. list DIR | read FILE | write FILE TEXT | hold FILE r|rw r|rwd READY GO [TEXT]</summary>
+    /// <summary>Child side. list DIR | read FILE | delete FILE | write FILE TEXT | hold FILE r|rw r|rwd READY GO [TEXT]</summary>
     public static async Task<int> RunAsync(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -18,6 +18,7 @@ internal static class Child
                     Console.Write(string.Join("\n", Directory.GetFileSystemEntries(args[2]).Select(Path.GetFileName).Order(StringComparer.OrdinalIgnoreCase)));
                     return 0;
                 case "read": Console.Write(await File.ReadAllTextAsync(args[2])); return 0;
+                case "delete": File.Delete(args[2]); return File.Exists(args[2]) ? 3 : 0;
                 case "sha": Console.Write(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(args[2])))); return 0;
                 case "write": { // an in-place save: the same file (File.WriteAllText would supersede it with a new plain file)
                     await using var stream = new FileStream(args[2], FileMode.Open, FileAccess.ReadWrite, FileShare.Read);

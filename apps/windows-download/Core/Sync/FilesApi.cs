@@ -61,9 +61,10 @@ public sealed class FilesApi : IDisposable
         }, handler);
     }
 
-    /// <summary>Developer builds only: a test token read from a local file, sent directly to a local server.</summary>
+    /// <summary>Developer builds only: a test token read from a local file (never through a link), sent directly to a local server.</summary>
     public static FilesApi WithTokenFile(Uri origin, string path) =>
-        new(origin, "Cf-Access-Jwt-Assertion", async (_, cancel) => (await File.ReadAllTextAsync(path, cancel)).Trim());
+        new(origin, "Cf-Access-Jwt-Assertion", async (_, cancel) =>
+            CloudFilesApi.LinkOnPath(path) ? throw new LinkRefusedException(Path.GetFileName(path)) : (await File.ReadAllTextAsync(path, cancel)).Trim());
 
     private Uri Url(string route, string path, string? to = null) =>
         new(origin, route + "?path=" + Uri.EscapeDataString(path) + (to is null ? "" : "&to=" + Uri.EscapeDataString(to)));

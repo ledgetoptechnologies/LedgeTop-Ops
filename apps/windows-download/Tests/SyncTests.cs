@@ -99,6 +99,10 @@ internal static class SyncTests {
         Assert(SyncRules.ConflictName(".gitignore", "Ana", when) == ".gitignore (conflict Ana 2026-12-05 1430)", "Dot file named wrongly.");
         Assert(SyncRules.ConflictName("x.txt", "a/b:c", when) == "x (conflict abc 2026-12-05 1430).txt", "Unsafe user characters kept.");
         Assert(SyncRules.IsWindowsName(SyncRules.ConflictName("x.txt", "", when)), "Empty user gives a bad name.");
+        Assert(SyncRules.ConflictName("x.txt", "Ana", when, 2) == "x (conflict Ana 2026-12-05 1430 2).txt", "Second try not numbered.");
+        var longest = new string('a', 300) + ".txt"; // every try stays distinct even when the name is shortened
+        Assert(SyncRules.ConflictName(longest, new string('b', 300), when, 2) != SyncRules.ConflictName(longest, new string('b', 300), when, 3)
+            && SyncRules.ConflictName(longest, new string('b', 300), when, 12).Contains("1430 12)"), "Shortening cut the try number.");
         // files-sync takes at most 255 UTF-8 bytes: long and multi-byte names are shortened, keeping the tag and extension.
         foreach (var name in new[] { new string('a', 250) + ".docx", new string('é', 200) + ".txt", "😀" + new string('ü', 140) + ".pdf" }) {
             var conflict = SyncRules.ConflictName(name, "Ana Diaz", when);
@@ -142,26 +146,35 @@ internal static class SyncTests {
             var when = new DateTime(2026, 12, 5, 14, 30, 0);
             // A conflict copy of that name already exists locally; on the server the next name is taken too (412), the one after is free.
             await File.WriteAllTextAsync(Path.Combine(root, "A", SyncRules.ConflictName("Report.txt", "Ana", when)), "an older conflict copy");
+            var taken = SyncRules.ConflictName("Report.txt", "Ana", when, 2);
             var handler = new RecordingHandler();
-            handler.Reply = request => request.RequestUri!.Query.Contains("Ana%202") ? Json(HttpStatusCode.PreconditionFailed, "{\"error\":\"exists\"}")
+            // The server already has the second name with other bytes (412, then the listing proves it isn't ours); the third is free.
+            handler.Reply = request => request.Method == HttpMethod.Get
+                ? Json(HttpStatusCode.OK, "{\"path\":\"A\",\"access\":\"edit\",\"entries\":[{\"name\":\"" + taken + "\",\"dir\":false,\"size\":3,\"mtime\":1,\"etag\":\"\\\"o\\\"\"}]}")
+                : request.RequestUri!.Query.Contains("1430%202") ? Json(HttpStatusCode.PreconditionFailed, "{\"error\":\"exists\"}")
                 : Json(HttpStatusCode.OK, "{\"etag\":\"\\\"f-1\\\"\"}");
             using var api = new FilesApi(new Uri("http://127.0.0.1:9"), "Cf-Access-Jwt-Assertion", (_, _) => Task.FromResult("t"), handler);
             var converted = new List<string>();
             var pending = Path.Combine(Path.GetTempPath(), "ltsync-pending-" + Guid.NewGuid().ToString("N"));
             var mine = new List<string>();
             string copy;
+            using var anchor = new CloudFilesApi.Anchor(root);
             try {
-                copy = await SyncEngine.KeepConflictCopyAsync(api, root, CloudFilesApi.RootFinalPath(root), pending, original, "Ana", when, null,
-                    (_, identity) => converted.Add(Encoding.UTF8.GetString(identity)), mine.Add, CancellationToken.None);
+                var (kept, id) = await SyncEngine.KeepConflictCopyAsync(anchor, pending, "binding", original, "Ana", when, null, mine.Add, CancellationToken.None);
+                Assert(Path.GetFileName(kept) == taken, "The copy didn't take the first free local name.");
+                Assert(SyncEngine.PendingRecords(pending).Single().Record is { Binding: "binding", Original: "A/Report.txt", Length: 15 } r && r.Conflict == "A/" + taken,
+                    "The pending record doesn't say what it keeps.");
+                copy = await SyncEngine.PublishAsync(api, anchor, pending, id, (_, identity) => converted.Add(Encoding.UTF8.GetString(identity)), mine.Add, CancellationToken.None);
                 Assert(!Directory.EnumerateFiles(pending).Any(), "The pending copy outlived the server's confirmation.");
             } finally { Directory.Delete(pending, recursive: true); }
             Assert(mine.Contains(original) && mine.Contains(copy), "The client's own renames weren't marked as its own.");
-            Assert(Path.GetFileName(copy) == SyncRules.ConflictName("Report.txt", "Ana 3", when), "Unexpected conflict name " + copy);
+            Assert(Path.GetFileName(copy) == SyncRules.ConflictName("Report.txt", "Ana", when, 3), "Unexpected conflict name " + copy);
             Assert(await File.ReadAllTextAsync(copy) == "my local change", "Local bytes lost.");
             Assert(await File.ReadAllTextAsync(Path.Combine(root, "A", SyncRules.ConflictName("Report.txt", "Ana", when))) == "an older conflict copy", "Older copy overwritten.");
-            Assert(handler.Requests.All(r => r.Method == HttpMethod.Put && r.Headers.GetValues("If-None-Match").Single() == "*" && !r.Headers.Contains("If-Match")),
+            var puts = handler.Requests.Where(r => r.Method == HttpMethod.Put).ToList();
+            Assert(puts.All(r => r.Headers.GetValues("If-None-Match").Single() == "*" && !r.Headers.Contains("If-Match")),
                 "A conflict copy was uploaded without If-None-Match or over the original.");
-            Assert(handler.Requests.Count == 2 && handler.Bodies.All(b => b == "my local change"), "Conflict upload attempts wrong.");
+            Assert(puts.Count == 2 && handler.Bodies.Where(b => b.Length > 0).All(b => b == "my local change"), "Conflict upload attempts wrong.");
             Assert(handler.Requests.All(r => !r.RequestUri!.Query.Contains("path=A%2FReport.txt")), "The original server file was written.");
             Assert(converted is [var c] && SyncRules.EtagOf(Encoding.UTF8.GetBytes(c)) == "\"f-1\"" && c.Contains(Path.GetFileName(copy)),
                 "The uploaded copy was not marked in sync with its new etag.");

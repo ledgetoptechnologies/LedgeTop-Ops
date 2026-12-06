@@ -8,13 +8,13 @@ namespace LedgeTop.Files.Backends;
 
 /// <summary>Everything the tray needs to run one sync root, or a plain reason it can't.</summary>
 public sealed record SyncPlan(string? Problem, string Root, string SyncRootId, string DisplayName, string StatePath, int OfflineIdleDays,
-    Func<FilesApi>? CreateApi = null, CloudflareAccessSession? Session = null);
+    Func<FilesApi>? CreateApi = null, CloudflareAccessSession? Session = null, IReadOnlyList<string>? Controls = null);
 
 /// <summary>
 /// Developer sync-settings.json (developer builds only; packaged builds use their compiled profile):
 /// {"filesSyncUrl": "...", "devTokenFile": "C:\\...\\token.txt" | "cloudflaredPath": "...", "cloudflaredSha256": "...",
 ///  "syncRoot": "C:\\...", "offlineIdleDays": 14}. A token file sends that token as Cf-Access-Jwt-Assertion straight to a
-/// local files-sync (there is no Cloudflare edge locally); plain http is allowed only to this PC.
+/// local files-sync (there is no Cloudflare edge locally), so it is allowed only to this PC (http or https).
 /// </summary>
 public sealed record SyncSettings(Uri FilesSyncUrl, string? DevTokenFile, string? CloudflaredPath, string? CloudflaredSha256,
     string? SyncRoot, int OfflineIdleDays)
@@ -36,8 +36,9 @@ public sealed record SyncSettings(Uri FilesSyncUrl, string? DevTokenFile, string
         var helper = Text("cloudflaredPath") is { } exe ? Local(exe) : null;
         var hash = Text("cloudflaredSha256");
         if ((token is null) == (helper is null) || (helper is null) != (hash is null)) throw new FormatException(); // exactly one sign-in source
-        if (url.Scheme != Uri.UriSchemeHttps && !(url.Scheme == Uri.UriSchemeHttp && token is not null && IPAddress.TryParse(url.Host, out var ip) && IPAddress.IsLoopback(ip)))
-            throw new FormatException();
+        var loopback = IPAddress.TryParse(url.Host, out var ip) && IPAddress.IsLoopback(ip);
+        if (token is not null && !loopback) throw new FormatException(); // a raw token never leaves this PC
+        if (url.Scheme != Uri.UriSchemeHttps && !(url.Scheme == Uri.UriSchemeHttp && token is not null)) throw new FormatException();
         var days = root.TryGetProperty("offlineIdleDays", out var value) ? value.GetInt32() : DefaultOfflineIdleDays;
         if (days is < 1 or > 365) throw new FormatException();
         return new(url, token, helper, hash, Text("syncRoot") is { } folder ? Local(folder) : null, days);
@@ -50,7 +51,7 @@ public static class SyncSetup
     public const string HelperProblem = "The sign-in helper installed with Ledge Top Files is missing or has been changed, so it can't be trusted. Reinstall Ledge Top Files or ask your Ledge Top contact to check it.";
     public const string UnreviewedProblem = "This release of Ledge Top Files isn't ready to connect yet. Use a newer release or ask your Ledge Top contact.";
     public const string UnknownReleaseProblem = "This copy of Ledge Top Files has an unknown release setting, so it won't connect. Reinstall Ledge Top Files or ask your Ledge Top contact.";
-    public const string ControlInsideProblem = "The developer settings and sync state must be outside the synced folder.";
+    public const string ControlInsideProblem = "The developer settings, token file and sync state must be outside the synced folder, and not behind a link.";
 
     /// <summary>The developer settings file: its own name, so it never meets an older app's settings.json.</summary>
     public static string DeveloperSettingsPath(string localAppData) => Path.Combine(localAppData, "LedgeTop", "Files", "developer", "sync-settings.json");
@@ -105,8 +106,11 @@ public static class SyncSetup
         }
         developer = developer with { Problem = null, Root = settings.SyncRoot ?? developer.Root, OfflineIdleDays = settings.OfflineIdleDays };
         if (SyncRules.ToRemote(developer.Root, Path.GetDirectoryName(path)!) is not null) return developer with { Problem = ControlInsideProblem };
-        if (settings.DevTokenFile is { } tokenFile)
-            return developer with { CreateApi = () => FilesApi.WithTokenFile(settings.FilesSyncUrl, tokenFile) };
+        developer = developer with { Controls = [path] };
+        if (settings.DevTokenFile is { } tokenFile) {
+            if (SyncRules.ToRemote(developer.Root, tokenFile) is not null || SyncEngine.HasLink(tokenFile)) return developer with { Problem = ControlInsideProblem };
+            return developer with { Controls = [path, tokenFile], CreateApi = () => FilesApi.WithTokenFile(settings.FilesSyncUrl, tokenFile) };
+        }
         if (!HelperTrusted(settings.CloudflaredPath!, settings.CloudflaredSha256!)) return developer with { Problem = HelperProblem };
         var access = new CloudflareAccessSession(settings.FilesSyncUrl, settings.CloudflaredPath!, settings.CloudflaredSha256!);
         return developer with { Session = access, CreateApi = () => FilesApi.WithAccess(settings.FilesSyncUrl, access) };

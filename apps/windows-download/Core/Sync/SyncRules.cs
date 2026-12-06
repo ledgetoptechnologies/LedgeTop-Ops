@@ -25,21 +25,28 @@ public static class SyncRules
         && !name.Any(char.IsControl) && name == name.TrimEnd(' ', '.')
         && !Reserved.Contains(name.Split('.')[0].TrimEnd(' '), StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>"Report.docx" becomes "Report (conflict Ana Diaz 2026-12-05 1430).docx".</summary>
-    public static string ConflictName(string name, string user, DateTime localTime)
+    /// <summary>"Report.docx" becomes "Report (conflict Ana Diaz 2026-12-05 1430).docx"; the <paramref name="n"/>th try
+    /// "Report (conflict Ana Diaz 2026-12-05 1430 2).docx". The time and number are never shortened, so every try is a new name.</summary>
+    public static string ConflictName(string name, string user, DateTime localTime, int n = 1)
     {
         var extension = Path.GetExtension(name);
         var stem = name[..^extension.Length];
         if (stem.Length == 0) { stem = name; extension = ""; }
         var who = new string(user.Where(c => IsWindowsName(c.ToString()) || c == ' ').ToArray()).Trim();
-        var tag = $" (conflict {(who.Length == 0 ? "user" : who)} {localTime:yyyy-MM-dd HHmm})";
-        // files-sync takes names up to 255 UTF-8 bytes (Windows 255 UTF-16 units): shorten the stem, then the extension and tag.
-        string Name() => stem + tag + extension;
-        while ((Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) && stem.Length > 1) stem = Trim(stem);
-        while ((Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) && extension.Length > 0) extension = Trim(extension);
-        while (Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) tag = Trim(tag);
+        if (who.Length == 0) who = "user";
+        var when = $"{localTime:yyyy-MM-dd HHmm}" + (n > 1 ? $" {n}" : "");
+        // files-sync takes names up to 255 UTF-8 bytes (Windows 255 UTF-16 units): shorten the stem, then the name, then the extension.
+        string Name() => $"{stem} (conflict {who} {when}){extension}";
+        bool TooLong() => Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255;
+        while (TooLong() && stem.Length > 1) stem = Trim(stem);
+        while (TooLong() && who.Length > 1) who = Trim(who);
+        while (TooLong() && extension.Length > 0) extension = Trim(extension);
         return Name().TrimEnd(' ', '.');
     }
+
+    /// <summary>Only a listing of a folder the person can edit shows everything in it; a "traverse" listing is filtered, and
+    /// files-sync answers 404 for hidden and missing alike. So only an edit listing proves something is gone.</summary>
+    public static bool ShowsEverything(RemoteListing listing) => listing.Access == "edit";
 
     private static string Trim(string text) => text[..^(text.Length > 1 && char.IsLowSurrogate(text[^1]) ? 2 : 1)];
 

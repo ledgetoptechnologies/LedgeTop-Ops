@@ -2,6 +2,7 @@
 // With --real-sync-root: the sync engine on a real temporary Explorer sync root on this PC, against an in-process fake
 // files-sync (no network). That registers and then removes a test sync root; nothing else on the PC is touched.
 if (args.Length > 0 && args[0] == "--child") return await Child.RunAsync(args);
+if (args.Length > 1 && args[0] == "--clear-test-root") { await SyncRootTests.ClearLeftoverAsync(args[1]); return 0; } // a crashed run's leftover
 var groups = new List<(string Name, Func<Task> Run)> {
     ("the sync client takes its developer token only in developer builds; packaged builds use their profile", SyncSetupTests.Run),
 };

@@ -56,7 +56,7 @@ public sealed class SyncTray : IDisposable
             var binding = SyncRoot.Binding(api.Origin, me.Id);
             await SyncRoot.RegisterAsync(plan.SyncRootId, plan.Root, plan.DisplayName, binding);
             var started = new SyncEngine(api, plan.Root, plan.StatePath, binding, me.Name, plan.OfflineIdleDays,
-                (text, needsSignIn) => dispatcher.BeginInvoke(() => Show(text, needsSignIn)));
+                (text, needsSignIn) => dispatcher.BeginInvoke(() => Show(text, needsSignIn)), plan.Controls);
             try { started.Start(); } catch { started.Dispose(); throw; }
             engine = started;
             Show($"Signed in as {me.Name}");

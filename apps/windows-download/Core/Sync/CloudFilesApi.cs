@@ -201,29 +201,119 @@ internal static class CloudFilesApi
     }
 
     internal const uint ReadAttributes = 0x80, ReadData = 0x1, WriteData = 0x2, WriteAttributes = 0x100, Delete = 0x10000;
-    internal const uint ShareNone = 0, ShareRead = 1, ShareAll = 7;
+    internal const uint ShareNone = 0, ShareRead = 1, ShareWrite = 2, ShareAll = 7;
+    private const uint OpenExisting = 3, BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+    private const uint ReparsePointAttribute = 0x400, CloudTagMask = 0xFFFF0FFF, CloudTag = 0x9000001A; // IO_REPARSE_TAG_CLOUD..CLOUD_F
 
     /// <summary>
-    /// Opens an item inside <paramref name="root"/> (a <see cref="FinalPath"/>) without following a link at the end of the
-    /// path, and refuses it unless it is a plain item or a cloud placeholder that really lives under the root (so a junction
-    /// higher up can't lead out either). <see cref="ShareNone"/> fails while anyone else has the file open. Opening without
-    /// <see cref="ReadData"/> doesn't download a placeholder.
+    /// The sync root, held open without delete sharing for as long as this lives, so the folder can't be renamed, deleted
+    /// or swapped for another one at the same path. Its file id is what placeholders must belong to.
     /// </summary>
-    internal static SafeFileHandle Open(string path, string root, uint access = ReadAttributes, uint share = ShareAll)
+    internal sealed class Anchor : IDisposable
     {
-        var handle = CreateFileW(path, access | ReadAttributes, share, 0, 3 /* OPEN_EXISTING */,
-            0x02000000 /* BACKUP_SEMANTICS: folders too */ | 0x00200000 /* OPEN_REPARSE_POINT */, 0);
-        if (handle.IsInvalid) throw new IOException("Open " + Path.GetFileName(path), Marshal.GetHRForLastWin32Error());
+        private readonly SafeFileHandle handle;
+        /// <summary>The root as given ("C:\..."), and as Windows resolves it ("\\?\C:\...": the same path, no link on the way).</summary>
+        internal string Path { get; }
+        internal string Final { get; }
+        internal long FileId { get; }
+
+        internal Anchor(string root)
+        {
+            Path = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(root));
+            // List access, not just attributes: an attributes-only open takes no part in share checks, so it wouldn't block a rename.
+            handle = CreateFileW(Path, ReadData | ReadAttributes, ShareRead | ShareWrite, 0, OpenExisting, BackupSemantics | OpenReparsePoint, 0);
+            if (handle.IsInvalid) throw new IOException("Open the sync root", Marshal.GetHRForLastWin32Error());
+            try {
+                Final = FinalPath(handle);
+                var id = IdOf(handle);
+                if (!Final.Equals(@"\\?\" + Path, StringComparison.OrdinalIgnoreCase) || (id.Attributes & FileAttributes.Directory) == 0
+                    || ((uint)id.Attributes & ReparsePointAttribute) != 0 && (Tag(handle) & CloudTagMask) != CloudTag)
+                    throw new LinkRefusedException(Path);
+                FileId = id.Index;
+            } catch { handle.Dispose(); throw; }
+        }
+
+        public void Dispose() => handle.Dispose();
+    }
+
+    /// <summary>What a handle is: volume and file id (one object, whatever its path), its hard link count and attributes.</summary>
+    internal readonly record struct ObjectId(uint Volume, long Index, uint Links, FileAttributes Attributes)
+    {
+        internal bool IsDirectory => (Attributes & FileAttributes.Directory) != 0;
+        internal bool Same(ObjectId other) => Volume == other.Volume && Index == other.Index;
+    }
+
+    internal static ObjectId IdOf(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info)) throw new IOException("Read file identity", Marshal.GetHRForLastWin32Error());
+        return new(info.Volume, (long)info.IndexHigh << 32 | info.IndexLow, info.Links, (FileAttributes)info.Attributes);
+    }
+
+    private static uint Tag(SafeFileHandle handle) =>
+        GetFileInformationByHandleEx(handle, 9 /* FileAttributeTagInfo */, out var tag, 8) ? tag.ReparseTag
+        : throw new IOException("Read a reparse tag", Marshal.GetHRForLastWin32Error());
+
+    /// <summary>The object at a path outside the root (a control file), without following a link; null when there is none.</summary>
+    internal static ObjectId? IdOfPath(string path)
+    {
+        using var handle = CreateFileW(path, ReadAttributes, ShareAll, 0, OpenExisting, BackupSemantics | OpenReparsePoint, 0);
+        return handle.IsInvalid ? null : IdOf(handle);
+    }
+
+    /// <summary>
+    /// Opens an item under <paramref name="anchor"/> without following a link at the end of the path, and refuses it unless
+    /// Windows resolves it to exactly the path asked for (so no junction anywhere on the way, inside or outside the root,
+    /// gives it another name) and, for a placeholder, it belongs to this sync root. <see cref="ShareNone"/> fails while anyone
+    /// else has the item open. Opening without <see cref="ReadData"/> doesn't download a placeholder. Effects then go through
+    /// the handle; a path-based Windows call is made under <see cref="Hold"/>.
+    /// </summary>
+    internal static SafeFileHandle Open(string path, Anchor anchor, uint access = ReadAttributes, uint share = ShareAll)
+    {
+        var full = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
+        var handle = CreateFileW(full, access | ReadAttributes, share, 0, OpenExisting, BackupSemantics | OpenReparsePoint, 0);
+        if (handle.IsInvalid) throw new IOException("Open " + System.IO.Path.GetFileName(full), Marshal.GetHRForLastWin32Error());
         try {
-            if (!GetFileInformationByHandleEx(handle, 9 /* FileAttributeTagInfo */, out var tag, 8))
-                throw new IOException("Read " + Path.GetFileName(path), Marshal.GetHRForLastWin32Error());
-            // IO_REPARSE_TAG_CLOUD..CLOUD_F (0x9000x01A) are placeholders; every other reparse point is a link of some kind.
-            if ((tag.Attributes & 0x400) != 0 && (tag.ReparseTag & 0xFFFF0FFF) != 0x9000001A) throw new LinkRefusedException(Path.GetFileName(path));
+            var cloud = false;
+            if (GetFileInformationByHandleEx(handle, 9, out var tag, 8) is false)
+                throw new IOException("Read " + System.IO.Path.GetFileName(full), Marshal.GetHRForLastWin32Error());
+            if ((tag.Attributes & ReparsePointAttribute) != 0) {
+                if ((tag.ReparseTag & CloudTagMask) != CloudTag) throw new LinkRefusedException(System.IO.Path.GetFileName(full));
+                cloud = true;
+            }
             var final = FinalPath(handle);
-            if (!final.Equals(root, StringComparison.OrdinalIgnoreCase) && !final.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
-                throw new LinkRefusedException(Path.GetFileName(path));
+            if (!final.Equals(@"\\?\" + full, StringComparison.OrdinalIgnoreCase)
+                || !(final.Equals(anchor.Final, StringComparison.OrdinalIgnoreCase) || final.StartsWith(anchor.Final + "\\", StringComparison.OrdinalIgnoreCase)))
+                throw new LinkRefusedException(System.IO.Path.GetFileName(full));
+            if (cloud && (CfGetSyncRootInfoByHandle(handle, 0 /* CF_SYNC_ROOT_INFO_BASIC */, out var rootId, 8, out _) < 0 || rootId != anchor.FileId))
+                throw new LinkRefusedException(System.IO.Path.GetFileName(full)); // another provider's placeholder
             return handle;
         } catch { handle.Dispose(); throw; }
+    }
+
+    /// <summary>
+    /// Holds every folder from the root down to <paramref name="folder"/> open without delete sharing, each checked by
+    /// <see cref="Open"/>: until disposed none of them can be renamed, deleted or replaced, so a path-based call (creating
+    /// placeholders, renaming inside the folder) lands in the folder that was checked.
+    /// </summary>
+    internal static IDisposable Hold(string folder, Anchor anchor)
+    {
+        var relative = SyncRules.ToRemote(anchor.Path, folder) ?? throw new LinkRefusedException(System.IO.Path.GetFileName(folder));
+        var held = new List<SafeFileHandle>();
+        try {
+            var current = anchor.Path;
+            foreach (var part in relative.Split('/', StringSplitOptions.RemoveEmptyEntries)) {
+                current = System.IO.Path.Combine(current, part);
+                var handle = Open(current, anchor, ReadData, ShareRead | ShareWrite); // list access: see Anchor
+                held.Add(handle);
+                if (!IdOf(handle).IsDirectory) throw new IOException($"\"{part}\" isn't a folder any more.");
+            }
+            return new Held(held);
+        } catch { foreach (var handle in held) handle.Dispose(); throw; }
+    }
+
+    private sealed class Held(List<SafeFileHandle> handles) : IDisposable
+    {
+        public void Dispose() { foreach (var handle in Enumerable.Reverse(handles)) handle.Dispose(); }
     }
 
     /// <summary>Where an open handle really is, as "\\?\C:\...".</summary>
@@ -238,14 +328,8 @@ internal static class CloudFilesApi
     /// <summary>The root's own final path. It must be the path as given: a root reached through a link is refused.</summary>
     internal static string RootFinalPath(string root)
     {
-        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        using var handle = CreateFileW(root, ReadAttributes, ShareAll, 0, 3, 0x02000000 | 0x00200000, 0);
-        if (handle.IsInvalid) throw new IOException("Open the sync root", Marshal.GetHRForLastWin32Error());
-        var final = FinalPath(handle);
-        if (!final.Equals(@"\\?\" + root, StringComparison.OrdinalIgnoreCase)) throw new LinkRefusedException(root);
-        if (!GetFileInformationByHandleEx(handle, 9, out var tag, 8) || (tag.Attributes & 0x10) == 0) throw new LinkRefusedException(root);
-        if ((tag.Attributes & 0x400) != 0 && (tag.ReparseTag & 0xFFFF0FFF) != 0x9000001A) throw new LinkRefusedException(root);
-        return final;
+        using var anchor = new Anchor(root);
+        return anchor.Final;
     }
 
     /// <summary>True when any existing part of a control path (state, pending copies) is a link.</summary>
@@ -314,6 +398,11 @@ internal static class CloudFilesApi
 
     [StructLayout(LayoutKind.Sequential)]
     private struct AttributeTagInfo { internal uint Attributes, ReparseTag; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleInfo {
+        internal uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
 
     [DllImport("cldapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int CfConnectSyncRoot(string root, nint callbacks, nint context, uint flags, out long key);
@@ -343,6 +432,11 @@ internal static class CloudFilesApi
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out AttributeTagInfo info, uint size);
+    [DllImport("cldapi.dll", ExactSpelling = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int CfGetSyncRootInfoByHandle(SafeFileHandle handle, int infoClass, out long syncRootFileId, uint length, out uint returned);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleInfo info);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, ref byte info, uint size);
