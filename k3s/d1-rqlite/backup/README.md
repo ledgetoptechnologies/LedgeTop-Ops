@@ -23,10 +23,13 @@ go, and the NAS export below: `staging/nas-pv.yaml`'s `server` and `path` are pl
   - A failed run removes only its own `.partial-*` directory and leaves every older backup.
 - **Layout:** `<export>/<db>/<YYYY-MM-DDTHHMMZ>.<GGGG-Www>/` holding `<same>.sqlite.gz` and
   `<same>.sqlite.gz.sha256` (`sha256sum -c` format), and `<export>/metrics/*.prom`.
-- **Retention:** ranks published directories only. It keeps the newest of each of the 7 newest days and of each
-  of the 4 newest ISO weeks (at most 11 per db), and deletes older published ones. Another run's `.partial-*`,
-  files in the old flat layout and unrelated files are never ranked or deleted. `base/test-backup.sh` checks
-  this: same-minute retry, failed publish, a newer foreign partial, unrelated files.
+- **Retention:** ranks **valid generations** only: a final-name directory holding exactly its `.sqlite.gz` and a
+  `.sha256` that names that file and verifies. It keeps the newest of each of the 7 newest days and of each of
+  the 4 newest ISO weeks (at most 11 per db), and deletes older valid ones. An empty or damaged generation,
+  another run's `.partial-*`, files in the old flat layout and unrelated files are never ranked or deleted (an
+  invalid one is logged as `skipped_invalid`). `base/test-backup.sh` checks this: same-minute retry, failed
+  publish, a newer foreign partial, unrelated files, a newer empty generation and a newer bad-checksum pair.
+  The atomic rename gives visibility and no collisions; it is not proof of NFS crash durability.
 - **Metrics for C's alert** (agreed with C), in `<export>/metrics/`, each file replaced atomically:
   - `ops-rqlite.prom`, `delivery-rqlite.prom`: `ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"}`
     (or `delivery-rqlite`) and `ltops_backup_last_size_bytes{backup=...}`. Written only after a verified copy
@@ -44,8 +47,9 @@ go, and the NAS export below: `staging/nas-pv.yaml`'s `server` and `path` are pl
   (msg 956c6ef9, every pod counted) is **pods 15, CPU 7000m, memory 6656Mi**, unchanged and not applied.
   - **PVCs: the NAS PVC is one more**, 7 with the six rqlite member PVCs. That needs the PVC quota at 7.
   - The schedule keeps the two Jobs apart: ops at :17, delivery at :47, each with `startingDeadlineSeconds`
-    600 and `activeDeadlineSeconds` 900, so an ops Job has ended by :42. `concurrencyPolicy: Forbid` applies
-    per CronJob only; it is the deadlines that stop the two needing two slots at once.
+    600 and `activeDeadlineSeconds` 900, so an ops Job should have ended by :42. That is a nominal margin, not a
+    guarantee: controller and pod-termination lag can still make the two overlap. `concurrencyPolicy: Forbid`
+    applies per CronJob only.
   - A run the quota refuses for longer than those deadlines is missed, not delayed. The success metric then goes
     stale and C's alert fires. Admission across the namespace stays with the quota's owner.
 - **Network:** the backup pods reach DNS and the members' 4001; `rqlite-from-backup` lets the members accept
@@ -90,7 +94,10 @@ RQLITE_USER=restore RQLITE_PASSWORD=... python -I restore-drill.py <backup>.sqli
 3. `POST /db/load`, then `GET /db/backup?noleader` from **each** member: each member's own copy must have the
    backup's schema and, per table, the same row count and sha256 over every row (rowid and typed values).
    Redirects are refused, so an answer always comes from the member asked.
-4. One deadline for the whole run (`DEADLINE_S`, default 900 s); every call is capped by what is left of it.
+4. One deadline for the whole run (`DEADLINE_S`, default 900 s): every socket wait while a body is read, the
+   checks and the processing count against it; no load starts after it, and a result finished after it is
+   not reported as a success. Calls go direct to the member (no proxy). If the load call fails or times out,
+   its outcome is unknown: discard that target cluster, never reload it.
 5. One JSON line; exit 1 on any mismatch. `--self-test` checks the hashing (value, type, rowid, missing row,
    schema) and that a repeated, mixed or non-empty target is refused with no `/db/load` sent.
 
@@ -112,8 +119,10 @@ Rerun on A's 275b3b938 image (current pin): ops and delivery both pass, restore 
 `rq-ready.sh` (the startup and readiness probe) before the load, with zero writes.
 Rerun 2026-12-06 after Hermes's 127f HOLD fixes (directory publication, distinct-member and per-member empty
 checks, no redirects, one deadline): ops and delivery both pass, restore + verify 34.9 s / 34.2 s, backup
-3.9 s / 3.6 s. The drill now refuses to start if any of its Docker names exists, and removes only what it
-created (checked: a pre-existing `rqm-nas-drill` volume is refused and kept).
+3.9 s / 3.6 s.
+The drill uses Docker names under its own random prefix (`PFX` in `../manifests/local-pods.sh`), still
+refuses to start if any exists, removes exactly those, never pulls (`--pull never` on every `docker run`),
+and bounds each readiness `docker exec` at 10 s within a 180 s total.
 The synthetic data is small; with real data, load and verify grow with size, cluster start does not.
 
 ## Real restore (not drilled against the cluster)

@@ -42,5 +42,15 @@ n2=2025-12-07T0000Z.2025-W49
 run MOCK_SQLITE="$W/b.sqlite" FAKE_NOW=$((day1 + 86400)) KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null || fail "second day"
 [ ! -e "$D/$n1" ] && [ -d "$D/$n2" ] && [ -f "$D/foreign.keep" ] &&
   [ -d "$D/.partial-2025-12-07T0000Z.2025-W49.abcdef" ] || fail "retention after a newer pair: $(ls -A "$D")"
+
+# 6. Invalid generations with final names (Hermes 4b5e probe): a newer EMPTY directory and a newer pair whose
+#    checksum does not verify are never ranked, so they neither displace the valid pair nor get deleted.
+e=2025-12-08T0000Z.2025-W50; b=2025-12-09T0000Z.2025-W50
+mkdir "$D/$e" "$D/$b"
+printf 'SQLite format 3\000bad' | gzip -c > "$D/$b/$b.sqlite.gz"
+printf '%064d  %s\n' 0 "$b.sqlite.gz" > "$D/$b/$b.sqlite.gz.sha256"
+run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with invalid generations"
+[ -d "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") && [ -d "$D/$e" ] && [ -d "$D/$b" ] ||
+  fail "an invalid newer generation displaced the valid one or was deleted: $(ls -A "$D")"
 rm -rf "$W"
 echo ok

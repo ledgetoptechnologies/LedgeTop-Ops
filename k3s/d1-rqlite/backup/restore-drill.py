@@ -44,7 +44,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise SystemExit(f"{req.full_url.split('?')[0]} redirected to another node: give direct member URLs")
 
 
-OPENER = urllib.request.build_opener(NoRedirect)
+OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))  # direct to the member: no proxy
 
 
 def stats(path):
@@ -184,8 +184,13 @@ def main(argv):
             report["matches_source"] = True
 
         fresh(members)
+        body = open(db, "rb").read()
+        left(600)  # checks and preflight count too: no load starts after the deadline
         t1 = time.monotonic()
-        members[0].call("/db/load", open(db, "rb").read(), "application/octet-stream", timeout=600)
+        try:
+            members[0].call("/db/load", body, "application/octet-stream", timeout=600)
+        except BaseException as e:  # incl. the deadline: the load may still have applied
+            raise SystemExit(f"load outcome unknown ({e}): discard this target cluster; never reload it")
         report["load_s"] = round(time.monotonic() - t1, 2)
 
         problems = {}
@@ -196,6 +201,7 @@ def main(argv):
                 with open(copy, "wb") as f:
                     f.write(m.call("/db/backup?noleader"))
                 d = diff(want, stats(copy))
+                left(1)  # processing counts against the deadline, not only the reads
                 if not d or time.monotonic() > settle:
                     break
                 time.sleep(1)

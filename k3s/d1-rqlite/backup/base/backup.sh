@@ -6,9 +6,11 @@
 # Each backup is one directory <UTC stamp>.<ISO week>/ holding <same>.sqlite.gz and <same>.sqlite.gz.sha256
 # (sha256sum -c format). Both are written and verified in a private .partial-* directory, then published by one
 # rename, so a published directory is always a complete, verified pair. An existing name is never replaced.
-# Retention ranks only published directories: it keeps the newest of each of the KEEP_DAYS (7) newest days and
-# of each of the KEEP_WEEKS (4) newest ISO weeks, and deletes only older published ones. Anything else (another
-# run's .partial-*, unrelated files) is left alone. PRUNE_ONLY=1 runs only the retention (tests).
+# Retention ranks only VALID generations: a directory with the final name holding exactly its .sqlite.gz and
+# a .sha256 that names it and verifies. It keeps the newest of each of the KEEP_DAYS (7) newest days and of
+# each of the KEEP_WEEKS (4) newest ISO weeks, and deletes only older valid ones. Anything else (an empty or
+# damaged directory, another run's .partial-*, unrelated files) is never ranked or deleted.
+# PRUNE_ONLY=1 runs only the retention (tests).
 # Exits non-zero on any failure, removing only what this run created.
 set -eu
 set -o pipefail
@@ -23,10 +25,17 @@ metric() {  # metric <file> <text>: atomic within the directory, as the textfile
   printf '%s\n' "$2" > "$metric_dir/.partial-$1" && mv "$metric_dir/.partial-$1" "$metric_dir/$1"
 }
 
+valid() {  # valid <name>: the generation holds exactly its pair, and the checksum names that file and verifies
+  local g="$dir/$1" f="$1.sqlite.gz"
+  [ -d "$g" ] && [ "$(ls -A "$g" | sort | tr '\n' ' ')" = "$f $f.sha256 " ] &&
+    grep -qxE "[0-9a-f]{64}  $1\.sqlite\.gz" "$g/$f.sha256" && (cd "$g" && sha256sum -c -s "$f.sha256")
+}
+
 prune() {
-  # Published directories only, newest first. Field 1 is the day (YYYY-MM-DD), field 2 the ISO week.
+  # Valid generations only, newest first. Field 1 is the day (YYYY-MM-DD), field 2 the ISO week.
   for p in "$dir"/*; do if [ -d "$p" ]; then basename "$p"; fi; done |
-    { grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{4}Z\.[0-9]{4}-W[0-9]{2}$' || true; } | sort -r |
+    { grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{4}Z\.[0-9]{4}-W[0-9]{2}$' || true; } |
+    while read -r g; do if valid "$g"; then echo "$g"; else log "\"skipped_invalid\":\"$g\"" >&2; fi; done | sort -r |
     awk -v kd="$keep_days" -v kw="$keep_weeks" '{
       day = substr($0, 1, 10); split($0, p, "."); week = p[2]; keep = 0
       if (!(day in d) && nd < kd) { d[day] = 1; nd++; keep = 1 }

@@ -1,5 +1,6 @@
 # rqlite backups: one CronJob per cluster, every 6 h, 30 min apart. Each Job ends within 25 min of its slot
-# (startingDeadlineSeconds 600 + activeDeadlineSeconds 900), so the two never run together. concurrencyPolicy
+# (startingDeadlineSeconds 600 + activeDeadlineSeconds 900): a nominal 5 min margin, not a guarantee (controller
+# and pod termination can lag), so the two may rarely overlap. concurrencyPolicy
 # Forbid applies per CronJob only. A run the quota refuses for longer than that is missed, not delayed: the
 # success metric then goes stale and C's alert fires.
 # Each run: consistent backup from the leader (GET /db/backup as user `backup`, perm `backup`) -> gzip -> sha256

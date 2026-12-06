@@ -13,30 +13,32 @@ db=$1 src=$2 py=${3:-C:/Users/fstor/AppData/Local/Programs/Python/Python313/pyth
 here=$(cd "$(dirname "$0")" && pwd)
 pods=$here/../manifests/local-pods.sh
 IMG=$(sed -n "s|^ *image: ||p" "$here/../manifests/base/rqlite.yaml" | head -1)
-NAS=rqm-nas-drill
+export PFX="rqd$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"  # this run's own name prefix (local-pods.sh)
+NAS=$PFX-nas
 work=$(mktemp -d)
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
 ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within 180 s overall
   local end=$((SECONDS + 180)) i
   for i in 0 1 2; do
-    until docker exec "rqm-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; do
+    until timeout 10 docker exec "$PFX-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; do
       [ $SECONDS -lt $end ] || { echo "$1-$i not ready after 180 s" >&2; return 1; }
       sleep 1
     done
   done
 }
-# Everything this run creates (local-pods.sh's names for both clusters, and the NAS volume). Refuse if any exists.
+# Everything this run creates: local-pods.sh's names for both clusters and the NAS volume, all under this run's
+# random prefix. Refuse if any exists anyway, so cleanup removes exactly what this run created.
 docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image $IMG is not local; this drill never pulls" >&2; exit 1; }
 for s in "rqlite-$db" rqlite-drill; do
   for i in 0 1 2; do
-    ! docker container inspect "rqm-$s-$i" >/dev/null 2>&1 || { echo "container rqm-$s-$i exists" >&2; exit 1; }
-    ! docker volume inspect "rqm-data-$s-$i" >/dev/null 2>&1 || { echo "volume rqm-data-$s-$i exists" >&2; exit 1; }
+    ! docker container inspect "$PFX-$s-$i" >/dev/null 2>&1 || { echo "container $PFX-$s-$i exists" >&2; exit 1; }
+    ! docker volume inspect "$PFX-data-$s-$i" >/dev/null 2>&1 || { echo "volume $PFX-data-$s-$i exists" >&2; exit 1; }
   done
-  ! docker volume inspect "rqm-auth-$s" >/dev/null 2>&1 || { echo "volume rqm-auth-$s exists" >&2; exit 1; }
+  ! docker volume inspect "$PFX-auth-$s" >/dev/null 2>&1 || { echo "volume $PFX-auth-$s exists" >&2; exit 1; }
 done
 ! docker volume inspect $NAS >/dev/null 2>&1 || { echo "volume $NAS exists" >&2; exit 1; }
-! docker network inspect rqm-ltops-staging >/dev/null 2>&1 || { echo "network rqm-ltops-staging exists" >&2; exit 1; }
+! docker network inspect "$PFX-ltops-staging" >/dev/null 2>&1 || { echo "network $PFX-ltops-staging exists" >&2; exit 1; }
 cleanup() {
   SVC=rqlite-drill bash "$pods" down; SVC=rqlite-$db PORT=4501 bash "$pods" down
   docker volume rm $NAS >/dev/null 2>&1 || true; rm -rf "$work"
@@ -52,7 +54,7 @@ step "source loaded" "$t"
 t=$(now)
 docker volume create $NAS >/dev/null
 docker run --rm --pull never --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
-docker run --rm --pull never --network rqm-ltops-staging --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --pull never --network "$PFX-ltops-staging" --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
   --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \
   -e DB="$db" -e DEST=/nas -e RQ_USER=backup -e "RQ_PASSWORD=$(SVC=rqlite-$db bash "$pods" secret backup-password)" \
   -e MEMBERS="http://rqlite-$db-0.rqlite-$db:4001 http://rqlite-$db-1.rqlite-$db:4001 http://rqlite-$db-2.rqlite-$db:4001" \

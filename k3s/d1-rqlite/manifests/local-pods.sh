@@ -5,24 +5,27 @@
 #   SVC=rqlite-delivery for the other cluster; PORT=<base> (default 4301) maps members to PORT, +10, +20.
 # `up` writes a throwaway synthetic auth file (random passwords) into a Docker volume; nothing leaves Docker.
 # `check` runs the readiness and liveness probes in every member and prints the voters as `operator`.
+# PFX (default rqm) prefixes every container, volume and network name, so a caller can use names it owns.
+# Every docker run uses --pull never: the pinned image must already be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 IMG=$(sed -n "s|^ *image: ||p" "$(dirname "$0")/base/rqlite.yaml" | head -1)
-NET=rqm-ltops-staging
+PFX=${PFX:-rqm}
+NET=$PFX-ltops-staging
 SVC=${SVC:-rqlite-ops}
 DOM=$SVC.ltops-staging.svc.cluster.local
 JOIN="$SVC-0.$SVC:4002,$SVC-1.$SVC:4002,$SVC-2.$SVC:4002"
-AUTH=rqm-auth-$SVC
+AUTH=$PFX-auth-$SVC
 PORT=${PORT:-4301}
-secret() { docker run --rm -v "$AUTH:/a" --entrypoint cat "$IMG" "/a/$1"; }
+secret() { docker run --rm --pull never -v "$AUTH:/a" --entrypoint cat "$IMG" "/a/$1"; }
 start() {  # start <i>
   local n=$SVC-$1
-  docker run -d --name "rqm-$n" --network $NET --hostname "$n" --domainname "$DOM" \
+  docker run -d --pull never --name "$PFX-$n" --network $NET --hostname "$n" --domainname "$DOM" \
     --network-alias "$n.$SVC" --network-alias "$n.$DOM" \
     --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
     --cpus 0.4 --memory 448m -e KUBERNETES_SERVICE_HOST=10.43.0.1 -e GOMEMLIMIT=320MiB \
     -e RQ_PROBE_USER=probe -e "RQ_PROBE_PASSWORD=$(secret probe-password)" \
-    -v "rqm-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((PORT + $1 * 10)):4001" \
+    -v "$PFX-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((PORT + $1 * 10)):4001" \
     "$IMG" -bootstrap-expect=3 "-join=$JOIN" -join-as=peer -auth=/etc/rqlite/auth.json >/dev/null
 }
 case $1 in
@@ -38,26 +41,26 @@ case $1 in
 {\"username\":\"restore\",\"password\":\"$rs\",\"perms\":[\"load\",\"backup\",\"query\",\"nodes\",\"status\",\"ready\"]},
 {\"username\":\"files-sync\",\"password\":\"$fs\",\"perms\":[\"query\"]},
 {\"username\":\"*\",\"perms\":[\"ready\"]}]" |
-      docker run --rm -i --user 0 -v "$AUTH:/a" --entrypoint sh "$IMG" -c \
+      docker run --rm -i --pull never --user 0 -v "$AUTH:/a" --entrypoint sh "$IMG" -c \
         "cat > /a/auth.json; printf %s $probe > /a/probe-password; printf %s $op > /a/operator-password; printf %s $app > /a/app-password; printf %s $bk > /a/backup-password; printf %s $rs > /a/restore-password; printf %s $fs > /a/files-sync-password; chown -R 0:1000 /a; chmod 0440 /a/*"
     for i in 0 1 2; do  # named volumes start root-owned; fsGroup 1000 does this in Kubernetes
-      docker run --rm --user 0 -v "rqm-data-$SVC-$i:/rqlite/file" --entrypoint chown "$IMG" 1000:1000 /rqlite/file
+      docker run --rm --pull never --user 0 -v "$PFX-data-$SVC-$i:/rqlite/file" --entrypoint chown "$IMG" 1000:1000 /rqlite/file
     done
     for i in 0 1 2; do start $i; done ;;
   check)
     for i in 0 1 2; do
-      printf '%s ready: ' "$SVC-$i"; docker exec "rqm-$SVC-$i" /usr/local/bin/rq-ready.sh && echo yes || true
-      printf '%s live: ' "$SVC-$i"; docker exec "rqm-$SVC-$i" wget -q -T 3 -O /dev/null "http://127.0.0.1:4001/readyz?noleader" && echo yes || echo no
+      printf '%s ready: ' "$SVC-$i"; docker exec "$PFX-$SVC-$i" /usr/local/bin/rq-ready.sh && echo yes || true
+      printf '%s live: ' "$SVC-$i"; docker exec "$PFX-$SVC-$i" wget -q -T 3 -O /dev/null "http://127.0.0.1:4001/readyz?noleader" && echo yes || echo no
     done
     curl -s -u "operator:$(secret operator-password)" "localhost:$PORT/nodes" | tr -d ' '; echo ;;
   secret)
     secret "$2" ;;
   restart1)
-    docker rm -f "rqm-$SVC-1" >/dev/null; start 1 ;;
+    docker rm -f "$PFX-$SVC-1" >/dev/null; start 1 ;;
   stop1)
-    docker rm -f "rqm-$SVC-1" >/dev/null ;;
+    docker rm -f "$PFX-$SVC-1" >/dev/null ;;
   down)
-    for i in 0 1 2; do docker rm -f "rqm-$SVC-$i" >/dev/null 2>&1 || true; docker volume rm "rqm-data-$SVC-$i" >/dev/null 2>&1 || true; done
+    for i in 0 1 2; do docker rm -f "$PFX-$SVC-$i" >/dev/null 2>&1 || true; docker volume rm "$PFX-data-$SVC-$i" >/dev/null 2>&1 || true; done
     docker volume rm "$AUTH" >/dev/null 2>&1 || true
     docker network rm $NET >/dev/null 2>&1 || true ;;
 esac
