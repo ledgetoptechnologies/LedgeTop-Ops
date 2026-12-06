@@ -68,9 +68,16 @@ run "cloudflared egress without the CGNAT exception: refused" 1 no
 fresh; good; sed -i 's|cidr: 192.168.50.80/32|cidr: 192.168.70.20/32|' "$D/cloudflared/cloudflared.yaml"
 run "metrics ingress from a node address, not the NAS: refused" 1 no
 grep -q 'must be the NAS alone (192.168.50.80/32)' "$T/out" && echo "ok:   ...names the NAS" || { echo "FAIL: NAS not named"; fail=1; }
-fresh; good; sed -i 's|^  selector: { app.kubernetes.io/name: cloudflared }|  type: NodePort\n&|' "$D/cloudflared/cloudflared.yaml"
-run "metrics on a NodePort (ltops-staging NodePort quota 0): refused" 1 no
-grep -q 'Service/cloudflared-metrics: type NodePort' "$T/out" && echo "ok:   ...names the Service" || { echo "FAIL: NodePort not named"; fail=1; }
+fresh; good; sed -i '/^  externalTrafficPolicy: Local$/d' "$D/cloudflared/cloudflared.yaml"
+run "add-on NodePort without externalTrafficPolicy Local (NAS source lost): refused" 1 no
+grep -q 'Service/cloudflared-metrics: NodePort needs externalTrafficPolicy Local' "$T/out" && echo "ok:   ...names the policy" || { echo "FAIL: Local not named"; fail=1; }
+fresh; good; sed -i 's|^  selector: { app.kubernetes.io/name: ltds-ops-workers }$|  type: NodePort\n  externalTrafficPolicy: Local\n&|' "$D/base/workers.yaml"
+run "a NodePort on the composition (recorded NodePort quota 0): refused" 1 no
+grep -q 'Service/ltds-ops-workers: type NodePort: only the cloudflared add-on may' "$T/out" && echo "ok:   ...names the Service" || { echo "FAIL: NodePort not named"; fail=1; }
+fresh; good; sed -i 's|replicas: 1 # a second connector|replicas: 5 # a second connector|' "$D/cloudflared/cloudflared.yaml"
+run "add-on over the proposed quota (16 pods of 15): refused" 1 no
+grep -q 'quota with cloudflared add-on pods: 16 exceeds the proposed 15' "$T/out" && grep -q 'quota pods: rendered 3 + A(constant)/C/Job 8 = 11 of 12' "$T/out" \
+  && echo "ok:   ...the composition alone stays on the recorded quota" || { echo "FAIL: proposed quota not named"; grep quota "$T/out"; fail=1; }
 fresh; good; sed -i 's|periodSeconds: 20, failureThreshold: 6|periodSeconds: 30, failureThreshold: 6|' "$D/cloudflared/cloudflared.yaml"
 run "a change that passes every other check but is not the pinned composition: refused" 1 no
 grep -q 'not the pinned composition (composition.sha256)' "$T/out" && echo "ok:   ...names composition.sha256" || { echo "FAIL: pin not named"; fail=1; }
@@ -92,30 +99,30 @@ run "an address peer on the Workers' policy: refused" 1 no
 grep -q 'is allowed only on cloudflared' "$T/out" && echo "ok:   ...names the rule" || { echo "FAIL: rule not named"; fail=1; }
 
 # With E's real rqlite render (RQLITE_OVERLAY, pinned to E's commit): counted once, flows checked from both sides.
-E_REF=${E_REF:-9eefd1d3b}
+E_REF=${E_REF:-8cb75e73f}
 rq() { rm -rf "${T:?}/e"; mkdir -p "$T/e"; git -C "$SRC/../.." archive "$E_REF:k3s/d1-rqlite/manifests" | tar -x -C "$T/e" || { echo "FAIL: cannot read E @$E_REF"; exit 1; }; }
 E=$T/e
 fresh; good; rq; RQLITE_OVERLAY=$E/staging run "with E's rqlite @$E_REF: apply runs" 0 yes
-grep -q 'quota pods: rendered 10 + C/Job 2 = 12 of 12' "$T/out" && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" \
-  && echo "ok:   ...rqlite pods and PVCs counted once (12/12 pods with cloudflared, 6/6 PVCs)" || { echo "FAIL: rqlite double counted"; grep quota "$T/out"; fail=1; }
-fresh; good; rq; sed -i 's/values: \[ltds-ops-workers, rqlite-verify\]/values: [rqlite-verify]/' "$E/base/rqlite.yaml"
+grep -q 'quota pods: rendered 9 + C/Job 2 = 11 of 12' "$T/out" && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" \
+  && grep -q 'quota with cloudflared add-on pods: 11 + add-on 1 = 12 of 15 (PROPOSED, NOT APPLIED)' "$T/out" \
+  && echo "ok:   ...rqlite counted once (11/12 pods recorded; 12 of 15 proposed with the add-on; 6/6 PVCs)" || { echo "FAIL: rqlite double counted"; grep quota "$T/out"; fail=1; }
+fresh; good; rq; sed -i 's/values: \[ltds-ops-workers, rqlite-verify, files-sync\]/values: [rqlite-verify, files-sync]/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "E's policies refuse the Workers on 4001 (one-sided flow): refused" 1 no
 grep -q 'ltds-ops-workers -> StatefulSet/rqlite-ops :4001 is allowed on one side' "$T/out" && echo "ok:   ...names the one-sided flow" || { echo "FAIL: one-sided flow not named"; fail=1; }
-fresh; good; rq; sed -i 's|value: 2 }|value: 3 }|' "$D/staging/kustomization.yaml"
-RQLITE_OVERLAY=$E/staging run "3 Workers replicas with E rendered (14 pods): refused" 1 no
+fresh; good; rq; sed -i 's|value: 2 }|value: 4 }|' "$D/staging/kustomization.yaml"
+RQLITE_OVERLAY=$E/staging run "4 Workers replicas with E rendered (13 pods of 12 recorded): refused" 1 no
 fresh; good; rq; sed -i '0,/updateStrategy: { type: RollingUpdate }/s//updateStrategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 2 } }/' "$E/base/rqlite.yaml"
 RQLITE_OVERLAY=$E/staging run "rqlite StatefulSet replacing 2 members at once: refused" 1 no
 grep -q 'StatefulSet/rqlite-ops: updateStrategy must be' "$T/out" && echo "ok:   ...names the StatefulSet strategy" || { echo "FAIL: strategy not named"; fail=1; }
-# With the Files session's files-sync (PR #907 manifest @F_REF, image tag F_TAG): checked, never applied by B. Refused today on E's 4001
-# policy (no files-sync peer yet) and on quota (pods, CPU, PVCs) until E and Hermes act. cloudflared -> files-sync :8080 holds on both sides.
-F_REF=${F_REF:-cb2a462d3517a1293417db9fa6be2235eb138e74}; F_TAG=${F_TAG:-cb2a462d3517}
+# With the Files session's files-sync (PR #907 manifest @F_REF, emptyDir, image tag F_TAG): checked, never applied by B. E admits it on
+# rqlite-ops 4001; cloudflared -> files-sync :8080 holds on both sides. Refused on the recorded quota (CPU 6100m of 6000m) only.
+F_REF=${F_REF:-4f3e18b65898847068a40f03b1fce66825289ff0}; F_TAG=${F_TAG:-cb2a462d3517}
 fs() { git -C "$SRC/../.." show "$F_REF:apps/files-sync/deploy/staging.yaml" > "$T/fs.yaml" || { echo "FAIL: cannot read files-sync @$F_REF"; exit 1; }; }
 fresh; good; rq; fs; FILES_SYNC_MANIFEST=$T/fs.yaml RQLITE_OVERLAY=$E/staging run "files-sync without its tag: refused" 1 no
-FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E and the current quota: refused" 1 no
-grep -q 'Deployment/files-sync -> StatefulSet/rqlite-ops :4001 is allowed on one side' "$T/out" && grep -q 'quota pvcs: 7 exceeds 6' "$T/out"   && grep -q 'quota cpu_m: 6250 exceeds 6000' "$T/out" && grep -q 'quota pods: 13 exceeds 12' "$T/out" && ! grep -q 'cloudflared -> Deployment/files-sync' "$T/out" && echo "ok:   ...names E's missing files-sync peer, pods 13/12, PVCs 7/6 and CPU 6250/6000" || { echo "FAIL: files-sync refusals not named"; grep FAIL "$T/out"; fail=1; }
-sed -i '0,/values: \[ltds-ops-workers, rqlite-verify\]/s//values: [ltds-ops-workers, rqlite-verify, files-sync]/' "$E/base/rqlite.yaml" # rqlite-ops only
-FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync once E admits it: still refused on quota only" 1 no
-[ "$(grep -c '^FAIL: ' "$T/out")" = 3 ] && grep -q 'quota pods: rendered 11 + C/Job 2 = 13 of 12' "$T/out"   && echo "ok:   ...only pods, CPU and PVCs fail (13/12 pods)" || { echo "FAIL: unexpected refusals"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
+FILES_SYNC_MANIFEST=$T/fs.yaml FILES_SYNC_TAG=$F_TAG RQLITE_OVERLAY=$E/staging run "files-sync @$F_TAG with E on the recorded quota: refused" 1 no
+[ "$(grep -c '^FAIL: ' "$T/out")" = 1 ] && grep -q 'quota cpu_m: 6100 exceeds 6000' "$T/out" && grep -q 'quota pods: rendered 10 + C/Job 2 = 12 of 12' "$T/out" \
+  && grep -q 'quota pvcs: rendered 6 + C/Job 0 = 6 of 6' "$T/out" && grep -q 'quota with cloudflared add-on cpu_m: 6100 + add-on 150 = 6250 of 7000' "$T/out" \
+  && echo "ok:   ...only CPU 6100/6000 (recorded) fails; 6/6 PVCs; with the add-on 6250 of 7000 proposed" || { echo "FAIL: unexpected refusals"; grep -E 'FAIL|quota' "$T/out"; fail=1; }
 
 fresh
 SCRIPT=$D/rollback-staging.sh run "rollback --remove" 0 no --remove

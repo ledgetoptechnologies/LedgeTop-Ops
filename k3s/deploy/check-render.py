@@ -11,9 +11,12 @@ Fails on:
 - a Service, PDB or NetworkPolicy selecting no pod, or a Service targetPort no selected pod declares;
 - a NetworkPolicy peer that is any pod, any namespace or an address (except cloudflared's two), or a rule with
   no peers or no ports;
-- a NodePort or LoadBalancer Service (ltops-staging's NodePort quota is 0);
+- a LoadBalancer Service, or a NodePort Service outside the cloudflared add-on;
 - a flow between two rendered workloads that one side's policies allow and the other side's refuse;
-- the namespace quota (12 pods, 8 Services, 6 PVCs, limits 6 CPU / 6 GiB).
+- the recorded namespace quota (12 pods, 8 Services, 6 PVCs, 0 NodePorts, limits 6 CPU / 6 GiB), for everything
+  but the cloudflared add-on; with the add-on, the PROPOSED, NOT APPLIED quota (15 pods, 7000m, 6656Mi from E's
+  ask 956c6ef9, and 1 NodePort for the add-on's metrics, B's ask). The add-on is its objects labelled
+  app.kubernetes.io/name=cloudflared.
 Stream A's rqlite objects are counted from the rqlite render when given (both StatefulSets, their PVCs and
 Services, never twice), else from the constants below. C's renderer and one test Job are always constants.
 Prints what `kubectl apply` would create, and each workload's replicas, requests, limits and update strategy.
@@ -24,12 +27,14 @@ import sys
 import yaml
 
 NS = "ltops-staging"
-QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "cpu_m": 6000, "mem_mi": 6144}
+QUOTA = {"pods": 12, "services": 8, "pvcs": 6, "nodeports": 0, "cpu_m": 6000, "mem_mi": 6144}  # recorded (Hermes)
+# Proposed, NOT APPLIED: checked only with the cloudflared add-on, which must not be applied before Hermes grants it.
+PROPOSED = {"pods": 15, "services": 8, "pvcs": 6, "nodeports": 1, "cpu_m": 7000, "mem_mi": 6656}
 # Not rendered here (staging-images.md): C = 1 renderer (limits 1 CPU / 1 GiB, Service thumbnail-renderer);
 # one test Job at a time (limits 200m / 128Mi). A, only when its render is not given: 2 rqlite clusters of 3
 # (limits 400m / 448Mi each, 1 PVC each, at most 4 Services).
-C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
-A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
+C_AND_JOB = {"pods": 1 + 1, "services": 1, "pvcs": 0, "nodeports": 0, "cpu_m": 1000 + 200, "mem_mi": 1024 + 128}
+A_CONST = {"pods": 6, "services": 4, "pvcs": 6, "nodeports": 0, "cpu_m": 6 * 400, "mem_mi": 6 * 448}
 RQLITE = {"rqlite-ops", "rqlite-delivery"}
 EXTERNAL_PEERS = {"cloudflared", "ltds-thumbnail-renderer", "rqlite-verify", "files-sync"}  # pods of workloads never rendered here
 
@@ -84,7 +89,7 @@ def ipblock_problem(pod_selector, direction, block, ports):
 
 def main(paths):
     docs = [d for p in paths for d in yaml.safe_load_all(sys.stdin if p == "-" else open(p, encoding="utf-8")) if d]
-    errs, use = [], {"pods": 0, "services": 0, "pvcs": 0, "cpu_m": 0, "mem_mi": 0}
+    errs, base, addon = [], dict.fromkeys(QUOTA, 0), dict.fromkeys(QUOTA, 0)
     workloads = [d for d in docs if d["kind"] in ("Deployment", "StatefulSet")]
     labels_of = {id(w): w["spec"]["template"]["metadata"].get("labels", {}) for w in workloads}
     policies = [d for d in docs if d["kind"] == "NetworkPolicy"]
@@ -103,14 +108,22 @@ def main(paths):
         kind, name = d["kind"], d["metadata"]["name"]
         where = f"{kind}/{name}"
         print(f"would apply: {where}")
+        use = addon if d["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "cloudflared" else base
         if kind in ("Namespace", "LimitRange", "ResourceQuota"):
             errs.append(f"{where}: Hermes owns the namespace and its limits; streams must not ship this")
         if d["metadata"].get("namespace") != NS:
             errs.append(f"{where}: namespace {d['metadata'].get('namespace')!r}, want {NS}")
         if kind == "Service":
             use["services"] += 1
-            if d["spec"].get("type", "ClusterIP") not in ("ClusterIP",):
-                errs.append(f"{where}: type {d['spec']['type']}: ltops-staging's NodePort quota is 0; use ClusterIP")
+            typ = d["spec"].get("type", "ClusterIP")
+            if typ == "NodePort":
+                use["nodeports"] += len(d["spec"]["ports"])
+                if d["spec"].get("externalTrafficPolicy") != "Local":
+                    errs.append(f"{where}: NodePort needs externalTrafficPolicy Local (keeps the NAS source for the policy)")
+                if use is base:
+                    errs.append(f"{where}: type NodePort: only the cloudflared add-on may (ltops-staging's recorded NodePort quota is 0)")
+            elif typ != "ClusterIP":
+                errs.append(f"{where}: type {typ}: use ClusterIP")
             pods = selects({"matchLabels": d["spec"].get("selector")})
             if not pods:
                 errs.append(f"{where}: selects no pod")
@@ -212,10 +225,16 @@ def main(paths):
     others = {k: C_AND_JOB[k] + (0 if rq_rendered else A_CONST[k]) for k in QUOTA}
     label = "C/Job" if rq_rendered else "A(constant)/C/Job"
     for k, q in QUOTA.items():
-        total = use[k] + others[k]
-        print(f"quota {k}: rendered {use[k]} + {label} {others[k]} = {total} of {q}")
+        total = base[k] + others[k]
+        print(f"quota {k}: rendered {base[k]} + {label} {others[k]} = {total} of {q}")
         if total > q:
             errs.append(f"quota {k}: {total} exceeds {q}")
+    if any(addon.values()):
+        for k, q in PROPOSED.items():
+            total = base[k] + addon[k] + others[k]
+            print(f"quota with cloudflared add-on {k}: {total - addon[k]} + add-on {addon[k]} = {total} of {q} (PROPOSED, NOT APPLIED)")
+            if total > q:
+                errs.append(f"quota with cloudflared add-on {k}: {total} exceeds the proposed {q}")
     for e in errs:
         print(f"FAIL: {e}")
     print(f"render check: {'FAIL' if errs else 'ok'} ({len(docs)} objects{', rqlite rendered' if rq_rendered else ''})")

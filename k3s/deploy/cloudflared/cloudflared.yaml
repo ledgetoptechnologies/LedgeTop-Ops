@@ -58,19 +58,21 @@ spec:
         - { name: config, configMap: { name: cloudflared-config } }
         - { name: creds, secret: { secretName: cloudflared-tunnel, items: [{ key: credentials.json, path: credentials.json }] } }
 ---
-# Metrics for C's monitoring (#906, job cloudflared). ClusterIP: ltops-staging's NodePort quota is 0, so nothing
-# here publishes a node port. How the NAS (192.168.50.80) reaches it is C's route; see the policy below.
+# Metrics for C's monitoring (#906, job cloudflared, which scrapes 192.168.70.20-22:30820). NodePort 30820 with Local,
+# so the node running the connector answers with the NAS source kept (the policy below admits only it). ltops-staging's
+# recorded NodePort quota is 0: this add-on needs Hermes's grant of 1 first (check-render: PROPOSED, NOT APPLIED).
 apiVersion: v1
 kind: Service
 metadata: { name: cloudflared-metrics, labels: { app.kubernetes.io/name: cloudflared } }
 spec:
+  type: NodePort
+  externalTrafficPolicy: Local
   selector: { app.kubernetes.io/name: cloudflared }
   ports:
-    - { name: metrics, port: 2000, targetPort: metrics }
+    - { name: metrics, port: 2000, targetPort: metrics, nodePort: 30820 }
 ---
 # Out: the Workers (flow 1), DNS, and the Cloudflare edge on 7844 (QUIC and HTTP/2) only, never a private address.
-# In: the NAS scrape on 2000 only, from its own address (the NAS contract keeps the source: externalTrafficPolicy
-# Local on C's side). Nothing else may reach cloudflared.
+# In: the NAS scrape on 2000 only, from its own address (kept by externalTrafficPolicy Local). Nothing else may reach it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: cloudflared }

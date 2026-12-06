@@ -19,7 +19,8 @@ is already applied.
 - [ ] **Only for the cloudflared add-on** (not needed for the fixture proof): **Beau** has created the staging tunnel
       (locally managed) and its DNS routes for the `*-k3s-staging` hostnames in `cloudflared/cloudflared.yaml`, and the
       Secret `cloudflared-tunnel` (keys `credentials.json`: the tunnel's credentials file; `tunnel-id`: its UUID). B ships
-      no tunnel, token or credential. C's route for the NAS scrape (192.168.50.80) is settled.
+      no tunnel, token or credential. Hermes has granted the proposed quota
+      (`COMPOSITION.md`), including 1 NodePort for the add-on's metrics (30820, Local; C's choice).
 - [ ] cloudflared (B's `cloudflared/` add-on) routes ops and incoming to `ltds-ops-workers:8080`, portal and
       delivery to `:8081`, ops-sync to `:8082`, files to `files-sync:8080`, with `keepAliveTimeout: 4s` (workerd
       closes idle connections at 5 s, unconfigurable). Every dry run checks it with `check-origin-keepalive.py`.
@@ -47,8 +48,8 @@ Both must end `dry run: ok`. `apply-staging.sh` runs these checks again anyway.
 The cloudflared add-on is rendered and checked on every run, its keep-alive ordering included;
 `CLOUDFLARED_CONFIG=<file>` checks another config instead.
 If files-sync (PR #907) is deployed too, add `FILES_SYNC_MANIFEST=<apps/files-sync/deploy/staging.yaml>
-FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. Until E's rqlite-ops policy admits
-`files-sync` and Hermes raises the quota (13 pods, 6250m CPU and 7 PVCs with the add-on; `COMPOSITION.md`), that dry run is refused.
+FILES_SYNC_TAG=cb2a462d3517` to both. B checks it but does not apply it. Until Hermes raises the quota, that dry
+run is refused: it needs 6100m CPU against the recorded 6000m (`COMPOSITION.md`).
 
 ## 3. Seed the staff tester (gate 3)
 ```sh
