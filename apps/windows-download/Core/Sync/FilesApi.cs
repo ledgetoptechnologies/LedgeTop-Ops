@@ -31,6 +31,10 @@ public sealed class FilesApi : IDisposable
     private readonly Func<bool, CancellationToken, Task<string>> token;
     private string? boundUser, verifiedToken;
     private volatile bool accountChanged;
+    private int renew;
+
+    /// <summary>The next request asks for a fresh token (after an explicit sign-in) instead of a cached one.</summary>
+    public void Renew() => Interlocked.Exchange(ref renew, 1);
 
     /// <summary>The server origin every request goes to.</summary>
     public Uri Origin => origin;
@@ -42,8 +46,8 @@ public sealed class FilesApi : IDisposable
         this.header = header; this.token = token;
         http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = true }) {
             // No overall timeout, so multi-GB transfers finish. Requests without a body (listings, deletes, moves, range
-            // headers) get MetadataLimit; a download body is bounded by inactivity in the engine.
-            // shortcut: an upload body (PUT) has no inactivity bound yet; add one if uploads are seen to hang.
+            // headers) get MetadataLimit; an upload fails once its body stops moving for UploadIdleLimit; a download body is
+            // bounded by inactivity in the engine.
             Timeout = Timeout.InfiniteTimeSpan,
         };
     }
@@ -71,8 +75,12 @@ public sealed class FilesApi : IDisposable
     private Uri Url(string route, string path, string? to = null) =>
         new(origin, route + "?path=" + Uri.EscapeDataString(path) + (to is null ? "" : "&to=" + Uri.EscapeDataString(to)));
 
-    /// <summary>How long a request without a body may take to answer before it counts as a network failure.</summary>
-    public static TimeSpan MetadataLimit { get; set; } = TimeSpan.FromMinutes(2);
+    /// <summary>How long a request without a body may take to answer before it counts as a network failure. Under Windows'
+    /// 60-second callback timeout, so a listing answered late is still answered to Windows.</summary>
+    public static TimeSpan MetadataLimit { get; set; } = TimeSpan.FromSeconds(40);
+
+    /// <summary>How long an upload may go without sending a byte (or, once sent, without an answer) before it fails.</summary>
+    public static TimeSpan UploadIdleLimit { get; set; } = TimeSpan.FromMinutes(2);
 
     private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> make, CancellationToken cancel,
         HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
@@ -89,7 +97,7 @@ public sealed class FilesApi : IDisposable
         var cancel = bounded.Token;
         for (var attempt = 0; ; attempt++) {
             if (accountChanged) throw new AccountChangedException();
-            var value = await token(attempt > 0, cancel);
+            var value = await token(attempt > 0 || Interlocked.Exchange(ref renew, 0) == 1, cancel);
             if (boundUser is not null && value != Volatile.Read(ref verifiedToken)) await VerifyAsync(value, cancel);
             var request = make();
             request.Headers.TryAddWithoutValidation(header, value);
@@ -174,14 +182,22 @@ public sealed class FilesApi : IDisposable
     /// Returns the server's new etag. 412: the file changed (or exists) on the server.</summary>
     public async Task<string> PutAsync(string path, Stream body, long length, string? ifMatch, CancellationToken cancel = default)
     {
-        var response = await SendAsync(() => {
-            body.Position = 0;
-            var request = new HttpRequestMessage(HttpMethod.Put, Url("/v1/file", path)) { Content = new NonDisposingContent(body) };
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var watched = new WatchedStream(body, () => idle.CancelAfter(UploadIdleLimit));
+        idle.CancelAfter(UploadIdleLimit);
+        HttpResponseMessage response;
+        try {
+            response = await SendAsync(() => {
+                body.Position = 0;
+                var request = new HttpRequestMessage(HttpMethod.Put, Url("/v1/file", path)) { Content = new NonDisposingContent(watched) };
             request.Content.Headers.ContentLength = length;
-            if (ifMatch is null) request.Headers.TryAddWithoutValidation("If-None-Match", "*");
-            else request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
-            return request;
-        }, cancel);
+                if (ifMatch is null) request.Headers.TryAddWithoutValidation("If-None-Match", "*");
+                else request.Headers.TryAddWithoutValidation("If-Match", ifMatch);
+                return request;
+            }, idle.Token);
+        } catch (OperationCanceledException) when (!cancel.IsCancellationRequested) {
+            throw new HttpRequestException("An upload stopped moving.");
+        }
         return (await JsonAsync(response, cancel)).GetProperty("etag").GetString()!;
     }
 
@@ -208,6 +224,29 @@ public sealed class FilesApi : IDisposable
     private sealed class NonDisposingContent(Stream body) : StreamContent(body)
     {
         protected override void Dispose(bool disposing) { }
+    }
+
+    // Calls back on every read, so an upload's inactivity timer restarts while bytes move.
+    private sealed class WatchedStream(Stream inner, Action moved) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { moved(); return inner.Read(buffer, offset, count); }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            moved();
+            return await inner.ReadAsync(buffer, cancellationToken);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { } // the caller owns the upload stream
     }
 
     private sealed class OwnedStream(Stream inner, IDisposable owner) : Stream

@@ -6,7 +6,11 @@ namespace LedgeTop.WindowsDownload.Sync;
 /// <summary>What the client knows about one local item: a placeholder (with its server etag) or a plain local file.</summary>
 public sealed record LocalItem(string Name, bool Dir, bool Placeholder, bool InSync, string? Etag);
 
-public enum SyncAction { None, CreatePlaceholder, UpdatePlaceholder, DeleteLocal, ConflictCopy, Upload }
+/// <summary>What one name needs. <see cref="ReplaceType"/>: the server item became the other type and the local one is
+/// unchanged, so it goes and the server's is shown. <see cref="Blocked"/>: types differ and the local item has changes (or
+/// is new), so it is kept and reported. <see cref="RenameLocal"/>: the server spells the name with other capitals.
+/// <see cref="Ambiguous"/>: the server has two names that differ only in capitals; neither is shown, and it is reported.</summary>
+public enum SyncAction { None, CreatePlaceholder, UpdatePlaceholder, DeleteLocal, ConflictCopy, Upload, ReplaceType, Blocked, RenameLocal, Ambiguous }
 
 /// <summary>Pure sync decisions, kept apart from Windows so the harness can check them.</summary>
 public static class SyncRules
@@ -15,8 +19,29 @@ public static class SyncRules
     private static readonly string[] Reserved = ["CON", "PRN", "AUX", "NUL",
         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
 
-    /// <summary>OS and sync-tool junk and Office lock files: never uploaded. The server hides the same names (and its temp files).</summary>
+    /// <summary>OS and sync-tool junk, Office lock files ("~$...") and the temporary files programs save through ("~*.tmp",
+    /// such as Word's ~WRL0001.tmp): never uploaded, and a rename into such a name stays on this PC.
+    /// shortcut: Excel's extensionless 8-hex temp names aren't recognised (they'd sync briefly); add them if Excel saves misbehave.</summary>
+    /// <summary>How long to wait before trying a failed item again: 5 s, doubling each time, at most 10 minutes.</summary>
+    public static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(600, 5 * Math.Pow(2, Math.Clamp(failures, 1, 20) - 1)));
+
+    /// <summary>A program in Windows' own folders or Defender's: its opens of a file aren't someone using it.</summary>
+    public static bool IsSystemProgram(string? image)
+    {
+        if (string.IsNullOrEmpty(image)) return true; // unknown: not counted
+        // Windows gives a device path (\Device\HarddiskVolume3\Windows\...): compared without its volume part.
+        static string WithoutVolume(string path) =>
+            path.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase) && path.IndexOf('\\', 8) is var at and > 0 ? path[at..]
+            : path.StartsWith(@"\??\", StringComparison.Ordinal) ? WithoutVolume(path[4..])
+            : path.Length > 2 && path[1] == ':' ? path[2..] : path;
+        string[] system = [Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Microsoft", "Windows Defender")];
+        return system.Any(folder => folder.Length > 2
+            && WithoutVolume(image).StartsWith(WithoutVolume(folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+    }
+
     public static bool IsJunk(string name) => name.StartsWith("~$", StringComparison.Ordinal)
+        || (name.StartsWith('~') && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
         || name.StartsWith(".~ltsync-", StringComparison.OrdinalIgnoreCase) || Junk.Contains(name.ToLowerInvariant());
 
     /// <summary>A server name Windows can hold as-is. Others (made on Linux) are skipped rather than renamed.</summary>
@@ -84,26 +109,34 @@ public static class SyncRules
     public static SyncAction Decide(RemoteEntry? remote, LocalItem? local)
     {
         if (local is null) return remote is null ? SyncAction.None : SyncAction.CreatePlaceholder;
+        if (remote is not null && remote.Dir != local.Dir)
+            return local.Placeholder && (local.Dir || local.InSync) ? SyncAction.ReplaceType : SyncAction.Blocked; // a folder's changes are checked before it goes
         if (!local.Placeholder) return SyncAction.Upload; // new locally (or a same-named new file on both sides: the upload sorts it out)
         if (remote is null) return local.Dir || local.InSync ? SyncAction.DeleteLocal : SyncAction.ConflictCopy;
-        if (remote.Dir != local.Dir) return SyncAction.None; // shortcut: a file replaced by a folder (or back) waits for a person
         if (local.Dir) return SyncAction.None;
         if (!local.InSync) return SyncAction.Upload; // the upload's If-Match finds a remote change and keeps a conflict copy
         return remote.Etag == local.Etag ? SyncAction.None : SyncAction.UpdatePlaceholder;
     }
 
     /// <summary>Pairs one folder's listing with its local items by Windows (case-insensitive) name. Junk and names Windows
-    /// can't hold are skipped; of two server names that differ only by case, the first wins.</summary>
+    /// can't hold are skipped. Two server names that differ only in capitals are <see cref="SyncAction.Ambiguous"/> (the
+    /// local item, if any, is kept as it is); a local name spelled with other capitals than the server's is
+    /// <see cref="SyncAction.RenameLocal"/> first (the next comparison decides the rest).</summary>
     public static List<(string Name, RemoteEntry? Remote, LocalItem? Local, SyncAction Action)> Diff(
         IEnumerable<RemoteEntry> remote, IEnumerable<LocalItem> local)
     {
-        var remotes = new Dictionary<string, RemoteEntry>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in remote)
-            if (!IsJunk(entry.Name) && IsWindowsName(entry.Name)) remotes.TryAdd(entry.Name, entry);
+        var groups = remote.Where(entry => !IsJunk(entry.Name) && IsWindowsName(entry.Name))
+            .GroupBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var remotes = groups.Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single(), StringComparer.OrdinalIgnoreCase);
+        var ambiguous = groups.Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var locals = local.Where(item => !IsJunk(item.Name)).ToDictionary(item => item.Name, StringComparer.OrdinalIgnoreCase);
-        return remotes.Keys.Union(locals.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)
-            .Select(name => (name, remotes.GetValueOrDefault(name), locals.GetValueOrDefault(name)))
-            .Select(pair => (pair.name, pair.Item2, pair.Item3, Decide(pair.Item2, pair.Item3))).ToList();
+        return remotes.Keys.Union(locals.Keys, StringComparer.OrdinalIgnoreCase).Union(ambiguous, StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .Select(name => (name, Remote: remotes.GetValueOrDefault(name), Local: locals.GetValueOrDefault(name)))
+            .Select(pair => (pair.name, pair.Remote, pair.Local,
+                ambiguous.Contains(pair.name) ? SyncAction.Ambiguous
+                : pair.Remote is { } r && pair.Local is { } l && r.Name != l.Name && r.Dir == l.Dir ? SyncAction.RenameLocal
+                : Decide(pair.Remote, pair.Local))).ToList();
     }
 
     /// <summary>Pinned folders that have no pinned folder above them: the unit that is kept offline or expires.</summary>

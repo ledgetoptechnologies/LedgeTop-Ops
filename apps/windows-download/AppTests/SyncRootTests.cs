@@ -32,10 +32,16 @@ internal static class SyncRootTests
         ("real root: a remote delete never removes a file open for saving; the save survives as a conflict copy", SaveRacesDelete),
         ("real root: a server update or free-up-space never dehydrates a file open for saving; the save survives", SaveRacesDehydrate),
         ("real root: a failing conflict rename or revert puts the original back with its bytes; a failed upload stays pending, even over a restart", ConflictFailures),
-        ("real root: a stalled download is cancelled by Windows' 60-second timeout; the server read stops and the file still downloads after", Cancellation),
+        ("real root: a download whose server doesn't answer is stopped by the client's 40-second limit, inside Windows' 60-second timeout; the file still downloads after", Cancellation),
         ("real root: an odd-sized file downloads to its last byte; a body failing after the first chunk fails only the rest, and a reopen finishes it", FetchFailures),
         ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and fills once", PopulationCollision),
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
+        ("real root: a program saving through temporary names (Word's ~WRL files) replaces the server version, with no conflict copy and no server rename", TemporarySave),
+        ("real root: a server change of capitals or of file/folder type is followed here; a changed item and two names differing in capitals are kept and shown as errors", CaseAndType),
+        ("real root: a kept-offline file the server updates takes the new version and is downloaded again", PinnedRefresh),
+        ("real root: a failed upload is retried with no new event; a stuck item shows an error while other checks pass; \"Up to date\" only once it succeeds", RetryStatus),
+        ("real root: a filled folder whose records were lost is found and compared again; a kept-offline folder never opened is filled by the client", Rediscovery),
+        ("real root: opening a file from another program counts as keep-offline activity, the client's own opens don't; an expired folder frees its open files once closed", ActivityAndRelease),
         ("real root: shutdown refuses new work at once, answers in-flight downloads, and keeps a refused disconnect owned until a retry succeeds", Shutdown),
         ("real root: --clear-test-root takes only a leftover run root, never another folder, a link or a registered sync root", ClearRefusals),
         ("real root: developer --unregister acts only on our recorded root and deletes nothing", Unregister),
@@ -173,6 +179,131 @@ internal static class SyncRootTests
         Assert(await Read(f.Local("top.txt")) == "top bytes" && !IsDehydrated(f.Local("top.txt")), "Downloaded bytes wrong.");
         using (var handle = Open(f.Local("top.txt"), f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["top.txt"], "Downloaded file not in sync.");
         Assert(f.Server.Changes.IsEmpty, "Reading changed the server: " + string.Join(",", f.Server.Changes));
+    }
+
+    private static async Task TemporarySave()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("doc.docx", "version 1"));
+        await List(f.Root);
+        var doc = f.Local("doc.docx");
+        Assert(await Read(doc) == "version 1", "The document didn't download.");
+        await Child.Run("new", f.Local("~WRL0001.tmp"), "version 2");             // the new contents, under a temporary name
+        await Child.Run("move", doc, f.Local("~WRL0002.tmp"));                    // the original steps aside
+        await f.Engine!.PollAsync(default);                                        // a check in the middle of the save
+        Assert(!File.Exists(doc), "A check during the save put the server's file back at the name the save is about to use. " + f.Why());
+        await Child.Run("move", f.Local("~WRL0001.tmp"), doc);                    // the new file takes the name
+        await Child.Run("delete", f.Local("~WRL0002.tmp"));                       // the old one goes
+        await f.Engine.ReconcileAsync(doc, default);
+        Assert(f.Server.Text("doc.docx") == "version 2", "The saved version didn't reach the server: " + f.Server.Text("doc.docx") + " " + f.Why());
+        Assert(f.Server.Changes.SequenceEqual(["PUT doc.docx"]), "The save changed more than the file: " + string.Join(", ", f.Server.Changes));
+        Assert((await List(f.Root)).SequenceEqual(["doc.docx"]), "A temporary name or conflict copy was left: " + string.Join(", ", await List(f.Root)));
+        using (var handle = Open(doc, f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["doc.docx"], "The saved file isn't the in-sync server version.");
+    }
+
+    private static async Task CaseAndType()
+    {
+        var f = await Fixture.StartAsync(s => { s.Put("report.txt", "r"); s.Put("swap.txt", "s"); s.Put("mine.txt", "m"); s.Dir("F"); });
+        await List(f.Root);
+        await Write(f.Local("mine.txt"), "my change");
+        f.Server.Remove("report.txt"); f.Server.Put("Report.TXT", "r");
+        f.Server.Remove("swap.txt"); f.Server.Dir("swap.txt");
+        f.Server.Remove("mine.txt"); f.Server.Dir("mine.txt");
+        f.Server.Dirs.TryRemove("F", out _); f.Server.Put("F", "now a file");
+        f.Server.Put("Dup.txt", "1"); f.Server.Put("dup.TXT", "2");
+        await f.Engine!.PollAsync(default);
+        var names = Directory.GetFileSystemEntries(f.Root).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
+        Assert(names.SequenceEqual(["F", "Report.TXT", "mine.txt", "swap.txt"], StringComparer.Ordinal), "Names here: " + string.Join(", ", names) + " " + f.Why());
+        Assert(Directory.Exists(f.Local("swap.txt")) && File.Exists(f.Local("F")), "A type change wasn't followed.");
+        Assert(File.Exists(f.Local("mine.txt")) && await Read(f.Local("mine.txt")) == "my change", "A changed file lost to a server folder.");
+        Assert(f.Engine.State().Text is var text && text.StartsWith("Error \u2013") && text.Contains("(and 1 more)"), "The kept item and the duplicate names weren't shown as errors: " + f.Engine.State().Text);
+        Assert(f.Server.Changes.IsEmpty, "Following the server changed the server: " + string.Join(", ", f.Server.Changes));
+        f.Server.Remove("dup.TXT");
+        await f.Engine.PollAsync(default);
+        Assert(File.Exists(f.Local("Dup.txt")) && f.Engine.State().Text.Contains("mine.txt") && !f.Engine.State().Text.Contains("more"), "Once one name is left it isn't shown, or the error stayed: " + f.Engine.State().Text);
+    }
+
+    private static async Task PinnedRefresh()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("p.txt", "one"));
+        await List(f.Root);
+        var path = f.Local("p.txt");
+        using (var handle = Open(path, f.Anchor, WriteAttributes)) SetPinState(handle, PinnedState, recurse: false);
+        Assert(await Read(path) == "one", "The kept file didn't download.");
+        f.Server.Put("p.txt", "two, longer");
+        await f.Engine!.PollAsync(default);
+        await f.Engine.ReconcileAsync(path, default);
+        await Until(() => !IsDehydrated(path), "the kept file to download its new version");
+        Assert(await Read(path) == "two, longer" && (File.GetAttributes(path) & Pinned) != 0, "The new version isn't here, or the file isn't kept any more.");
+        using (var handle = Open(path, f.Anchor)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["p.txt"], "Not the in-sync new version.");
+    }
+
+    private static async Task RetryStatus()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Put("A/a.txt", "a"); });
+        await List(f.Root); await List(f.Local("A"));
+        f.Server.FailPut = path => path == "new.txt";
+        await Child.Run("new", f.Local("new.txt"), "fresh");
+        f.Engine!.HoldBackground = false; // the engine's own loop from here: its watcher saw the file, nothing touches it again
+        await Until(() => f.Engine.State().Text.StartsWith("Error \u2013 \"new.txt\""), "the failed upload to show as an error", 30);
+        await Until(() => f.Server.Lists.GetValueOrDefault("A") >= 2, "a check of the other folder to pass", 30);
+        Assert(f.Engine.State().Text.StartsWith("Error"), "A passing check of another folder hid the stuck item: " + f.Engine.State().Text);
+        f.Server.FailPut = _ => false;
+        await Until(() => f.Server.Text("new.txt") == "fresh", "the upload to be retried on its own", 60);
+        var shown = f.Statuses.ToList();
+        var failed = shown.FindIndex(text => text.StartsWith("Error"));
+        Assert(!shown.Skip(failed).Contains("Up to date"), "\"Up to date\" showed after the error and before the retry worked. " + f.Why());
+        await Until(() => f.Engine.State().Text == "Up to date", "\"Up to date\" after the retry", 70);
+    }
+
+    private static async Task Rediscovery()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Put("A/x.txt", "x"); s.Dir("B"); s.Put("B/y.txt", "y"); });
+        await List(f.Root); await List(f.Local("A"));
+        f.Engine!.Dispose();
+        Assert(f.Engine.Stopped, "The engine didn't stop.");
+        File.Delete(f.StatePath);
+        f.StartEngine();
+        f.Server.Put("A/new.txt", "new");
+        await f.Engine.PollAsync(default); // the root: A is found filled
+        await f.Engine.PollAsync(default); // A itself
+        Assert((await List(f.Local("A"))).SequenceEqual(["new.txt", "x.txt"]) && f.Server.Lists.GetValueOrDefault("A") == 2,
+            $"The filled folder wasn't compared again (A listed {f.Server.Lists.GetValueOrDefault("A")} times). " + f.Why());
+        var b = f.Local("B");
+        using (var handle = Open(b, f.Anchor, WriteAttributes)) SetPinState(handle, PinnedState, recurse: false);
+        await f.Engine.ReconcileAsync(b, default);
+        await f.Engine.ReconcileAsync(Path.Combine(b, "y.txt"), default);
+        await Until(() => File.Exists(Path.Combine(b, "y.txt")) && !IsDehydrated(Path.Combine(b, "y.txt")), "the kept folder's file to download");
+        // Windows may still ask (on the pin, and on the first outside listing) after the client marked the folder full (seen
+        // on 26300: three listings in all); those answers find every name already there. From then on it doesn't ask.
+        Assert((await List(b)).SequenceEqual(["y.txt"]), "The kept folder's listing is wrong.");
+        var asked = f.Server.Lists.GetValueOrDefault("B");
+        await List(b);
+        Assert(f.Server.Lists.GetValueOrDefault("B") == asked, $"The kept folder keeps asking (listed {asked} times).");
+    }
+
+    private static async Task ActivityAndRelease()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("P"); s.Put("P/z.txt", "z"); s.Put("P/w.txt", "w"); });
+        await List(f.Root); await List(f.Local("P"));
+        var p = f.Local("P");
+        using (var handle = Open(p, f.Anchor, WriteAttributes)) SetPinState(handle, PinnedState, recurse: true);
+        foreach (var name in new[] { "z.txt", "w.txt" }) await f.Engine!.ReconcileAsync(Path.Combine(p, name), default);
+        await Until(() => !IsDehydrated(Path.Combine(p, "z.txt")) && !IsDehydrated(Path.Combine(p, "w.txt")), "the kept files to download");
+        await Task.Delay(500);
+        Assert(f.Engine!.Records.LastActivity("P") is null, "The client's own downloads and opens counted as activity.");
+        await Read(Path.Combine(p, "z.txt"));
+        await Until(() => f.Engine.Records.LastActivity("P") is not null, "another program's open to count as activity");
+
+        await using (var hold = await HoldAsync(Path.Combine(p, "w.txt"), "r", "r")) {
+            await Task.Delay(500); // the hold's own open counts as activity: the folder is made idle after it
+            f.Engine.Records.Touch("P", DateTimeOffset.UtcNow.AddDays(-30));
+            await f.Engine.ExpireAsync(default);
+            await f.Engine.ReleaseAsync(default);
+            Assert(IsDehydrated(Path.Combine(p, "z.txt")) && !IsDehydrated(Path.Combine(p, "w.txt")), "The closed file wasn't freed, or the open one was.");
+            Assert(f.Engine.Records.Releasing().SequenceEqual(["P"]), "The folder stopped being released while a file was still open.");
+        }
+        await f.Engine.ReleaseAsync(default);
+        Assert(IsDehydrated(Path.Combine(p, "w.txt")) && f.Engine.Records.Releasing().Count == 0, "The file closed later wasn't freed on the next check.");
     }
 
     private static async Task Links()
@@ -422,7 +553,8 @@ internal static class SyncRootTests
     private static async Task Cancellation()
     {
         // The root hydrates fully (HydrationPolicy.Full): Windows downloads during the other program's open, and doesn't cancel
-        // when that program goes away; it cancels a fetch that makes no progress for 60 s (measured here: 60.4 s).
+        // when that program goes away; it cancels a fetch that makes no progress for 60 s (measured in round 2: 60.4 s). The
+        // client's own limit for an answer (FilesApi.MetadataLimit, 40 s) ends the request first, so Windows gets an answer.
         var bytes = RandomBytes(8 << 20);
         var f = await Fixture.StartAsync(s => s.PutBytes("big.bin", bytes));
         f.Server.StallRead = p => p == "big.bin";
@@ -432,8 +564,9 @@ internal static class SyncRootTests
             await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         }
         var clock = Stopwatch.StartNew();
-        await Until(() => f.Server.ReadsCancelled > 0, "Windows' 60-second cancel to stop the server read", 90);
-        Console.WriteLine($"  Windows cancelled the stalled download {clock.Elapsed.TotalSeconds:0.0} s after the program went away");
+        await Until(() => f.Server.ReadsCancelled > 0, "the 40-second limit to stop the server read", 90);
+        Console.WriteLine($"  the stalled download was stopped {clock.Elapsed.TotalSeconds:0.0} s after the program went away");
+        Assert(clock.Elapsed < TimeSpan.FromSeconds(55), "The client's limit didn't stop the request before Windows' 60-second timeout.");
         Assert(f.Engine!.Drain(TimeSpan.FromSeconds(10)), "Cancelled download work still running.");
         f.Server.StallRead = _ => false;
         Assert(await Child.Run("sha", f.Local("big.bin")) == System.Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), "The file doesn't download after a cancel.");

@@ -15,6 +15,8 @@ internal static class SyncTests {
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
         ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
         ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
+        ("sync retries back off from 5 seconds to at most 10 minutes", Backoff),
+        ("sync an upload whose body stops moving fails as a network error instead of hanging", UploadStall),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -30,9 +32,9 @@ internal static class SyncTests {
     }
 
     private static Task Names() {
-        foreach (var junk in new[] { "Thumbs.db", ".DS_Store", ".stfolder", ".stignore", "~$Report.docx", ".~ltsync-abc" })
+        foreach (var junk in new[] { "Thumbs.db", ".DS_Store", ".stfolder", ".stignore", "~$Report.docx", ".~ltsync-abc", "~WRL0001.tmp", "~WRD0000.TMP" })
             Assert(SyncRules.IsJunk(junk), junk + " was not treated as junk.");
-        foreach (var name in new[] { "Report.docx", "~Report.docx", "Thumbs.db.txt" }) Assert(!SyncRules.IsJunk(name), name + " was treated as junk.");
+        foreach (var name in new[] { "Report.docx", "~Report.docx", "Thumbs.db.txt", "data.tmp" }) Assert(!SyncRules.IsJunk(name), name + " was treated as junk.");
         foreach (var bad in new[] { "a:b", "trailing.", "trailing ", "CON", "con.txt", "LPT1.log", "a?b", "tab\tname" })
             Assert(!SyncRules.IsWindowsName(bad), bad + " was accepted.");
         foreach (var good in new[] { "Report.docx", "CONSOLE.txt", "élévation map.tif", ".gitignore" }) Assert(SyncRules.IsWindowsName(good), good + " was refused.");
@@ -129,14 +131,20 @@ internal static class SyncTests {
             (File("a", "\"1\""), new LocalItem("a", false, false, false, null), SyncAction.Upload),
             (new("d", true, 0, 1, null, "edit"), new LocalItem("d", true, true, false, null), SyncAction.None),
             (null, new LocalItem("d", true, true, true, null), SyncAction.DeleteLocal),
-            (new("a", true, 0, 1, null, "edit"), Placeholder("a", "\"1\""), SyncAction.None),
+            (new("a", true, 0, 1, null, "edit"), Placeholder("a", "\"1\""), SyncAction.ReplaceType), // unchanged file, now a folder
+            (new("a", true, 0, 1, null, "edit"), Placeholder("a", "\"1\"", inSync: false), SyncAction.Blocked), // changed here: kept
+            (new("a", true, 0, 1, null, "edit"), new LocalItem("a", false, false, false, null), SyncAction.Blocked), // new here: kept
+            (File("d", "\"1\""), new LocalItem("d", true, true, true, null), SyncAction.ReplaceType), // its contents are checked before it goes
+            (File("d", "\"1\""), new LocalItem("d", true, false, false, null), SyncAction.Blocked),
         };
         foreach (var (remote, local, expected) in cases)
             Assert(SyncRules.Decide(remote, local) == expected, $"{remote?.Name ?? "-"}/{local?.Name ?? "-"}: {SyncRules.Decide(remote, local)} not {expected}.");
         var diff = SyncRules.Diff([File("Same.txt", "\"1\""), File("same.TXT", "\"9\""), File("Thumbs.db", "\"1\""), File("bad:name", "\"1\""), File("new", "\"1\"")],
             [Placeholder("same.txt", "\"1\""), new LocalItem("~$lock.docx", false, false, false, null)]);
         Assert(diff.Count == 2 && diff[0].Name == "new" && diff[0].Action == SyncAction.CreatePlaceholder
-            && diff[1].Remote!.Etag == "\"1\"" && diff[1].Action == SyncAction.None, "Diff paired names wrongly.");
+            && diff[1].Remote is null && diff[1].Local!.Name == "same.txt" && diff[1].Action == SyncAction.Ambiguous, "Two server names differing in capitals weren't held back.");
+        var renamed = SyncRules.Diff([File("Report.txt", "\"1\"")], [Placeholder("report.TXT", "\"1\"")]);
+        Assert(renamed.Single() is { Action: SyncAction.RenameLocal, Remote.Name: "Report.txt", Local.Name: "report.TXT" }, "A case-only server rename wasn't followed.");
         return Task.CompletedTask;
     }
 
@@ -208,6 +216,41 @@ internal static class SyncTests {
             "An unnamed cancel didn't reach every overlapping fetch of the transfer (and no other transfer).");
         Assert(SyncRules.CancelScope(fetches, 7, 200, 0, 2048).Count == 0, "A named request was cancelled outside its range.");
         return Task.CompletedTask;
+    }
+
+    private static Task Backoff() {
+        Assert(SyncRules.Backoff(1) == TimeSpan.FromSeconds(5) && SyncRules.Backoff(2) == TimeSpan.FromSeconds(10), "Backoff doesn't start at 5 s and double.");
+        Assert(SyncRules.IsSystemProgram(@"C:\Windows\System32\SearchProtocolHost.exe") && SyncRules.IsSystemProgram(null)
+            && SyncRules.IsSystemProgram(@"\Device\HarddiskVolume3\Windows\System32\SearchProtocolHost.exe")
+            && !SyncRules.IsSystemProgram(@"\Device\HarddiskVolume3\Program Files\App\app.exe")
+            && SyncRules.IsSystemProgram(@"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe")
+            && !SyncRules.IsSystemProgram(@"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE"), "System programs told apart wrongly.");
+        Assert(SyncRules.Backoff(8) == TimeSpan.FromMinutes(10) && SyncRules.Backoff(1000) == TimeSpan.FromMinutes(10), "Backoff isn't capped at 10 minutes.");
+        return Task.CompletedTask;
+    }
+
+    private static async Task UploadStall() {
+        var limit = FilesApi.UploadIdleLimit;
+        FilesApi.UploadIdleLimit = TimeSpan.FromMilliseconds(300);
+        try {
+            var handler = new StallingHandler();
+            using var api = new FilesApi(new Uri("http://127.0.0.1:9"), "Cf-Access-Jwt-Assertion", (_, _) => Task.FromResult("t"), handler);
+            var started = DateTime.UtcNow;
+            try { await api.PutAsync("A/x.bin", new MemoryStream(new byte[200_000]), 200_000, null).WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("A stalled upload succeeded."); }
+            catch (HttpRequestException) { }
+            Assert(handler.Read > 0 && DateTime.UtcNow - started < TimeSpan.FromSeconds(5), "The stalled upload wasn't stopped by its inactivity limit.");
+        } finally { FilesApi.UploadIdleLimit = limit; }
+    }
+
+    // Reads part of an upload body, then waits for ever (as a server whose connection stopped taking bytes).
+    private sealed class StallingHandler : HttpMessageHandler {
+        public int Read;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) {
+            var body = await request.Content!.ReadAsStreamAsync(cancel);
+            Read = await body.ReadAsync(new byte[4096], cancel);
+            await Task.Delay(Timeout.Infinite, cancel);
+            throw new InvalidOperationException();
+        }
     }
 
     private static Task OfflineExpiry() {

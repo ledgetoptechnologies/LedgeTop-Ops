@@ -89,8 +89,9 @@ public sealed class SyncTray : IDisposable
         try {
             Show("Finish signing in in your browser", needsSignIn: true);
             await plan.Session!.ExplicitLoginAsync();
+            api?.Renew(); // the new sign-in's token, not the one cached before it
             if (engine is null) await ConnectAsync();
-            else { await api!.MeAsync(); Show("Signed in"); } // checks the new sign-in is the same person
+            else { await api!.MeAsync(); engine.Resume(); } // checks the new sign-in is the same person; an account switch stays latched
         } catch (AccountChangedException) {
             Show("You signed in as a different person than this folder belongs to. Syncing has stopped so the two accounts' files don't mix. Quit Ledge Top Files and sign in as the right person.");
         } catch (Exception) {

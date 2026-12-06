@@ -29,10 +29,12 @@ internal static class CloudFilesApi
     internal const int NetworkUnavailable = unchecked((int)0xC000CF11), Unsuccessful = unchecked((int)0xC000CF12),
         AccessDenied = unchecked((int)0xC000CF18), Canceled = unchecked((int)0xC000CF1B);
     internal const FileAttributes Pinned = (FileAttributes)0x80000, Unpinned = (FileAttributes)0x100000,
-        Dehydrated = (FileAttributes)0x400000; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the bytes are not on this PC
+        Dehydrated = (FileAttributes)0x400000, // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the bytes are not on this PC
+        RecallOnOpen = (FileAttributes)0x40000; // FILE_ATTRIBUTE_RECALL_ON_OPEN: a folder Windows hasn't filled yet
+    internal const int UnspecifiedState = 0, PinnedState = 1; // CF_PIN_STATE
     private const int NotACloudFile = unchecked((int)0x80070178), AlreadyExists = unchecked((int)0x800700B7);
 
-    internal enum CallbackType { FetchData = 0, CancelFetchData = 2, FetchPlaceholders = 3, CancelFetchPlaceholders = 4, NotifyDelete = 9, NotifyRename = 11, None = -1 }
+    internal enum CallbackType { FetchData = 0, CancelFetchData = 2, FetchPlaceholders = 3, CancelFetchPlaceholders = 4, NotifyFileOpenCompletion = 5, NotifyDelete = 9, NotifyRename = 11, None = -1 }
     // Flag values by their documented names, each in its own domain.
     private const uint ConnectRequireFullFilePath = 0x4;                // CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
     private const uint TransferDisableOnDemandPopulation = 0x2;         // CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
@@ -58,6 +60,13 @@ internal static class CloudFilesApi
             return new(Marshal.ReadInt64(info, 8), Marshal.ReadInt64(info, 112), Marshal.ReadInt64(info, 144),
                 Marshal.ReadInt64(info, 80), identity, VolumePath(info, Marshal.ReadIntPtr(info, 104)));
         }
+
+        /// <summary>The id of the process whose request this is (CF_CALLBACK_INFO.ProcessInfo->ProcessId); 0 when not given.</summary>
+        internal static int ProcessId(nint info) => Marshal.ReadIntPtr(info, 136) is var process and not 0 ? Marshal.ReadInt32(process, 4) : 0;
+
+        /// <summary>That process's program file (CF_PROCESS_INFO.ImagePath); null when not given.</summary>
+        internal static string? ProcessImage(nint info) =>
+            Marshal.ReadIntPtr(info, 136) is var process and not 0 && Marshal.ReadIntPtr(process, 8) is var image and not 0 ? Marshal.PtrToStringUni(image) : null;
 
         /// <summary>Throws unless the callback parameters are at least <paramref name="size"/> bytes (their ParamSize).</summary>
         internal static void NeedParameters(nint parameters, int size)
