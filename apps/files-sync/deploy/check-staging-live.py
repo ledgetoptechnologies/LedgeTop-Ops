@@ -1,16 +1,25 @@
-"""Offline check of the live staging add-on (STAGING-LIVE.md): applies staging-live.patch.yaml to the files-sync
-Deployment in staging.yaml and checks the result, the config template and the egress policy. Needs PyYAML.
-    python3 apps/files-sync/deploy/check-staging-live.py [patch-file]   # a filled copy may be passed instead
+"""Check of the live staging add-on (STAGING-LIVE.md). Exit 0: OK. 1: a check failed. 2: an input couldn't be read.
+
+    check-staging-live.py                       # the authored templates against staging.yaml (CI, offline)
+    check-staging-live.py --filled --base <live Deployment JSON> --config <filled json> --patch <filled patch>
+
+The patched Deployment must equal the base with exactly the intended edits: the data volume becomes read-only NFS,
+its mount read-only, the issuer volume and mount go, fsGroup and fsGroupChangePolicy go. Anything else differs: fail.
+--filled also requires concrete values (no REPLACE_WITH left, a real issuer/audience/owner/NFS binding).
 """
+import argparse
 import copy
 import ipaddress
 import json
 import os
+import re
 import sys
 
 import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+FIXED = {"listen": "0.0.0.0:8080", "dataRoot": "/data", "rqliteUrl": "http://rqlite-ops:4001",
+         "rqliteAuthFile": "/secrets/rqlite-auth"}
 
 
 def walk(doc, path):
@@ -21,63 +30,120 @@ def walk(doc, path):
 
 
 def apply(doc, ops):
-    """RFC 6902 test/replace/remove: the only ops the patch uses. An op on a missing path raises."""
+    """RFC 6902 test/replace/remove, the only ops allowed. A missing path fails."""
     for op in ops:
-        parent, key = walk(doc, op["path"])
+        assert set(op) <= {"op", "path", "value"} and op["op"] in ("test", "replace", "remove"), f"op not allowed: {op}"
+        try:
+            parent, key = walk(doc, op["path"])
+            current = parent[key]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise AssertionError(f"patch path not found: {op['path']}")
         if op["op"] == "test":
-            assert parent[key] == op["value"], f"test failed at {op['path']}: {parent[key]!r}"
+            assert current == op["value"], f"test failed at {op['path']}: {current!r}"
         elif op["op"] == "replace":
-            parent[key]  # must exist
             parent[key] = op["value"]
-        elif op["op"] == "remove":
-            del parent[key]
         else:
-            raise AssertionError(f"unexpected op {op['op']}")
+            del parent[key]
     return doc
 
 
-def main():
-    patch_file = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "staging-live.patch.yaml")
-    docs = list(yaml.safe_load_all(open(os.path.join(HERE, "staging.yaml"), encoding="utf-8")))
-    before = next(d for d in docs if d["kind"] == "Deployment")
-    after = apply(copy.deepcopy(before), yaml.safe_load(open(patch_file, encoding="utf-8")))
+def strings(node):
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from strings(value)
+    elif isinstance(node, str):
+        yield node
 
-    pod = after["spec"]["template"]["spec"]
+
+def expected_from(base, nfs):
+    """The base with only the intended edits, made by name; everything else stays as it was."""
+    want = copy.deepcopy(base)
+    pod = want["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "data", "nfs": nfs} if v["name"] == "data" else v
+                      for v in pod["volumes"] if v["name"] != "issuer"]
     container = pod["containers"][0]
-    volumes = {v["name"]: v for v in pod["volumes"]}
+    container["volumeMounts"] = [{"name": "data", "mountPath": "/data", "readOnly": True} if m["name"] == "data" else m
+                                 for m in container["volumeMounts"] if m["name"] != "issuer"]
+    del pod["securityContext"]["fsGroup"], pod["securityContext"]["fsGroupChangePolicy"]
+    return want
+
+
+def check(args):
+    base = args.base or os.path.join(HERE, "staging.yaml")
+    docs = list(yaml.safe_load_all(open(base, encoding="utf-8")))
+    deployments = [d for d in docs if d and d.get("kind") == "Deployment"]
+    assert len(deployments) == 1, f"{base}: expected one Deployment"
+    before = deployments[0]
+    assert before["metadata"]["name"] == "files-sync" and before["metadata"]["namespace"] == "ltops-staging", before["metadata"]
+    patch = yaml.safe_load(open(args.patch, encoding="utf-8"))
+    config = json.load(open(args.config, encoding="utf-8"))
+    policy = yaml.safe_load(open(args.egress, encoding="utf-8"))
+
+    assert isinstance(patch, list), "the patch must be a list of ops"
+    after = apply(copy.deepcopy(before), patch)
+    pod = after["spec"]["template"]["spec"]
+    nfs = next((v.get("nfs") for v in pod["volumes"] if v["name"] == "data"), None)
+    assert isinstance(nfs, dict) and set(nfs) == {"server", "path", "readOnly"} and nfs["readOnly"] is True, nfs
+    assert after == expected_from(before, nfs), "the patch changes more than the intended fields"
+    # The safety properties themselves, whatever the base held.
+    container = pod["containers"][0]
     mounts = {m["name"]: m for m in container["volumeMounts"]}
-    assert sorted(volumes) == ["config", "data", "rqlite"], volumes
-    assert sorted(mounts) == ["config", "data", "rqlite"], mounts
-    data = volumes["data"]
-    assert set(data) == {"name", "nfs"} and data["nfs"]["readOnly"] is True, data
+    assert mounts["config"] == {"name": "config", "mountPath": "/config", "readOnly": True}, mounts["config"]
     assert mounts["data"] == {"name": "data", "mountPath": "/data", "readOnly": True}, mounts["data"]
-    assert "fsGroup" not in pod["securityContext"] and "fsGroupChangePolicy" not in pod["securityContext"]
-    # Nothing else changes: same pod spec once the four touched fields are put back.
-    old = before["spec"]["template"]["spec"]
-    restored = copy.deepcopy(pod)
-    restored["volumes"], restored["containers"][0]["volumeMounts"] = old["volumes"], old["containers"][0]["volumeMounts"]
-    restored["securityContext"] = old["securityContext"]
-    assert restored == old and after["metadata"] == before["metadata"]
-    assert {k: v for k, v in after["spec"].items() if k != "template"} == \
-        {k: v for k, v in before["spec"].items() if k != "template"}
+    assert pod["securityContext"].get("runAsNonRoot") is True and "fsGroup" not in pod["securityContext"], pod["securityContext"]
+    assert container["securityContext"].get("readOnlyRootFilesystem") is True, container["securityContext"]
+    assert container["securityContext"].get("allowPrivilegeEscalation") is False, container["securityContext"]
 
-    config = json.load(open(os.path.join(HERE, "staging-live.config.json"), encoding="utf-8"))
+    assert set(config) == set(FIXED) | {"issuer", "audience", "jwksUrl", "ownerStaffIds"}, sorted(config)
+    assert all(config[k] == v for k, v in FIXED.items()), config
     assert "jwksFile" not in config and config["jwksUrl"] == config["issuer"] + "/cdn-cgi/access/certs", config
-    assert config["dataRoot"] == "/data" and config["rqliteAuthFile"] == "/secrets/rqlite-auth", config
-    assert config["rqliteUrl"] == "http://rqlite-ops:4001" and len(config["ownerStaffIds"]) == 1, config
+    owners = config["ownerStaffIds"]
+    assert isinstance(owners, list) and len(owners) == 1 and isinstance(owners[0], str) and owners[0].strip(), owners
 
-    policy = yaml.safe_load(open(os.path.join(HERE, "staging-live-egress.yaml"), encoding="utf-8"))
     spec = policy["spec"]
-    assert policy["metadata"]["namespace"] == "ltops-staging" and spec["policyTypes"] == ["Egress"], policy
+    assert policy["kind"] == "NetworkPolicy" and policy["metadata"] == {"name": "files-sync-access-keys", "namespace": "ltops-staging"}
+    assert spec["policyTypes"] == ["Egress"] and "ingress" not in spec, spec
     assert spec["podSelector"] == {"matchLabels": {"app.kubernetes.io/name": "files-sync"}}, spec
     assert len(spec["egress"]) == 1 and spec["egress"][0]["ports"] == [{"protocol": "TCP", "port": 443}], spec
-    for peer in spec["egress"][0]["to"]:
+    peers = spec["egress"][0]["to"]
+    assert 1 <= len(peers) <= 32, f"{len(peers)} egress ranges"
+    for peer in peers:
         assert set(peer) == {"ipBlock"} and set(peer["ipBlock"]) == {"cidr"}, peer
-        assert ipaddress.ip_network(peer["ipBlock"]["cidr"]).is_global, peer
+        network = ipaddress.ip_network(peer["ipBlock"]["cidr"])
+        assert network.version == 4 and network.is_global and network.prefixlen >= 12, peer
 
-    print(f"staging-live add-on OK ({os.path.basename(patch_file)}): /data NFS read-only, no fsGroup, no synthetic "
-          f"issuer, rest of the Deployment unchanged; config uses jwksUrl; egress TCP 443 to "
-          f"{len(spec['egress'][0]['to'])} public ranges only")
+    if args.filled:
+        left = [s for s in list(strings(patch)) + list(strings(config)) if "REPLACE_WITH" in s]
+        assert not left, f"placeholders left: {left}"
+        assert re.fullmatch(r"https://[a-z0-9][a-z0-9-]{0,62}\.cloudflareaccess\.com", config["issuer"]), config["issuer"]
+        assert re.fullmatch(r"[0-9a-f]{64}", config["audience"]), "audience must be the app's 64-hex AUD tag"
+        assert re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", owners[0]), owners
+        server = ipaddress.ip_address(nfs["server"])
+        assert server.version == 4 and server.is_private and not server.is_loopback, nfs["server"]
+        assert re.fullmatch(r"/[A-Za-z0-9_./ -]+", nfs["path"]) and ".." not in nfs["path"].split("/"), nfs["path"]
+    return f"OK ({'filled' if args.filled else 'templates'}): only the intended Deployment fields change; config, NFS " \
+           f"binding and {len(peers)} egress ranges checked"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--filled", action="store_true")
+    parser.add_argument("--base")
+    parser.add_argument("--patch", default=os.path.join(HERE, "staging-live.patch.yaml"))
+    parser.add_argument("--config", default=os.path.join(HERE, "staging-live.config.json"))
+    parser.add_argument("--egress", default=os.path.join(HERE, "staging-live-egress.yaml"))
+    args = parser.parse_args()
+    try:
+        print("staging-live check " + check(args))
+    except AssertionError as error:
+        print(f"staging-live check FAILED: {error}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as error:  # unreadable or malformed input: not a pass, and not a check result either
+        print(f"staging-live check ERROR: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(2)
 
 
 main()
