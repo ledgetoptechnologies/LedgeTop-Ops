@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Reproducible OCI tarball of files-sync from one commit, in the pattern of k3s/runtime/build.sh (stream B).
 #   apps/files-sync/build.sh [<commit>] [--out=<dir>]
-# Source comes from `git archive <commit> apps/files-sync`; mtimes are pinned to the commit time, modes are fixed and
-# attestations are off, so any checkout of one commit gives the same digests. Nothing is pushed; NO_LOAD=1 skips docker load.
+# Source comes from `git archive <commit> apps/files-sync` (LF line endings). The Dockerfile sets modes and mtimes inside
+# the build, every build runs without the cache (a cached layer keeps the times of whatever commit built it first), and
+# attestations are off, so Windows and Linux hosts give the same digests for one commit. Nothing is pushed; NO_LOAD=1
+# skips docker load.
 set -euo pipefail
 umask 022
 COMMIT=HEAD OUT=out
@@ -15,10 +17,7 @@ TAG=${SHA:0:12}
 CTX=$(mktemp -d); trap 'rm -rf "$CTX"' EXIT
 git -C "$ROOT" -c core.autocrlf=false -c core.eol=lf archive "$SHA" apps/files-sync | tar -x -C "$CTX"
 CTX="$CTX/apps/files-sync"
-find "$CTX" -exec touch -h -d "@$EPOCH" {} +
-find "$CTX" -type d -exec chmod 0755 {} +
-find "$CTX" -type f -exec chmod 0644 {} +
-docker buildx build "$CTX" --build-arg SOURCE_DATE_EPOCH="$EPOCH" --provenance=false --sbom=false ${NO_CACHE:+--no-cache} \
+docker buildx build "$CTX" --build-arg SOURCE_DATE_EPOCH="$EPOCH" --provenance=false --sbom=false --no-cache \
   --label org.opencontainers.image.revision="$SHA" --label org.opencontainers.image.source=ledgetoptechnologies/LedgeTop-Ops \
   --output "type=oci,dest=$OUT/files-sync-$TAG.oci.tar,name=docker.io/library/files-sync:$TAG,rewrite-timestamp=true"
 tar="$OUT/files-sync-$TAG.oci.tar"
