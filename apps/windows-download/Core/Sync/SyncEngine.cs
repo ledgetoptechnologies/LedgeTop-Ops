@@ -69,7 +69,8 @@ public sealed class SyncEngine : IDisposable
     /// <summary>Test harness only: local paths this client is changing itself.</summary>
     internal ConcurrentDictionary<string, byte> Own => own;
     internal SyncState Records => state;
-    /// <summary>Test harness only: runs just before a local item is uploaded or renamed, so a test can change it meanwhile.</summary>
+    /// <summary>Test harness only: runs just before a local item is uploaded or renamed, or a fill intent for a folder no
+    /// longer here is retired, so a test can change it meanwhile.</summary>
     internal Action<string>? BeforeChange;
     /// <summary>Test harness only: changes the callback an ACK is sent for, to see an ACK Windows refuses handled.</summary>
     internal Func<CallbackInfo, CallbackInfo>? AckHook;
@@ -407,7 +408,8 @@ public sealed class SyncEngine : IDisposable
             var represented = true; // each entry shown by this root's placeholder of its type (a local item under its name isn't)
             foreach (var entry in entries) {
                 var local = Path.Combine(callback.Path, entry.Name);
-                if (!Path.Exists(local)) fresh.Add(entry);
+                if (!Path.Exists(local) && Arriving(folder.Length == 0 ? entry.Name : folder + "/" + entry.Name)) represented = false; // filled once it arrived
+                else if (!Path.Exists(local)) fresh.Add(entry);
                 else if (!Shows(local, entry)) { Touch(local, 0); represented = false; } // a collision: decided as a local change, kept
             }
             var held = FailCreate is { } fail ? fresh.RemoveAll(entry => fail(entry.Name)) : 0; // test: Windows can't take these
@@ -627,29 +629,34 @@ public sealed class SyncEngine : IDisposable
             // Out of the folder (the Recycle Bin, another drive) is a delete on the server.
             ObjectId? moving = null;
             if (folder && to is not null) try { using var handle = OpenIn(callback.Path); moving = IdOf(handle); } catch (IOException) { }
+            // Published before the server is asked (it may show the folder at the target before answering): until a check
+            // sees the folder at the target, nothing is made there and the records wait. A hint that ended where this one
+            // starts, for the same folder, now ends at the new target.
+            var from = Remote(callback.Path);
+            var redirected = new List<(string Key, (string, ObjectId, bool) Was)>();
+            if (to is not null && moving is { } id) {
+                foreach (var (key, hint) in moves)
+                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id, false); redirected.Add((key, hint)); }
+                moves[from] = (to, id, false);
+            }
+            void Unmove() { // Windows doesn't move it: the hints end where they did before
+                if (moving is { } kept) moves.TryRemove(KeyValuePair.Create(from, (to!, kept, false)));
+                foreach (var (key, was) in redirected) moves[key] = was;
+            }
             int result;
             using var budget = Budget();
             try { result = to is null ? await RemoveRemoteAsync(callback.Path, folder, etag, budget.Token) : await MoveRemoteAsync(callback.Path, target, to, folder, etag, budget.Token); }
             catch (Exception error) { result = StatusFor(error); }
             if (result == Ok) Unsettle(callback.Path, to is null ? null : target);
-            // Published before the ACK (a check may see the move as soon as Windows finishes it). A hint that ended where
-            // this one starts, for the same folder, now ends at the new target: records follow only once it is seen there.
-            var from = Remote(callback.Path);
-            // Pending until the ACK: a check that doesn't find it at the target yet keeps it (and its records).
-            var redirected = new List<(string Key, (string, ObjectId, bool) Was)>();
-            if (result == Ok && to is not null && moving is { } id) {
-                foreach (var (key, hint) in moves)
-                    if (hint.To.Equals(from, StringComparison.OrdinalIgnoreCase) && hint.Id.Same(id)) { moves[key] = (to, id, false); redirected.Add((key, hint)); }
-                moves[from] = (to, id, false);
-            }
+            else Unmove();
             var acked = Ack(AckRename, callback, result, "A rename");
             if (result != Ok) return;
-            if (acked && to is not null && moving is { } done) // Windows moves it now: the target is final
+            // Acked: a check that finds the source gone here and the folder not at the target may drop it (a rename is atomic).
+            if (acked && to is not null && moving is { } done)
                 foreach (var key in redirected.Select(r => r.Key).Append(from))
                     moves.TryUpdate(key, (to, done, true), (to, done, false));
-            if (!acked) { // Windows didn't move it: the hints end where they did before
-                if (moving is { } kept) moves.TryRemove(KeyValuePair.Create(from, (to!, kept, false)));
-                foreach (var (key, was) in redirected) moves[key] = was;
+            if (!acked) {
+                Unmove();
                 Unconfirmed(callback.Path, to is null ? null : target, to is null ? "deleted" : "moved"); return; }
             // Records change only once a check sees Windows finished it (the folders stay unsettled until then).
             Touch(Path.GetDirectoryName(callback.Path)!, 0);
@@ -778,7 +785,8 @@ public sealed class SyncEngine : IDisposable
     {
         var remote = SyncRules.ToRemote(root, path);
         if (remote is null || IsOwn(path) || remote.Split('/').Any(SyncRules.IsJunk)) return;
-        if (!Directory.Exists(path) && filling.ContainsKey(path)) Retire(path, Pending(path)); // removed, moved or now a file here
+        // Removed, moved or now a file here: retires only the intent seen before looking (a newer one stays).
+        if (Pending(path) is { Mark: > 0 } intent && !Directory.Exists(path)) { BeforeChange?.Invoke(path); Retire(path, intent); }
         if (!Path.Exists(path)) return;
         await work.WaitAsync(token);
         try {
@@ -897,7 +905,9 @@ public sealed class SyncEngine : IDisposable
                 state.Release(folder, true);
                 Notice($"\"{Path.GetFileName(path)}\" wasn't used for {offlineIdleDays} days, so it's no longer kept on this PC.");
             }
-            foreach (var gone in state.ActivityFolders().Except(top, StringComparer.OrdinalIgnoreCase).ToList()) state.ForgetActivity(gone);
+            var leaving = Leaving(); // a moved folder's clock waits for the check that carries it to its target
+            foreach (var gone in state.ActivityFolders().Except(top, StringComparer.OrdinalIgnoreCase).Where(g => !leaving.Any(k => SyncState.Under(g, k))).ToList())
+                state.ForgetActivity(gone);
             state.LastExpiry = now;
         } finally { work.Release(); }
     }
@@ -1260,7 +1270,7 @@ public sealed class SyncEngine : IDisposable
                 if (there) { state.Rename(folder, moved.To); return (true, true); }
             }
             // Gone, except folders inside it that moved out and are still to be seen at their target.
-            state.Forget(folder, moves.Keys.ToList());
+            state.Forget(folder, Leaving());
             return (true, true);
         }
         RemoteListing listing;
@@ -1293,8 +1303,8 @@ public sealed class SyncEngine : IDisposable
                     // A program is saving through a temporary name: its new file takes this name in a moment.
                     case SyncAction.CreatePlaceholder when state.Base(remote) is { } saving && DateTimeOffset.UtcNow - saving.When < SaveWindow: done = false; break;
                     // A folder move Windows hasn't been told of yet: it leaves here and arrives there in a moment.
-                    case SyncAction.CreatePlaceholder when moves.Values.Any(m => !m.Acked && m.To.Equals(remote, StringComparison.OrdinalIgnoreCase)): done = false; break;
-                    case SyncAction.DeleteLocal when moves.TryGetValue(remote, out var leaving) && !leaving.Acked: done = false; break;
+                    case SyncAction.CreatePlaceholder when Arriving(remote): done = false; break;
+                    case SyncAction.DeleteLocal when moves.ContainsKey(remote): done = false; break;
                     case SyncAction.CreatePlaceholder:
                         if (FailCreate?.Invoke(name) == true) throw new IOException("Create placeholder failed (test).");
                         state.ClearBase(remote); CloudFilesApi.Create(path, folder, server!); break;
@@ -1320,7 +1330,8 @@ public sealed class SyncEngine : IDisposable
                 }
                 settled &= done;
                 // Settled here; an upload's own retry and a blocked name keep their own record.
-                if (action is not (SyncAction.Upload or SyncAction.Blocked or SyncAction.Ambiguous)) problems.TryRemove(child, out _);
+                // A folder's own fill error stays until its fill completes.
+                if (action is not (SyncAction.Upload or SyncAction.Blocked or SyncAction.Ambiguous) && !filling.ContainsKey(child)) problems.TryRemove(child, out _);
             } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { // open, busy or refused: shown, and tried again on the next check
                 settled = false;
                 problems[child] = ($"\"{name}\" couldn't be updated from the server yet ({error.Message.TrimEnd('.')})", retry);
@@ -1334,6 +1345,12 @@ public sealed class SyncEngine : IDisposable
                 problems.TryRemove(key, out _);
         return (full, settled);
     }
+
+    /// <summary>A folder move to here isn't seen yet: its name is left free for it.</summary>
+    private bool Arriving(string remote) => moves.Values.Any(m => m.To.Equals(remote, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A folder under this one moved out and isn't seen at its target yet: its records wait for that check.</summary>
+    private List<string> Leaving() => moves.Keys.ToList();
 
     private bool IsAt(string remote, ObjectId id)
     {
@@ -1432,7 +1449,7 @@ public sealed class SyncEngine : IDisposable
         if (item.Dir) {
             if (ChangedHere(child)) { blocked[child] = $"\"{item.Name}\" is a file on the server but a changed folder here, so it's kept here"; return false; }
             if (!DeleteTree(child)) throw new IOException("something in it is open");
-            state.Forget(remote);
+            state.Forget(remote, Leaving());
         }
         else if (!DeleteIfUnchanged(child, dir: false, item.Etag)) throw new IOException("it is open or changed");
         CloudFilesApi.Create(path, folder, server);
@@ -1451,6 +1468,7 @@ public sealed class SyncEngine : IDisposable
         using (Hold(path, anchor!)) {
             foreach (var entry in entries) {
                 var local = Path.Combine(path, entry.Name);
+                if (!Path.Exists(local) && Arriving(remote.Length == 0 ? entry.Name : remote + "/" + entry.Name)) { collided = true; continue; } // filled once it arrived
                 try {
                     if (FailCreate?.Invoke(entry.Name) == true) throw new IOException("Create placeholder failed (test).");
                     if (!Path.Exists(local)) CloudFilesApi.Create(path, remote, entry);
@@ -1486,7 +1504,7 @@ public sealed class SyncEngine : IDisposable
     {
         if (!item.Dir) {
             if (!DeleteIfUnchanged(path, dir: false, item.Etag)) throw new IOException("it is open or changed");
-            state.Forget(remote);
+            state.Forget(remote, Leaving());
             return true;
         }
         if (ChangedHere(path)) { // created on the server again, with the local changes
@@ -1495,7 +1513,7 @@ public sealed class SyncEngine : IDisposable
             return false;
         }
         if (!DeleteTree(path)) throw new IOException("something in it is open");
-        state.Forget(remote);
+        state.Forget(remote, Leaving());
         return true;
     }
 
