@@ -5,9 +5,10 @@
 #   SVC=rqlite-delivery for the other cluster; PORT=<base> (default 4301) maps members to PORT, +10, +20.
 # `up` writes a throwaway synthetic auth file (random passwords) into a Docker volume; nothing leaves Docker.
 # `check` runs the readiness and liveness probes in every member and prints the voters as `operator`.
-# PFX (default rqm) prefixes every container, volume and network name, and labels each one it creates
-# ltops.run=$PFX: a caller can clean up by that label, so only what this PFX acquired. A volume that already
-# exists without that label is refused, never used.
+# PFX (default rqm) prefixes every container, volume and network name and labels each one it creates
+# ltops.run=$PFX. A volume or network that exists without that label is refused, never used; containers attach
+# to the verified network's ID. With ACQ=<file>, each acquired resource is recorded there ("<kind> <id or name>"),
+# so a caller removes exactly those and nothing found by search.
 # Every docker run uses --pull never: the pinned image must already be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -15,10 +16,20 @@ IMG=$(sed -n "s|^ *image: ||p" "$(dirname "$0")/base/rqlite.yaml" | head -1)
 PFX=${PFX:-rqm}
 [[ $PFX =~ ^[a-z][a-z0-9]{1,15}$ ]] || { echo "bad PFX '$PFX'" >&2; exit 1; }
 LBL=ltops.run=$PFX
+acq() { [ -z "${ACQ:-}" ] || echo "$1 $2" >> "$ACQ"; }  # acq <kind> <id>: record what this PFX acquired
 own_volume() {  # create, or reuse only if this PFX created it (docker volume create reuses any existing name)
   docker volume create --label "$LBL" "$1" >/dev/null
   [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' "$1")" = "$PFX" ] ||
     { echo "volume $1 exists and is not $PFX's: refusing it" >&2; exit 1; }
+  acq volume "$1"
+}
+own_network() {  # prints the ID of $NET, created now or earlier by this PFX (both clusters share it); else refuses
+  docker network create --label "$LBL" "$NET" >/dev/null 2>&1 || true  # fails if the name exists: checked below
+  local id lbl
+  read -r id lbl <<<"$(docker network inspect -f '{{.Id}} {{index .Labels "ltops.run"}}' "$NET")"
+  [ -n "$id" ] && [ "$lbl" = "$PFX" ] || { echo "network $NET exists and is not $PFX's: refusing it" >&2; exit 1; }
+  acq network "$id"
+  echo "$id"
 }
 NET=$PFX-ltops-staging
 SVC=${SVC:-rqlite-ops}
@@ -28,18 +39,20 @@ AUTH=$PFX-auth-$SVC
 PORT=${PORT:-4301}
 secret() { docker run --rm --pull never -v "$AUTH:/a" --entrypoint cat "$IMG" "/a/$1"; }
 start() {  # start <i>
-  local n=$SVC-$1
-  docker run -d --pull never --label "$LBL" --name "$PFX-$n" --network $NET --hostname "$n" --domainname "$DOM" \
+  local n=$SVC-$1 net id
+  net=$(own_network)
+  id=$(docker run -d --pull never --label "$LBL" --name "$PFX-$n" --network "$net" --hostname "$n" --domainname "$DOM" \
     --network-alias "$n.$SVC" --network-alias "$n.$DOM" \
     --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
     --cpus 0.4 --memory 448m -e KUBERNETES_SERVICE_HOST=10.43.0.1 -e GOMEMLIMIT=320MiB \
     -e RQ_PROBE_USER=probe -e "RQ_PROBE_PASSWORD=$(secret probe-password)" \
     -v "$PFX-data-$n:/rqlite/file" -v "$AUTH:/etc/rqlite:ro" -p "127.0.0.1:$((PORT + $1 * 10)):4001" \
-    "$IMG" -bootstrap-expect=3 "-join=$JOIN" -join-as=peer -auth=/etc/rqlite/auth.json >/dev/null
+    "$IMG" -bootstrap-expect=3 "-join=$JOIN" -join-as=peer -auth=/etc/rqlite/auth.json)
+  acq container "$id"
 }
 case $1 in
   up)
-    docker network inspect $NET >/dev/null 2>&1 || docker network create --label "$LBL" $NET >/dev/null  # shared by both clusters
+    own_network >/dev/null  # shared by both clusters
     own_volume "$AUTH"; for i in 0 1 2; do own_volume "$PFX-data-$SVC-$i"; done
     pw() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
     app=$(pw) peer=$(pw) probe=$(pw) op=$(pw) bk=$(pw) rs=$(pw) fs=$(pw)

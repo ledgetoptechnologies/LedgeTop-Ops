@@ -7,7 +7,8 @@
 # (sha256sum -c format). Both are written and verified in a private .partial-* directory, then published by one
 # rename, so a published directory is always a complete, verified pair. An existing name is never replaced.
 # Retention ranks only VALID generations: a real directory (not a link) with the final name holding exactly its
-# .sqlite.gz and a .sha256, both plain files (not links, FIFOs, ...), the .sha256 naming it and verifying. It keeps the newest of each of the KEEP_DAYS (7) newest days and of
+# .sqlite.gz and a .sha256, both plain files (not links, FIFOs, ...), the .sha256 being exactly one record:
+# that file's digest and its literal name, nothing else. It keeps the newest of each of the KEEP_DAYS (7) newest days and of
 # each of the KEEP_WEEKS (4) newest ISO weeks, and deletes only older valid ones. Anything else (an empty or
 # damaged directory, another run's .partial-*, unrelated files) is never ranked or deleted.
 # PRUNE_ONLY=1 runs only the retention (tests).
@@ -25,13 +26,13 @@ metric() {  # metric <file> <text>: atomic within the directory, as the textfile
   printf '%s\n' "$2" > "$metric_dir/.partial-$1" && mv "$metric_dir/.partial-$1" "$metric_dir/$1"
 }
 
-valid() {  # valid <name>: the generation holds exactly its pair, and the checksum names that file and verifies
+valid() {  # valid <name>: the generation holds exactly its pair, and the checksum file is exactly its one record
   local g="$dir/$1" f="$1.sqlite.gz"
   # Links and non-regular files are refused before anything is read: a linked gzip would verify against
   # another generation's data, and that generation could then be pruned under it.
   [ -d "$g" ] && [ ! -L "$g" ] && [ -f "$g/$f" ] && [ ! -L "$g/$f" ] && [ -f "$g/$f.sha256" ] && [ ! -L "$g/$f.sha256" ] &&
     [ "$(ls -A "$g" | sort | tr '\n' ' ')" = "$f $f.sha256 " ] &&
-    grep -qxE "[0-9a-f]{64}  $1\.sqlite\.gz" "$g/$f.sha256" && (cd "$g" && sha256sum -c -s "$f.sha256")
+    printf '%s  %s\n' "$(sha256sum < "$g/$f" | cut -d' ' -f1)" "$f" | cmp -s - "$g/$f.sha256"
 }
 
 prune() {

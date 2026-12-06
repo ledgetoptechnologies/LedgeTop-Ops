@@ -6,8 +6,8 @@
 # 3. A fresh cluster (SVC=rqlite-drill) gets that backup through restore-drill.py, which checks every member
 #    against the backup, and the backup against the synthetic source.
 # Prints each step's seconds. Every name it uses has this run's random prefix; it refuses to start if any of
-# them exists, and its cleanup removes only what carries this run's label (what it acquired). It never pulls:
-# the pinned image must be local.
+# them exists, and its cleanup removes exactly what this run acquired (recorded by local-pods.sh by ID or verified
+# name), nothing found by search. It never pulls: the pinned image must be local.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 db=$1 src=$2 py=${3:-C:/Users/fstor/AppData/Local/Programs/Python/Python313/python.exe}
@@ -19,17 +19,23 @@ rnd=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 export PFX=rqd$rnd  # this run's own name prefix and label value (local-pods.sh)
 NAS=$PFX-nas
 work=$(mktemp -d)
+export ACQ=$work/acquired  # local-pods.sh appends "<kind> <id>" for each container, volume and network it acquires
 now() { date +%s%3N; }
 step() { local ms=$(($(now) - $2)); printf '%-28s %4d.%01d s\n' "$1" $((ms / 1000)) $((ms % 1000 / 100)); }
-ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within 180 s overall
-  local end=$((SECONDS + 180)) i t
+ready() {  # ready <svc>: every member passes A's rq-ready.sh (the startup/readiness probe), within READY_S (180 s)
+  local b=${READY_S:-180} end i t
+  end=$((SECONDS + b))
   for i in 0 1 2; do
-    while :; do  # the budget is checked before each attempt, caps it, and is checked again after a success
-      t=$((end - SECONDS)); [ $t -gt 0 ] || { echo "$1-$i not ready after 180 s" >&2; return 1; }
-      if timeout $((t < 10 ? t : 10)) docker exec "$PFX-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; then
-        [ $SECONDS -lt $end ] || { echo "$1-$i ready only after 180 s" >&2; return 1; }
+    while :; do
+      # An attempt runs only with more than 1 s left; it gets at most 10 s and 1 s less than what is left, so
+      # with timeout's 1 s kill grace it ends within the budget. The killed CLI does not prove the in-container
+      # probe stopped; A's rq-ready.sh bounds itself (its wget timeouts, about 7 s at most).
+      t=$((end - SECONDS)); [ $t -gt 1 ] || { echo "$1-$i not ready within $b s" >&2; return 1; }
+      if timeout -k 1 $((t - 1 < 10 ? t - 1 : 10)) docker exec "$PFX-$1-$i" /usr/local/bin/rq-ready.sh >/dev/null 2>&1; then
+        [ $SECONDS -lt $end ] || { echo "$1-$i ready only after $b s" >&2; return 1; }
         break
       fi
+      [ $((end - SECONDS)) -gt 2 ] || { echo "$1-$i not ready within $b s" >&2; return 1; }  # no sleep past it
       sleep 1
     done
   done
@@ -46,11 +52,17 @@ for s in "rqlite-$db" rqlite-drill; do
 done
 ! docker volume inspect $NAS >/dev/null 2>&1 || { echo "volume $NAS exists" >&2; exit 1; }
 ! docker network inspect "$PFX-ltops-staging" >/dev/null 2>&1 || { echo "network $PFX-ltops-staging exists" >&2; exit 1; }
-cleanup() {  # only what this run acquired: everything labelled with its prefix
-  local ids f="label=ltops.run=$PFX"
-  ids=$(docker ps -aq --filter "$f") && [ -z "$ids" ] || docker rm -f $ids >/dev/null || true
-  ids=$(docker volume ls -q --filter "$f") && [ -z "$ids" ] || docker volume rm $ids >/dev/null || true
-  ids=$(docker network ls -q --filter "$f") && [ -z "$ids" ] || docker network rm $ids >/dev/null || true
+cleanup() {  # exactly what this run acquired, as recorded: containers, then volumes, then the network
+  local k ids
+  for k in container volume network; do
+    ids=$(awk -v k=$k '$1 == k { print $2 }' "$ACQ" 2>/dev/null | sort -u)
+    [ -z "$ids" ] && continue
+    case $k in
+      container) docker rm -f $ids ;;
+      volume) docker volume rm $ids ;;
+      network) docker network rm $ids ;;
+    esac >/dev/null 2>&1 || echo "cleanup: could not remove every $k" >&2
+  done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -64,6 +76,7 @@ step "source loaded" "$t"
 t=$(now)
 docker volume create --label "ltops.run=$PFX" $NAS >/dev/null
 [ "$(docker volume inspect -f '{{index .Labels "ltops.run"}}' $NAS)" = "$PFX" ] || { echo "volume $NAS is not this run's" >&2; exit 1; }
+echo "volume $NAS" >> "$ACQ"
 docker run --rm --pull never --user 0 -v $NAS:/nas --entrypoint chown "$IMG" 1000:1000 /nas
 docker run --rm --pull never --network "$PFX-ltops-staging" --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
   --cpus 0.2 --memory 128m -v $NAS:/nas -v "$(cygpath -w "$here/base/backup.sh"):/scripts/backup.sh:ro" \

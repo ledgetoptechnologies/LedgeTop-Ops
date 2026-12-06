@@ -64,5 +64,15 @@ ln -s "$n2" "$D/$s"
 run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with linked generations"
 [ -d "$D/$n2" ] && [ ! -L "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") &&
   [ -e "$D/$l/$l.sqlite.gz" ] && [ -L "$D/$s" ] || fail "a linked generation evicted its backing pair: $(ls -A "$D")"
+
+# 8. A checksum file with an extra record (Hermes 4e93 probe): the same valid line twice. sha256sum -c would pass
+#    it; it is not exactly one record, so it is never ranked and the valid pair stays.
+x=2025-12-12T0000Z.2025-W50
+mkdir "$D/$x"; cp "$D/$n2/$n2.sqlite.gz" "$D/$x/$x.sqlite.gz"
+r="$(cut -d' ' -f1 "$D/$n2/$n2.sqlite.gz.sha256")  $x.sqlite.gz"; printf '%s\n%s\n' "$r" "$r" > "$D/$x/$x.sqlite.gz.sha256"
+(cd "$D/$x" && sha256sum -c -s "$x.sqlite.gz.sha256") || fail "fixture: the doubled record should pass sha256sum -c"
+run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with an extra checksum record"
+[ -d "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") && [ -d "$D/$x" ] ||
+  fail "a generation with an extra checksum record evicted the valid pair: $(ls -A "$D")"
 rm -rf "$W"
 echo ok

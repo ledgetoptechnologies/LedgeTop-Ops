@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
+import urllib.parse
 
 SETTLE_S = 30  # followers apply the load through Raft; give them this long to match
 DEADLINE_S = int(os.environ.get("DEADLINE_S", "900"))
@@ -42,41 +42,52 @@ def left(cap):
     return min(cap, rest)
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise SystemExit(f"{req.full_url.split('?')[0]} redirected to another node: give direct member URLs")
+class CutSocket(socket.socket):
+    """Every wait (connect, send, each read of status line, headers and body) is capped by what is left until
+    the call's absolute cutoff, and none starts after it: progress cannot extend the call."""
+
+    def rest(self):
+        r = self.cut - time.monotonic()
+        if r <= 0:
+            raise TimeoutError("the call's cutoff passed")
+        self.settimeout(r)
+
+    def recv_into(self, *a):
+        self.rest()
+        return super().recv_into(*a)
+
+    def sendall(self, *a):
+        self.rest()
+        return super().sendall(*a)
 
 
-class WallConn(http.client.HTTPConnection):
-    """A hard wall for one call: once connected, a timer shuts the socket down when the call's time (its
-    timeout, which left() caps at the run deadline) is up. A socket timeout bounds only each wait, so a peer
-    that keeps sending (a dripping status line, headers, chunks or body) would otherwise never time out."""
+class CutConn(http.client.HTTPConnection):
+    """Plain http to one member over a CutSocket: no proxy, no redirects followed, nothing sent once the call's
+    cutoff has passed (a slow connect)."""
+
+    def __init__(self, host, port, cut):
+        super().__init__(host, port, timeout=max(0.001, cut - time.monotonic()))
+        self.cut = cut
+        self._create_connection = self.cut_connection  # http.client's own hook for making the socket
+
+    def cut_connection(self, address, timeout, source_address=None):
+        err = OSError(f"cannot resolve {address}")
+        for af, kind, proto, _, sa in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+            s = CutSocket(af, kind, proto)
+            s.cut = self.cut
+            try:
+                s.rest()
+                s.connect(sa)
+                return s
+            except OSError as e:
+                err = e
+                s.close()
+        raise err
 
     def connect(self):
         super().connect()
-        sock = self.sock
-
-        def cut():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:  # already closed: the call finished
-                pass
-        self.wall = threading.Timer(min(self.timeout, deadline - time.monotonic()), cut)  # connect took time too
-        self.wall.daemon = True
-        self.wall.start()
-
-    def getresponse(self):
-        r = super().getresponse()
-        r.wall = self.wall  # the body is read after urllib lets go of the connection
-        return r
-
-
-class WallHTTP(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(WallConn, req)
-
-
-OPENER = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}), WallHTTP)  # direct: no proxy
+        if time.monotonic() >= self.cut:
+            raise TimeoutError("connected only after the call's cutoff: nothing sent")
 
 
 def stats(path):
@@ -135,21 +146,33 @@ class Rq:
         self.auth = "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode() if pw else None
 
     def call(self, path, data=None, ctype=None, timeout=120):
-        req = urllib.request.Request(self.base + path, data=data, method="POST" if data is not None else "GET")
+        """One absolute cutoff per call: now + timeout, never past the run deadline. It covers connect, send,
+        status line, headers and body (CutSocket), and an answer (or an EOF) that completes at or after it is
+        refused, whatever its framing."""
+        cut = time.monotonic() + left(timeout)
+        u = urllib.parse.urlsplit(self.base)
+        if u.scheme != "http":
+            raise SystemExit(f"{self.base}: only http:// member URLs (a port-forward); https is not supported")
+        conn = CutConn(u.hostname, u.port or 80, cut)
+        headers = {"Content-Type": ctype} if ctype else {}
         if self.auth:
-            req.add_header("Authorization", self.auth)
-        if ctype:
-            req.add_header("Content-Type", ctype)
+            headers["Authorization"] = self.auth
         try:
-            with OPENER.open(req, timeout=left(timeout)) as r:
-                try:
-                    body = r.read()  # whole framing: a short Content-Length or chunked body raises IncompleteRead
-                finally:
-                    r.wall.cancel()
-        except Exception:
-            left(timeout)  # cut by the wall at the deadline: say so
+            conn.request("POST" if data is not None else "GET", u.path + path, body=data, headers=headers)
+            r = conn.getresponse()
+            body = r.read()  # a short Content-Length or broken chunked body raises IncompleteRead
+        except Exception as e:
+            if time.monotonic() >= cut:
+                raise SystemExit(f"{path}: cut off at the call limit ({timeout} s) or the run deadline") from e
             raise
-        left(timeout)  # an answer completed after the deadline is never used
+        finally:
+            conn.close()
+        if time.monotonic() >= cut:  # incl. a close-delimited body ended by the cutoff itself
+            raise SystemExit(f"{path}: answered only at the call limit ({timeout} s) or the run deadline")
+        if 300 <= r.status < 400:
+            raise SystemExit(f"{self.base}{path.split('?')[0]} redirected to another node: give direct member URLs")
+        if r.status != 200:
+            raise SystemExit(f"{self.base}{path.split('?')[0]}: HTTP {r.status} {body[:200]!r}")
         return body
 
     def json(self, path, data=None):
@@ -242,9 +265,10 @@ def main(argv):
         if problems:
             report["problems"] = problems
         report["seconds"] = round(time.monotonic() - t0, 2)
+    out = json.dumps(report)  # serialized first: the guard below covers all of the work
     if time.monotonic() > deadline:  # a result finished after the deadline is not reported as one
         raise SystemExit(f"deadline of {DEADLINE_S} s passed")
-    print(json.dumps(report))
+    print(out)
     return 0 if report["ok"] else 1
 
 
@@ -351,6 +375,43 @@ def self_test():
             assert time.monotonic() - start < 1.45, (mode, time.monotonic() - start)
         finally:
             t.join(4); srv.server_close()
+
+    # The call's own limit (0.2 s here, run deadline 10 s) is absolute too: a close-delimited body still
+    # arriving at it is refused, and a slow connect does not restart it (Hermes probe E905-4e93e0a94).
+    class Cap(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.recv(8192)
+            try:
+                if self.server.mode == "control":
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    return
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                for _ in range(16):
+                    self.request.sendall(b"x"); time.sleep(0.05)
+            except OSError:
+                pass
+    original = http.client.HTTPConnection.connect
+
+    def slow(self):
+        time.sleep(0.12); original(self)
+    for mode in ("control", "call-cap-eof", "delayed-connect"):
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Cap); srv.mode = mode
+        t = threading.Thread(target=srv.handle_request, daemon=True); t.start()
+        http.client.HTTPConnection.connect = slow if mode == "delayed-connect" else original
+        start = time.monotonic(); deadline = start + 10
+        try:
+            got = Rq(f"http://127.0.0.1:{srv.server_address[1]}").call("/readyz", timeout=0.2)
+            assert mode == "control" and got == b"ok", (mode, got)
+        except SystemExit as e:
+            assert mode != "control" and time.monotonic() - start < 0.25, (mode, str(e), time.monotonic() - start)
+        finally:
+            http.client.HTTPConnection.connect = original
+            t.join(2); srv.server_close()
+    try:
+        Rq("https://127.0.0.1:1").call("/readyz")
+        raise AssertionError("https accepted")
+    except SystemExit as e:
+        assert "https is not supported" in str(e)
     print("self-test ok")
 
 
