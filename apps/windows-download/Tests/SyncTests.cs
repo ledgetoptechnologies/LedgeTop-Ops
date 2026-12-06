@@ -15,7 +15,7 @@ internal static class SyncTests {
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
         ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
         ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
-        ("sync a download owes exactly the bytes asked for; only an accepted answer settles a part; a cancel mid-handover waits for it; no data after stop; a refused failure is tried once more, then gone", FetchLedger),
+        ("sync a download owes exactly the bytes asked for; only an accepted answer settles a part; a cancel mid-handover waits for it; no data once stopping began; an unknown refusal is tried once more, then exhausted; Windows' end is gone; a listing cancel is latched", FetchLedger),
         ("sync records: a check that began before a newer delete/move can't settle it; lifted pins and change numbers survive a restart; abandoned save bases lapse", StateRecords),
         ("sync retries back off from 5 seconds to at most 10 minutes", Backoff),
         ("sync an upload whose body stops moving fails as a network error instead of hanging", UploadStall),
@@ -225,14 +225,15 @@ internal static class SyncTests {
     }
 
     private static Task FetchLedger() {
-        static SyncEngine.Fetch Make(long offset, long length, long size) =>
-            new(1, 1, SyncRules.FetchRange(offset, length, size)!.Value, (offset, Math.Min(size, offset + length)), size, new CancellationTokenSource());
+        const int Refused = unchecked((int)0x80070057), Ended = unchecked((int)0x8007018E); // E_INVALIDARG; ERROR_CLOUD_FILE_REQUEST_CANCELED
+        static SyncEngine.Fetch Make(long offset, long length, long size, Func<bool>? stopping = null) =>
+            new(1, 1, SyncRules.FetchRange(offset, length, size)!.Value, (offset, Math.Min(size, offset + length)), size, new CancellationTokenSource(), stopping);
         // Asked for 5000..8000: owed exactly that, handed over as its page window.
         var f = Make(5000, 3000, 20000);
         Assert(f.Owed(0, 20000).SequenceEqual([(5000L, 8000L)]), "The debt isn't the exact bytes asked for.");
         var part = f.Reserve(f.Start, f.End);
         Assert(part == (4096, 8192) && f.Reserve(f.Start, f.End) is null, "A part wasn't reserved as its page window, or was handed out twice.");
-        Assert(!f.Commit(part!.Value, unchecked((int)0x8007018E)) && f.Owed(0, 20000).Count == 1, "A refused answer settled the part.");
+        Assert(!f.Commit(part!.Value, Refused) && f.Owed(0, 20000).Count == 1, "A refused answer settled the part.");
         part = f.Reserve(f.Start, f.End);
         Assert(part == (4096, 8192) && f.Commit(part!.Value, 0) && f.Owed(0, 20000).Count == 0, "An accepted answer didn't settle the part.");
         // A cancel of exact bytes in the middle: only the pages still needed are handed over.
@@ -243,14 +244,33 @@ internal static class SyncTests {
         Assert(f.Reserve(4096, 16384) == (8192, 16384), "The cancelled pages were handed over.");
         // A cancel while a part is being handed over: the fetch ends only after that part is answered.
         Assert(!f.Drop(0, 16384), "A cancel ended a fetch with a part still being handed over.");
-        Assert(f.Commit((8192, 16384), unchecked((int)0x8007018E)) && f.Owed(0, 16384).Count == 0, "After the cancel something was still owed.");
-        // Stop (or Windows' cancel) before the claim: no data part is handed over any more, the failure answer still is.
+        Assert(f.Commit((8192, 16384), Refused) && f.Owed(0, 16384).Count == 0, "After the cancel something was still owed.");
+        // Stopping began (admission closed, before any token is cancelled), or Windows' cancel: no data part is claimed any
+        // more; the failure answer still is.
+        var stopping = false;
+        f = Make(0, 8192, 8192, () => stopping);
+        Assert(f.Reserve(0, 8192) == (0, 8192) && !f.Commit((0, 4096), 0), "Setup: a data part wasn't claimed before stop.");
+        stopping = true;
+        Assert(f.Reserve(0, 8192) is null && f.Reserve(0, 8192, data: false) == (4096, 8192), "Data was claimed after stopping began, or the failure answer wasn't.");
+        f.Commit((4096, 8192), 0, failure: true);
         f = Make(0, 8192, 8192);
         f.Cancel.Cancel();
-        Assert(f.Reserve(0, 8192) is null && f.Reserve(0, 8192, data: false) == (0, 8192), "Data was claimed after stop, or the failure answer wasn't.");
-        // A refused failure answer is owed still and tried once more; refused again, the request is gone (not owed debt).
-        Assert(!f.Commit((0, 8192), unchecked((int)0x8007018E), failure: true) && !f.Gone && f.Reserve(0, 8192, data: false) == (0, 8192), "A refused failure answer wasn't tried again.");
-        Assert(f.Commit((0, 8192), unchecked((int)0x8007018E), failure: true) && f.Gone && f.Reserve(0, 8192, data: false) is null, "A twice-refused request was retried again.");
+        Assert(f.Reserve(0, 8192) is null && f.Reserve(0, 8192, data: false) == (0, 8192), "Data was claimed after the cancel, or the failure answer wasn't.");
+        // An unknown refusal is tried once more, then the fetch is exhausted (debt unpaid, not called gone).
+        Assert(!f.Commit((0, 8192), Refused, failure: true) && !f.Exhausted && f.Reserve(0, 8192, data: false) == (0, 8192), "A refused failure answer wasn't tried again.");
+        Assert(f.Commit((0, 8192), Refused, failure: true) && f.Exhausted && !f.Gone && f.Owed(0, 8192).Count == 1 && f.Reserve(0, 8192, data: false) is null,
+            "A twice-refused answer was retried again, or was taken for a request Windows ended.");
+        // Windows' own end of the request: gone at once, nothing more is sent.
+        f = Make(0, 8192, 8192);
+        Assert(f.Reserve(0, 8192, data: false) is { } last && f.Commit(last, Ended, failure: true) && f.Gone && f.Reserve(0, 8192, data: false) is null,
+            "A request Windows ended was answered again.");
+        // A listing's one answer: Windows' cancel during a claimed hand-over is latched, so a refused batch gets no fallback.
+        var listing = new SyncEngine.Listing(1, 1, new CancellationTokenSource());
+        Assert(listing.Claim() && !listing.End() && !listing.Claim(), "A cancel during a claimed hand-over let a fallback through.");
+        listing = new SyncEngine.Listing(1, 1, new CancellationTokenSource());
+        Assert(listing.End() && !listing.Claim(), "An answer was claimed after Windows' cancel.");
+        listing = new SyncEngine.Listing(1, 1, new CancellationTokenSource());
+        Assert(listing.Claim() && listing.Claim(), "With no cancel, the worker couldn't fall back after a refused batch.");
         return Task.CompletedTask;
     }
 

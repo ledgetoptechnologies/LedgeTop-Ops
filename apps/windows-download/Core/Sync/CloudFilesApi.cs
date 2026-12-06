@@ -426,6 +426,19 @@ internal static class CloudFilesApi
             throw new IOException("Delete", Marshal.GetHRForLastWin32Error());
     }
 
+    /// <summary>Renames the item open on this handle (opened with <see cref="Delete"/>) to a full path, so nothing can change it
+    /// between the caller's checks and the rename.</summary>
+    internal static void RenameTo(SafeFileHandle handle, string target)
+    {
+        // FILE_RENAME_INFO: flags (4), padding (4), root handle (8), name length in bytes (4), name.
+        var name = System.Text.Encoding.Unicode.GetBytes(target);
+        var info = new byte[20 + name.Length + 2];
+        BitConverter.TryWriteBytes(info.AsSpan(16), name.Length);
+        name.CopyTo(info, 20);
+        if (!SetFileInformationByHandle(handle, 3 /* FileRenameInfo */, ref info[0], (uint)info.Length))
+            throw new IOException("Rename", Marshal.GetHRForLastWin32Error());
+    }
+
     /// <summary>CF_PIN_STATE: 0 unspecified, 1 pinned, 2 unpinned.</summary>
     internal static void SetPinState(SafeFileHandle handle, int state, bool recurse) =>
         Check(CfSetPinState(handle, state, recurse ? 1u : 0u, 0), "Change keep-offline");

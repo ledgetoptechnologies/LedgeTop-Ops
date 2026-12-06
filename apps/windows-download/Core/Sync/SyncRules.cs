@@ -40,6 +40,12 @@ public static class SyncRules
             && WithoutVolume(image).StartsWith(WithoutVolume(folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>Windows itself ended the callback request, so nothing more can be sent for it (winerror.h, as HRESULTs:
+    /// ERROR_CLOUD_FILE_REQUEST_ABORTED 393, ERROR_CLOUD_FILE_REQUEST_CANCELED 398, ERROR_CLOUD_FILE_REQUEST_TIMEOUT 426).
+    /// Any other refusal is not proof the request is gone.</summary>
+    public static bool GoneRequest(int result) =>
+        result is unchecked((int)0x80070189) or unchecked((int)0x8007018E) or unchecked((int)0x800701AA);
+
     public static bool IsJunk(string name) => name.StartsWith("~$", StringComparison.Ordinal)
         || (name.StartsWith('~') && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
         || name.StartsWith(".~ltsync-", StringComparison.OrdinalIgnoreCase) || Junk.Contains(name.ToLowerInvariant());

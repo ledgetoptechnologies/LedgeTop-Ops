@@ -38,6 +38,8 @@ internal static class SyncRootTests
         ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
         ("real root: a step-aside save (Word's ~WRL files) holds back the check meanwhile but never overwrites the server: the new file is a conflict copy, also after a restart", TemporarySave),
         ("real root: an accepted delete or move changes records only once a check sees it; a spelling-only pass or a folder missing here doesn't settle a change", AckPending),
+        ("real root: a server change of capitals marks the file in sync again only if it is unchanged on the renaming handle; an edit before or during it is uploaded", CaseRenameEdits),
+        ("real root: a folder moved to another parent carries its records once seen there; a gone ancestor settles its children; a due check left unfinished isn't \"Up to date\"", MovesAndStatus),
         ("real root: a program saving a temporary file straight over the original uploads over the version it showed; a server edit meanwhile makes a conflict copy", DirectReplace),
         ("real root: a first listing with a name Windows can't hold or two names differing in capitals shows the rest and isn't marked filled until it can be", ColdCollisions),
         ("real root: a server update to a file someone has open shows an error, not \"Up to date\", until it is applied", BusyRefresh),
@@ -217,6 +219,63 @@ internal static class SyncRootTests
         await f.Engine!.ReconcileAsync(later, default);
         Assert(f.Server.Text("later.docx") == "later v1" && Directory.GetFiles(f.Root, "later (conflict*").Length == 1,
             "After a restart an unrelated file overwrote the server through a step-aside record. " + f.Why());
+    }
+
+    private static async Task CaseRenameEdits()
+    {
+        var f = await Fixture.StartAsync(s => { s.Put("same.txt", "same"); s.Put("dirty.txt", "dirty v1"); s.Put("late.txt", "late v1"); });
+        await List(f.Root);
+        foreach (var name in new[] { "same.txt", "dirty.txt", "late.txt" }) await Read(f.Local(name));
+        void Respell(string from, string to) { // the server changes only the capitals; the version stays
+            var bytes = f.Server.Files[from]; var etag = f.Server.Etags[from];
+            f.Server.Remove(from); f.Server.Files[to] = bytes; f.Server.Etags[to] = etag;
+        }
+        Respell("same.txt", "Same.txt"); Respell("dirty.txt", "Dirty.txt"); Respell("late.txt", "Late.txt");
+        await Write(f.Local("dirty.txt"), "my edit");                                   // edited before the check
+        f.Engine!.BeforeChange = p => {                                                   // edited between the scan and the rename
+            if (Path.GetFileName(p) == "late.txt") Child.Run("write", p, "late edit").GetAwaiter().GetResult();
+        };
+        var passed = await f.Engine.PollAsync(default);
+        f.Engine.BeforeChange = null;
+        var names = Directory.GetFileSystemEntries(f.Root).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
+        Assert(names.SequenceEqual(["Dirty.txt", "Late.txt", "Same.txt"], StringComparer.Ordinal), "Names here: " + string.Join(", ", names) + " " + f.Why());
+        using (var handle = Open(f.Local("Same.txt"), f.Anchor)) Assert(Info(handle) is { InSync: true }, "An unchanged respelled file wasn't in sync again.");
+        foreach (var name in new[] { "Dirty.txt", "Late.txt" })
+            using (var handle = Open(f.Local(name), f.Anchor)) Assert(Info(handle) is { InSync: false }, $"\"{name}\" was edited but marked in sync by the rename.");
+        Assert(!passed && f.Server.Changes.IsEmpty, "A pass with edited files left for upload counted as finished, or changed the server: " + string.Join(", ", f.Server.Changes));
+        await f.Engine.ReconcileAsync(f.Local("Dirty.txt"), default);
+        await f.Engine.ReconcileAsync(f.Local("Late.txt"), default);
+        Assert(f.Server.Text("Dirty.txt") == "my edit" && f.Server.Text("Late.txt") == "late edit" && f.Server.Text("Same.txt") == "same",
+            "An edit wasn't uploaded over the version it was made on. " + f.Why() + " " + string.Join(", ", f.Server.Changes));
+        Assert(await f.Engine.PollAsync(default), "Once uploaded, the next pass didn't finish. " + f.Why());
+    }
+
+    private static async Task MovesAndStatus()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Dir("A/P"); s.Put("A/P/x.txt", "x"); s.Dir("B"); s.Dir("C"); s.Dir("C/K"); s.Put("doc.docx", "v1"); });
+        await List(f.Root); await List(f.Local("A")); await List(f.Local("A/P")); await List(f.Local("B")); await List(f.Local("C"));
+        var used = DateTimeOffset.UtcNow.AddDays(-3);
+        f.Engine!.Records.Touch("A/P", used);
+        Assert(f.Engine.Records.IsPopulated("A/P"), "Setup: A/P wasn't filled.");
+        // Moved to another parent: the records follow once a check sees the same folder there.
+        await Child.Run("movedir", f.Local("A/P"), f.Local("B/P"));
+        Assert(f.Server.Dirs.ContainsKey("B/P") && f.Engine.Records.IsPopulated("A/P"), "Setup: the server didn't take the move, or records moved on the ACK.");
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.IsPopulated("B/P") && !f.Engine.Records.IsPopulated("A/P") && f.Engine.Records.LastActivity("B/P") == used,
+            "The moved folder's records didn't follow it (its keep-offline clock would restart). " + f.Why());
+        // A change pending under a folder that is then removed: settled once a full listing further up lacks the folder.
+        f.Engine.Records.Unsettle("C/K");
+        await Child.Run("rmdir", f.Local("C"));
+        Assert(!f.Server.Dirs.ContainsKey("C"), "Setup: the server didn't take the delete.");
+        await f.Engine.PollAsync(default);
+        Assert(f.Engine.Records.UnsettledAt("C/K") == 0 && f.Engine.Records.UnsettledAt("C") == 0, "A gone ancestor didn't settle its pending child: " + string.Join("|", f.Engine.Records.Unsettled()) + " " + f.Why());
+        // From an already clean running tray: a due check that leaves work for later doesn't stay "Up to date".
+        f.Engine.HoldBackground = false;
+        await Until(() => f.Engine.State().Text == "Up to date", "the running tray to show \"Up to date\": " + f.Engine.State().Text, 30);
+        await Child.Run("move", f.Local("doc.docx"), f.Local("~WRL0002.tmp")); // a step-aside: the check holds back the name
+        await f.Engine.ReconcileAsync(f.Root, default);                        // what a due check of the folder runs
+        Assert(f.Engine.State().Text != "Up to date", "A due check that held work back showed \"Up to date\".");
+        f.Engine.HoldBackground = true;
     }
 
     private static async Task AckPending()
@@ -689,7 +748,7 @@ internal static class SyncRootTests
     private static async Task FetchFailures()
     {
         var bytes = RandomBytes(3 * (1 << 20) + 123); // not a whole number of pages: the last transfer ends at the file's end
-        var f = await Fixture.StartAsync(s => { s.PutBytes("odd.bin", bytes); s.PutBytes("two.bin", RandomBytes(1 << 20)); });
+        var f = await Fixture.StartAsync(s => { s.PutBytes("odd.bin", bytes); s.PutBytes("two.bin", RandomBytes(1 << 20)); s.PutBytes("three.bin", RandomBytes(3 << 20)); });
         f.Server.FailBodyAfter = p => p == "odd.bin" ? (1 << 20) + 5000 : -1; // the first 1 MiB chunk goes through, then the body breaks
         var submitted = new ConcurrentQueue<(long Offset, long Length, int Result)>();
         f.Engine!.Submitted = (offset, length, result) => submitted.Enqueue((offset, length, result));
@@ -718,6 +777,27 @@ internal static class SyncRootTests
         Assert(clock.Elapsed < TimeSpan.FromSeconds(30) && answers.Count >= 2 && answers[0].Result < 0 && answers.Skip(1).All(a => a.Result >= 0)
             && answers[1].Offset == answers[0].Offset && answers[1].Length == answers[0].Length,
             $"A refused failure answer wasn't answered again once ({clock.Elapsed.TotalSeconds:0.0} s): " + string.Join(", ", answers));
+        Console.WriteLine($"  the refused failure answer got 0x{answers[0].Result:X8}");
+
+        // Stopping begins (admission closed, as Quit does first) right after the first data part: no data part is claimed
+        // after that, and what is still owed is answered as cancelled through the ledger.
+        f.Server.FailBodyAfter = _ => -1;
+        var stopped = 0;
+        var afterStop = new ConcurrentQueue<(long Offset, int Result, bool Failure)>();
+        var failing = new System.Threading.ThreadLocal<bool>();
+        f.Engine.FailHook = c => { failing.Value = true; return c; };
+        f.Engine.Submitted = (offset, length, result) => {
+            var failure = failing.Value; failing.Value = false;
+            if (Volatile.Read(ref stopped) == 1) afterStop.Enqueue((offset, result, failure));
+            else if (!failure && Interlocked.Exchange(ref stopped, 1) == 0) f.Engine.CloseAdmission();
+        };
+        try { await Child.Run("sha", f.Local("odd.bin").Replace("odd.bin", "three.bin")); throw new Exception("A download stopped midway was read whole."); } catch (IOException) { }
+        Assert(f.Engine.Drain(TimeSpan.FromSeconds(10)), "Download work still running after stop began.");
+        var late = afterStop.ToList();
+        Assert(stopped == 1 && late.Count > 0 && late.All(a => a.Failure && a.Result >= 0), "After stopping began a data part was handed over, or the rest wasn't answered: " + string.Join(", ", late));
+        f.Engine.FailHook = null; f.Engine.Submitted = null;
+        f.Engine.Dispose();
+        Assert(f.Engine.Stopped, "The engine didn't stop. " + f.Why());
     }
 
     private static async Task PopulationCollision()
@@ -741,11 +821,11 @@ internal static class SyncRootTests
         var copy = Directory.GetFiles(f.Local("Den"), "dup (conflict*").Single();
         Assert(await Read(copy) == "local dup" && f.Server.Text("Den/" + Path.GetFileName(copy)) == "local dup", "The local bytes didn't become a conflict copy. " + f.Why());
         Assert(await Read(dup) == "server dup" && f.Server.Text("Den/dup.txt") == "server dup", "The server version was overwritten or isn't shown.");
-        // Now every server item shows: the next listing marks it filled, and Windows stops asking.
-        await List(f.Local("Den"));
+        // Now every server item shows: the client's own fill (the folder was queued again) marks it filled, and Windows stops asking.
+        await f.Engine.ReconcileAsync(f.Local("Den"), default);
         var asked = f.Server.Lists.GetValueOrDefault("Den");
-        await List(f.Local("Den"));
-        Assert(f.Server.Lists.GetValueOrDefault("Den") == asked, "Once represented, the folder still wasn't marked filled.");
+        await List(f.Local("Den")); await List(f.Local("Den"));
+        Assert(f.Server.Lists.GetValueOrDefault("Den") == asked && f.Engine.Records.IsPopulated("Den"), "Once represented, the client didn't finish the fill.");
     }
 
     private static async Task AckRefused()
