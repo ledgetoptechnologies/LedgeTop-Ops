@@ -128,4 +128,58 @@ public static class SyncRules
     /// <summary>One Windows FILETIME from the server's nanoseconds since 1970.</summary>
     public static long FileTime(long unixNanoseconds) => unixNanoseconds / 100 + 116444736000000000L;
 
+    /// <summary>CF_EOF: a length meaning "to the end of the file".</summary>
+    public const long ToEnd = -1;
+    private const long Page = 4096;
+
+    /// <summary>
+    /// The range a FETCH_DATA must answer with: [offset, offset+length) widened to 4 KiB pages, ending on a page or at the
+    /// end of the file, and never past it. Null when the request isn't a valid nonempty range of this file (only
+    /// <see cref="ToEnd"/> means "to the end"; any other negative or zero length is invalid).
+    /// </summary>
+    public static (long Start, long End)? FetchRange(long offset, long length, long fileSize)
+    {
+        if (fileSize <= 0 || offset < 0 || offset >= fileSize) return null;
+        if (length == ToEnd) length = fileSize - offset;
+        if (length <= 0) return null;
+        var end = length > fileSize - offset ? fileSize : offset + length; // no overflow: compared before adding
+        var up = end > fileSize - (Page - 1) ? fileSize : (end + Page - 1) & ~(Page - 1);
+        return (offset & ~(Page - 1), Math.Min(up, fileSize));
+    }
+
+    /// <summary>A cancelled range: like <see cref="FetchRange"/>, but not widened (Windows names the bytes it no longer needs).</summary>
+    public static (long Start, long End)? CancelRange(long offset, long length, long fileSize)
+    {
+        if (fileSize <= 0 || offset < 0 || offset >= fileSize) return null;
+        if (length == ToEnd) length = fileSize - offset;
+        if (length <= 0) return null;
+        return (offset, length > fileSize - offset ? fileSize : offset + length);
+    }
+
+    /// <summary>The parts of [from, to) not covered by any cancelled range, in order: what is still owed to Windows.</summary>
+    public static List<(long Start, long End)> Needed(long from, long to, IEnumerable<(long Start, long End)> cancelled)
+    {
+        var parts = new List<(long, long)>();
+        var at = from;
+        foreach (var (start, end) in cancelled.Where(c => c.End > from && c.Start < to).OrderBy(c => c.Start)) {
+            if (start > at) parts.Add((at, Math.Min(start, to)));
+            at = Math.Max(at, end);
+            if (at >= to) break;
+        }
+        if (at < to) parts.Add((at, to));
+        return parts;
+    }
+
+    /// <summary>
+    /// Which running fetches a CANCEL_FETCH_DATA reaches, and the part of each it cancels. A cancel naming a request that is
+    /// running reaches only that request; otherwise every fetch of the same transfer that overlaps the range (one cancel
+    /// for several requests of the file). A fetch is only ever cancelled within the cancelled range.
+    /// </summary>
+    public static List<(long Id, long Start, long End)> CancelScope(IEnumerable<(long Id, long Transfer, long Request, long Start, long End)> fetches,
+        long transfer, long request, long start, long end)
+    {
+        var live = fetches.Where(f => f.Transfer == transfer).ToList();
+        if (request != 0 && live.Any(f => f.Request == request)) live = live.Where(f => f.Request == request).ToList();
+        return live.Where(f => f.End > start && f.Start < end).Select(f => (f.Id, Math.Max(f.Start, start), Math.Min(f.End, end))).ToList();
+    }
 }

@@ -33,7 +33,11 @@ internal static class SyncRootTests
         ("real root: a server update or free-up-space never dehydrates a file open for saving; the save survives", SaveRacesDehydrate),
         ("real root: a failing conflict rename or revert puts the original back with its bytes; a failed upload stays pending, even over a restart", ConflictFailures),
         ("real root: a stalled download is cancelled by Windows' 60-second timeout; the server read stops and the file still downloads after", Cancellation),
-        ("real root: shutdown answers in-flight downloads, then disconnects cleanly", Shutdown),
+        ("real root: an odd-sized file downloads to its last byte; a body failing after the first chunk fails only the rest, and a reopen finishes it", FetchFailures),
+        ("real root: a folder that fills while a local item has a server name keeps it, checks it as a change and fills once", PopulationCollision),
+        ("real root: a delete and a rename the server took but Windows didn't confirm move no records, and checking the folders again puts them right", AckRefused),
+        ("real root: shutdown refuses new work at once, answers in-flight downloads, and keeps a refused disconnect owned until a retry succeeds", Shutdown),
+        ("real root: --clear-test-root takes only a leftover run root, never another folder, a link or a registered sync root", ClearRefusals),
         ("real root: developer --unregister acts only on our recorded root and deletes nothing", Unregister),
     ];
 
@@ -448,18 +452,122 @@ internal static class SyncRootTests
         f.Server.StallRead = p => p == "slow.bin";
         var reader = Child.Start("sha", f.Local("slow.bin"));
         await Until(() => f.Server.ReadsStarted > 0, "the download to start");
+
+        // Stopping begins: new callbacks are answered "cancelled" at once and never reach the server; the accepted one runs on.
+        f.Engine!.CloseAdmission();
+        var reads = f.Server.ReadsStarted;
+        async Task<string> Late() { try { return await Child.Run("read", f.Local("after.txt")); } catch (IOException) { return "refused"; } }
         var clock = Stopwatch.StartNew();
-        await Task.Run(() => f.Engine!.Dispose()).WaitAsync(TimeSpan.FromSeconds(60));
-        Assert(clock.Elapsed < TimeSpan.FromSeconds(45), "Shutdown took " + clock.Elapsed);
+        Assert(await Late() == "refused" && f.Server.ReadsStarted == reads, "Work was accepted after stopping began.");
+        Assert(clock.Elapsed < TimeSpan.FromSeconds(20) && !reader.HasExited, $"A late callback waited {clock.Elapsed.TotalSeconds:0.0} s, or the accepted download ended early.");
+
+        // Windows refuses the disconnect: reported, not stopped, and the connection stays live and owned (callbacks still answered).
+        Connection.DisconnectHook = _ => unchecked((int)0x80070005);
+        try { await Task.Run(() => f.Engine.Dispose()).WaitAsync(TimeSpan.FromSeconds(60)); } finally { Connection.DisconnectHook = null; }
         await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         var outcome = await reader.StandardOutput.ReadToEndAsync();
         Assert(reader.ExitCode != 0 && f.Server.ReadsCancelled > 0, "The in-flight download wasn't cancelled: " + outcome);
-        Assert(!f.Statuses.Any(text => text.Contains("couldn't disconnect") || text.Contains("wasn't confirmed")), "Shutdown problems: " + f.Why());
-        Console.WriteLine("  shutdown took " + clock.ElapsedMilliseconds + " ms; the waiting reader got: " + outcome);
+        Assert(!f.Engine.Stopped && f.Statuses.Any(text => text.Contains("couldn't disconnect")), "A refused disconnect counted as stopped. " + f.Why());
+        clock.Restart();
+        Assert(await Late() == "refused" && f.Server.ReadsStarted == reads && clock.Elapsed < TimeSpan.FromSeconds(20), "After a refused disconnect a callback wasn't answered.");
+
+        // The retry disconnects for real.
+        clock.Restart();
+        await Task.Run(() => f.Engine.Dispose()).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert(f.Engine.Stopped, "The retried shutdown didn't finish. " + f.Why());
+        Console.WriteLine("  retried shutdown took " + clock.ElapsedMilliseconds + " ms; the waiting reader got: " + outcome);
         // Disconnected for real: a new engine connects to the same root and serves files.
         f.Server.StallRead = _ => false;
         f.StartEngine();
         Assert(await Read(f.Local("after.txt")) == "after", "The root didn't reconnect after shutdown.");
+    }
+
+    private static string Sha(byte[] bytes) => System.Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+
+    private static async Task FetchFailures()
+    {
+        var bytes = RandomBytes(3 * (1 << 20) + 123); // not a whole number of pages: the last transfer ends at the file's end
+        var f = await Fixture.StartAsync(s => s.PutBytes("odd.bin", bytes));
+        f.Server.FailBodyAfter = p => p == "odd.bin" ? (1 << 20) + 5000 : -1; // the first 1 MiB chunk goes through, then the body breaks
+        string first;
+        try { first = await Child.Run("sha", f.Local("odd.bin")); } catch (IOException error) { first = "failed: " + error.Message; }
+        Assert(first.StartsWith("failed", StringComparison.Ordinal), "A broken download was read as whole: " + first);
+        Assert(f.Engine!.Drain(TimeSpan.FromSeconds(10)), "Failed download work still running.");
+        Assert(!f.Statuses.Any(text => text.Contains("wasn't confirmed")), "Windows refused how the failure was answered (a range not owed?). " + f.Why());
+        f.Server.FailBodyAfter = _ => -1;
+        Assert(await Child.Run("sha", f.Local("odd.bin")) == Sha(bytes), "The file doesn't download whole after a failure.");
+        Assert(!f.Statuses.Any(text => text.Contains("wasn't confirmed")), "A download answer was refused. " + f.Why());
+    }
+
+    private static async Task PopulationCollision()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("Den"); s.Put("Den/dup.txt", "server dup"); s.Put("Den/other.txt", "o"); });
+        Assert((await List(f.Root)).SequenceEqual(["Den"]), "Setup failed. " + f.Why());
+        // Made by this process, so Windows doesn't fill the folder first: a local file already has a server name.
+        var dup = Path.Combine(f.Local("Den"), "dup.txt");
+        await File.WriteAllTextAsync(dup, "local dup");
+        Assert(f.Server.Lists.GetValueOrDefault("Den") == 0, "The folder filled for the provider's own process.");
+        Assert((await List(f.Local("Den"))).SequenceEqual(["dup.txt", "other.txt"]) && f.Server.Lists.GetValueOrDefault("Den") == 1, "The folder didn't fill around the collision. " + f.Why());
+        await List(f.Local("Den"));
+        Assert(f.Server.Lists.GetValueOrDefault("Den") == 1, "The folder wasn't marked filled.");
+        Assert(await File.ReadAllTextAsync(dup) == "local dup", "The local file was replaced when the folder filled.");
+        // Checked as a local change: kept as a conflict copy, and the name shows the server's version.
+        await f.Engine!.ReconcileAsync(dup, default);
+        var copy = Directory.GetFiles(f.Local("Den"), "dup (conflict*").Single();
+        Assert(await Read(copy) == "local dup" && f.Server.Text("Den/" + Path.GetFileName(copy)) == "local dup", "The local bytes didn't become a conflict copy. " + f.Why());
+        Assert(await Read(dup) == "server dup" && f.Server.Text("Den/dup.txt") == "server dup", "The server version was overwritten or isn't shown.");
+    }
+
+    private static async Task AckRefused()
+    {
+        var f = await Fixture.StartAsync(s => { s.Put("del.txt", "d"); s.Put("ren.txt", "r"); s.Dir("B"); });
+        Assert((await List(f.Root)).SequenceEqual(["B", "del.txt", "ren.txt"]) && (await List(f.Local("B"))).Length == 0, "Setup failed. " + f.Why());
+        // Each ACK goes out on a connection key Windows doesn't know, so Windows refuses it (a wrong request key alone is accepted).
+        f.Engine!.AckHook = c => c with { Connection = c.Connection ^ 0x5A5A5A5A };
+        async Task<string> Outside(params string[] args) { try { await Child.Run(args); return args[0] + " done"; } catch (IOException) { return args[0] + " failed"; } }
+        var deleting = Outside("delete", f.Local("del.txt"));
+        var moving = Outside("move", f.Local("ren.txt"), Path.Combine(f.Local("B"), "ren.txt"));
+        try { await Until(() => f.Statuses.Count(text => text.Contains("didn't confirm it here")) >= 2, "both refused ACKs to be reported", 60); }
+        catch (Exception error) { throw new Exception(error.Message + " " + f.Why() + " server: " + string.Join(",", f.Server.Changes)); }
+        f.Engine.AckHook = null;
+        Assert(!f.Server.Files.ContainsKey("del.txt") && f.Server.Text("B/ren.txt") == "r", "The server didn't take both changes.");
+        // The real requests were never answered (the hook sent each ACK elsewhere), and Windows keeps an unanswered delete or
+        // rename open: measured, it doesn't time it out like a download, nor end it on a disconnect. So the outside programs
+        // are ended here; then the app restarts, and the folders are checked from the saved records alone.
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        var waited = !deleting.IsCompleted && !moving.IsCompleted;
+        Child.KillAll();
+        var outcomes = await Task.WhenAll(deleting, moving).WaitAsync(TimeSpan.FromSeconds(60));
+        Console.WriteLine($"  the outside programs {(waited ? "were still waiting after 5 s and were ended" : "finished")}: " + string.Join(", ", outcomes)
+            + $"; then here: del.txt {(File.Exists(f.Local("del.txt")) ? "kept" : "gone")}, ren.txt {(File.Exists(f.Local("ren.txt")) ? "kept" : "moved")}");
+        f.Engine.Dispose();
+        Assert(f.Engine.Stopped, "The engine didn't stop. " + f.Why());
+        f.StartEngine();
+        // The folders are checked again: the local side follows the server; nothing is sent twice.
+        await f.Engine!.ReconcileAsync(f.Root, default);
+        await f.Engine.ReconcileAsync(f.Local("B"), default);
+        Assert(!File.Exists(f.Local("del.txt")) && !File.Exists(f.Local("ren.txt")) && await Read(Path.Combine(f.Local("B"), "ren.txt")) == "r",
+            "The local folders didn't follow the server. " + f.Why());
+        Assert(f.Server.Changes.Count(c => c == "DELETE del.txt") == 1 && f.Server.Changes.Count(c => c.StartsWith("MOVE ren.txt", StringComparison.Ordinal)) == 1
+            && f.Server.Changes.Count == 2, "A change was sent again: " + string.Join(",", f.Server.Changes));
+    }
+
+    private static async Task ClearRefusals()
+    {
+        var f = await Fixture.StartAsync(_ => { });
+        await File.WriteAllTextAsync(f.Local("keep.txt"), "keep");
+        var shaped = Path.Combine(f.Folder, "root-moved"); // a leftover's name, but a junction to the live root
+        Junction(shaped, f.Root);
+        foreach (var bad in new[] { TestParent, TestBase, f.Folder, f.Root, shaped, Path.GetTempPath(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) })
+            await Throws<Exception>(() => ClearLeftoverAsync(bad), "Clearing " + bad);
+        Assert(await File.ReadAllTextAsync(f.Local("keep.txt")) == "keep" && SyncRoot.Registered(f.Id) is not null && Directory.Exists(f.Root),
+            "A refused clear changed something.");
+        // A real leftover (an unregistered root in its run folder) is cleared.
+        var leftover = Path.Combine(NewFolder(), "root");
+        Directory.CreateDirectory(leftover);
+        await File.WriteAllTextAsync(Path.Combine(leftover, "left.txt"), "left");
+        await ClearLeftoverAsync(leftover);
+        Assert(!Directory.Exists(leftover), "A leftover root wasn't cleared.");
     }
 
     private static async Task Unregister()
@@ -499,8 +607,14 @@ internal static class SyncRootTests
     /// registered under a new test id, cleared locally, unregistered, removed. Only folders under the test parent.</summary>
     public static async Task ClearLeftoverAsync(string root)
     {
-        root = Path.GetFullPath(root);
-        Assert(root.StartsWith(TestParent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && Directory.Exists(root), "not a test root");
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        // Only <test parent>\run-<id>\ltsync-real-<id>\root (or root-moved), reached without any link, and not registered.
+        Assert(Regex.IsMatch(Path.GetRelativePath(TestParent, root), @"\Arun-[0-9a-f]{12}\\ltsync-real-[0-9a-f]{12}\\root(-moved)?\z") && Directory.Exists(root),
+            "not a leftover test root: " + root);
+        Assert(!SyncEngine.HasLink(Path.GetDirectoryName(root)!), "behind a link: " + root);
+        using (new Anchor(root)) { } // the root itself is no link
+        Assert(!StorageProviderSyncRootManager.GetCurrentSyncRoots().Any(r => string.Equals(Path.TrimEndingDirectorySeparator(r.Path?.Path ?? ""), root, StringComparison.OrdinalIgnoreCase)),
+            "a registered sync root: " + root);
         var id = "LedgeTop.Files.Test!" + Sid + "!" + Guid.NewGuid().ToString("N")[..8];
         await RawRegisterAsync(id, root);
         try { ClearLocal(root); } finally { SyncRoot.Unregister(id); }
@@ -572,7 +686,7 @@ internal static class SyncRootTests
         using (new Connection(root, [
             (CallbackType.FetchPlaceholders, Quiet((info, _) => {
                 var callback = CallbackInfo.Read(info);
-                TransferPlaceholders(callback, "", []);
+                TransferPlaceholders(callback, "", [], 0);
                 using var handle = Open(callback.Path, anchor, WriteAttributes);
                 Update(handle, SyncRules.Identity(null, ""), DisableOnDemandPopulation | MarkInSync);
             })),
@@ -584,6 +698,23 @@ internal static class SyncRootTests
                 if (Directory.Exists(path)) Directory.Delete(path, recursive: true); else File.Delete(path);
             }
         }
+    }
+
+    /// <summary>A response body that fails after <paramref name="limit"/> bytes, like a dropped connection.</summary>
+    private sealed class BreakingStream(byte[] bytes, long limit) : MemoryStream(bytes)
+    {
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (Position >= limit) throw new IOException("synthetic connection drop");
+            return base.Read(buffer, offset, (int)Math.Min(count, limit - Position));
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position >= limit) throw new IOException("synthetic connection drop");
+            return base.ReadAsync(buffer[..(int)Math.Min(buffer.Length, limit - Position)], cancellationToken);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
     /// <summary>An in-memory files-sync: /v1/me, list, ranged GET, PUT and DELETE with preconditions, mkdir, move.
@@ -599,6 +730,8 @@ internal static class SyncRootTests
         public readonly ConcurrentDictionary<string, byte> Hidden = new();
         public readonly ConcurrentQueue<string> Changes = new();
         public volatile Func<string, bool> StallRead = _ => false, FailPut = _ => false;
+        /// <summary>A read of that path breaks after this many bytes of the body (-1: never).</summary>
+        public volatile Func<string, long> FailBodyAfter = _ => -1;
         public int ReadsStarted, ReadsCancelled;
         private long version = 1;
 
@@ -656,7 +789,10 @@ internal static class SyncRootTests
                     }
                     var range = request.Headers.Range!.Ranges.Single();
                     long from = range.From!.Value, to = Math.Min(range.To!.Value, bytes.Length - 1);
-                    var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(bytes[(int)from..(int)(to + 1)]) };
+                    var slice = bytes[(int)from..(int)(to + 1)];
+                    var breakAt = FailBodyAfter(path);
+                    var response = new HttpResponseMessage(HttpStatusCode.PartialContent) {
+                        Content = breakAt >= 0 ? new StreamContent(new BreakingStream(slice, breakAt)) : new ByteArrayContent(slice) };
                     response.Headers.ETag = EntityTagHeaderValue.Parse(etag);
                     response.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, bytes.Length);
                     return response;

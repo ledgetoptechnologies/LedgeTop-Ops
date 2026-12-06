@@ -32,7 +32,15 @@ internal static class CloudFilesApi
         Dehydrated = (FileAttributes)0x400000; // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the bytes are not on this PC
     private const int NotACloudFile = unchecked((int)0x80070178), AlreadyExists = unchecked((int)0x800700B7);
 
-    internal enum CallbackType { FetchData = 0, CancelFetchData = 2, FetchPlaceholders = 3, NotifyDelete = 9, NotifyRename = 11, None = -1 }
+    internal enum CallbackType { FetchData = 0, CancelFetchData = 2, FetchPlaceholders = 3, CancelFetchPlaceholders = 4, NotifyDelete = 9, NotifyRename = 11, None = -1 }
+    // Flag values by their documented names, each in its own domain.
+    private const uint ConnectRequireFullFilePath = 0x4;                // CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
+    private const uint TransferDisableOnDemandPopulation = 0x2;         // CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+    private const uint CreateMarkInSync = 0x2;                          // CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+    private const uint ConvertMarkInSync = 0x1;                         // CF_CONVERT_FLAG_MARK_IN_SYNC
+    internal const uint DeleteIsDirectory = 0x1, RenameIsDirectory = 0x1; // CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY, ..._RENAME_FLAG_IS_DIRECTORY
+    private const int ItemNotSet = unchecked((int)0x8000000A);         // E_PENDING: an HRESULT Windows overwrites per item
+    private const int CallbackInfoSize = 152;                           // sizeof(CF_CALLBACK_INFO), x64, through RequestKey
     private enum Operation { TransferData = 0, TransferPlaceholders = 4, AckDelete = 6, AckRename = 7 }
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
@@ -43,11 +51,18 @@ internal static class CloudFilesApi
     {
         internal static CallbackInfo Read(nint info)
         {
+            if (Marshal.ReadInt32(info, 0) < CallbackInfoSize) throw new IOException("Unsupported Cloud Files callback info.");
             var identity = new byte[Math.Clamp(Marshal.ReadInt32(info, 96), 0, 4096)];
             var pointer = Marshal.ReadIntPtr(info, 88);
             if (identity.Length > 0 && pointer != 0) Marshal.Copy(pointer, identity, 0, identity.Length);
             return new(Marshal.ReadInt64(info, 8), Marshal.ReadInt64(info, 112), Marshal.ReadInt64(info, 144),
                 Marshal.ReadInt64(info, 80), identity, VolumePath(info, Marshal.ReadIntPtr(info, 104)));
+        }
+
+        /// <summary>Throws unless the callback parameters are at least <paramref name="size"/> bytes (their ParamSize).</summary>
+        internal static void NeedParameters(nint parameters, int size)
+        {
+            if (Marshal.ReadInt32(parameters, 0) < size) throw new IOException("Unsupported Cloud Files callback parameters.");
         }
 
         /// <summary>A volume-relative path from a callback ("\Users\...") as a full path ("C:\Users\...").</summary>
@@ -74,13 +89,17 @@ internal static class CloudFilesApi
             throw new PlatformNotSupportedException("Unsupported Cloud Files ABI.");
     }
 
-    /// <summary>A live connection to one registered sync root. The callback delegates stay rooted until disposal.</summary>
+    /// <summary>A live connection to one registered sync root. The callback delegates stay rooted until a disconnect succeeds.</summary>
     internal sealed class Connection : IDisposable
     {
+        // Connections Windows refused to disconnect: still live, so they (and their callbacks) are kept until the process ends.
+        private static readonly List<Connection> Stranded = [];
         private readonly Callback[] rooted;
         private readonly nint table;
         private readonly long key;
         private bool disconnected;
+        /// <summary>Test harness only: replaces the disconnect call, to see a refused disconnect handled.</summary>
+        internal static Func<long, int>? DisconnectHook;
 
         internal Connection(string root, IReadOnlyList<(CallbackType Type, Callback Callback)> callbacks)
         {
@@ -91,20 +110,22 @@ internal static class CloudFilesApi
                 Marshal.WriteInt32(table, 16 * i, i < callbacks.Count ? (int)callbacks[i].Type : (int)CallbackType.None);
                 Marshal.WriteIntPtr(table, 16 * i + 8, i < callbacks.Count ? Marshal.GetFunctionPointerForDelegate(callbacks[i].Callback) : 0);
             }
-            var result = CfConnectSyncRoot(root, table, 0, 4 /* REQUIRE_FULL_FILE_PATH */, out key);
+            var result = CfConnectSyncRoot(root, table, 0, ConnectRequireFullFilePath, out key);
             if (result < 0) { Marshal.FreeHGlobal(table); Check(result, "Connect the sync root"); }
         }
 
-        /// <summary>Returns once Windows has finished calling back. If it refuses, the callbacks stay alive (and this throws).</summary>
+        /// <summary>Returns once Windows has finished calling back. If Windows refuses, this throws and the connection stays
+        /// owned and live (callbacks and table kept), so a later Dispose can try again.</summary>
         public void Dispose()
         {
             if (disconnected) return;
-            var result = CfDisconnectSyncRoot(key);
+            var result = DisconnectHook?.Invoke(key) ?? CfDisconnectSyncRoot(key);
             if (result < 0) {
-                GCHandle.Alloc(rooted); // still connected: Windows may call these, so they must never be collected
+                lock (Stranded) if (!Stranded.Contains(this)) Stranded.Add(this);
                 Check(result, "Disconnect the sync root");
             }
             disconnected = true;
+            lock (Stranded) Stranded.Remove(this);
             Marshal.FreeHGlobal(table);
             GC.KeepAlive(rooted);
         }
@@ -125,27 +146,34 @@ internal static class CloudFilesApi
         } finally { Marshal.FreeHGlobal(parameters); }
     }
 
+    /// <summary>One TRANSFER_DATA: bytes (status <see cref="Ok"/>) or a failure for [offset, offset+length), which must be a
+    /// page-aligned range ending on a page or at the end of the file.</summary>
     internal static int TransferData(CallbackInfo callback, int status, nint buffer, long offset, long length) =>
         Execute(callback, Operation.TransferData, 40, p => {
             Marshal.WriteInt32(p, 12, status); Marshal.WriteIntPtr(p, 16, buffer); Marshal.WriteInt64(p, 24, offset); Marshal.WriteInt64(p, 32, length);
         });
 
-    /// <summary>Answers FETCH_PLACEHOLDERS with the whole folder, which then counts as populated (no further fetch).
-    /// Throws unless Windows took every entry (one that already exists counts as taken).</summary>
-    internal static void TransferPlaceholders(CallbackInfo callback, string parentRemote, IReadOnlyList<RemoteEntry> entries)
+    /// <summary>What a TRANSFER_PLACEHOLDERS returned: the operation's HRESULT (negative: not accepted, the request is still
+    /// open), how many entries Windows processed, and each entry's own HRESULT.</summary>
+    internal sealed record Transferred(int Result, int Processed, int[] Items)
+    {
+        internal bool Accepted => Result >= 0;
+        internal static bool Exists(int item) => item == AlreadyExists;
+    }
+
+    /// <summary>Answers FETCH_PLACEHOLDERS with <paramref name="entries"/> and the folder's total, asking Windows to stop
+    /// asking (that takes effect only if every entry of the folder is there). Never throws on the outcome: see the result.</summary>
+    internal static Transferred TransferPlaceholders(CallbackInfo callback, string parentRemote, IReadOnlyList<RemoteEntry> entries, long total)
     {
         using var batch = new Batch(parentRemote, entries);
         var processed = -1;
-        Check(Execute(callback, Operation.TransferPlaceholders, 40, p => {
-            Marshal.WriteInt32(p, 8, 2); // CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
-            Marshal.WriteInt32(p, 12, Ok); Marshal.WriteInt64(p, 16, entries.Count);
+        var result = Execute(callback, Operation.TransferPlaceholders, 40, p => {
+            Marshal.WriteInt32(p, 8, (int)TransferDisableOnDemandPopulation);
+            Marshal.WriteInt32(p, 12, Ok); Marshal.WriteInt64(p, 16, total);
             Marshal.WriteIntPtr(p, 24, batch.Array); Marshal.WriteInt32(p, 32, entries.Count);
-        }, p => processed = Marshal.ReadInt32(p, 36)), "Show folder contents");
-        for (var i = 0; i < entries.Count; i++) {
-            var result = Marshal.ReadInt32(batch.Array, 88 * i + 72);
-            if (result != AlreadyExists) Check(result, "Show " + entries[i].Name);
-        }
-        if (processed != entries.Count) throw new IOException($"Windows took {processed} of {entries.Count} items.");
+        }, p => processed = Marshal.ReadInt32(p, 36));
+        var items = Enumerable.Range(0, entries.Count).Select(i => Marshal.ReadInt32(batch.Array, 88 * i + 72)).ToArray();
+        return new(result, processed, items);
     }
 
     /// <summary>Fails a FETCH_PLACEHOLDERS request (no entries).</summary>
@@ -162,8 +190,9 @@ internal static class CloudFilesApi
     internal static void Create(string localParent, string parentRemote, RemoteEntry entry)
     {
         using var batch = new Batch(parentRemote, [entry]);
-        Check(CfCreatePlaceholders(localParent, batch.Array, 1, 0, out _), "Create a placeholder");
+        Check(CfCreatePlaceholders(localParent, batch.Array, 1, 0, out var processed), "Create a placeholder");
         Check(Marshal.ReadInt32(batch.Array, 72), "Create a placeholder");
+        if (processed != 1) throw new IOException("Windows didn't create the placeholder.");
     }
 
     private static FsMetadata Metadata(RemoteEntry entry)
@@ -190,8 +219,8 @@ internal static class CloudFilesApi
                 Marshal.Copy(identity, 0, blob, identity.Length);
                 Marshal.StructureToPtr(new PlaceholderCreateInfo {
                     RelativeFileName = Own(Marshal.StringToHGlobalUni(entry.Name)), Metadata = Metadata(entry),
-                    FileIdentity = blob, FileIdentityLength = (uint)identity.Length, Flags = 2, // MARK_IN_SYNC
-                    Result = Unsuccessful,
+                    FileIdentity = blob, FileIdentityLength = (uint)identity.Length, Flags = CreateMarkInSync,
+                    Result = ItemNotSet,
                 }, Array + 88 * i, false);
             }
         }
@@ -284,7 +313,7 @@ internal static class CloudFilesApi
             if (!final.Equals(@"\\?\" + full, StringComparison.OrdinalIgnoreCase)
                 || !(final.Equals(anchor.Final, StringComparison.OrdinalIgnoreCase) || final.StartsWith(anchor.Final + "\\", StringComparison.OrdinalIgnoreCase)))
                 throw new LinkRefusedException(System.IO.Path.GetFileName(full));
-            if (cloud && (CfGetSyncRootInfoByHandle(handle, 0 /* CF_SYNC_ROOT_INFO_BASIC */, out var rootId, 8, out _) < 0 || rootId != anchor.FileId))
+            if (cloud && (CfGetSyncRootInfoByHandle(handle, 0 /* CF_SYNC_ROOT_INFO_BASIC */, out var rootId, 8, out var returned) < 0 || returned != 8 || rootId != anchor.FileId))
                 throw new LinkRefusedException(System.IO.Path.GetFileName(full)); // another provider's placeholder
             return handle;
         } catch { handle.Dispose(); throw; }
@@ -355,7 +384,7 @@ internal static class CloudFilesApi
 
     /// <summary>Turns an uploaded local file or new folder into a placeholder in sync with the server.</summary>
     internal static void Convert(SafeFileHandle handle, byte[] identity) =>
-        Check(CfConvertToPlaceholder(handle, identity, (uint)identity.Length, 1 /* MARK_IN_SYNC */, out _, 0), "Convert to a placeholder");
+        Check(CfConvertToPlaceholder(handle, identity, (uint)identity.Length, ConvertMarkInSync, out _, 0), "Convert to a placeholder");
 
     internal const uint VerifyInSync = 0x1, MarkInSync = 0x2, Dehydrate = 0x4, DisableOnDemandPopulation = 0x10;
 

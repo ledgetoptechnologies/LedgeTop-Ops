@@ -41,7 +41,9 @@ public sealed class FilesApi : IDisposable
         this.origin = new Uri(origin.GetLeftPart(UriPartial.Authority));
         this.header = header; this.token = token;
         http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = true }) {
-            // shortcut: no overall timeout so multi-GB transfers finish; callers cancel. Add an inactivity bound if uploads hang.
+            // No overall timeout, so multi-GB transfers finish. Requests without a body (listings, deletes, moves, range
+            // headers) get MetadataLimit; a download body is bounded by inactivity in the engine.
+            // shortcut: an upload body (PUT) has no inactivity bound yet; add one if uploads are seen to hang.
             Timeout = Timeout.InfiniteTimeSpan,
         };
     }
@@ -69,9 +71,22 @@ public sealed class FilesApi : IDisposable
     private Uri Url(string route, string path, string? to = null) =>
         new(origin, route + "?path=" + Uri.EscapeDataString(path) + (to is null ? "" : "&to=" + Uri.EscapeDataString(to)));
 
+    /// <summary>How long a request without a body may take to answer before it counts as a network failure.</summary>
+    public static TimeSpan MetadataLimit { get; set; } = TimeSpan.FromMinutes(2);
+
     private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> make, CancellationToken cancel,
         HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
     {
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        try { return await SendOnceAsync(make, bounded, completion); }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) {
+            throw new HttpRequestException("files-sync didn't answer in time.");
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendOnceAsync(Func<HttpRequestMessage> make, CancellationTokenSource bounded, HttpCompletionOption completion)
+    {
+        var cancel = bounded.Token;
         for (var attempt = 0; ; attempt++) {
             if (accountChanged) throw new AccountChangedException();
             var value = await token(attempt > 0, cancel);
@@ -80,7 +95,9 @@ public sealed class FilesApi : IDisposable
             request.Headers.TryAddWithoutValidation(header, value);
             // files-sync refuses changes without it: a cross-site form can't send a custom header.
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) request.Headers.TryAddWithoutValidation("X-Files-Client", "1");
+            if (request.Content is null) bounded.CancelAfter(MetadataLimit);
             var response = await http.SendAsync(request, completion, cancel);
+            bounded.CancelAfter(Timeout.InfiniteTimeSpan);
             if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0) { response.Dispose(); continue; }
             if (response.IsSuccessStatusCode) return response;
             using (response) {
@@ -135,8 +152,9 @@ public sealed class FilesApi : IDisposable
         return new(body.GetProperty("path").GetString() ?? path, body.TryGetProperty("access", out var a) ? a.GetString() : null, entries);
     }
 
-    /// <summary>Bytes [offset, offset+length) of exactly version <paramref name="etag"/>; a changed file fails before any byte is used.</summary>
-    public async Task<Stream> ReadRangeAsync(string path, string etag, long offset, long length, CancellationToken cancel = default)
+    /// <summary>Bytes [offset, offset+length) of exactly version <paramref name="etag"/>, a file of <paramref name="size"/>
+    /// bytes; a changed file, another range or another size fails before any byte is used.</summary>
+    public async Task<Stream> ReadRangeAsync(string path, string etag, long offset, long length, long size, CancellationToken cancel = default)
     {
         var response = await SendAsync(() => {
             var request = new HttpRequestMessage(HttpMethod.Get, Url("/v1/file", path));
@@ -145,7 +163,7 @@ public sealed class FilesApi : IDisposable
         }, cancel, HttpCompletionOption.ResponseHeadersRead);
         var range = response.Content.Headers.ContentRange;
         if (response.Headers.ETag?.ToString() != etag || response.StatusCode != HttpStatusCode.PartialContent
-            || range?.From != offset || range.To != offset + length - 1) {
+            || range?.Unit != "bytes" || range.From != offset || range.To != offset + length - 1 || range.Length != size) {
             response.Dispose();
             throw new FilesApiException(412, "changed");
         }

@@ -108,6 +108,6 @@ public sealed class SyncTray : IDisposable
         icon.Visible = false;
         icon.Dispose();
         engine?.Dispose();
-        api?.Dispose();
+        if (engine is null || engine.Stopped) api?.Dispose(); // work still running keeps its API until the process ends
     }
 }

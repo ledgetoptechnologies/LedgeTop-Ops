@@ -14,6 +14,7 @@ internal static class SyncTests {
         ("sync decisions per remote/local pair: create, update, upload, delete or keep a conflict copy", Decisions),
         ("sync 412 on upload keeps the local file as a new conflict copy and loses no local data", ConflictUpload),
         ("sync keep-offline folders: the topmost pinned folder owns activity and expires after the idle days", OfflineExpiry),
+        ("sync download ranges: pages, end of file, invalid lengths, what is still owed after cancels, and which fetches a cancel reaches", FetchRanges),
     ];
     private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
 
@@ -84,11 +85,13 @@ internal static class SyncTests {
             response.Content.Headers.ContentRange = new ContentRangeHeaderValue(4096, 8191, 8192);
             return response;
         };
-        await using (var stream = await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 4096, 4096)) { }
+        await using (var stream = await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 4096, 4096, 8192)) { }
         Assert(handler.Requests[^1].Headers.Range!.ToString() == "bytes=4096-8191", "Range header wrong.");
-        try { await api.ReadRangeAsync("A/big.bin", "\"2000-4\"", 4096, 4096); throw new Exception("A changed file was read."); }
+        try { await api.ReadRangeAsync("A/big.bin", "\"2000-4\"", 4096, 4096, 8192); throw new Exception("A changed file was read."); }
         catch (FilesApiException error) { Assert(error.Status == 412, "Changed version not reported as 412."); }
-        try { await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 0, 4096); throw new Exception("A wrong range was read."); }
+        try { await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 0, 4096, 8192); throw new Exception("A wrong range was read."); }
+        catch (FilesApiException) { }
+        try { await api.ReadRangeAsync("A/big.bin", "\"2000-5\"", 4096, 4096, 9000); throw new Exception("A file of another size was read."); }
         catch (FilesApiException) { }
     }
 
@@ -180,6 +183,31 @@ internal static class SyncTests {
                 "The uploaded copy was not marked in sync with its new etag.");
             Assert(!File.Exists(original), "The original name was not left for the server version.");
         } finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static Task FetchRanges() {
+        const long Mb = 1 << 20;
+        Assert(SyncRules.FetchRange(5000, 100, 3 * Mb + 123) == (4096, 8192), "Not widened to pages.");
+        Assert(SyncRules.FetchRange(3 * Mb, SyncRules.ToEnd, 3 * Mb + 123) == (3 * Mb, 3 * Mb + 123), "End of file not to the last byte.");
+        Assert(SyncRules.FetchRange(3 * Mb + 100, 10, 3 * Mb + 123) == (3 * Mb, 3 * Mb + 123), "A short tail isn't the file's end.");
+        Assert(SyncRules.FetchRange(0, long.MaxValue, 10) == (0, 10), "An overlong length went past the file.");
+        Assert(SyncRules.FetchRange(long.MaxValue - 10, 5, long.MaxValue) is { } big && big.End == long.MaxValue, "Overflow near the largest size.");
+        foreach (var (offset, length, size) in new[] { (0L, 0L, 10L), (0L, -2L, 10L), (-1L, 5L, 10L), (10L, 1L, 10L), (0L, 1L, 0L) })
+            Assert(SyncRules.FetchRange(offset, length, size) is null, $"Invalid request accepted: {offset}+{length} of {size}.");
+        Assert(SyncRules.CancelRange(4096, SyncRules.ToEnd, 9000) == (4096, 9000) && SyncRules.CancelRange(0, 0, 9000) is null, "Cancel range wrong.");
+
+        // Owed: a cancel in the middle leaves both sides; one covering the rest leaves nothing.
+        Assert(SyncRules.Needed(0, 12288, [(4096, 8192)]).SequenceEqual([(0L, 4096L), (8192L, 12288L)]), "Middle cancel wrong.");
+        Assert(SyncRules.Needed(4096, 12288, [(0, 8192), (8192, 20000)]).Count == 0, "Covered range still owed.");
+        Assert(SyncRules.Needed(0, 8192, [(4096, 6000), (5000, 7000)]).SequenceEqual([(0L, 4096L), (7000L, 8192L)]), "Overlapping cancels wrong.");
+
+        // Two overlapping requests of one transfer: a cancel naming one request reaches only it, and only the cancelled part.
+        var fetches = new[] { (1L, 7L, 100L, 0L, 8192L), (2L, 7L, 200L, 4096L, 12288L), (3L, 8L, 300L, 0L, 8192L) };
+        Assert(SyncRules.CancelScope(fetches, 7, 200, 4096, 8192).SequenceEqual([(2L, 4096L, 8192L)]), "A named cancel reached another request.");
+        Assert(SyncRules.CancelScope(fetches, 7, 0, 6000, 7000).SequenceEqual([(1L, 6000L, 7000L), (2L, 6000L, 7000L)]),
+            "An unnamed cancel didn't reach every overlapping fetch of the transfer (and no other transfer).");
+        Assert(SyncRules.CancelScope(fetches, 7, 200, 0, 2048).Count == 0, "A named request was cancelled outside its range.");
+        return Task.CompletedTask;
     }
 
     private static Task OfflineExpiry() {
