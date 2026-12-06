@@ -10,9 +10,10 @@ public enum ReleaseChannel { Pilot, Stable }
 /// build: not by a settings file, a command-line argument or an environment variable. The sign-in helper is
 /// found relative to the installation folder and must match <see cref="CloudflaredSha256"/>.
 /// A null hash means the helper hasn't been reviewed yet, and the release refuses to start.
+/// <see cref="FilesSyncApplicationUrl"/> is the path-scoped Access application of the files-sync server (the sync client
+/// talks to its origin); null until that hostname is set up, and the sync client then says it isn't ready.
 /// </summary>
-public sealed record ReleaseProfile(ReleaseChannel Channel, Uri PortalApplicationUrl, Uri? StaffApplicationUrl,
-    string CloudflaredRelativePath, string? CloudflaredSha256);
+public sealed record ReleaseProfile(ReleaseChannel Channel, Uri? FilesSyncApplicationUrl, string CloudflaredRelativePath, string? CloudflaredSha256);
 
 public static class ReleaseProfiles
 {
@@ -22,17 +23,13 @@ public static class ReleaseProfiles
     public const string BuildModeKey = "LedgeTop.BuildMode";
 
     /// <summary>
-    /// Pilot uses the existing staging hosts (docs/portal-origin-migration.md, docs/windows-files-staging-acceptance.md):
-    /// the portal's Access application is path-scoped at /portal, and staff files are the Ops /api/staff/files routes.
     /// The helper is the qualified vendor candidate in docs/windows-download-release-plan.md: official cloudflared
     /// 2026.10.3 windows-amd64, Authenticode-signed by Cloudflare. That is build provenance, not live sign-in acceptance.
-    /// Stable stays unconfigured until production origins and the helper are reviewed; ledgetop.app is not used until
-    /// that domain migration is accepted.
+    /// Pilot has no files-sync hostname yet, so it says it isn't ready. Stable stays unconfigured until production origins
+    /// and the helper are reviewed.
     /// </summary>
     public static ReleaseProfile? For(ReleaseChannel channel) => channel switch {
-        ReleaseChannel.Pilot => new(ReleaseChannel.Pilot,
-            new Uri("https://portal-staging.ledgetopdroneservices.com/portal"),
-            new Uri("https://ops-staging.ledgetopdroneservices.com/api/staff/files"),
+        ReleaseChannel.Pilot => new(ReleaseChannel.Pilot, null,
             @"helper\cloudflared.exe", "76b2805253d0d6ffacb092a7acfbee99e7af6917835c0c5410e23f3ef5052da2"),
         _ => null,
     };

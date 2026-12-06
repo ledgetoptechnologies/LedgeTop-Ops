@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 namespace LedgeTop.WindowsDownload;
 
 public sealed class LoginRequiredException() : Exception("Sign in explicitly before accessing your files.");
-public sealed class AccessDeniedException() : Exception("Access to this resource was denied.");
+public sealed class TransferException(string message) : Exception(message);
 internal sealed record AccessCommandResult(int ExitCode, string Stdout, string Stderr);
 internal interface IAccessCommandRunner
 {

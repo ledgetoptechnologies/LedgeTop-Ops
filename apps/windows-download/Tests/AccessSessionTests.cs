@@ -5,15 +5,16 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using LedgeTop.WindowsDownload;
+using LedgeTop.WindowsDownload.Sync;
 
 internal static class AccessSessionTests
 {
     internal static IEnumerable<(string Name, Func<Task> Run)> Groups => [
         ("Access cached lookup never invokes interactive login", Commands),
         ("Access binary pin and protected application URL fail closed", Configuration),
-        ("Access wrong content origin fails before token acquisition", WrongOrigin),
+        ("Access requests never leave the files-sync origin", WrongOrigin),
         ("Access command failures and malformed tokens are redacted", TokenFailures),
-        ("Access token is attached only to exact origin and refreshed per request", Headers),
+        ("Access token is attached only to the files-sync origin and reused between requests", Headers),
         ("Access redirects, authorization denial and cancellation never launch login", Responses),
         ("real synthetic subprocess preserves arguments bounds both outputs and cancels", RealSubprocess)
     ];
@@ -55,21 +56,21 @@ internal static class AccessSessionTests
             await Throws<TransferException>(() => Task.FromResult(new CloudflareAccessSession(new Uri("https://files.example.invalid/portal"), Path.Combine(alias, Path.GetFileName(fixture.Binary)), fixture.Pin, new Runner())));
         } finally { Directory.Delete(alias); } // Remove only the link itself before ordinary fixture cleanup.
     }
+    private static FilesApi Api(CloudflareAccessSession session, Handler handler) => FilesApi.WithAccess(session.Origin, session, handler);
     private static async Task WrongOrigin() {
+        // The API only ever talks to its own origin: paths are query values, never URLs.
         using var fixture = new Fixture(); var runner = new Runner(); var session = fixture.Session(runner);
-        var handler = new Handler(_ => throw new Exception("HTTP must not run."));
-        using var engine = new Downloader(handler, [session.Origin], session: session);
-        var spec = Spec("one.bin") with { ContentUri = new Uri("https://elsewhere.example.invalid/content") };
-        await Throws<TransferException>(() => engine.DownloadAsync(spec, fixture.Root));
-        Assert(runner.Calls.Count == 0 && handler.Calls == 0);
-        await Throws<ArgumentException>(() => Task.FromResult(new Downloader(new Handler(_ => Good()), [session.Origin, new Uri("https://other.example.invalid")], session: session)));
+        var handler = new Handler(request => { Assert(request.RequestUri!.Host == "files.example.invalid"); return Listing(); });
+        using var api = Api(session, handler);
+        await api.ListAsync("https://elsewhere.example.invalid/x");
+        Assert(handler.Calls == 1 && handler.Last!.RequestUri!.AbsolutePath == "/v1/list");
     }
     private static async Task TokenFailures() {
         foreach (var text in new[] { "not-a-jwt", Token(0), Token(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 2), "e30.e30.c2ln", "e30.a.c2ln", new string('a', 32769) }) {
             using var fixture = new Fixture(); var runner = new Runner { Result = new(0, text, "private-stderr") };
-            var session = fixture.Session(runner); var handler = new Handler(_ => Good());
-            using var engine = new Downloader(handler, [session.Origin], session: session);
-            await Throws<LoginRequiredException>(() => engine.DownloadAsync(Spec("one.bin"), fixture.Root));
+            var session = fixture.Session(runner); var handler = new Handler(_ => Listing());
+            using var api = Api(session, handler);
+            await Throws<LoginRequiredException>(() => api.ListAsync(""));
             Assert(handler.Calls == 0);
         }
         using var failure = new Fixture(); var secret = Token(); var failed = new Runner { Result = new(1, secret, "secret-provider-error") };
@@ -84,33 +85,31 @@ internal static class AccessSessionTests
         using var fixture = new Fixture(); var runner = new Runner(); var session = fixture.Session(runner);
         var handler = new Handler(request => {
             Assert(request.RequestUri!.GetLeftPart(UriPartial.Authority) == session.Origin.GetLeftPart(UriPartial.Authority));
-            Assert(request.Headers.GetValues("Cf-Access-Token").Single() == runner.Result.Stdout);
+            Assert(request.Headers.GetValues("cf-access-token").Single() == runner.Result.Stdout);
             Assert(!request.Headers.Contains("Cookie") && request.Headers.Authorization is null);
-            return Good();
+            return Listing();
         });
-        using var engine = new Downloader(handler, [session.Origin], session: session);
-        await engine.DownloadAsync(Spec("one.bin"), fixture.Root);
-        runner.Result = new(0, Token(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 7200), "");
-        await engine.DownloadAsync(Spec("two.bin") with { OpaqueIdentity = "second" }, fixture.Root);
-        Assert(runner.Calls.Count == 2 && runner.Calls.All(call => call[1] == "token"));
-        foreach (var state in Directory.GetFiles(Path.Combine(fixture.Root, ".ltds-downloads-v1")))
-            Assert(!File.ReadAllText(state).Contains("eyJ") && !File.ReadAllText(state).Contains("https://"));
+        using var api = Api(session, handler);
+        await api.ListAsync("");
+        await api.ListAsync("");
+        Assert(runner.Calls.Count == 1 && runner.Calls.All(call => call[1] == "token")); // cached between requests
     }
     private static async Task Responses() {
         foreach (var status in new[] { HttpStatusCode.Redirect, HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden }) {
             using var fixture = new Fixture(); var runner = new Runner(); var session = fixture.Session(runner);
             var handler = new Handler(_ => { var r = new HttpResponseMessage(status); r.Headers.Location = new Uri("https://other.example.invalid/"); return r; });
-            using var engine = new Downloader(handler, [session.Origin], session: session);
-            if (status == HttpStatusCode.Unauthorized) await Throws<LoginRequiredException>(() => engine.DownloadAsync(Spec("one.bin"), fixture.Root));
-            else if (status == HttpStatusCode.Forbidden) await Throws<AccessDeniedException>(() => engine.DownloadAsync(Spec("one.bin"), fixture.Root));
-            else await Throws<TransferException>(() => engine.DownloadAsync(Spec("one.bin"), fixture.Root));
-            Assert(handler.Calls == 1 && runner.Calls.Count == 1 && runner.Calls[0][1] == "token");
+            using var api = Api(session, handler);
+            if (status == HttpStatusCode.Unauthorized) await Throws<LoginRequiredException>(() => api.ListAsync(""));
+            else await Throws<FilesApiException>(() => api.ListAsync(""));
+            // A 401 asks cloudflared for a fresh token once (never an interactive login); nothing follows a redirect.
+            Assert(handler.Calls == (status == HttpStatusCode.Unauthorized ? 2 : 1) && runner.Calls.All(call => call[1] == "token"));
+            Assert(handler.Requests.All(r => r.RequestUri!.Host == "files.example.invalid"));
         }
         using var cancelled = new Fixture(); var blocking = new Runner { WaitForCancellation = true }; var s = cancelled.Session(blocking);
         using var cancellation = new CancellationTokenSource();
         var noHttp = new Handler(_ => throw new Exception("HTTP must not run."));
-        using var download = new Downloader(noHttp, [s.Origin], session: s);
-        var pending = download.DownloadAsync(Spec("one.bin"), cancelled.Root, cancellation.Token); cancellation.Cancel();
+        using var blocked = Api(s, noHttp);
+        var pending = blocked.ListAsync("", cancellation.Token); cancellation.Cancel();
         await Throws<OperationCanceledException>(() => pending);
         Assert(blocking.Calls.Single()[1] == "token" && noHttp.Calls == 0);
     }
@@ -170,15 +169,15 @@ internal static class AccessSessionTests
         throw new Exception("The synthetic cancelled child did not exit.");
     }
 
-    private static byte[] Bytes => "synthetic authenticated bytes"u8.ToArray();
-    private static DownloadSpec Spec(string name) => new("synthetic-id", new Uri("https://files.example.invalid/api/files/opaque/download"), name, Bytes.Length, "\"version-1\"", Convert.ToHexStringLower(SHA256.HashData(Bytes)));
-    private static HttpResponseMessage Good() {
-        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Bytes) };
-        response.Headers.ETag = EntityTagHeaderValue.Parse("\"version-1\""); return response;
-    }
+    private static HttpResponseMessage Listing() => new(HttpStatusCode.OK) {
+        Content = new StringContent("{\"path\":\"\",\"entries\":[]}", Encoding.UTF8, "application/json") };
     private sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> action) : HttpMessageHandler {
         internal int Calls;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) { Calls++; return Task.FromResult(action(request)); }
+        internal List<HttpRequestMessage> Requests = [];
+        internal HttpRequestMessage? Last => Requests.LastOrDefault();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+            Calls++; Requests.Add(request); return Task.FromResult(action(request));
+        }
     }
     private sealed class Runner : IAccessCommandRunner {
         internal AccessCommandResult Result = new(0, Token(), "");
