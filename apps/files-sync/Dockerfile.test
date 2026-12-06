@@ -1,0 +1,8 @@
+# Tests the built image itself: docker build -f Dockerfile.test --build-arg IMAGE=files-sync:<tag> .
+ARG IMAGE
+FROM ${IMAGE}
+WORKDIR /tests-root
+COPY tests ./tests
+ENV FILES_SYNC_IMAGE_TEST=1
+ENTRYPOINT []
+CMD ["python", "-I", "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-v"]
