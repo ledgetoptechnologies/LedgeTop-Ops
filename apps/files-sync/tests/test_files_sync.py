@@ -105,7 +105,11 @@ class AuthTests(unittest.TestCase):
                 keys.fetch = lambda url, bad=bad: bad
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)  # still signed by the last good key
                 self.assertTrue(keys.failed)
-        for withdrawal in (b'{"keys": []}', b'{"keys": [{"kty": "EC", "kid": "k2", "crv": "P-256", "x": "AA", "y": "AA"}]}'):
+        # a real P-256 public key (generated with openssl, checked on the curve): the RSA key was rotated out for EC
+        ec_only = json.dumps({"keys": [{"kty": "EC", "crv": "P-256", "kid": "ec-rotation", "alg": "ES256", "use": "sig",
+                                        "x": "qTmhrYBmxtAC8inVkdfOgfLTkfIHvAb0ppMT5e3xMUw",
+                                        "y": "sGpfLpvp1FYS3r0jLXhZVoVXRxB4qWsaqeIi-mlL4OE"}]}).encode()
+        for withdrawal in (b'{"keys": []}', ec_only):
             with self.subTest(withdrawal=withdrawal):  # the issuer withdrew every RS256 key on purpose
                 keys = jwks()
                 verify_access_jwt(good, keys, ISSUER, AUDIENCE)
