@@ -27,12 +27,15 @@ metric() {  # metric <file> <text>: atomic within the directory, as the textfile
 }
 
 valid() {  # valid <name>: the generation holds exactly its pair, and the checksum file is exactly its one record
-  local g="$dir/$1" f="$1.sqlite.gz"
+  local g="$dir/$1" f="$1.sqlite.gz" h
   # Links and non-regular files are refused before anything is read: a linked gzip would verify against
   # another generation's data, and that generation could then be pruned under it.
   [ -d "$g" ] && [ ! -L "$g" ] && [ -f "$g/$f" ] && [ ! -L "$g/$f" ] && [ -f "$g/$f.sha256" ] && [ ! -L "$g/$f.sha256" ] &&
-    [ "$(ls -A "$g" | sort | tr '\n' ' ')" = "$f $f.sha256 " ] &&
-    printf '%s  %s\n' "$(sha256sum < "$g/$f" | cut -d' ' -f1)" "$f" | cmp -s - "$g/$f.sha256"
+    [ "$(ls -A "$g" | sort | tr '\n' ' ')" = "$f $f.sha256 " ] || return 1
+  h=$(sha256sum < "$g/$f") || return 1  # a failed read is invalid, never an empty digest
+  h=${h%% *}
+  [ ${#h} -eq 64 ] && [ -n "${h##*[!0-9a-f]*}" ] || return 1
+  printf '%s  %s\n' "$h" "$f" | cmp -s - "$g/$f.sha256"
 }
 
 prune() {

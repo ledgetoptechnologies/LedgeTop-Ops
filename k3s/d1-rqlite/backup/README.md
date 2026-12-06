@@ -25,12 +25,14 @@ go, and the NAS export below: `staging/nas-pv.yaml`'s `server` and `path` are pl
   `<same>.sqlite.gz.sha256` (`sha256sum -c` format), and `<export>/metrics/*.prom`.
 - **Retention:** ranks **valid generations** only: a final-name real directory (not a link) holding exactly its
   `.sqlite.gz` and a `.sha256`, both plain files (no links, FIFOs), the `.sha256` exactly one record: that file's
-  digest and its literal name, nothing more (a second record, even a valid one, makes it invalid). It keeps the newest of each of the 7 newest days and of each of
+  digest and its literal name, nothing more (a second record, even a valid one, makes it invalid). A gzip whose
+  hash cannot be read is invalid too. It keeps the newest of each of the 7 newest days and of each of
   the 4 newest ISO weeks (at most 11 per db), and deletes older valid ones. An empty or damaged generation,
   another run's `.partial-*`, files in the old flat layout and unrelated files are never ranked or deleted (an
   invalid one is logged as `skipped_invalid`). `base/test-backup.sh` checks this: same-minute retry, failed
   publish, a newer foreign partial, unrelated files, a newer empty generation, a newer bad-checksum pair, and newer linked generations (a gzip symlink into the
-  valid pair, a directory symlink to it), which must not evict the pair they point at, and a doubled record.
+  valid pair, a directory symlink to it), which must not evict the pair they point at, a doubled record and an
+  unreadable hash.
   The atomic rename gives visibility and no collisions; it is not proof of NFS crash durability.
 - **Metrics for C's alert** (agreed with C), in `<export>/metrics/`, each file replaced atomically:
   - `ops-rqlite.prom`, `delivery-rqlite.prom`: `ltops_backup_last_success_timestamp_seconds{backup="ops-rqlite"}`
@@ -99,8 +101,11 @@ RQLITE_USER=restore RQLITE_PASSWORD=... python -I restore-drill.py <backup>.sqli
 4. One deadline for the whole run (`DEADLINE_S`, default 900 s), and one absolute cutoff per call (its limit,
    never past the deadline). Every socket wait (connect, send, status line, headers, body) is capped by what is
    left of the call; nothing is sent after a slow connect passed it; an answer or EOF at or after it is refused,
-   as is a body shorter than its `Content-Length` or a broken chunked body. Members are plain `http://`
-   (port-forwards): https is refused. The checks, the processing and the final report count too; no load starts after it, and a result finished after it is
+   as is a body shorter than its `Content-Length` or a chunked body that ends early (stdlib `http.client`: it
+   does not validate every chunk delimiter or trailer). Members are numeric `http://` addresses (port-forwards;
+   `localhost` means 127.0.0.1), so no name lookup runs inside a call; https and host names are refused. The
+   local phases (checksum, gunzip, SQLite reads, the final report) are checked against the deadline between
+   steps; a local file read in progress is not interrupted. Never a late load or a late success; no load starts after it, and a result finished after it is
    not reported as a success. Calls go direct to the member (no proxy). If the load call fails or times out,
    its outcome is unknown: discard that target cluster, never reload it.
 5. One JSON line; exit 1 on any mismatch. `--self-test` checks the hashing (value, type, rowid, missing row,
@@ -126,14 +131,18 @@ Rerun 2026-12-06 after Hermes's 127f HOLD fixes (directory publication, distinct
 checks, no redirects, one deadline): ops and delivery both pass, restore + verify 34.9 s / 34.2 s, backup
 3.9 s / 3.6 s.
 The drill uses Docker names under its own random prefix (`PFX` in `../manifests/local-pods.sh`, validated),
-refuses to start if any exists, and labels everything it creates `ltops.run=<PFX>`; a volume or network that
-exists without that label is refused, never used, and members attach to the verified network's ID. Cleanup
-removes exactly what `local-pods.sh` recorded as acquired (container IDs, verified volume names, the network
-ID), nothing found by search. It never pulls (`--pull never` on every `docker run`), calls the members
-proxy-free, and keeps every readiness attempt, its kill grace and its sleep inside the 180 s budget, so a late
-success does not count. `../manifests/test-local-pods.sh` and `test-drill-ready.sh` check this without Docker.
+refuses to start if any exists, and labels everything it creates `ltops.run=<PFX>`; a volume that exists
+without that label is refused, never used. It creates one network and uses it only by ID (both clusters and the
+backup runner). Each container is recorded before it starts; cleanup, installed before any refusal, removes
+exactly what was recorded (containers and the network by ID, volumes by name only while they still carry this
+run's label), nothing found by search. It never pulls (`--pull never`), calls the members proxy-free, and keeps
+each readiness attempt, its kill grace and its sleep inside the 180 s budget, on bash's whole-second clock
+(±1 s), so a late success does not count. `../manifests/test-local-pods.sh` and `test-drill-ready.sh` check
+this without Docker.
 Rerun 2026-12-06 after Hermes's d2e4 HOLD fixes: ops and delivery pass (restore + verify 35.0 s / 34.3 s),
 no Docker leftovers; an unlabelled pre-existing volume was refused and kept.
+Rerun after Hermes's 032b fixes: ops and delivery pass, restore + verify 2.1 s / 2.6 s (members now numeric
+127.0.0.1: `localhost` had cost a failed IPv6 attempt per call), no Docker leftovers.
 The synthetic data is small; with real data, load and verify grow with size, cluster start does not.
 
 ## Real restore (not drilled against the cluster)

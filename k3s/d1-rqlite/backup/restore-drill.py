@@ -18,6 +18,7 @@ import base64
 import gzip
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import shutil
@@ -63,7 +64,8 @@ class CutSocket(socket.socket):
 
 class CutConn(http.client.HTTPConnection):
     """Plain http to one member over a CutSocket: no proxy, no redirects followed, nothing sent once the call's
-    cutoff has passed (a slow connect)."""
+    cutoff has passed (a slow connect). The host is a numeric address (Rq maps `localhost`), so no name lookup
+    can block outside the cutoff."""
 
     def __init__(self, host, port, cut):
         super().__init__(host, port, timeout=max(0.001, cut - time.monotonic()))
@@ -71,18 +73,15 @@ class CutConn(http.client.HTTPConnection):
         self._create_connection = self.cut_connection  # http.client's own hook for making the socket
 
     def cut_connection(self, address, timeout, source_address=None):
-        err = OSError(f"cannot resolve {address}")
-        for af, kind, proto, _, sa in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
-            s = CutSocket(af, kind, proto)
-            s.cut = self.cut
-            try:
-                s.rest()
-                s.connect(sa)
-                return s
-            except OSError as e:
-                err = e
-                s.close()
-        raise err
+        s = CutSocket(socket.AF_INET6 if ":" in address[0] else socket.AF_INET, socket.SOCK_STREAM)
+        s.cut = self.cut
+        try:
+            s.rest()
+            s.connect(address)
+        except BaseException:
+            s.close()
+            raise
+        return s
 
     def connect(self):
         super().connect()
@@ -153,14 +152,19 @@ class Rq:
         u = urllib.parse.urlsplit(self.base)
         if u.scheme != "http":
             raise SystemExit(f"{self.base}: only http:// member URLs (a port-forward); https is not supported")
-        conn = CutConn(u.hostname, u.port or 80, cut)
+        host = "127.0.0.1" if u.hostname == "localhost" else u.hostname
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise SystemExit(f"{self.base}: give numeric member addresses (port-forwards on 127.0.0.1)") from None
+        conn = CutConn(host, u.port or 80, cut)
         headers = {"Content-Type": ctype} if ctype else {}
         if self.auth:
             headers["Authorization"] = self.auth
         try:
             conn.request("POST" if data is not None else "GET", u.path + path, body=data, headers=headers)
-            r = conn.getresponse()
-            body = r.read()  # a short Content-Length or broken chunked body raises IncompleteRead
+            with conn.getresponse() as r:  # closed on any error too: a will-close response holds the socket
+                body = r.read()  # a short Content-Length, or a chunked body that ends early, raises IncompleteRead
         except Exception as e:
             if time.monotonic() >= cut:
                 raise SystemExit(f"{path}: cut off at the call limit ({timeout} s) or the run deadline") from e
@@ -412,6 +416,29 @@ def self_test():
         raise AssertionError("https accepted")
     except SystemExit as e:
         assert "https is not supported" in str(e)
+
+    # No name lookup inside a call (Hermes probe E905-032b0a36): a slow resolver cannot delay it, and a name
+    # other than localhost is refused before any connect.
+    original_gai = socket.getaddrinfo
+
+    def slow_gai(*a, **kw):
+        time.sleep(0.12); return original_gai(*a, **kw)
+    socket.getaddrinfo = slow_gai
+    try:
+        for url in ("http://127.0.0.1:9", "http://localhost:9"):
+            start = time.monotonic(); deadline = start + 10
+            try:
+                Rq(url).call("/readyz", timeout=0.05)
+            except (SystemExit, OSError):
+                pass
+            assert time.monotonic() - start < 0.09, (url, time.monotonic() - start)
+        try:
+            Rq("http://member.example:4001").call("/readyz")
+            raise AssertionError("a host name was accepted")
+        except SystemExit as e:
+            assert "numeric" in str(e)
+    finally:
+        socket.getaddrinfo = original_gai
     print("self-test ok")
 
 

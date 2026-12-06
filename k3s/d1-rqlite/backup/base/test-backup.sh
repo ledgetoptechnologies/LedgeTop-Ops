@@ -74,5 +74,16 @@ r="$(cut -d' ' -f1 "$D/$n2/$n2.sqlite.gz.sha256")  $x.sqlite.gz"; printf '%s\n%s
 run PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 >/dev/null 2>&1 || fail "prune with an extra checksum record"
 [ -d "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") && [ -d "$D/$x" ] ||
   fail "a generation with an extra checksum record evicted the valid pair: $(ls -A "$D")"
+
+# 9. A gzip whose hash cannot be read (Hermes 032b probe: sha256sum fails) next to a sidecar with an empty digest
+#    is invalid: it is never ranked, and the valid pair stays.
+y=2025-12-13T0000Z.2025-W50; S=$W/sbin; mkdir "$S"; real=$(command -v sha256sum)
+printf '#!/bin/sh\nt=$(mktemp); cat > "$t"; if grep -qx unreadable-new "$t"; then rm -f "$t"; exit 1; fi\n%s < "$t"; rc=$?; rm -f "$t"; exit $rc\n' "$real" > "$S/sha256sum"
+chmod +x "$S/sha256sum"
+mkdir "$D/$y"; printf unreadable-new > "$D/$y/$y.sqlite.gz"; printf '  %s\n' "$y.sqlite.gz" > "$D/$y/$y.sqlite.gz.sha256"
+env PATH="$S:$B:$PATH" DB=ops DEST="$W/store" PRUNE_ONLY=1 KEEP_DAYS=1 KEEP_WEEKS=1 sh /t/backup.sh >/dev/null 2>&1 ||
+  fail "prune with an unreadable hash"
+[ -d "$D/$n2" ] && (cd "$D/$n2" && sha256sum -c -s "$n2.sqlite.gz.sha256") && [ -d "$D/$y" ] ||
+  fail "a generation whose hash could not be read evicted the valid pair: $(ls -A "$D")"
 rm -rf "$W"
 echo ok
