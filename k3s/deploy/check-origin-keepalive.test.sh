@@ -21,4 +21,13 @@ run "not a duration: refused" 1 "originRequest:\n  keepAliveTimeout: soon\ningre
 run "no rule for ltds-ops-workers: refused (nothing checked)" 1 "originRequest:\n  keepAliveTimeout: 4s\ningress:\n  - hostname: other.example.test\n    service: http://files-sync:8080\n$TAIL"
 run "inside a ConfigMap (config.yaml key): ok" 0 "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: cloudflared }\ndata:\n  config.yaml: |\n    originRequest:\n      keepAliveTimeout: 4s\n    ingress:\n      - hostname: ops.example.test\n        service: http://ltds-ops-workers:8080\n      - service: http_status:404\n"
 run "inside a ConfigMap with the default: refused" 1 "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: cloudflared }\ndata:\n  config.yaml: |\n    ingress:\n      - hostname: ops.example.test\n        service: http://ltds-ops-workers:8080\n      - service: http_status:404\n"
+# RED: values that are not a finite duration above 0 must be refused, never read as "at most 4 s".
+for v in 0s 0 0ms .nan .NaN .inf -1 -4 -1s -0.5s true "" 4 s 4sec 1d; do
+  run "keepAliveTimeout '$v': refused" 1 "originRequest:\n  keepAliveTimeout: '$v'\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
+done
+for v in 0 .nan .inf -1 -4.5 true; do # unquoted: YAML gives an int, float or bool, not a string
+  run "keepAliveTimeout $v (unquoted YAML): refused" 1 "originRequest:\n  keepAliveTimeout: $v\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
+done
+run "keepAliveTimeout 4 (unquoted, seconds): ok" 0 "originRequest:\n  keepAliveTimeout: 4\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
+run "keepAliveTimeout 1ms: ok (finite, above 0)" 0 "originRequest:\n  keepAliveTimeout: 1ms\ningress:\n  - hostname: ops.example.test\n$W$TAIL"
 exit $fail

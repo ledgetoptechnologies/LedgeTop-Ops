@@ -6,9 +6,10 @@ workerd closes an idle HTTP connection after 5 s and has no setting to change th
 the smoke checks the 5 s). cloudflared keeps idle origin connections for originRequest.keepAliveTimeout,
 1m30s by default. If cloudflared's is the longer, a request it sends on a connection workerd is closing fails
 (a 502; Go retries only replayable requests). So every ingress rule whose service is ltds-ops-workers must
-have an effective keepAliveTimeout of at most MAX_S (rule's own, else the top-level one, else the default).
+have an effective keepAliveTimeout above 0 and at most MAX_S (rule's own, else the top-level one, else the default).
 Exits 1 if any does not, or if no rule names ltds-ops-workers. Needs PyYAML.
 """
+import math
 import re
 import sys
 
@@ -21,8 +22,12 @@ UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "
 
 
 def seconds(value):
-    """A Go duration ("4s", "1m30s", "4000ms"); a bare number is seconds."""
+    """A Go duration ("4s", "1m30s", "4000ms"); a bare number is seconds. YAML booleans, NaN and infinities are not."""
+    if isinstance(value, bool):
+        raise ValueError(f"not a duration: {value!r}")
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError(f"not a finite duration: {value!r}")
         return float(value)
     parts = re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", str(value).strip())
     if not parts or "".join(n + u for n, u in parts) != str(value).strip():
@@ -60,7 +65,9 @@ def check(path):
             except ValueError as e:
                 problems.append(f"{name}: {e}")
                 continue
-            if s > MAX_S:
+            if not 0 < s:  # 0 or negative is not a timeout cloudflared honours as "close before workerd"
+                problems.append(f"{name}: keepAliveTimeout {value} ({s:g} s) must be above 0 s and at most {MAX_S:g} s")
+            elif s > MAX_S:
                 problems.append(f"{name}: keepAliveTimeout {value} ({s:g} s) must be at most {MAX_S:g} s "
                                 f"(workerd closes idle connections at {WORKERD_IDLE_CLOSE_S:g} s)")
             else:
