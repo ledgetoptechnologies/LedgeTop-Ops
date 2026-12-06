@@ -52,13 +52,20 @@ public sealed class SyncTray : IDisposable
             Show("Connecting");
             api ??= plan.CreateApi!();
             var me = await api.MeAsync();
-            await SyncRoot.RegisterAsync(plan.SyncRootId, plan.Root, plan.DisplayName);
-            engine = new SyncEngine(api, plan.Root, plan.StatePath, me.Name, plan.OfflineIdleDays,
+            api.BindTo(me.Id); // a later sign-in as anyone else stops this API instead of reaching this folder
+            var binding = SyncRoot.Binding(api.Origin, me.Id);
+            await SyncRoot.RegisterAsync(plan.SyncRootId, plan.Root, plan.DisplayName, binding);
+            var started = new SyncEngine(api, plan.Root, plan.StatePath, binding, me.Name, plan.OfflineIdleDays,
                 (text, needsSignIn) => dispatcher.BeginInvoke(() => Show(text, needsSignIn)));
-            engine.Start();
+            try { started.Start(); } catch { started.Dispose(); throw; }
+            engine = started;
             Show($"Signed in as {me.Name}");
         } catch (LoginRequiredException) {
             Show("Sign in to see your Ledge Top files", needsSignIn: true);
+        } catch (SyncRootMismatchException error) {
+            Show(error.Message); // never connected: the other account's folder is neither shown from the server nor changed
+        } catch (AccountChangedException) {
+            Show("You're signed in as a different person than before. Quit Ledge Top Files and start it again.");
         } catch (FilesApiException error) when (error.Status == 403) {
             Show("This account isn't set up for Ledge Top files. Ask your Ledge Top contact.");
         } catch (HttpRequestException) {
@@ -82,7 +89,10 @@ public sealed class SyncTray : IDisposable
         try {
             Show("Finish signing in in your browser", needsSignIn: true);
             await plan.Session!.ExplicitLoginAsync();
-            if (engine is null) await ConnectAsync(); else Show("Signed in");
+            if (engine is null) await ConnectAsync();
+            else { await api!.MeAsync(); Show("Signed in"); } // checks the new sign-in is the same person
+        } catch (AccountChangedException) {
+            Show("You signed in as a different person than this folder belongs to. Syncing has stopped so the two accounts' files don't mix. Quit Ledge Top Files and sign in as the right person.");
         } catch (Exception) {
             Show("Sign-in didn't finish. Try again.", needsSignIn: true);
         } finally { signIn.Enabled = true; }

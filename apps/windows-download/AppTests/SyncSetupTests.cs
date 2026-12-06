@@ -34,25 +34,34 @@ internal static class SyncSetupTests
             var developer = SyncSetup.Choose((false, null), ["--settings", settings], folder, folder, folder, _ => null);
             Assert(developer.Problem is null && developer.CreateApi is not null && developer.Session is null, "Developer token setup refused.");
             Assert(developer.Root == Path.Combine(folder, "root") && developer.SyncRootId.EndsWith("!developer", StringComparison.Ordinal), "Developer root or ID wrong.");
+            Assert(developer.StatePath == Path.Combine(folder, "sync-state.json"), "Developer state is not beside its settings.");
+            var unset = SyncSetup.Choose((false, null), [], folder, folder, folder, _ => null);
+            Assert(unset.Problem == SyncSetup.NotSetUp && Path.GetFileName(SyncSetup.DeveloperSettingsPath(folder)) == "sync-settings.json", "Default developer settings name wrong.");
+
+            // The settings (and so the sync state beside them) may not live inside the synced folder.
+            var inside = Path.Combine(folder, "root", "nested");
+            Directory.CreateDirectory(inside);
+            await File.WriteAllTextAsync(Path.Combine(inside, "s.json"), Json("\"filesSyncUrl\":\"http://127.0.0.1:18080\",\"devTokenFile\":\"TOKEN\",\"syncRoot\":\"" + Path.Combine(folder, "root").Replace("\\", "\\\\") + "\""));
+            var nested = SyncSetup.Choose((false, null), ["--settings", Path.Combine(inside, "s.json")], folder, folder, folder, _ => null);
+            Assert(nested.Problem == SyncSetup.ControlInsideProblem && nested.CreateApi is null, "Control files inside the synced folder were accepted.");
 
             // A packaged build never reads the settings file or arguments: no profile URL means not ready, whatever the file says.
             var pilot = SyncSetup.Choose((true, ReleaseChannel.Pilot), ["--settings", settings], folder, folder, folder, ReleaseProfiles.For);
-            Assert(pilot.Problem == Startup.UnreviewedProblem && pilot.CreateApi is null, "Packaged build used developer settings.");
+            Assert(pilot.Problem == SyncSetup.UnreviewedProblem && pilot.CreateApi is null, "Packaged build used developer settings.");
             Assert(pilot.SyncRootId.EndsWith("!pilot", StringComparison.Ordinal) && pilot.Root == Path.Combine(folder, "Ledge Top Pilot"), "Pilot root or ID wrong.");
             var unknown = SyncSetup.Choose((true, null), [], folder, folder, folder, ReleaseProfiles.For);
-            Assert(unknown.Problem == Startup.UnknownReleaseProblem, "Unknown channel was allowed.");
+            Assert(unknown.Problem == SyncSetup.UnknownReleaseProblem, "Unknown channel was allowed.");
 
             // A configured profile needs its pinned helper next to the app.
             var helper = Path.Combine(folder, "helper", "cloudflared.exe");
             Directory.CreateDirectory(Path.GetDirectoryName(helper)!);
             await File.WriteAllBytesAsync(helper, "inert synthetic bytes, never executed"u8.ToArray());
             var pin = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(helper)));
-            ReleaseProfile Profile(string sha) => new(ReleaseChannel.Pilot, new Uri("https://portal.example.invalid/portal"), null,
-                @"helper\cloudflared.exe", sha, new Uri("https://files.example.invalid/v1/me"));
+            ReleaseProfile Profile(string sha) => new(ReleaseChannel.Pilot, new Uri("https://files.example.invalid/v1/me"), @"helper\cloudflared.exe", sha);
             var ready = SyncSetup.Choose((true, ReleaseChannel.Pilot), [], folder, folder, folder, _ => Profile(pin));
             Assert(ready.Problem is null && ready.Session?.ProtectedApplicationUrl.Host == "files.example.invalid", "Configured profile refused.");
             var changed = SyncSetup.Choose((true, ReleaseChannel.Pilot), [], folder, folder, folder, _ => Profile(new string('0', 64)));
-            Assert(changed.Problem == Startup.HelperProblem && changed.CreateApi is null, "A changed helper was trusted.");
+            Assert(changed.Problem == SyncSetup.HelperProblem && changed.CreateApi is null, "A changed helper was trusted.");
         } finally { Directory.Delete(folder, recursive: true); }
     }
 }

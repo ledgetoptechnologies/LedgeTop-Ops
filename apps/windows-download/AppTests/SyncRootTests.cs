@@ -1,0 +1,595 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using LedgeTop.Files;
+using LedgeTop.WindowsDownload.Sync;
+using Windows.Storage;
+using Windows.Storage.Provider;
+using static LedgeTop.WindowsDownload.Sync.CloudFilesApi;
+
+/// <summary>
+/// The sync engine on real temporary sync roots on this PC (Cloud Files callbacks, placeholders, exclusive handles),
+/// against an in-process fake files-sync. Every root is registered under a "LedgeTop.Files.Test!" id in a new temp
+/// folder and removed again by <see cref="CleanUpAsync"/>.
+/// </summary>
+internal static class SyncRootTests
+{
+    public static IEnumerable<(string Name, Func<Task> Run)> Groups => [
+        ("real root: folders fill once (population flag) and files download their exact bytes", Population),
+        ("real root: links inside the root, at the root and at the control files are refused and never followed", Links),
+        ("real root: another account or server never sees or changes the folder; a mid-run account switch stops syncing", AccountSwitch),
+        ("real root: a remote delete never removes a file open for saving; the save survives as a conflict copy", SaveRacesDelete),
+        ("real root: a server update or free-up-space never dehydrates a file open for saving; the save survives", SaveRacesDehydrate),
+        ("real root: a failing conflict rename, revert or upload puts the original back with its bytes", ConflictFailures),
+        ("real root: a stalled download is cancelled by Windows' 60-second timeout; the server read stops and the file still downloads after", Cancellation),
+        ("real root: shutdown answers in-flight downloads, then disconnects cleanly", Shutdown),
+        ("real root: developer --unregister acts only on our recorded root and deletes nothing", Unregister),
+    ];
+
+    // Windows doesn't list sync roots registered under %TEMP% (seen on 26300), so test roots live in one folder in the profile.
+    private static readonly string TestBase = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "LedgeTop sync tests");
+    private static readonly string Sid = WindowsIdentity.GetCurrent().User!.Value;
+    private static readonly List<Fixture> Fixtures = [];
+    private static readonly List<string> MadeLinks = [], RawIds = [], Folders = [];
+
+    private static void Assert(bool value, string message) { if (!value) throw new Exception(message); }
+
+    private static async Task Throws<T>(Func<Task> action, string what) where T : Exception
+    {
+        try { await action(); } catch (T) { return; }
+        throw new Exception(what + " did not fail with " + typeof(T).Name);
+    }
+
+    private static async Task Until(Func<bool> condition, string what, int seconds = 15)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!condition()) {
+            if (clock.Elapsed > TimeSpan.FromSeconds(seconds)) throw new Exception("Timed out: " + what);
+            await Task.Delay(50);
+        }
+    }
+
+    private static string NewFolder()
+    {
+        var folder = Path.Combine(TestBase, "ltsync-real-" + Guid.NewGuid().ToString("N")[..12]);
+        Directory.CreateDirectory(folder);
+        lock (Folders) Folders.Add(folder);
+        return folder;
+    }
+
+    /// <summary>A directory junction (no privilege needed). Only our own validated temp paths reach cmd.</summary>
+    private static void Junction(string link, string target)
+    {
+        foreach (var path in new[] { link, target })
+            Assert(Regex.IsMatch(path, @"\A[A-Za-z]:[\\A-Za-z0-9._ -]+\z") && path.StartsWith(TestBase, StringComparison.OrdinalIgnoreCase), "unsafe junction path");
+        var start = new ProcessStartInfo("cmd.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            Arguments = "/d /c mklink /J \"" + link + "\" \"" + target + "\"" };
+        using var process = Process.Start(start)!;
+        process.WaitForExit();
+        Assert(process.ExitCode == 0, "mklink failed");
+        lock (MadeLinks) MadeLinks.Add(link);
+    }
+
+    private static bool IsDehydrated(string path) => (File.GetAttributes(path) & Dehydrated) != 0;
+
+    private sealed class Fixture
+    {
+        public readonly string Id = "LedgeTop.Files.Test!" + Sid + "!" + Guid.NewGuid().ToString("N")[..8];
+        public readonly string Folder = NewFolder();
+        public readonly FakeServer Server = new();
+        public readonly ConcurrentQueue<string> Statuses = new();
+        public FilesApi Api = null!;
+        public SyncEngine? Engine;
+        public string RootFinal = "";
+        public string Root => Path.Combine(Folder, "root");
+        public string StatePath => Path.Combine(Folder, "state", "sync-state.json");
+        public string Pending => Path.Combine(Folder, "state", "pending");
+        public string Binding => SyncRoot.Binding(Api.Origin, "staff-a");
+        public string Local(string name) => Path.Combine(Root, name);
+
+        public static async Task<Fixture> StartAsync(Action<FakeServer> seed)
+        {
+            var fixture = new Fixture();
+            lock (Fixtures) Fixtures.Add(fixture);
+            seed(fixture.Server);
+            fixture.Api = fixture.NewApi();
+            await SyncRoot.RegisterAsync(fixture.Id, fixture.Root, "LedgeTop Files Test", fixture.Binding);
+            fixture.Api.BindTo("staff-a");
+            fixture.StartEngine();
+            fixture.RootFinal = RootFinalPath(fixture.Root);
+            return fixture;
+        }
+
+        public FilesApi NewApi() => new(new Uri("http://127.0.0.1:9"), "Cf-Access-Jwt-Assertion", (_, _) => Task.FromResult(Server.Token), Server);
+
+        public void StartEngine()
+        {
+            Engine = new SyncEngine(Api, Root, StatePath, Binding, "Ana", 14, (text, _) => Statuses.Enqueue(text)) { HoldBackground = true };
+            Engine.Start();
+        }
+
+        /// <summary>Runs one conflict copy the way the engine does, with the engine told these renames are its own.</summary>
+        public async Task<string> ConflictCopyAsync(string path, Action<string>? revert)
+        {
+            var marked = new List<string>();
+            try {
+                return await SyncEngine.KeepConflictCopyAsync(Api, Root, RootFinal, Pending, path, "Ana", new DateTime(2026, 12, 5, 9, 0, 0), revert,
+                    (file, identity) => CloudFilesApi.Convert(file.SafeFileHandle, identity), mine => { Engine!.Own[mine] = 0; marked.Add(mine); }, default);
+            } finally { foreach (var mine in marked) Engine!.Own.TryRemove(mine, out _); }
+        }
+
+        public void RealRevert(string path)
+        {
+            using var handle = Open(path, RootFinal, WriteData | WriteAttributes, ShareNone);
+            Revert(handle);
+        }
+
+        public string Why() => "[statuses: " + string.Join(" | ", Statuses) + "]";
+
+        public bool NothingPending() => !Directory.Exists(Pending) || !Directory.EnumerateFiles(Pending).Any();
+    }
+
+    private static async Task<string[]> List(string folder) => (await Child.Run("list", folder)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    private static Task<string> Read(string path) => Child.Run("read", path);
+    private static Task Write(string path, string text) => Child.Run("write", path, text);
+    private static Task<Child.Hold> HoldAsync(string path, string access, string share, string? text = null) => Child.Hold.OpenAsync(TestBase, path, access, share, text);
+
+    private static async Task Population()
+    {
+        var f = await Fixture.StartAsync(s => { s.Dir("A"); s.Dir("A/Sub"); s.Put("A/x.txt", "x in A"); s.Put("top.txt", "top bytes"); });
+        var names = await List(f.Root);
+        Assert(names.SequenceEqual(["A", "top.txt"]), "Root listing wrong: " + string.Join(",", names) + " " + f.Why());
+        await List(f.Root); await List(f.Root);
+        Assert(f.Server.Lists.GetValueOrDefault("") == 1, $"The root was listed {f.Server.Lists.GetValueOrDefault("")} times; a filled folder must not ask again.");
+        Assert((await List(f.Local("A"))).SequenceEqual(["Sub", "x.txt"]) && f.Server.Lists.GetValueOrDefault("A") == 1, "Folder A filled wrongly.");
+        await List(f.Local("A"));
+        Assert(f.Server.Lists.GetValueOrDefault("A") == 1, "A filled folder asked again.");
+        Assert(IsDehydrated(f.Local("top.txt")), "A new placeholder already had its bytes.");
+        Assert(await Read(f.Local("top.txt")) == "top bytes" && !IsDehydrated(f.Local("top.txt")), "Downloaded bytes wrong.");
+        using (var handle = Open(f.Local("top.txt"), f.RootFinal)) Assert(Info(handle) is { InSync: true, Etag: var etag } && etag == f.Server.Etags["top.txt"], "Downloaded file not in sync.");
+        Assert(f.Server.Changes.IsEmpty, "Reading changed the server: " + string.Join(",", f.Server.Changes));
+    }
+
+    private static async Task Links()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("keep.txt", "k"));
+        var outside = Path.Combine(f.Folder, "outside");
+        Directory.CreateDirectory(outside);
+        var secret = Path.Combine(outside, "secret.txt");
+        await File.WriteAllTextAsync(secret, "outside secret");
+        var escape = f.Local("Escape");
+        Junction(escape, outside);
+        await f.Engine!.ReconcileAsync(escape, default);
+        await f.Engine.ReconcileAsync(Path.Combine(escape, "secret.txt"), default);
+        await f.Engine.ReconcileAsync(f.Root, default); // the root's refresh sees the junction but never follows it
+        var symlink = false;
+        try { File.CreateSymbolicLink(f.Local("link.txt"), secret); symlink = true; lock (MadeLinks) MadeLinks.Add(f.Local("link.txt")); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { } // needs Developer Mode or admin
+        if (symlink) await f.Engine.ReconcileAsync(f.Local("link.txt"), default);
+        Assert(f.Server.Changes.IsEmpty, "A link was synced: " + string.Join(",", f.Server.Changes));
+        Assert(f.Statuses.Any(text => text.Contains("is a link")), "The refusal wasn't reported. " + f.Why());
+        Assert(await File.ReadAllTextAsync(secret) == "outside secret" && Directory.GetFileSystemEntries(outside).Length == 1, "The link target changed.");
+        Console.WriteLine("  file symlink case " + (symlink ? "ran" : "skipped (no symlink privilege)"));
+
+        // The root itself reached through a link: refused before anything registers or connects.
+        var alias = Path.Combine(f.Folder, "alias");
+        Junction(alias, f.Root);
+        await Throws<SyncRootMismatchException>(() => SyncRoot.RegisterAsync(f.Id + "-alias", alias, "x", f.Binding), "Registering a linked root");
+        Assert(SyncRoot.Registered(f.Id + "-alias") is null, "A linked root was registered.");
+        using (var linked = new SyncEngine(f.Api, alias, Path.Combine(f.Folder, "s2", "s.json"), f.Binding, "Ana", 14, (_, _) => { }))
+            await Throws<LinkRefusedException>(() => Task.Run(linked.Start), "Starting on a linked root");
+
+        // Control files: state behind a link, or inside the root; pending conflict copies behind a link.
+        var realState = Path.Combine(f.Folder, "real-state");
+        Directory.CreateDirectory(realState);
+        var linkedState = Path.Combine(f.Folder, "linked-state");
+        Junction(linkedState, realState);
+        await Throws<LinkRefusedException>(() => Task.FromResult(new SyncEngine(f.Api, f.Root, Path.Combine(linkedState, "s.json"), f.Binding, "Ana", 14, (_, _) => { })), "State behind a link");
+        await Throws<IOException>(() => Task.FromResult(new SyncEngine(f.Api, f.Root, f.Local("s.json"), f.Binding, "Ana", 14, (_, _) => { })), "State inside the root");
+        await File.WriteAllTextAsync(f.Local("mine.txt"), "local");
+        await Throws<LinkRefusedException>(() => SyncEngine.KeepConflictCopyAsync(f.Api, f.Root, f.RootFinal, linkedState, f.Local("mine.txt"), "Ana",
+            DateTime.Now, null, (_, _) => { }, _ => { }, default), "Pending copies behind a link");
+        Assert(File.Exists(f.Local("mine.txt")) && !Directory.EnumerateFileSystemEntries(realState).Any(), "A refused conflict copy changed something.");
+        File.Delete(f.Local("mine.txt"));
+    }
+
+    private static async Task AccountSwitch()
+    {
+        var f = await Fixture.StartAsync(s => { s.Put("a.txt", "for staff-a"); s.Dir("Later"); s.Put("Later/shared.txt", "s"); s.Put("Later/OnlyB.txt", "staff-b only"); s.Put("OnlyB-root.txt", "b"); });
+        Assert((await List(f.Root)).SequenceEqual(["a.txt", "Later"]), "The fake server leaked staff-b's file to staff-a.");
+        // Another account, server or folder can't take this registration over, and a folder with unrecorded files isn't adopted.
+        await Throws<SyncRootMismatchException>(() => SyncRoot.RegisterAsync(f.Id, f.Root, "x", SyncRoot.Binding(f.Api.Origin, "staff-b")), "Another account");
+        await Throws<SyncRootMismatchException>(() => SyncRoot.RegisterAsync(f.Id, f.Root, "x", SyncRoot.Binding(new Uri("http://127.0.0.2:9"), "staff-a")), "Another server");
+        await Throws<SyncRootMismatchException>(() => SyncRoot.RegisterAsync(f.Id, Path.Combine(f.Folder, "elsewhere"), "x", f.Binding), "Another folder");
+        var stray = Path.Combine(f.Folder, "stray");
+        Directory.CreateDirectory(stray);
+        await File.WriteAllTextAsync(Path.Combine(stray, "x.txt"), "unrecorded");
+        await Throws<SyncRootMismatchException>(() => SyncRoot.RegisterAsync(f.Id + "-stray", stray, "x", f.Binding), "Adopting a full folder");
+        Assert(SyncRoot.Registered(f.Id + "-stray") is null && File.Exists(Path.Combine(stray, "x.txt")), "A full folder was adopted or changed.");
+        Assert(SyncRoot.Registered(f.Id) is { Binding: var recorded } && recorded == f.Binding, "The binding wasn't recorded with the registration.");
+
+        // Mid-run, the sign-in becomes staff-b: nothing is listed, downloaded or changed with it.
+        var reads = f.Server.ReadsStarted;
+        f.Server.Token = "token-b";
+        var later = "";
+        try { later = string.Join(",", await List(f.Local("Later"))); } catch (IOException error) { later = "refused: " + error.Message; }
+        try { await Read(f.Local("a.txt")); } catch (IOException) { }
+        Assert(!later.Contains("OnlyB") && !later.Contains("shared"), "Another account's listing filled this folder: " + later);
+        Assert(f.Server.ReadsStarted == reads && f.Server.Changes.IsEmpty && f.Server.Lists.GetValueOrDefault("Later") == 0,
+            "Something was listed, read or changed with staff-b's sign-in.");
+        await Until(() => f.Statuses.Any(text => text.Contains("different person")), "the account switch to be reported");
+        // Even when staff-a signs in again, this API stays stopped (the tray asks for a restart).
+        f.Server.Token = "token-a";
+        await Throws<AccountChangedException>(() => f.Api.ListAsync(""), "The stopped API");
+        Console.WriteLine("  folder after the switch: " + (later.Length == 0 ? "(empty)" : later));
+    }
+
+    private static async Task SaveRacesDelete()
+    {
+        var f = await Fixture.StartAsync(s => { s.Put("del.txt", "server v1"); s.Put("gone.txt", "g"); });
+        Assert(await Read(f.Local("del.txt")) == "server v1" && await Read(f.Local("gone.txt")) == "g", "Download failed. " + f.Why());
+        f.Server.Remove("gone.txt");
+        await f.Engine!.ReconcileAsync(f.Root, default);
+        Assert(!File.Exists(f.Local("gone.txt")), "An unchanged, closed file removed on the server stayed. " + f.Why());
+
+        await using (await HoldAsync(f.Local("del.txt"), "rw", "rwd", "my unsaved edit")) {
+            f.Server.Remove("del.txt");
+            await f.Engine.ReconcileAsync(f.Root, default);
+            Assert(File.Exists(f.Local("del.txt")), "A file open for saving was deleted.");
+        } // the editor saves now, through the handle it held
+        await f.Engine.ReconcileAsync(f.Root, default); // changed here, gone there: kept and uploaded as a conflict copy
+        var copy = Directory.GetFiles(f.Root, "del (conflict*").Single();
+        Assert(await Read(copy) == "my unsaved edit", "The save was lost.");
+        Assert(f.Server.Text(Path.GetFileName(copy)) == "my unsaved edit" && !f.Server.Files.ContainsKey("del.txt"), "The conflict copy didn't reach the server.");
+        Assert(!File.Exists(f.Local("del.txt")) && f.NothingPending(), "Leftovers after the conflict copy.");
+    }
+
+    private static async Task SaveRacesDehydrate()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("upd.txt", "server v1"));
+        var path = f.Local("upd.txt");
+        Assert(await Read(path) == "server v1", "Download failed. " + f.Why());
+        await using (await HoldAsync(path, "rw", "rwd", "my edit on v1")) {
+            f.Server.Put("upd.txt", "server v2");
+            await f.Engine!.ReconcileAsync(f.Root, default);
+            Assert(!IsDehydrated(path), "A file open for saving was dehydrated by a server update.");
+            using var handle = Open(path, f.RootFinal);
+            Assert(Info(handle) is { Etag: var shown } && shown != f.Server.Etags["upd.txt"], "A file open for saving took the server version.");
+        }
+        await f.Engine!.ReconcileAsync(path, default); // If-Match v1 finds v2: kept as a conflict copy
+        var copy = Directory.GetFiles(f.Root, "upd (conflict*").Single();
+        Assert(await Read(copy) == "my edit on v1" && f.Server.Text(Path.GetFileName(copy)) == "my edit on v1", "The save was lost.");
+        Assert(await Read(path) == "server v2" && f.Server.Text("upd.txt") == "server v2", "The original name doesn't show the server version.");
+
+        // "Free up space" while another program has the file open: kept until it closes.
+        using (var handle = Open(path, f.RootFinal, WriteAttributes)) SetPinState(handle, 2 /* UNPINNED */, recurse: false);
+        await using (await HoldAsync(path, "r", "rwd")) {
+            try { await f.Engine.ReconcileAsync(path, default); } catch (IOException) { }
+            Assert(!IsDehydrated(path), "An open file was dehydrated.");
+        }
+        await f.Engine.ReconcileAsync(path, default);
+        Assert(IsDehydrated(path), "A closed unpinned file wasn't freed. " + f.Why());
+        Assert(await Read(path) == "server v2", "The freed file doesn't download again.");
+    }
+
+    private static async Task ConflictFailures()
+    {
+        var f = await Fixture.StartAsync(s => s.Put("c.txt", "server v1"));
+        var path = f.Local("c.txt");
+        Assert(await Read(path) == "server v1", "Download failed. " + f.Why());
+        await Write(path, "local edit");
+        bool NoCopies() => Directory.GetFiles(f.Root, "c (conflict*").Length == 0 && !f.Server.Files.Keys.Any(k => k.Contains("conflict"));
+
+        // The rename fails (another program holds the file without delete sharing).
+        await using (await HoldAsync(path, "r", "r"))
+            await Throws<IOException>(() => f.ConflictCopyAsync(path, f.RealRevert), "A blocked rename");
+        Assert(await Read(path) == "local edit" && NoCopies() && f.NothingPending(), "A failed rename lost or moved the bytes.");
+
+        // The revert fails after the rename: the file goes back under its name, still a placeholder with its changes.
+        await Throws<IOException>(() => f.ConflictCopyAsync(path, _ => throw new IOException("synthetic revert failure")), "A failed revert");
+        Assert(await Read(path) == "local edit" && NoCopies() && f.NothingPending(), "A failed revert lost or moved the bytes.");
+        using (var handle = Open(path, f.RootFinal)) { var seen = Info(handle); Assert(seen is { InSync: false }, "The restored file isn't the changed placeholder: " + (seen?.ToString() ?? "not a placeholder") + " " + f.Why()); }
+        Assert(f.Server.Changes.IsEmpty, "The failed attempts changed the server: " + string.Join(",", f.Server.Changes));
+
+        // Through the engine: the server moved on (412), and then the conflict-copy upload fails.
+        f.Server.Put("c.txt", "server v2");
+        f.Server.FailPut = p => p.Contains("conflict");
+        await Throws<FilesApiException>(() => f.Engine!.ReconcileAsync(path, default), "A failed conflict upload");
+        Assert(await Read(path) == "local edit" && NoCopies() && f.NothingPending(), "A failed upload lost or moved the bytes.");
+        Assert(f.Server.Text("c.txt") == "server v2", "The server version was overwritten.");
+
+        // Once the server takes it, the copy is kept and the original name shows the server version.
+        f.Server.FailPut = _ => false;
+        await f.Engine!.ReconcileAsync(path, default);
+        var copy = Directory.GetFiles(f.Root, "c (conflict*").Single();
+        Assert(await Read(copy) == "local edit" && f.Server.Text(Path.GetFileName(copy)) == "local edit" && f.NothingPending(), "The retried conflict copy is wrong.");
+        Assert(await Read(path) == "server v2", "The original name doesn't show the server version.");
+    }
+
+    private static async Task Cancellation()
+    {
+        // The root hydrates fully (HydrationPolicy.Full): Windows downloads during the other program's open, and doesn't cancel
+        // when that program goes away; it cancels a fetch that makes no progress for 60 s (measured here: 60.4 s).
+        var bytes = RandomBytes(8 << 20);
+        var f = await Fixture.StartAsync(s => s.PutBytes("big.bin", bytes));
+        f.Server.StallRead = p => p == "big.bin";
+        using (var reader = Child.Start("sha", f.Local("big.bin"))) {
+            await Until(() => f.Server.ReadsStarted > 0, "the download to start");
+            reader.Kill();
+            await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        var clock = Stopwatch.StartNew();
+        await Until(() => f.Server.ReadsCancelled > 0, "Windows' 60-second cancel to stop the server read", 90);
+        Console.WriteLine($"  Windows cancelled the stalled download {clock.Elapsed.TotalSeconds:0.0} s after the program went away");
+        Assert(f.Engine!.Drain(TimeSpan.FromSeconds(10)), "Cancelled download work still running.");
+        f.Server.StallRead = _ => false;
+        Assert(await Child.Run("sha", f.Local("big.bin")) == System.Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), "The file doesn't download after a cancel.");
+    }
+
+    private static byte[] RandomBytes(int length)
+    {
+        var bytes = new byte[length];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
+        return bytes;
+    }
+
+    private static async Task Shutdown()
+    {
+        var f = await Fixture.StartAsync(s => { s.PutBytes("slow.bin", RandomBytes(1 << 20)); s.Put("after.txt", "after"); });
+        f.Server.StallRead = p => p == "slow.bin";
+        var reader = Child.Start("sha", f.Local("slow.bin"));
+        await Until(() => f.Server.ReadsStarted > 0, "the download to start");
+        var clock = Stopwatch.StartNew();
+        await Task.Run(() => f.Engine!.Dispose()).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert(clock.Elapsed < TimeSpan.FromSeconds(45), "Shutdown took " + clock.Elapsed);
+        await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        var outcome = await reader.StandardOutput.ReadToEndAsync();
+        Assert(reader.ExitCode != 0 && f.Server.ReadsCancelled > 0, "The in-flight download wasn't cancelled: " + outcome);
+        Assert(!f.Statuses.Any(text => text.Contains("couldn't disconnect") || text.Contains("wasn't confirmed")), "Shutdown problems: " + f.Why());
+        Console.WriteLine("  shutdown took " + clock.ElapsedMilliseconds + " ms; the waiting reader got: " + outcome);
+        // Disconnected for real: a new engine connects to the same root and serves files.
+        f.Server.StallRead = _ => false;
+        f.StartEngine();
+        Assert(await Read(f.Local("after.txt")) == "after", "The root didn't reconnect after shutdown.");
+    }
+
+    private static async Task Unregister()
+    {
+        // Nothing registered under the id: nothing anywhere is touched.
+        var plain = NewFolder();
+        await File.WriteAllTextAsync(Path.Combine(plain, "ordinary.txt"), "ordinary");
+        Assert(App.UnregisterDeveloperRoot("LedgeTop.Files.Test!" + Sid + "!none") == 0 && File.Exists(Path.Combine(plain, "ordinary.txt")), "An ordinary folder was touched.");
+
+        // A registration this app didn't record (no binding) is left alone.
+        var foreignId = "LedgeTop.Files.Test!" + Sid + "!" + Guid.NewGuid().ToString("N")[..8];
+        var foreign = Path.Combine(NewFolder(), "root");
+        Directory.CreateDirectory(foreign);
+        await File.WriteAllTextAsync(Path.Combine(foreign, "theirs.txt"), "theirs");
+        await RawRegisterAsync(foreignId, foreign);
+        Assert(SyncRoot.Registered(foreignId) is { Binding: null }, "The foreign registration isn't visible.");
+        Assert(App.UnregisterDeveloperRoot(foreignId) == 1 && SyncRoot.Registered(foreignId) is not null && File.Exists(Path.Combine(foreign, "theirs.txt")),
+            "A registration without our binding was acted on.");
+
+        // Our root: only the registration goes; downloaded, changed and local-only files all stay with their bytes.
+        var f = await Fixture.StartAsync(s => { s.Put("synced.txt", "synced"); s.Put("changed.txt", "server"); });
+        Assert(await Read(f.Local("synced.txt")) == "synced" && await Read(f.Local("changed.txt")) == "server", "Download failed. " + f.Why());
+        await Write(f.Local("changed.txt"), "changed here");
+        await File.WriteAllTextAsync(f.Local("mine.txt"), "local only");
+        f.Engine!.Dispose();
+        f.Engine = null; // the app isn't running when a developer unregisters
+        Assert(App.UnregisterDeveloperRoot(f.Id) == 0, "Unregister failed.");
+        Assert(SyncRoot.Registered(f.Id) is null, "Still registered.");
+        Assert(Directory.Exists(f.Root) && await Read(f.Local("mine.txt")) == "local only" && await Read(f.Local("changed.txt")) == "changed here",
+            "Unregister deleted or changed local data.");
+        Assert(await Read(f.Local("synced.txt")) == "synced", "Unregister removed or changed a synced file.");
+        Assert(f.Server.Changes.IsEmpty, "Unregister reached the server: " + string.Join(",", f.Server.Changes));
+        Console.WriteLine("  after unregister: " + string.Join(", ", Directory.GetFiles(f.Root).Select(p => Path.GetFileName(p) + (IsDehydrated(p) ? " (not on this PC)" : ""))));
+    }
+
+    private static async Task RawRegisterAsync(string id, string path)
+    {
+        lock (RawIds) RawIds.Add(id);
+        StorageProviderSyncRootManager.Register(new StorageProviderSyncRootInfo {
+            Id = id, Path = await StorageFolder.GetFolderFromPathAsync(path), DisplayNameResource = "LedgeTop Files Test", Version = "1",
+            IconResource = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "imageres.dll") + ",-1043",
+            HydrationPolicy = StorageProviderHydrationPolicy.Full, PopulationPolicy = StorageProviderPopulationPolicy.Full,
+            InSyncPolicy = StorageProviderInSyncPolicy.Default, HardlinkPolicy = StorageProviderHardlinkPolicy.None, AllowPinning = true,
+            Context = Encoding.UTF8.GetBytes(id).AsBuffer(),
+        });
+    }
+
+    /// <summary>
+    /// Removes every test root: engines stopped, links removed (never followed), placeholders deleted through a provider
+    /// that answers locally (Windows needs one), registrations removed, temp folders deleted. Then checks no test id is left.
+    /// </summary>
+    public static async Task CleanUpAsync()
+    {
+        Child.KillAll();
+        var problems = new List<string>();
+        foreach (var link in MadeLinks.AsEnumerable().Reverse()) {
+            try { if (Directory.Exists(link)) Directory.Delete(link); } catch (Exception error) { problems.Add("link " + link + ": " + error.Message); }
+        }
+        foreach (var f in Fixtures) {
+            try {
+                f.Engine?.Dispose();
+                if (Directory.Exists(f.Root) && Directory.EnumerateFileSystemEntries(f.Root).Any()) {
+                    if (SyncRoot.Registered(f.Id) is null) await RawRegisterAsync(f.Id, f.Root);
+                    ClearLocal(f.Root);
+                }
+                SyncRoot.Unregister(f.Id);
+            } catch (Exception error) { problems.Add(f.Id + ": " + error.Message); }
+        }
+        foreach (var id in RawIds) {
+            try { SyncRoot.Unregister(id); } catch (Exception error) { problems.Add(id + ": " + error.Message); }
+        }
+        // Anything an earlier, interrupted run left: test ids and folders under the test base are only ever ours.
+        foreach (var id in StorageProviderSyncRootManager.GetCurrentSyncRoots().Select(r => r.Id).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)).ToList()) {
+            try {
+                var path = SyncRoot.Registered(id)?.Path;
+                if (path is not null && path.StartsWith(TestBase, StringComparison.OrdinalIgnoreCase) && Directory.EnumerateFileSystemEntries(path).Any()) ClearLocal(path);
+                SyncRoot.Unregister(id);
+            } catch (Exception error) { problems.Add(id + ": " + error.Message); }
+        }
+        if (Directory.Exists(TestBase)) Folders.AddRange(Directory.GetDirectories(TestBase).Except(Folders, StringComparer.OrdinalIgnoreCase).ToList());
+        foreach (var folder in Folders) {
+            try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); } catch (Exception error) { problems.Add(folder + ": " + error.Message); }
+        }
+        try {
+            if (Directory.Exists(TestBase)) {
+                foreach (var marker in Directory.GetFiles(TestBase)) File.Delete(marker); // child ready/go markers
+                if (!Directory.EnumerateFileSystemEntries(TestBase).Any()) Directory.Delete(TestBase);
+            }
+        } catch (Exception error) { problems.Add(TestBase + ": " + error.Message); }
+        var left = StorageProviderSyncRootManager.GetCurrentSyncRoots().Select(r => r.Id).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)).ToList();
+        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"))
+            left.AddRange((key?.GetSubKeyNames() ?? []).Where(id => id.StartsWith("LedgeTop.Files.Test!", StringComparison.Ordinal)));
+        if (left.Count > 0) problems.Add("still registered: " + string.Join(", ", left.Distinct()));
+        if (problems.Count > 0) throw new Exception(string.Join(" | ", problems));
+    }
+
+    /// <summary>Test cleanup only: deletes everything in a test root, answering Windows locally (nothing reaches any server).</summary>
+    private static void ClearLocal(string root)
+    {
+        var rootFinal = RootFinalPath(root);
+        Callback Quiet(Action<nint, nint> handler) => (info, parameters) => { try { handler(info, parameters); } catch { } };
+        using (new Connection(root, [
+            (CallbackType.FetchPlaceholders, Quiet((info, _) => {
+                var callback = CallbackInfo.Read(info);
+                TransferPlaceholders(callback, "", []);
+                using var handle = Open(callback.Path, rootFinal, WriteAttributes);
+                Update(handle, SyncRules.Identity(null, ""), DisableOnDemandPopulation | MarkInSync);
+            })),
+            (CallbackType.FetchData, Quiet((info, parameters) => TransferData(CallbackInfo.Read(info), Unsuccessful, 0, Marshal.ReadInt64(parameters, 16), Marshal.ReadInt64(parameters, 24)))),
+            (CallbackType.NotifyDelete, Quiet((info, _) => AckDelete(CallbackInfo.Read(info), Ok))),
+            (CallbackType.NotifyRename, Quiet((info, _) => AckRename(CallbackInfo.Read(info), Ok))),
+        ])) {
+            foreach (var path in Directory.EnumerateFileSystemEntries(root).ToList()) {
+                if (Directory.Exists(path)) Directory.Delete(path, recursive: true); else File.Delete(path);
+            }
+        }
+    }
+
+    /// <summary>An in-memory files-sync: /v1/me, list, ranged GET, PUT and DELETE with preconditions, mkdir, move.
+    /// "token-b" is staff-b, who alone sees names starting "OnlyB". Changes are recorded; reads can be held until cancelled.</summary>
+    private sealed class FakeServer : HttpMessageHandler
+    {
+        public volatile string Token = "token-a";
+        public readonly ConcurrentDictionary<string, byte[]> Files = new();
+        public readonly ConcurrentDictionary<string, string> Etags = new();
+        public readonly ConcurrentDictionary<string, byte> Dirs = new();
+        public readonly ConcurrentDictionary<string, int> Lists = new();
+        public readonly ConcurrentQueue<string> Changes = new();
+        public volatile Func<string, bool> StallRead = _ => false, FailPut = _ => false;
+        public int ReadsStarted, ReadsCancelled;
+        private long version = 1;
+
+        public void Put(string path, string text) => PutBytes(path, Encoding.UTF8.GetBytes(text));
+        public void PutBytes(string path, byte[] bytes) => Store(path, bytes);
+        public void Dir(string path) => Dirs[path] = 0;
+        public void Remove(string path) { Files.TryRemove(path, out _); Etags.TryRemove(path, out _); }
+        public string? Text(string path) => Files.TryGetValue(path, out var bytes) ? Encoding.UTF8.GetString(bytes) : null;
+
+        private string Store(string path, byte[] bytes)
+        {
+            Files[path] = bytes;
+            return Etags[path] = $"\"{bytes.Length:x}-{Interlocked.Increment(ref version):x}\"";
+        }
+
+        private static string Parent(string path) => path.LastIndexOf('/') is var i and >= 0 ? path[..i] : "";
+        private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
+        private static bool Visible(string path, string user) => user == "staff-b" || !Name(path).StartsWith("OnlyB", StringComparison.Ordinal);
+
+        private static HttpResponseMessage Json(int status, object body) =>
+            new((HttpStatusCode)status) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
+
+        private static string? Header(HttpRequestMessage request, string name) => request.Headers.TryGetValues(name, out var values) ? values.Single() : null;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+        {
+            var user = Header(request, "Cf-Access-Jwt-Assertion") switch { "token-a" => "staff-a", "token-b" => "staff-b", _ => null };
+            if (user is null) return Json(401, new { error = "unauthenticated" });
+            var query = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query);
+            var path = query["path"] ?? "";
+            var route = request.RequestUri.AbsolutePath;
+            if (route == "/v1/me") return Json(200, new { id = user, email = user + "@example.invalid", name = user == "staff-a" ? "Ana" : "Bea" });
+            if (request.Method != HttpMethod.Get && Header(request, "X-Files-Client") != "1") return Json(403, new { error = "client-header" });
+            if (!Visible(path, user)) return Json(404, new { error = "not-found" });
+            switch (route, request.Method.Method) {
+                case ("/v1/list", "GET"): {
+                    Lists.AddOrUpdate(path, 1, (_, n) => n + 1);
+                    if (path.Length > 0 && !Dirs.ContainsKey(path)) return Json(404, new { error = "not-found" });
+                    const long mtime = 1_764_000_000_000_000_000;
+                    var entries = Dirs.Keys.Where(d => Parent(d) == path && Visible(d, user))
+                        .Select(d => (object)new { name = Name(d), dir = true, size = 0, mtime, access = "edit" })
+                        .Concat(Files.Keys.Where(p => Parent(p) == path && Visible(p, user)).Select(p => (object)new {
+                            name = Name(p), dir = false, size = Files[p].Length, mtime, etag = Etags[p], access = "edit" }))
+                        .ToList();
+                    return Json(200, new { path, access = "edit", entries });
+                }
+                case ("/v1/file", "GET"): {
+                    if (!Files.TryGetValue(path, out var bytes)) return Json(404, new { error = "not-found" });
+                    var etag = Etags[path];
+                    Interlocked.Increment(ref ReadsStarted);
+                    if (StallRead(path)) {
+                        try { await Task.Delay(Timeout.Infinite, cancel); }
+                        catch (OperationCanceledException) { Interlocked.Increment(ref ReadsCancelled); throw; }
+                    }
+                    var range = request.Headers.Range!.Ranges.Single();
+                    long from = range.From!.Value, to = Math.Min(range.To!.Value, bytes.Length - 1);
+                    var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(bytes[(int)from..(int)(to + 1)]) };
+                    response.Headers.ETag = EntityTagHeaderValue.Parse(etag);
+                    response.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, bytes.Length);
+                    return response;
+                }
+                case ("/v1/file", "PUT"): {
+                    if (FailPut(path)) return Json(500, new { error = "synthetic-failure" });
+                    var body = await request.Content!.ReadAsByteArrayAsync(cancel);
+                    if (Header(request, "If-None-Match") == "*" && (Files.ContainsKey(path) || Dirs.ContainsKey(path))) return Json(412, new { error = "exists" });
+                    if (Header(request, "If-Match") is { } match && Etags.GetValueOrDefault(path) != match) return Json(412, new { error = "changed" });
+                    if (Parent(path).Length > 0 && !Dirs.ContainsKey(Parent(path))) return Json(404, new { error = "not-found" });
+                    Changes.Enqueue("PUT " + path);
+                    return Json(200, new { etag = Store(path, body) });
+                }
+                case ("/v1/file", "DELETE"): {
+                    if (Files.ContainsKey(path)) {
+                        if (Header(request, "If-Match") is not { } match || Etags.GetValueOrDefault(path) != match) return Json(412, new { error = "changed" });
+                        Remove(path);
+                    } else if (Dirs.ContainsKey(path)) {
+                        foreach (var d in Dirs.Keys.Where(d => d == path || d.StartsWith(path + "/"))) Dirs.TryRemove(d, out _);
+                        foreach (var p in Files.Keys.Where(p => p.StartsWith(path + "/"))) Remove(p);
+                    } else return Json(404, new { error = "not-found" });
+                    Changes.Enqueue("DELETE " + path);
+                    return Json(200, new { ok = true });
+                }
+                case ("/v1/mkdir", "POST"): {
+                    if (Parent(path).Length > 0 && !Dirs.ContainsKey(Parent(path))) return Json(404, new { error = "not-found" });
+                    Dirs[path] = 0;
+                    Changes.Enqueue("MKDIR " + path);
+                    return Json(200, new { ok = true });
+                }
+                case ("/v1/move", "POST"): {
+                    var target = query["to"] ?? "";
+                    if (Files.TryGetValue(path, out var bytes)) {
+                        if (Header(request, "If-Match") is not { } match || Etags.GetValueOrDefault(path) != match) return Json(412, new { error = "changed" });
+                        Remove(path);
+                        Store(target, bytes);
+                    } else if (Dirs.ContainsKey(path)) {
+                        foreach (var d in Dirs.Keys.Where(d => d == path || d.StartsWith(path + "/")).ToList()) { Dirs.TryRemove(d, out _); Dirs[target + d[path.Length..]] = 0; }
+                        foreach (var p in Files.Keys.Where(p => p.StartsWith(path + "/")).ToList()) { var b = Files[p]; Remove(p); Store(target + p[path.Length..], b); }
+                    } else return Json(404, new { error = "not-found" });
+                    Changes.Enqueue("MOVE " + path + " " + target);
+                    return Json(200, new { ok = true });
+                }
+                default: return Json(404, new { error = "unknown-route" });
+            }
+        }
+    }
+}

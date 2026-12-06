@@ -4,9 +4,8 @@ using LedgeTop.Files.Backends;
 namespace LedgeTop.Files;
 
 /// <summary>
-/// Ledge Top Files runs as a tray app that keeps the Ledge Top folder in File Explorer in sync. The earlier download
-/// window (MainWindow, FilesSession) is no longer opened. Developer builds also accept --settings &lt;path&gt; and
-/// --unregister (removes this copy's sync root and exits).
+/// Ledge Top Files runs as a tray app that keeps the Ledge Top folder in File Explorer in sync. Developer builds also
+/// accept --settings &lt;path&gt; and --unregister (see <see cref="UnregisterDeveloperRoot"/>).
 /// </summary>
 public partial class App : Application
 {
@@ -26,18 +25,27 @@ public partial class App : Application
             return;
         }
         if (!compiled.Packaged && e.Args.Contains("--unregister")) {
-            // Developer cleanup: empty this PC's copy (nothing reaches the server), unregister, remove the folder.
-            try {
-                await SyncRoot.RegisterAsync(plan.SyncRootId, plan.Root, plan.DisplayName);
-                WindowsDownload.Sync.SyncEngine.ClearLocal(plan.Root);
-                SyncRoot.Unregister(plan.SyncRootId);
-                Directory.Delete(plan.Root);
-            } catch (Exception) { Shutdown(1); return; }
-            Shutdown(0);
+            Shutdown(UnregisterDeveloperRoot(plan.SyncRootId));
             return;
         }
         tray = new SyncTray(plan, () => Shutdown(0));
         await tray.StartAsync();
+    }
+
+    /// <summary>
+    /// Developer cleanup. Acts only on a root this app registered under <paramref name="id"/> (with its recorded binding),
+    /// never on a plain folder, and only unregisters it: nothing is deleted, freed or sent, so every file that has its bytes
+    /// here keeps them (freeing them first made Windows drop those files at unregister). 0 done (or nothing registered),
+    /// 1 refused or failed.
+    /// </summary>
+    internal static int UnregisterDeveloperRoot(string id)
+    {
+        try {
+            if (SyncRoot.Registered(id) is not { } registered) return 0;
+            if (registered.Binding is null) return 1; // not recorded by this app: left alone
+            SyncRoot.Unregister(id);
+            return 0;
+        } catch (Exception) { return 1; }
     }
 
     protected override void OnExit(ExitEventArgs e)

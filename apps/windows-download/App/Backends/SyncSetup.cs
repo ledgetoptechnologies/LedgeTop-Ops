@@ -11,7 +11,7 @@ public sealed record SyncPlan(string? Problem, string Root, string SyncRootId, s
     Func<FilesApi>? CreateApi = null, CloudflareAccessSession? Session = null);
 
 /// <summary>
-/// Developer settings.json for the sync client (developer builds only; packaged builds use their compiled profile):
+/// Developer sync-settings.json (developer builds only; packaged builds use their compiled profile):
 /// {"filesSyncUrl": "...", "devTokenFile": "C:\\...\\token.txt" | "cloudflaredPath": "...", "cloudflaredSha256": "...",
 ///  "syncRoot": "C:\\...", "offlineIdleDays": 14}. A token file sends that token as Cf-Access-Jwt-Assertion straight to a
 /// local files-sync (there is no Cloudflare edge locally); plain http is allowed only to this PC.
@@ -46,7 +46,26 @@ public sealed record SyncSettings(Uri FilesSyncUrl, string? DevTokenFile, string
 
 public static class SyncSetup
 {
-    public const string NotSetUp = "This developer copy has no settings.json for the sync client.";
+    public const string NotSetUp = "This developer copy has no sync-settings.json.";
+    public const string HelperProblem = "The sign-in helper installed with Ledge Top Files is missing or has been changed, so it can't be trusted. Reinstall Ledge Top Files or ask your Ledge Top contact to check it.";
+    public const string UnreviewedProblem = "This release of Ledge Top Files isn't ready to connect yet. Use a newer release or ask your Ledge Top contact.";
+    public const string UnknownReleaseProblem = "This copy of Ledge Top Files has an unknown release setting, so it won't connect. Reinstall Ledge Top Files or ask your Ledge Top contact.";
+    public const string ControlInsideProblem = "The developer settings and sync state must be outside the synced folder.";
+
+    /// <summary>The developer settings file: its own name, so it never meets an older app's settings.json.</summary>
+    public static string DeveloperSettingsPath(string localAppData) => Path.Combine(localAppData, "LedgeTop", "Files", "developer", "sync-settings.json");
+
+    /// <summary>The pinned helper exists as a plain local file (no links on its path) with exactly the expected SHA-256.</summary>
+    internal static bool HelperTrusted(string path, string sha256)
+    {
+        try {
+            if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+            for (string? part = Path.GetFullPath(path); part is not null; part = Path.GetDirectoryName(part))
+                if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return false;
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)).Equals(sha256, StringComparison.OrdinalIgnoreCase);
+        } catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+    }
 
     /// <summary>One sync root per Windows user and channel: "LedgeTop.Files!&lt;SID&gt;!&lt;channel&gt;".</summary>
     public static string SyncRootId(string channel)
@@ -65,19 +84,19 @@ public static class SyncSetup
             var root = Path.Combine(userProfile, channel == ReleaseChannel.Pilot ? "Ledge Top Pilot" : "Ledge Top");
             var plan = new SyncPlan(null, root, SyncRootId(folder), channel == ReleaseChannel.Pilot ? "Ledge Top Pilot" : "Ledge Top",
                 Path.Combine(localAppData, "LedgeTop", "Files", folder, "sync-state.json"), SyncSettings.DefaultOfflineIdleDays);
-            if (channel is not { } known) return plan with { Problem = Startup.UnknownReleaseProblem };
+            if (channel is not { } known) return plan with { Problem = UnknownReleaseProblem };
             var profile = profiles(known);
             if (profile?.FilesSyncApplicationUrl is not { } url || profile.CloudflaredSha256 is not { } sha
                 || ReleaseProfiles.InstalledPath(installDirectory, profile.CloudflaredRelativePath) is not { } helper)
-                return plan with { Problem = Startup.UnreviewedProblem };
-            if (!Startup.HelperTrusted(helper, sha)) return plan with { Problem = Startup.HelperProblem };
+                return plan with { Problem = UnreviewedProblem };
+            if (!HelperTrusted(helper, sha)) return plan with { Problem = HelperProblem };
             var session = new CloudflareAccessSession(url, helper, sha);
             return plan with { Session = session, CreateApi = () => FilesApi.WithAccess(url, session) };
         }
         var index = arguments.ToList().IndexOf("--settings");
-        var path = index >= 0 && index + 1 < arguments.Count ? arguments[index + 1] : LiveSettings.PathUnder(localAppData);
+        var path = Path.GetFullPath(index >= 0 && index + 1 < arguments.Count ? arguments[index + 1] : DeveloperSettingsPath(localAppData));
         var developer = new SyncPlan(NotSetUp, Path.Combine(userProfile, "Ledge Top Dev"), SyncRootId("developer"), "Ledge Top Dev",
-            Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "sync-state.json"), SyncSettings.DefaultOfflineIdleDays);
+            Path.Combine(Path.GetDirectoryName(path)!, "sync-state.json"), SyncSettings.DefaultOfflineIdleDays);
         if (!File.Exists(path)) return developer;
         SyncSettings settings;
         try { settings = SyncSettings.Parse(File.ReadAllBytes(path)); }
@@ -85,9 +104,10 @@ public static class SyncSetup
             return developer with { Problem = "The developer settings.json for the sync client is damaged or incomplete." };
         }
         developer = developer with { Problem = null, Root = settings.SyncRoot ?? developer.Root, OfflineIdleDays = settings.OfflineIdleDays };
+        if (SyncRules.ToRemote(developer.Root, Path.GetDirectoryName(path)!) is not null) return developer with { Problem = ControlInsideProblem };
         if (settings.DevTokenFile is { } tokenFile)
             return developer with { CreateApi = () => FilesApi.WithTokenFile(settings.FilesSyncUrl, tokenFile) };
-        if (!Startup.HelperTrusted(settings.CloudflaredPath!, settings.CloudflaredSha256!)) return developer with { Problem = Startup.HelperProblem };
+        if (!HelperTrusted(settings.CloudflaredPath!, settings.CloudflaredSha256!)) return developer with { Problem = HelperProblem };
         var access = new CloudflareAccessSession(settings.FilesSyncUrl, settings.CloudflaredPath!, settings.CloudflaredSha256!);
         return developer with { Session = access, CreateApi = () => FilesApi.WithAccess(settings.FilesSyncUrl, access) };
     }

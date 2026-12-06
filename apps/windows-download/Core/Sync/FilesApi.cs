@@ -15,6 +15,9 @@ public sealed class FilesApiException(int status, string code) : Exception($"fil
     public string Code { get; } = code;
 }
 
+/// <summary>The sign-in now belongs to a different person than the one this folder syncs for. Nothing more is sent.</summary>
+public sealed class AccountChangedException() : Exception("Signed in as a different account than this folder belongs to.");
+
 /// <summary>
 /// The files-sync API (apps/files-sync). Paths use '/' and are relative to the dataset root. Each request carries one
 /// auth header: the Access token as cf-access-token through the Cloudflare edge, or, in developer builds only, a local
@@ -26,6 +29,11 @@ public sealed class FilesApi : IDisposable
     private readonly Uri origin;
     private readonly string header;
     private readonly Func<bool, CancellationToken, Task<string>> token;
+    private string? boundUser, verifiedToken;
+    private volatile bool accountChanged;
+
+    /// <summary>The server origin every request goes to.</summary>
+    public Uri Origin => origin;
 
     /// <param name="token">Returns the current token; true asks for a fresh one after a 401.</param>
     public FilesApi(Uri origin, string header, Func<bool, CancellationToken, Task<string>> token, HttpMessageHandler? handler = null)
@@ -39,7 +47,7 @@ public sealed class FilesApi : IDisposable
     }
 
     /// <summary>Production: the Access token from cloudflared's cache, reused for two minutes and refreshed after a 401.</summary>
-    public static FilesApi WithAccess(Uri origin, CloudflareAccessSession session)
+    public static FilesApi WithAccess(Uri origin, CloudflareAccessSession session, HttpMessageHandler? handler = null)
     {
         string? cached = null; var at = DateTime.MinValue; var gate = new SemaphoreSlim(1, 1);
         return new FilesApi(origin, "cf-access-token", async (refresh, cancel) => {
@@ -50,7 +58,7 @@ public sealed class FilesApi : IDisposable
                 }
                 return cached;
             } finally { gate.Release(); }
-        });
+        }, handler);
     }
 
     /// <summary>Developer builds only: a test token read from a local file, sent directly to a local server.</summary>
@@ -64,8 +72,11 @@ public sealed class FilesApi : IDisposable
         HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
     {
         for (var attempt = 0; ; attempt++) {
+            if (accountChanged) throw new AccountChangedException();
+            var value = await token(attempt > 0, cancel);
+            if (boundUser is not null && value != Volatile.Read(ref verifiedToken)) await VerifyAsync(value, cancel);
             var request = make();
-            request.Headers.TryAddWithoutValidation(header, await token(attempt > 0, cancel));
+            request.Headers.TryAddWithoutValidation(header, value);
             // files-sync refuses changes without it: a cross-site form can't send a custom header.
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) request.Headers.TryAddWithoutValidation("X-Files-Client", "1");
             var response = await http.SendAsync(request, completion, cancel);
@@ -81,6 +92,22 @@ public sealed class FilesApi : IDisposable
                 throw new FilesApiException((int)response.StatusCode, code);
             }
         }
+    }
+
+    /// <summary>From now on every new token is first checked to belong to <paramref name="userId"/> (the /v1/me id);
+    /// one that doesn't stops this API for good, so a later sign-in as someone else never reads or changes this person's folder.</summary>
+    public void BindTo(string userId) => boundUser = userId;
+
+    private async Task VerifyAsync(string value, CancellationToken cancel)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, "/v1/me"));
+        request.Headers.TryAddWithoutValidation(header, value);
+        using var response = await http.SendAsync(request, cancel);
+        if (response.StatusCode == HttpStatusCode.Unauthorized) throw new LoginRequiredException();
+        if (!response.IsSuccessStatusCode) throw new FilesApiException((int)response.StatusCode, "me");
+        using var me = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancel));
+        if (me.RootElement.GetProperty("id").GetString() != boundUser) { accountChanged = true; throw new AccountChangedException(); }
+        Volatile.Write(ref verifiedToken, value);
     }
 
     private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, CancellationToken cancel)

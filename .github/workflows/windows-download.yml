@@ -1,4 +1,4 @@
-name: Windows download prototype
+name: Windows files sync client
 
 on:
   push:
@@ -26,19 +26,11 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: apps/windows-download/global.json
-      - name: Build synthetic Windows acceptance harness
+      - name: Build the synthetic harness
         run: dotnet build Tests/WindowsDownload.Tests.csproj --configuration Release
-      - name: Verify transfers against synthetic HTTP handlers and temporary files
+      - name: Verify the files-sync API, sign-in helper and sync rules against synthetic handlers
         run: dotnet run --project Tests/WindowsDownload.Tests.csproj --configuration Release --no-build
-      - name: Build the Windows desktop acceptance harness
+      - name: Build the app harness
         run: dotnet build AppTests/WindowsDownload.App.Tests.csproj --configuration Release
-      - name: Verify identity changes, queue controls and rendered desktop screens
-        run: dotnet run --project AppTests/WindowsDownload.App.Tests.csproj --configuration Release --no-build -- "${{ runner.temp }}/windows-files-ui"
-      - name: Retain synthetic desktop screenshots
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-files-ui-${{ github.sha }}
-          path: ${{ runner.temp }}/windows-files-ui/*.png
-          if-no-files-found: warn
-          retention-days: 7
+      - name: Verify startup and settings rules (the real sync-root groups run locally with --real-sync-root)
+        run: dotnet run --project AppTests/WindowsDownload.App.Tests.csproj --configuration Release --no-build

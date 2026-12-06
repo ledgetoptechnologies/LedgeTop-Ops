@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 namespace LedgeTop.WindowsDownload.Sync;
@@ -31,8 +32,16 @@ public static class SyncRules
         var stem = name[..^extension.Length];
         if (stem.Length == 0) { stem = name; extension = ""; }
         var who = new string(user.Where(c => IsWindowsName(c.ToString()) || c == ' ').ToArray()).Trim();
-        return $"{stem} (conflict {(who.Length == 0 ? "user" : who)} {localTime:yyyy-MM-dd HHmm}){extension}";
+        var tag = $" (conflict {(who.Length == 0 ? "user" : who)} {localTime:yyyy-MM-dd HHmm})";
+        // files-sync takes names up to 255 UTF-8 bytes (Windows 255 UTF-16 units): shorten the stem, then the extension and tag.
+        string Name() => stem + tag + extension;
+        while ((Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) && stem.Length > 1) stem = Trim(stem);
+        while ((Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) && extension.Length > 0) extension = Trim(extension);
+        while (Encoding.UTF8.GetByteCount(Name()) > 255 || Name().Length > 255) tag = Trim(tag);
+        return Name().TrimEnd(' ', '.');
     }
+
+    private static string Trim(string text) => text[..^(text.Length > 1 && char.IsLowSurrogate(text[^1]) ? 2 : 1)];
 
     /// <summary>The server path for a local path under <paramref name="root"/>: "" for the root, null outside it.</summary>
     public static string? ToRemote(string root, string fullPath)
